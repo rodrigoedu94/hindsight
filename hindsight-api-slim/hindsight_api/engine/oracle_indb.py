@@ -14,7 +14,7 @@ import logging
 import re
 import weakref
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
@@ -76,6 +76,28 @@ class OracleInDbClient:
             logger.info("OracleInDbClient: created async pool (max=%s)", max(4, self.max_concurrent))
             return pool
 
+    def _apply_schema(self, conn: Any) -> None:
+        if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
+            conn.current_schema = self.schema
+
+    async def _release(self, pool: Any, conn: Any, previous_timeout: int | None) -> None:
+        restore_call_timeout(conn, conn, previous_timeout)
+        try:
+            await pool.release(conn)
+        except asyncio.CancelledError:
+            await self._discard(pool, conn)
+            raise
+
+    @staticmethod
+    async def _discard(pool: Any, conn: Any) -> None:
+        # An interrupted Oracle round trip can leave the connection out of sync.
+        try:
+            await pool.drop(conn)
+        except (Exception, asyncio.CancelledError):
+            logger.warning("OracleInDbClient: failed to drop a cancelled connection, trying to close it")
+            with suppress(Exception, asyncio.CancelledError):
+                await conn.close()
+
     @asynccontextmanager
     async def acquire(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
         """Acquire a pooled connection with a driver timeout in seconds per round trip."""
@@ -84,44 +106,30 @@ class OracleInDbClient:
         previous_timeout = None
         cancelled = False
         try:
-            try:
-                previous_timeout = apply_call_timeout(conn, timeout)
-                if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
-                    conn.current_schema = self.schema
-                yield conn
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            finally:
-                if not cancelled:
-                    restore_call_timeout(conn, conn, previous_timeout)
-                    await pool.release(conn)
+            previous_timeout = apply_call_timeout(conn, timeout)
+            self._apply_schema(conn)
+            yield conn
         except asyncio.CancelledError:
-            # An interrupted Oracle round trip can leave the connection out of sync.
-            # Keep it out of circulation and preserve the caller's cancellation if drop fails.
-            try:
-                await pool.drop(conn)
-            except (Exception, asyncio.CancelledError):
-                logger.warning("OracleInDbClient: failed to drop a cancelled connection")
+            cancelled = True
+            await self._discard(pool, conn)
             raise
+        finally:
+            if not cancelled:
+                await self._release(pool, conn, previous_timeout)
 
     @asynccontextmanager
     async def _cursor(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
         async with self.acquire(timeout=timeout) as conn:
             cur = conn.cursor()
-            cancelled = False
             try:
                 yield cur
-            except asyncio.CancelledError:
-                cancelled = True
-                raise
-            finally:
-                try:
+            except BaseException:
+                # Keep the query error or cancellation when closing the cursor also fails.
+                with suppress(Exception):
                     cur.close()
-                except Exception:
-                    # Let cancellation reach acquire() so it can discard the connection.
-                    if not cancelled:
-                        raise
+                raise
+            else:
+                cur.close()
 
     async def verify_mining_model(self, model_name: str, expected_function: str) -> None:
         """Confirm *model_name* is loaded in Oracle with *expected_function*."""

@@ -2361,22 +2361,30 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
 
     async def _score_batch(self, batch: list[tuple[str, str]]) -> list[float]:
         assert self._client is not None
+        # The driver timeout applies per round trip. Bound the full fetch, including pool acquisition.
+        fetch_timeout = self.timeout * 2
         async with self._get_slots():
             if len(batch) == 1:
                 q, d = batch[0]
-                score = await self._client.fetch_single(
-                    f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
-                    {"q": q[: self.max_chars], "d": d[: self.max_chars]},
-                    timeout=self.timeout,
+                score = await asyncio.wait_for(
+                    self._client.fetch_single(
+                        f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
+                        {"q": q[: self.max_chars], "d": d[: self.max_chars]},
+                        timeout=self.timeout,
+                    ),
+                    timeout=fetch_timeout,
                 )
                 return [float(score)]
             items = [{"q": q[: self.max_chars], "d": d[: self.max_chars]} for q, d in batch]
-            scores = await self._client.fetch_json_table_batch(
-                f"SELECT jt.idx, PREDICTION({self.model_name} USING jt.q AS DATA1, jt.d AS DATA2) "
-                "FROM JSON_TABLE(:payload, '$[*]' COLUMNS (idx FOR ORDINALITY, q CLOB PATH '$.q', d CLOB PATH '$.d')) jt "
-                "ORDER BY jt.idx",
-                items,
-                timeout=self.timeout,
+            scores = await asyncio.wait_for(
+                self._client.fetch_json_table_batch(
+                    f"SELECT jt.idx, PREDICTION({self.model_name} USING jt.q AS DATA1, jt.d AS DATA2) "
+                    "FROM JSON_TABLE(:payload, '$[*]' COLUMNS "
+                    "(idx FOR ORDINALITY, q CLOB PATH '$.q', d CLOB PATH '$.d')) jt ORDER BY jt.idx",
+                    items,
+                    timeout=self.timeout,
+                ),
+                timeout=fetch_timeout,
             )
             return [float(s) for s in scores]
 
