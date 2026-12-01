@@ -306,26 +306,33 @@ def _observation_workloads(
 
 
 async def build_dry_run(args: argparse.Namespace) -> DryRunReport:
+    previous_backend = os.environ.get("HINDSIGHT_API_DATABASE_BACKEND")
     os.environ["HINDSIGHT_API_DATABASE_BACKEND"] = "oracle"
-    # MATCH predicates use UUID binds. Fix the IDs and run marker so the output
-    # is reproducible and list expansion matches the requested seed count.
-    seed_ids = [uuid.UUID(int=i) for i in range(1, args.seed_count + 1)]
-    conn = _PlanConnection()
-    workloads = [
-        *_combined_workloads(args, conn, seed_ids, has_pgq=True, run="dry_run"),
-        *_observation_workloads(args, conn, seed_ids, has_pgq=True, run="dry_run"),
-    ]
-    plans: list[DryRunWorkload] = []
-    for workload in workloads:
-        await workload.fetch()
-        plans.append(DryRunWorkload(workload.name, workload.mode, conn.statements.copy()))
-        conn.statements.clear()
-    return DryRunReport(
-        dry_run=True,
-        seed_count=len(seed_ids),
-        display_plan_sql="SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'TYPICAL'))",
-        workloads=plans,
-    )
+    try:
+        # MATCH predicates use UUID binds. Fix the IDs and run marker so the output
+        # is reproducible and list expansion matches the requested seed count.
+        seed_ids = [uuid.UUID(int=i) for i in range(1, args.seed_count + 1)]
+        conn = _PlanConnection()
+        workloads = [
+            *_combined_workloads(args, conn, seed_ids, has_pgq=True, run="dry_run"),
+            *_observation_workloads(args, conn, seed_ids, has_pgq=True, run="dry_run"),
+        ]
+        plans: list[DryRunWorkload] = []
+        for workload in workloads:
+            await workload.fetch()
+            plans.append(DryRunWorkload(workload.name, workload.mode, conn.statements.copy()))
+            conn.statements.clear()
+        return DryRunReport(
+            dry_run=True,
+            seed_count=len(seed_ids),
+            display_plan_sql="SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'TYPICAL'))",
+            workloads=plans,
+        )
+    finally:
+        if previous_backend is None:
+            os.environ.pop("HINDSIGHT_API_DATABASE_BACKEND", None)
+        else:
+            os.environ["HINDSIGHT_API_DATABASE_BACKEND"] = previous_backend
 
 
 async def _fetch_seeds(conn: Any, args: argparse.Namespace, fact_type: str) -> list:
