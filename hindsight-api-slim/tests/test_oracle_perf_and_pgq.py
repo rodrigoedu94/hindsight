@@ -13,6 +13,7 @@ from hindsight_api.engine.db.ops import MEMORY_UNIT_COLUMNS, UpdatedWindow
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleConnection, _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.ora import recall as ora_recall
+from hindsight_api.engine.memories.ora.pgq import build_pgq_semantic_causal_cte
 from hindsight_api.engine.memories.pg import recall as pg_recall
 from hindsight_api.engine.memories.postgres import PostgresMemories
 from hindsight_api.engine.memory_engine import MemoryEngine
@@ -328,7 +329,7 @@ class TestOracleOpsAndPropertyGraph:
         cte = (
             ops.build_entity_expansion_cte("mu_t", "ue_t", 5, window)
             + ",\n"
-            + ops.build_pgq_semantic_causal_cte("hindsight_memory_graph", "mu_t", window, max_causal_hops=max_hops)
+            + build_pgq_semantic_causal_cte("hindsight_memory_graph", "mu_t", window, max_causal_hops=max_hops)
         )
         arms = _arm_projections(cte)
         for name in ("entity_expanded", "semantic_expanded", "causal_expanded"):

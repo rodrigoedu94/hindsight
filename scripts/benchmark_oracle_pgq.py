@@ -204,12 +204,11 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
                 {ops.build_semantic_causal_cte(ml, mu, window)}
                 SELECT * FROM entity_expanded UNION ALL SELECT * FROM semantic_expanded UNION ALL SELECT * FROM causal_expanded
             """
-            # What v1.3.0 runs today when the graph exists: relational entity arm, SQL/PGQ
-            # semantic/causal arms (OracleOps.build_pgq_semantic_causal_cte).
+            # Hybrid baseline: relational entity arm with the canonical SQL/PGQ semantic/causal arms.
             v130_sql = f"""
                 /* BENCH_LIN273_COMBINED_V130 {run} */
                 WITH {ops.build_entity_expansion_cte(mu, ue, args.per_entity_limit, window)},
-                {ops.build_pgq_semantic_causal_cte(graph_name, mu, window, max_causal_hops=2)}
+                {ora_pgq.build_pgq_semantic_causal_cte(graph_name, mu, window, max_causal_hops=2)}
                 SELECT * FROM entity_expanded UNION ALL SELECT * FROM semantic_expanded UNION ALL SELECT * FROM causal_expanded
             """
             pgq_1_sql = f"""
@@ -239,7 +238,7 @@ async def run_benchmark(args: argparse.Namespace) -> dict[str, Any]:
             if has_pgq:
                 workloads.append(
                     await _benchmark_coro(
-                        "Combined LinkExpansion (v1.3.0 hybrid)",
+                        "Combined LinkExpansion (Hybrid)",
                         "hybrid",
                         lambda: conn.fetch(v130_sql, seed_ids, args.fact_type, args.budget),
                         warmup=args.warmup,

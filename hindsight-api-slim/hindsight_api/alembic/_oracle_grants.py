@@ -12,6 +12,12 @@ session user: when the migration user is not the schema owner, ``user_tab_privs_
 lists that user's own grants and misses the owner's runtime grantees. The session user and
 the schema owner are excluded. Each block is idempotent, so a later migration can re-run it
 to repair schemas migrated before the lookup was fixed (``f7a8b9c0d1e2``).
+
+Warning: ``ALL_TAB_PRIVS`` only exposes direct grants involving the session user as
+object owner, grantor, or grantee, plus grants to enabled roles or ``PUBLIC``.
+Setting ``CURRENT_SCHEMA`` does not widen that visibility. With a separate migration
+user, the fallback may silently miss runtime grantees. For complete discovery, give
+the migration user read access to ``DBA_TAB_PRIVS`` or run as the schema owner.
 """
 
 GRANT_KB_TABLES_PLSQL = """
@@ -28,6 +34,7 @@ BEGIN
   EXCEPTION
     WHEN OTHERS THEN
       IF SQLCODE IN (-942, -1031) THEN
+        -- CURRENT_SCHEMA scopes the lookup but does not give SESSION_USER the owner's visibility.
         OPEN l_rc FOR
           'SELECT DISTINCT grantee FROM all_tab_privs '
           || 'WHERE table_schema = SYS_CONTEXT(''USERENV'', ''CURRENT_SCHEMA'') '
@@ -87,6 +94,7 @@ BEGIN
   EXCEPTION
     WHEN OTHERS THEN
       IF SQLCODE IN (-942, -1031) THEN
+        -- CURRENT_SCHEMA scopes the lookup but does not give SESSION_USER the owner's visibility.
         OPEN l_rc FOR
           'SELECT DISTINCT grantee FROM all_tab_privs '
           || 'WHERE table_schema = SYS_CONTEXT(''USERENV'', ''CURRENT_SCHEMA'') '

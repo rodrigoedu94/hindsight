@@ -11,7 +11,7 @@ import logging
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import cast
 
 from ...config import get_config
 from ...schema_context import get_current_schema
@@ -844,90 +844,6 @@ class OracleOps(DataAccessOps):
                 _PGQ_LOGGER.debug("SQL/PGQ capability check skipped/failed for schema=%s: %s", schema, exc)
                 return False
             raise
-
-    def build_pgq_semantic_causal_cte(
-        self,
-        graph_name: str,
-        mu_table: str,
-        window: UpdatedWindow,
-        *,
-        max_causal_hops: int = 2,
-    ) -> str:
-        """Build semantic and multi-hop causal CTEs using Oracle 26ai SQL/PGQ GRAPH_TABLE."""
-        causal_two_hop = ""
-        if max_causal_hops >= 2:
-            causal_two_hop = f"""
-                    UNION ALL
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
-                        {graph_name}
-                        MATCH (src IS memory_unit) -[l1 IS memory_link]-> (mid IS memory_unit)
-                              -[l2 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = $2
-                          AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
-                        COLUMNS (
-                            dst.id AS id,
-                            (l1.weight * l2.weight * 0.7) AS weight
-                        )
-                    )"""
-
-        return f"""
-            sem_scores AS (
-                SELECT id, MAX(weight) AS score
-                FROM GRAPH_TABLE (
-                    {graph_name}
-                    MATCH (src IS memory_unit) -[l IS memory_link]- (dst IS memory_unit)
-                    WHERE src.id = ANY($1::uuid[])
-                      AND l.link_type = 'semantic'
-                      AND dst.fact_type = $2
-                      AND dst.id != ALL($1::uuid[])
-                      {window.clause("dst")}
-                    COLUMNS (
-                        dst.id AS id,
-                        l.weight AS weight
-                    )
-                )
-                GROUP BY id
-            ),
-            semantic_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       ss.score, 'semantic' AS source
-                FROM sem_scores ss
-                JOIN {mu_table} mu ON mu.id = ss.id
-                ORDER BY ss.score DESC
-                FETCH FIRST $3 ROWS ONLY
-            ),
-            causal_scores AS (
-                SELECT id, MAX(weight) AS score
-                FROM (
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
-                        {graph_name}
-                        MATCH (src IS memory_unit) -[l1 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = $2
-                          {window.clause("dst")}
-                        COLUMNS (
-                            dst.id AS id,
-                            l1.weight AS weight
-                        )
-                    ){causal_two_hop}
-                ) causal_raw
-                GROUP BY id
-            ),
-            causal_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       cs.score, 'causal' AS source
-                FROM causal_scores cs
-                JOIN {mu_table} mu ON mu.id = cs.id
-                ORDER BY cs.score DESC
-                FETCH FIRST $3 ROWS ONLY
-            )"""
 
     async def query_entity_neighborhood_pgq(
         self,

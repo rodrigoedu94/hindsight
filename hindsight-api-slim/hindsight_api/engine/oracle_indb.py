@@ -17,6 +17,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
 from .db.oracle import _import_oracledb, _oracle_connect_params
 
 logger = logging.getLogger(__name__)
@@ -76,35 +77,66 @@ class OracleInDbClient:
             return pool
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[Any]:
-        """Acquire a pooled async connection with ``current_schema`` applied."""
+    async def acquire(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
+        """Acquire a pooled connection with a driver timeout in seconds per round trip."""
         pool = await self._get_pool()
         conn = await pool.acquire()
+        previous_timeout = None
+        cancelled = False
         try:
-            if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
-                conn.current_schema = self.schema
-            yield conn
-        finally:
-            await pool.release(conn)
+            try:
+                previous_timeout = apply_call_timeout(conn, timeout)
+                if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
+                    conn.current_schema = self.schema
+                yield conn
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                if not cancelled:
+                    restore_call_timeout(conn, conn, previous_timeout)
+                    await pool.release(conn)
+        except asyncio.CancelledError:
+            # An interrupted Oracle round trip can leave the connection out of sync.
+            # Keep it out of circulation and preserve the caller's cancellation if drop fails.
+            try:
+                await pool.drop(conn)
+            except (Exception, asyncio.CancelledError):
+                logger.warning("OracleInDbClient: failed to drop a cancelled connection")
+            raise
+
+    @asynccontextmanager
+    async def _cursor(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
+        async with self.acquire(timeout=timeout) as conn:
+            cur = conn.cursor()
+            cancelled = False
+            try:
+                yield cur
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+            finally:
+                try:
+                    cur.close()
+                except Exception:
+                    # Let cancellation reach acquire() so it can discard the connection.
+                    if not cancelled:
+                        raise
 
     async def verify_mining_model(self, model_name: str, expected_function: str) -> None:
         """Confirm *model_name* is loaded in Oracle with *expected_function*."""
-        async with self.acquire() as conn:
-            cur = conn.cursor()
-            try:
+        async with self._cursor() as cur:
+            await cur.execute(
+                "SELECT mining_function FROM user_mining_models WHERE UPPER(model_name) = :m",
+                {"m": model_name.upper()},
+            )
+            row = await cur.fetchone()
+            if row is None:
                 await cur.execute(
-                    "SELECT mining_function FROM user_mining_models WHERE UPPER(model_name) = :m",
+                    "SELECT mining_function FROM all_mining_models WHERE UPPER(model_name) = :m",
                     {"m": model_name.upper()},
                 )
                 row = await cur.fetchone()
-                if row is None:
-                    await cur.execute(
-                        "SELECT mining_function FROM all_mining_models WHERE UPPER(model_name) = :m",
-                        {"m": model_name.upper()},
-                    )
-                    row = await cur.fetchone()
-            finally:
-                cur.close()
 
         if row is None:
             raise RuntimeError(
@@ -117,28 +149,20 @@ class OracleInDbClient:
                 f"Oracle ONNX model {model_name!r} has mining_function={actual_fn!r}, expected {expected_function!r}."
             )
 
-    async def fetch_single(self, sql: str, params: dict[str, Any]) -> Any:
+    async def fetch_single(self, sql: str, params: dict[str, Any], *, timeout: float | None = None) -> Any:
         """Execute a single-row SQL query and return the first column."""
-        async with self.acquire() as conn:
-            cur = conn.cursor()
-            try:
-                await cur.execute(sql, params)
-                row = await cur.fetchone()
-                return row[0] if row is not None else None
-            finally:
-                cur.close()
+        async with self._cursor(timeout=timeout) as cur:
+            await cur.execute(sql, params)
+            row = await cur.fetchone()
+            return row[0] if row is not None else None
 
-    async def fetch_json_table_batch(self, sql: str, items: list[Any]) -> list[Any]:
+    async def fetch_json_table_batch(self, sql: str, items: list[Any], *, timeout: float | None = None) -> list[Any]:
         """Execute a ``JSON_TABLE(:payload, ...)`` batch query and return ordered column-1 values."""
         payload = json.dumps(items, ensure_ascii=False)
         oracledb = _import_oracledb()
-        async with self.acquire() as conn:
-            cur = conn.cursor()
-            try:
-                if len(payload.encode("utf-8")) > 32000:
-                    cur.setinputsizes(payload=oracledb.DB_TYPE_CLOB)
-                await cur.execute(sql, {"payload": payload})
-                rows = await cur.fetchall()
-                return [row[1] for row in rows]
-            finally:
-                cur.close()
+        async with self._cursor(timeout=timeout) as cur:
+            if len(payload.encode("utf-8")) > 32000:
+                cur.setinputsizes(payload=oracledb.DB_TYPE_CLOB)
+            await cur.execute(sql, {"payload": payload})
+            rows = await cur.fetchall()
+            return [row[1] for row in rows]
