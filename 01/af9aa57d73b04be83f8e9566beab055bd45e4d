@@ -1,0 +1,30 @@
+hindsight-api-slim/hindsight_api/alembic/_oracle_grants.py
+  h_93c0dbb0c56a31 15-20,37,97
+hindsight-api-slim/hindsight_api/engine/cross_encoder.py
+  h_93c0dbb0c56a31 2367-2369,2374-2378
+hindsight-api-slim/hindsight_api/engine/db/ops_oracle.py
+  h_93c0dbb0c56a31 14
+hindsight-api-slim/hindsight_api/engine/oracle_indb.py
+  h_93c0dbb0c56a31 20,80-81,84-85,87-106,108-110,112,114-134,136,152,154-157,159,163-168
+hindsight-api-slim/tests/test_oracle_consolidation_fold.py
+  h_93c0dbb0c56a31 6,491-504
+hindsight-api-slim/tests/test_oracle_indb_providers.py
+  h_93c0dbb0c56a31 6-7,13,95-141
+hindsight-api-slim/tests/test_oracle_knowledge_banks.py
+  h_93c0dbb0c56a31 898-941
+hindsight-api-slim/tests/test_oracle_perf_and_pgq.py
+  h_93c0dbb0c56a31 16,332
+scripts/benchmark_oracle_pgq.py
+  h_93c0dbb0c56a31 207,211,241
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "01af9aa57d73b04be83f8e9566beab055bd45e4d",
+  "prompts": {},
+  "humans": {
+    "h_93c0dbb0c56a31": {
+      "author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    }
+  }
+}
