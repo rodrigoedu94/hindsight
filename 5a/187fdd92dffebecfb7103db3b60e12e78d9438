@@ -1,0 +1,18 @@
+hindsight-api-slim/hindsight_api/engine/cross_encoder.py
+  h_93c0dbb0c56a31 2364-2365,2369-2375,2379-2387
+hindsight-api-slim/hindsight_api/engine/oracle_indb.py
+  h_93c0dbb0c56a31 17,79-100,109-111,113-114,116-118,126-128,130-132
+hindsight-api-slim/tests/test_oracle_indb_providers.py
+  h_93c0dbb0c56a31 97,104-121,132-134,146-160,177-192
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a187fdd92dffebecfb7103db3b60e12e78d9438",
+  "prompts": {},
+  "humans": {
+    "h_93c0dbb0c56a31": {
+      "author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    }
+  }
+}
