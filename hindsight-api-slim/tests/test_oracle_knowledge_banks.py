@@ -896,6 +896,50 @@ async def test_uuid_knowledge_bank_delete_and_ingest_parent_rollup(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_knowledge_service_delete_bank_invalidates_cached_kind(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hindsight_api.engine import bank_info_cache
+    from hindsight_api.engine.bank_stats_cache import BankStatsCache
+    from hindsight_api.engine.retain.bank_utils import bank_kind_cached
+    from hindsight_api.models import RequestContext
+
+    bank_id = "kb-kind-cache"
+    conn = _FakeConn()
+    conn.fetchval_responses.append("knowledge")
+    conn.fetchrow_responses.append({"bank_id": bank_id, "internal_id": "kb-internal-id"})
+    backend = _kb_cm_backend(conn, SimpleNamespace(drop_bank_vector_indexes=AsyncMock()))
+    engine = _make_kb_test_engine(backend)
+    engine._db_backend = SimpleNamespace(backend_type="oracle")
+    engine._file_storage = SimpleNamespace(delete_prefix=AsyncMock())
+    service = KnowledgeService(engine)
+    monkeypatch.setattr(bank_info_cache, "_cache", BankStatsCache(ttl_seconds=60, max_entries=8))
+    monkeypatch.setattr(service, "_open_bank", AsyncMock())
+    monkeypatch.setattr(service, "_on_delete_complete", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "_store",
+        SimpleNamespace(
+            bank_stats=AsyncMock(return_value={}),
+            delete_some_documents=AsyncMock(return_value=0),
+            list_documents=AsyncMock(return_value=SimpleNamespace(documents=[])),
+            bank_deleted=AsyncMock(),
+        ),
+    )
+    deletion_store = SimpleNamespace(
+        store_owned_for=lambda _b: True,
+        count_bank_contents=AsyncMock(return_value=SimpleNamespace(memory_units=0, entities=0, documents=0)),
+        purge_bank_rows=AsyncMock(return_value=[]),
+        drop_bank_storage=AsyncMock(),
+    )
+
+    assert await bank_kind_cached(backend, bank_id) == "knowledge"
+    assert await bank_kind_cached(backend, bank_id) == "knowledge"
+    with patch("hindsight_api.engine.memories.get_memories", return_value=deletion_store):
+        await service.delete_bank(bank_id, RequestContext())
+
+    assert await bank_kind_cached(backend, bank_id) is None
+
+
+@pytest.mark.asyncio
 async def test_uuid_knowledge_bank_ingest_parent_rollup_preserves_oracle_literal():
     import uuid
 

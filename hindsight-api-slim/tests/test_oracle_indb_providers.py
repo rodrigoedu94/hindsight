@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import array
-from unittest.mock import AsyncMock, patch
+import asyncio
+from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
 import pytest
 
 from hindsight_api.config import HindsightConfig
+from hindsight_api.engine import oracle_indb
 from hindsight_api.engine.cross_encoder import OracleInDbCrossEncoder, create_cross_encoder_from_env
 from hindsight_api.engine.embeddings import OracleInDbEmbeddings, create_embeddings_from_env
 from hindsight_api.engine.oracle_indb import validate_oracle_model_name
@@ -88,6 +90,104 @@ async def test_oracle_indb_cross_encoder_batch_and_single():
     # Verify max_chars truncation applied to JSON_TABLE payload
     sent_items = ce._client.fetch_json_table_batch.call_args.args[1]
     assert sent_items[0]["d"] == "doc1 long "
+
+
+@pytest.fixture
+def indb_pool(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    conn = Mock(spec=["call_timeout", "close", "cursor"], call_timeout=100, close=AsyncMock())
+    pool = Mock(acquire=AsyncMock(return_value=conn), release=AsyncMock(), drop=AsyncMock())
+    monkeypatch.setattr(oracle_indb, "_import_oracledb", Mock())
+    monkeypatch.setattr(oracle_indb.OracleInDbClient, "_get_pool", AsyncMock(return_value=pool))
+    return pool
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.asyncio
+async def test_oracle_reranker_times_out_waiting_for_pool(batch_size: int, indb_pool: Mock) -> None:
+    async def acquire() -> None:
+        await asyncio.sleep(10)
+        pytest.fail("reranker did not time out while waiting for the pool")
+
+    indb_pool.acquire.side_effect = acquire
+    ce = OracleInDbCrossEncoder(database_url="test-dsn", timeout=0.05)
+
+    with pytest.raises(TimeoutError):
+        await ce._score_batch([("query", "document")] * batch_size)
+
+    indb_pool.acquire.assert_awaited_once()
+    indb_pool.release.assert_not_awaited()
+    indb_pool.drop.assert_not_awaited()
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.asyncio
+async def test_oracle_reranker_applies_driver_timeout_and_restores_it(batch_size: int, indb_pool: Mock) -> None:
+    driver_error = RuntimeError("DPY-4024: call timeout exceeded")
+    conn = indb_pool.acquire.return_value
+
+    async def execute(*_args: object) -> None:
+        assert conn.call_timeout == 1250
+        raise driver_error
+
+    cursor = conn.cursor.return_value
+    cursor.execute = AsyncMock(side_effect=execute)
+    cursor.close.side_effect = RuntimeError("cursor close failed")
+    ce = OracleInDbCrossEncoder(database_url="test-dsn", timeout=1.25)
+
+    with pytest.raises(RuntimeError, match="DPY-4024") as exc:
+        await ce._score_batch([("query", "document")] * batch_size)
+
+    assert exc.value is driver_error
+    assert conn.call_timeout == 100
+    indb_pool.release.assert_awaited_once_with(conn)
+    indb_pool.drop.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_oracle_indb_reports_cursor_close_error_after_success(indb_pool: Mock) -> None:
+    conn = indb_pool.acquire.return_value
+    cursor = conn.cursor.return_value
+    cursor.execute = AsyncMock()
+    cursor.fetchone = AsyncMock(return_value=(1.25,))
+    cursor.close.side_effect = RuntimeError("cursor close failed")
+    client = oracle_indb.OracleInDbClient("test-dsn")
+
+    with pytest.raises(RuntimeError, match="cursor close failed"):
+        await client.fetch_single("SELECT 1.25 FROM DUAL", {})
+
+    indb_pool.release.assert_awaited_once_with(conn)
+
+
+@pytest.mark.parametrize("batch_size", [1, 2])
+@pytest.mark.asyncio
+async def test_oracle_reranker_drops_connection_on_cancel(batch_size: int, indb_pool: Mock) -> None:
+    conn = indb_pool.acquire.return_value
+    cursor = conn.cursor.return_value
+    cursor.execute = AsyncMock(side_effect=asyncio.CancelledError)
+    cursor.close.side_effect = RuntimeError("connection interrupted")
+    ce = OracleInDbCrossEncoder(database_url="test-dsn", timeout=1.25)
+
+    with pytest.raises(asyncio.CancelledError):
+        await ce._score_batch([("query", "document")] * batch_size)
+
+    indb_pool.drop.assert_awaited_once_with(conn)
+    indb_pool.release.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_oracle_indb_closes_connection_if_drop_fails(indb_pool: Mock) -> None:
+    conn = indb_pool.acquire.return_value
+    indb_pool.drop.side_effect = RuntimeError("drop failed")
+    conn.close.side_effect = RuntimeError("close failed")
+    client = oracle_indb.OracleInDbClient("test-dsn")
+
+    with pytest.raises(asyncio.CancelledError):
+        async with client.acquire():
+            raise asyncio.CancelledError
+
+    indb_pool.drop.assert_awaited_once_with(conn)
+    conn.close.assert_awaited_once_with()
+    indb_pool.release.assert_not_awaited()
 
 
 def test_array_embedding_conversion():

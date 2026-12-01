@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import sys
 import uuid
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -485,6 +486,20 @@ async def test_fold_observation_into_twin_oracle_returns_false_if_obs_drifted_be
 
     assert ok is True
     assert "unnest(" in conn.fetchval.await_args.args[0].lower()
+
+
+@pytest.fixture
+def _oracle_backend(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Use Oracle dialect resolution for this live test's shared memory store."""
+    from hindsight_api.config import clear_config_cache
+
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+            clear_config_cache()
+            yield
+    finally:
+        clear_config_cache()
 
 
 @pytest.mark.oracle
