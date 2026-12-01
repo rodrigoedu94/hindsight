@@ -1,0 +1,16 @@
+hindsight-api-slim/tests/test_oracle_pgq_benchmark.py
+  h_93c0dbb0c56a31 1-97
+scripts/benchmark_oracle_pgq.py
+  h_93c0dbb0c56a31 7-10,23,25-26,28-31,38-73,141-164,195,199,201-202,204,210,212,217-341,351,355,359-360,365-372,375,383,392,399-402,404-405,421-428,431
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "33449e36de063d570586c03306e2b1e2a6bcc260",
+  "prompts": {},
+  "humans": {
+    "h_93c0dbb0c56a31": {
+      "author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    }
+  }
+}
