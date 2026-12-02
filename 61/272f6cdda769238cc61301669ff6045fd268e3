@@ -1,0 +1,21 @@
+hindsight-api-slim/hindsight_api/api/http.py
+  s_e6775a48a32649::t_51270333af3235 6405,6408-6409,6449-6451,6454,6482-6486,6488-6491,6500,6848-6857,6863-6866
+hindsight-api-slim/tests/test_pages.py
+  s_e6775a48a32649::t_e5427e698c3fd1 378-403
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "61272f6cdda769238cc61301669ff6045fd268e3",
+  "prompts": {},
+  "sessions": {
+    "s_e6775a48a32649": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "b86e8ce4-5124-4409-8a0f-a336cf4e2d61",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    }
+  }
+}
