@@ -1,0 +1,208 @@
+hindsight-api-slim/hindsight_api/engine/db/oracle.py
+  s_525fcec1065351::t_96778f1bd0439e 1270,1716,1882-1884
+  s_525fcec1065351::t_dda536f90ea388 961,989-1046,1109,1126-1131,1135-1138,1141-1145,1152-1155,1157,1159,1161-1165,1167-1172,1174,1179-1190,1197-1198,1207,1214-1215,1224,1233,1244,1246,1253-1257,1259-1267,1271-1273,1275-1287,1289-1293,1295-1305,1307-1311,1315-1346,1349-1350,1353-1357,1360-1373,1384-1385,1387-1389,1392-1396,1407-1409,1411,1414-1418,1420-1422,1425-1454,1456,1458-1459,1461,1479-1483,1485-1490,1495-1512,1514,1552-1556,1559-1565,1569-1574,1577-1579,1825-1826
+  s_68cf3ff5a08d2c::t_8d921c911fb5a8 16-17,25,32-43,100-101,105,108-109,111-202,205-206,208,219-222,227,234-235,390,396,398-402,404-409,411-425,431-467,522-524,526-642,651,658,663,666,668-669,675,678-679,681,683,685-689,692,694-695,698,709,711-712,714,717-725,728,730-750,753,755,762-763,765-766,769,787,798-811,886,895-903,1581-1583,1585,1588-1592,1595-1600,1604-1609,1612-1620,1622,1625-1629,1632-1637,1639-1645,1647-1648,1650,1694,1697-1715,1717-1719,1752-1757,1759,1764,1781-1785,1788-1791,1793-1794,1802-1822,1827-1828,1830-1834,1847-1866,1868-1869,1874-1877,1879-1880,1885-1906,1909-1915,1919
+hindsight-api-slim/hindsight_api/engine/transfer/importer.py
+  s_525fcec1065351::t_c7a2d1a7744294 1720
+  s_525fcec1065351::t_dd1be320a26b91 518-520
+  s_525fcec1065351::t_5369e7a0f0365b 25-26,221-239,521-535,658
+  s_525fcec1065351::t_33dfe27374468f 34,845,1193,1197-1199,1224-1225,1250-1258,1399,1443,1460,1517-1519,1597-1617,1619-1652
+  s_525fcec1065351::t_b0dad28c06986e 1653-1719,1721-1759
+  s_525fcec1065351::t_98d32b5e32d3bc 31-32,35,167-199,209-220,447-449,499-501,504-507,509-512,517,536-538,568-570,579-594,596-605,608-618,623-626,642,651,653-657,659-665,675-677,682,734,1760-1764,1894,1969,2163-2165,2238-2240,2262-2266,2274-2278,2282,2311-2323,2330-2333,2341-2342,2345
+hindsight-api-slim/hindsight_api/engine/memory_engine.py
+  s_525fcec1065351::t_c1904dc3037f04 9787-9789,9794
+  s_d4f827934b975e::t_9c95f28e431308 34,701,714,1801-1841,2642,3087-3099,3712-3715,4302-4308,4324-4330,4332-4333,4510-4520,4609-4611,4620-4623,4676-4686,4688,4691,4698-4705,4714-4722,5550-5557,5571-5598,5615-5620,6532,6547,6570,6908-6910,6913-6926,9671-9722,9755,9759-9763,9767-9774,9778,9781,9783-9784,9786,9818-9841,9998-9999,10023-10058,10069-10071,10074-10081,10663-10664,10666,12989-12994,13030-13032,13034-13053,13065-13090,13092-13120,13122-13137,13139-13148,13150-13172,13175-13196,13198-13202,13204-13210,13212-13233,13235-13255,13257-13266,13268-13292,13294,19870,19879,19903,19962-19964,20161,20514-20519,20563,20578,20584-20585,20594,21163-21172,21175-21191,23482-23490,23493-23496,23498,23551-23576,23616,23625,23630-23631,23634,23652,23656,23659-23662,23722-23735,23746-23751,23758,23772-23773,23775,23781,23799-23800,23808-23809,23821-23837,23860-23864,23868,23900,23908,23944,23970,24027,24029,24041,24043,24045-24057,24059-24078
+hindsight-api-slim/hindsight_api/alembic/versions/b9e1f3a5c7d2_merge_oracle_v131_heads.py
+  s_b236be824cace2::t_406409d288b028 1-58
+hindsight-api-slim/tests/test_db_abstraction.py
+  s_525fcec1065351::t_21bfb5f0cd45b6 673,688,695,712,730,743,760,780,790,796,1736,1800,1839-1858,1907,1915,2020,2041,2068,2071,2074,2090,2100,2115,2118,2121,2123,2134-2135,2138-2140,2146
+  s_d4f827934b975e::t_037641a1cdc470 507-510,513-534,575-583,585-605,662-672,674-687,689-694,696-711,713-729,731-742,744-759,761-779,781-789,791-795,797-810,828-832,1219-1242,1249,1253-1254,1256-1258,1260,1262-1269,1271-1272,1280-1281,1285-1287,1290-1298,1617-1644,1737-1799,1801-1831,1908-1914,1916-1957,2002-2019,2021-2040,2042-2067,2069-2070,2072-2073,2075-2089,2091-2099,2101-2114,2116-2117,2119-2120,2122,2124-2133,2136-2137,2141-2145,2147-2150
+.env.example
+  s_d4f827934b975e::t_de4c615e5b9c50 377-382
+.github/workflows/test.yml
+  s_d4f827934b975e::t_c6a10a80c6599f 1859-1862,1866-1867,1953,1957-1958,1960
+hindsight-api-slim/hindsight_api/alembic/_oracle_grants.py
+  s_d4f827934b975e::t_3658b80ba3b886 1-131
+hindsight-api-slim/hindsight_api/alembic/versions/e3c4d5e6f7a8_oracle_knowledge_banks.py
+  s_d4f827934b975e::t_651d976eba6a80 1-177
+hindsight-api-slim/hindsight_api/alembic/versions/f7a8b9c0d1e2_oracle_reapply_runtime_grants.py
+  s_d4f827934b975e::t_60b7c3824a1408 1-45
+hindsight-api-slim/hindsight_api/alembic/versions/o2b3c4d5e6f7_oracle_graph_indexes_and_pgq.py
+  s_d4f827934b975e::t_c70ffa399c650f 1-117
+hindsight-api-slim/hindsight_api/api/http.py
+  s_d4f827934b975e::t_6d7b27aa2b5630 4619-4624,4730-4735,4764-4769,8231-8236
+hindsight-api-slim/hindsight_api/engine/bank_aliases.py
+  s_d4f827934b975e::t_113f6e9f0e66d8 39,149-152
+hindsight-api-slim/hindsight_api/engine/bank_life.py
+  s_d4f827934b975e::t_a360932fb6f11e 65-69
+hindsight-api-slim/hindsight_api/engine/cross_encoder.py
+  s_d4f827934b975e::t_62988c5bcd4b1b 2306-2401,2659-2672,2675
+hindsight-api-slim/hindsight_api/engine/db/_oracle_helpers.py
+  s_d4f827934b975e::t_299313b5104ea4 1-188
+hindsight-api-slim/hindsight_api/engine/db/ops_oracle.py
+  s_d4f827934b975e::t_8e21a92e5da32f 8,10,16-17,35-39,45-48,69,79,766-769,776-782,784-794,805-882,1636-1643,1780
+hindsight-api-slim/hindsight_api/engine/db/ops_postgresql.py
+  s_d4f827934b975e::t_bb8f96e8af9e4c 160
+hindsight-api-slim/hindsight_api/engine/embeddings.py
+  s_d4f827934b975e::t_7cb2530a49665d 63,2571-2662,2744-2754,2966
+hindsight-api-slim/hindsight_api/engine/llm_wrapper.py
+  s_d4f827934b975e::t_b66116df916a24 208,211-213,216-217
+hindsight-api-slim/hindsight_api/engine/memories/ora/__init__.py
+  s_d4f827934b975e::t_e8c150d4550662 1-13
+hindsight-api-slim/hindsight_api/engine/memories/ora/banks.py
+  s_d4f827934b975e::t_f68cbbbe944794 1-74
+hindsight-api-slim/hindsight_api/engine/memories/ora/consolidation.py
+  s_d4f827934b975e::t_d36c4432e032f3 1-252
+hindsight-api-slim/hindsight_api/engine/memories/ora/counts.py
+  s_d4f827934b975e::t_b793e89005d990 1-85
+hindsight-api-slim/hindsight_api/engine/memories/ora/engine_curation.py
+  s_d4f827934b975e::t_b46bd1e90bfa98 1-39
+hindsight-api-slim/hindsight_api/engine/memories/ora/engine_queries.py
+  s_d4f827934b975e::t_c179bde180074b 1-52
+hindsight-api-slim/hindsight_api/engine/memories/ora/link_expansion.py
+  s_d4f827934b975e::t_e4bd743cafef37 1-201
+hindsight-api-slim/hindsight_api/engine/memories/ora/pgq.py
+  s_d4f827934b975e::t_056b70891d878d 1-463
+hindsight-api-slim/hindsight_api/engine/memories/ora/reads.py
+  s_d4f827934b975e::t_acf06288ef2bc5 1-109
+hindsight-api-slim/hindsight_api/engine/memories/ora/recall.py
+  s_d4f827934b975e::t_4fdd4eff571171 1-270
+hindsight-api-slim/hindsight_api/engine/memories/pg/engine_curation.py
+  s_d4f827934b975e::t_d0e8299f5b940e 149-153
+hindsight-api-slim/hindsight_api/engine/memories/pg/link_expansion.py
+  s_d4f827934b975e::t_664be60eb57c52 36-41,354-357,369,429-430,432-433,435-437
+hindsight-api-slim/hindsight_api/engine/memories/postgres.py
+  s_d4f827934b975e::t_ca48b9e6adc3dc 62,259,262-263,268-269,303-323,543-556,583-597,612-615,689-699,1204-1207,1468-1473,1479-1484,1710-1722,1746-1758
+hindsight-api-slim/hindsight_api/engine/operation_metadata.py
+  s_d4f827934b975e::t_4cd48133b32f94 267-303
+hindsight-api-slim/hindsight_api/engine/oracle_indb.py
+  s_d4f827934b975e::t_f920761e1a2793 1-176
+hindsight-api-slim/hindsight_api/engine/reflect/delta_ops.py
+  s_d4f827934b975e::t_d5e8c05ca6a76d 238-249,269,285,309-315,385-387,389-390,392-397,400,405,433,604-610,614,640
+hindsight-api-slim/hindsight_api/engine/remote_retry.py
+  s_d4f827934b975e::t_d591768a5d82fb 161-163
+hindsight-api-slim/hindsight_api/engine/retain/attachment_store.py
+  s_d4f827934b975e::t_489d0178d95b58 435,437,448-453
+hindsight-api-slim/hindsight_api/engine/retain/bank_utils.py
+  s_d4f827934b975e::t_60ffe77a37b497 19,262
+hindsight-api-slim/hindsight_api/engine/sql/oracle.py
+  s_d4f827934b975e::t_86bba12249b472 8,202-215,230,320,339-352,354-364
+hindsight-api-slim/hindsight_api/knowledge/service.py
+  s_d4f827934b975e::t_d6eda07332cb45 40,736-743,758-761,836-869,888-911,913-981,995,1022,1031,1041-1043,1067-1069,1081,1087-1109,1118,1282-1287,1293,1324,2162,2179,2193-2195,2203-2205,2215-2217
+hindsight-api-slim/hindsight_api/knowledge/store.py
+  s_d4f827934b975e::t_e1c5e140eabfde 1510-1516,1518-1521
+hindsight-api-slim/hindsight_api/knowledge/store_oracle.py
+  s_d4f827934b975e::t_58016f4d30dcad 1-1096
+hindsight-api-slim/hindsight_api/migrations.py
+  s_d4f827934b975e::t_b97aa9fe402650 771-1207,1236-1241,2198-2225
+hindsight-api-slim/hindsight_api/sentry_setup.py
+  s_d4f827934b975e::t_d3baaf580da7e3 1-114
+hindsight-api-slim/hindsight_api/worker/poller.py
+  s_d4f827934b975e::t_4883ddfb07bce2 19,22,25,33,241-263,350-382,395-400,429-464,489,576-577,580-581,608-624,931,949,952,959-976,1182,1191,1207,1216,1312-1314,1320-1335,1340-1341,1345,1349-1352,1354,1357-1609,1613,1645,1671-1786,1837,1839-1846,2383,2388,2405,2508-2509,2516-2520,2523,2528-2529
+hindsight-api-slim/tests/conftest.py
+  s_d4f827934b975e::t_bc406c029c3a91 472-476,478-480,535-537,541-555,557,566-574,578-581,584-591
+hindsight-api-slim/tests/test_batch_parent_recovery_oracle.py
+  s_d4f827934b975e::t_fe8b2db93ee551 20
+hindsight-api-slim/tests/test_consolidation_prompt_delta_llm.py
+  s_d4f827934b975e::t_65ed1b5275c7ff 1-129
+hindsight-api-slim/tests/test_consolidation_retry_budget.py
+  s_d4f827934b975e::t_a7aa5ce74e0db3 14
+hindsight-api-slim/tests/test_delta_operation_parse.py
+  s_d4f827934b975e::t_139b42f90a9d01 12,17,19,617-655
+hindsight-api-slim/tests/test_llm_per_op_concurrency.py
+  s_d4f827934b975e::t_dc96dffaa9bbc2 469-490
+hindsight-api-slim/tests/test_mcp_routing.py
+  s_d4f827934b975e::t_9aae063abd2713 507-511,515,521,523
+hindsight-api-slim/tests/test_oracle_consolidation_fold.py
+  s_d4f827934b975e::t_5af6534bc82103 1-611
+hindsight-api-slim/tests/test_oracle_date_trunc.py
+  s_d4f827934b975e::t_ecf19228aa1b01 1-55
+hindsight-api-slim/tests/test_oracle_delete_bank_and_inflight_cancel.py
+  s_d4f827934b975e::t_e997f0a1707875 1-2543
+hindsight-api-slim/tests/test_oracle_embedding_dimension.py
+  s_d4f827934b975e::t_07ae6ba3996c81 1-724
+hindsight-api-slim/tests/test_oracle_indb_providers.py
+  s_d4f827934b975e::t_cde6eb4d575b73 1-197
+hindsight-api-slim/tests/test_oracle_knowledge_banks.py
+  s_d4f827934b975e::t_78d0fb8e3b1044 1-1617
+hindsight-api-slim/tests/test_oracle_observation_scope_counts.py
+  s_d4f827934b975e::t_db880aff8b12d6 1-166
+hindsight-api-slim/tests/test_oracle_perf_and_pgq.py
+  s_d4f827934b975e::t_a1bf666cc8d9d3 1-526
+hindsight-api-slim/tests/test_oracle_pgq_benchmark.py
+  s_d4f827934b975e::t_f02ef4ab61920b 1-97
+hindsight-api-slim/tests/test_oracle_pgq_expansion.py
+  s_d4f827934b975e::t_3147ad1d729877 1-584
+hindsight-api-slim/tests/test_oracle_queue_row_limit.py
+  s_d4f827934b975e::t_67268efa947e4e 1-202
+hindsight-api-slim/tests/test_oracle_vector_search.py
+  s_d4f827934b975e::t_8c13b56b40a0bc 1-164
+hindsight-api-slim/tests/test_recall_boost_pipeline.py
+  s_d4f827934b975e::t_230358bc60e0ef 5
+hindsight-api-slim/tests/test_remote_retry.py
+  s_d4f827934b975e::t_fe7a6f910364fc 1-2,9-15
+hindsight-api-slim/tests/test_reranker_retry.py
+  s_d4f827934b975e::t_2eee3520b2d8cd 220
+hindsight-api-slim/tests/test_sentry_setup.py
+  s_d4f827934b975e::t_ff886431a95ca8 1-119
+hindsight-api-slim/tests/test_store_table_boundary.py
+  s_d4f827934b975e::t_ceb9d8a69c7523 30,93-94
+hindsight-api-slim/tests/test_stored_embedding_vector.py
+  s_d4f827934b975e::t_5689d730d94f50 1-62
+hindsight-api-slim/tests/test_strip_reasoning_tags.py
+  s_d4f827934b975e::t_9357397a807fbb 183-228
+hindsight-api-slim/tests/test_task_error_correlation.py
+  s_d4f827934b975e::t_cf29eda46e98ef 1-40
+hindsight-api-slim/tests/test_worker.py
+  s_d4f827934b975e::t_2c12778110ccef 1082-1083,2122,2393,2492-2493
+hindsight-docs/docs/developer/oracle.md
+  s_d4f827934b975e::t_de6717a572debc 4-5,26,126-152,244-261,282,284-409,430-435,443-446
+hindsight-embed/hindsight_embed/env.example
+  s_d4f827934b975e::t_47a977020fcc3a 377-382
+scripts/benchmark_oracle_pgq.py
+  s_d4f827934b975e::t_3c28878166d414 1-443
+scripts/generate_pgq_charts.py
+  s_d4f827934b975e::t_d9e9bdf433eb12 1-325
+skills/hindsight-docs/references/developer/oracle.md
+  s_d4f827934b975e::t_2e3309fb9c2b00 4-5,26,126-152,244-261,282,284-409,430-435,443-446
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "b3d11d4164383c6432d205f8038813ed5432054c",
+  "prompts": {},
+  "sessions": {
+    "s_525fcec1065351": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2394e-fade-7553-8885-5d616e53f434",
+        "model": "gpt-6.2-sol"
+      },
+      "human_author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    },
+    "s_68cf3ff5a08d2c": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "eb45cfb8-2c4e-4dd9-88c6-d5cfda6e5251",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    },
+    "s_b236be824cace2": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_dc6d3a430ffe83caGHFd6zItSl",
+        "model": "deepseek-v4.1-flash-free"
+      },
+      "human_author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    },
+    "s_d4f827934b975e": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "f36fe494-ff3c-46d5-b763-5c4a4abf855c",
+        "model": "claude-opus-5-5"
+      },
+      "human_author": "rodrigoedu94 <rodrigoedu94@gmail.com>"
+    }
+  }
+}
