@@ -432,10 +432,9 @@ async def reclaim_unreferenced_attachments(
     ]
     # The same predicate for the count and the delete, so a dry run reports exactly
     # what a real run removes.
-    unreferenced = (
+    base_where = (
         f"FROM {fq_table('attachments')} "
-        f"WHERE bank_id = $1 AND document_id = $2 AND created_at >= $3 AND created_at < $4 "
-        f"AND NOT (short_id = ANY($5::text[]))"
+        f"WHERE bank_id = $1 AND document_id = $2 AND created_at >= $3 AND created_at < $4"
     )
     removed = 0
     for document_id in candidates:
@@ -446,7 +445,12 @@ async def reclaim_unreferenced_attachments(
         if document is not None and document.original_text is None:
             continue
         referenced = sorted(set(iter_placeholder_ids(document.original_text or ""))) if document else []
-        args = (bank_id, document_id, created_after, created_before, referenced)
+        if referenced:
+            unreferenced = f"{base_where} AND NOT (short_id = ANY($5::text[]))"
+            args: tuple = (bank_id, document_id, created_after, created_before, referenced)
+        else:
+            unreferenced = base_where
+            args = (bank_id, document_id, created_after, created_before)
         if dry_run:
             removed += await conn.fetchval(f"SELECT count(*) {unreferenced}", *args)
             continue

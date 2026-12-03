@@ -5,12 +5,16 @@ for Oracle-specific syntax requirements (no unnest, no DISTINCT ON, CLOB
 columns can't appear in GROUP BY).
 """
 
+import asyncio
 import json
+import logging
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
 from typing import cast
 
+from ...config import get_config
+from ...schema_context import get_current_schema
 from .base import DatabaseConnection
 from .ops import (
     ClaimedOperations,
@@ -28,10 +32,19 @@ from .result import ResultRow as DatabaseResultRow
 
 # ORA-02291 on a memory_links -> memory_units FK: the link's endpoint was deleted.
 _VANISHED_UNIT_FK = re.compile(r"ORA-02291\b.*\.FK_ML_(?:FROM|TO)\)", re.IGNORECASE)
+_ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
+_PGQ_UNAVAILABLE_CODES = ("ORA-00942", "ORA-42404", "ORA-49022", "ORA-40998", "ORA-01031")
+
+
+_PGQ_LOGGER = logging.getLogger(__name__)
 
 
 class OracleOps(DataAccessOps):
     """Oracle-specific data access operations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pgq_available_schemas: dict[tuple[str | None, str], bool] = {}
 
     async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[DatabaseResultRow]:
         # Same anti-join as PostgreSQL (see PostgreSQLOps for why it is an
@@ -53,7 +66,7 @@ class OracleOps(DataAccessOps):
             WITH pending_parents AS (
                 SELECT operation_id, bank_id, LOWER(RAWTOHEX(operation_id)) AS uuid_hex
                 FROM {table}
-                WHERE operation_type = 'batch_retain'
+                WHERE operation_type IN ('batch_retain', 'knowledge_ingest')
                   AND status = 'pending'
                   AND task_payload IS NULL
             )
@@ -63,7 +76,7 @@ class OracleOps(DataAccessOps):
                 SELECT 1
                 FROM {table} child
                 WHERE child.bank_id = parent.bank_id
-                  AND child.status NOT IN ('completed', 'failed')
+                  AND child.status NOT IN ('completed', 'failed', 'cancelled')
                   AND JSON_VALUE(child.result_metadata, '$.type()') = 'object'
                   AND JSON_VALUE(child.result_metadata, '$.parent_operation_id') COLLATE BINARY =
                       SUBSTR(parent.uuid_hex, 1, 8) || '-' ||
@@ -750,36 +763,35 @@ class OracleOps(DataAccessOps):
         per_entity_limit: int,
         window: UpdatedWindow,
     ) -> str:
-        # Oracle: can't GROUP BY CLOB columns (text, context).
-        # Restructure: count entities per unit_id in a subquery, then join to get full columns.
+        # Set-wise ROW_NUMBER() avoids CROSS JOIN LATERAL nested-loop blowup on
+        # high-fanout hub banks while still filtering target fact_type and recall
+        # window before applying the per-entity cap, then joining back to memory_units
+        # because Oracle cannot GROUP BY CLOB columns (text, context).
         return f"""
             seed_entities AS (
                 SELECT DISTINCT ue.entity_id
                 FROM {ue_table} ue
                 WHERE ue.unit_id = ANY($1::uuid[])
             ),
-            entity_scores AS (
-                SELECT t.unit_id, COUNT(DISTINCT se.entity_id) AS score
+            entity_units_ranked AS (
+                SELECT ue_target.entity_id,
+                       ue_target.unit_id,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY ue_target.entity_id
+                           ORDER BY ue_target.unit_id DESC
+                       ) AS rn
                 FROM seed_entities se
-                CROSS JOIN LATERAL (
-                    SELECT ue_target.unit_id
-                    FROM {ue_table} ue_target
-                    WHERE ue_target.entity_id = se.entity_id
-                      AND ue_target.unit_id != ALL($1::uuid[])
-                      -- Filter before applying the cap: candidates from other fact
-                      -- types, or outside the recall window, must not consume this
-                      -- entity's bounded fan-out.
-                      AND EXISTS (
-                          SELECT 1
-                          FROM {mu_table} mu_target
-                          WHERE mu_target.id = ue_target.unit_id
-                            AND mu_target.fact_type = $2
-                            {window.clause("mu_target")}
-                      )
-                    ORDER BY ue_target.unit_id DESC
-                    FETCH FIRST {per_entity_limit} ROWS ONLY
-                ) t
-                GROUP BY t.unit_id
+                JOIN {ue_table} ue_target ON ue_target.entity_id = se.entity_id
+                JOIN {mu_table} mu_target ON mu_target.id = ue_target.unit_id
+                WHERE ue_target.unit_id != ALL($1::uuid[])
+                  AND mu_target.fact_type = $2
+                  {window.clause("mu_target")}
+            ),
+            entity_scores AS (
+                SELECT eur.unit_id, COUNT(DISTINCT eur.entity_id) AS score
+                FROM entity_units_ranked eur
+                WHERE eur.rn <= {per_entity_limit}
+                GROUP BY eur.unit_id
             ),
             entity_expanded AS (
                 SELECT {memory_unit_columns("mu", indent=23)},
@@ -789,6 +801,84 @@ class OracleOps(DataAccessOps):
                 ORDER BY es.score DESC
                 FETCH FIRST $3 ROWS ONLY
             )"""
+
+    async def has_property_graph(
+        self,
+        conn: DatabaseConnection,
+        graph_name: str = "HINDSIGHT_MEMORY_GRAPH",
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        """Return whether the native Oracle 26ai SQL/PGQ property graph is readable."""
+        if not get_config().oracle_use_property_graph:
+            return False
+        schema = get_current_schema()
+        cache_key = (schema, graph_name.upper())
+        cached = self._pgq_available_schemas.get(cache_key)
+        if cached is not None:
+            return cached
+        effective_timeout = get_config().link_expansion_timeout if timeout is None else timeout
+        try:
+            row = await conn.fetchval(
+                """
+                SELECT 1
+                FROM all_property_graphs
+                WHERE graph_name = $1
+                  AND owner IN (
+                      COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER),
+                      UPPER(COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER))
+                  )
+                FETCH FIRST 1 ROW ONLY
+                """,
+                graph_name.upper(),
+                timeout=effective_timeout,
+            )
+            available = bool(row)
+            self._pgq_available_schemas[cache_key] = available
+            return available
+        except Exception as exc:
+            msg = str(exc)
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+                code in msg for code in (*_ORACLE_TIMEOUT_CODES, *_PGQ_UNAVAILABLE_CODES)
+            ):
+                _PGQ_LOGGER.debug("SQL/PGQ capability check skipped/failed for schema=%s: %s", schema, exc)
+                return False
+            raise
+
+    async def query_entity_neighborhood_pgq(
+        self,
+        conn: DatabaseConnection,
+        *,
+        mu_table: str,
+        graph_name: str,
+        bank_id: str,
+        entity_ids: list,
+        max_hops: int = 2,
+        occurred_after: datetime | None = None,
+        occurred_before: datetime | None = None,
+        limit: int = 50,
+    ) -> list[ResultRow]:
+        """Traverse entity co-occurrences and linked bi-temporal facts via SQL/PGQ.
+
+        One implementation, in ``memories/ora/pgq.py``: explicit 0/1/2-hop arms, so a unit
+        two co-occurrences away reports hop_distance 2 (a quantified ``{1,2}`` edge reported 1).
+        """
+        from ..memories.ora.pgq import query_entity_neighborhood_pgq
+
+        return cast(
+            "list[ResultRow]",
+            await query_entity_neighborhood_pgq(
+                conn,
+                mu_table=mu_table,
+                graph_name=graph_name,
+                bank_id=bank_id,
+                entity_ids=entity_ids,
+                max_hops=max_hops,
+                occurred_after=occurred_after,
+                occurred_before=occurred_before,
+                limit=limit,
+            ),
+        )
 
     def build_semantic_causal_cte(
         self,
@@ -1543,21 +1633,14 @@ class OracleOps(DataAccessOps):
     async def _claim_shared_tasks(self, conn, table, claimed_ids, limit) -> list:
         """Claim the shared pool oldest-first.
 
-        No bank rotation, unlike PostgreSQL (#3861). Two things rule the
-        rotation query out here rather than it being an oversight:
+        No bank rotation, unlike PostgreSQL (#3861). Before RU 23.26.4,
+        ``db/oracle.py`` must use ROWNUM before ORDER BY, so a rotation ordered
+        by bank_id would select whichever bank is scanned first. That fallback
+        also injects into the first WHERE, making a CTE-based rotation unsafe.
 
-        * Oracle rejects ``FETCH FIRST`` with ``FOR UPDATE`` (ORA-02014), so
-          ``db/oracle.py`` rewrites a limited claim into ``WHERE ROWNUM <= n``.
-          Oracle applies ``ROWNUM`` *before* ``ORDER BY``, so an ordered claim
-          returns an arbitrary n rows — a rotation ordered by ``bank_id`` would
-          land on whichever bank happens to be scanned first, which under bulk
-          ingest is overwhelmingly the bank the rotation exists to rotate away
-          from.
-        * That rewrite injects into the first ``WHERE`` it finds, which in a
-          CTE-based claim is the rotation branch, not the outer query.
-
-        Fixing that means reworking the ROWNUM rewrite, which the existing
-        ``created_at`` claim depends on just as much.
+        RU 23.26.4+ uses native FETCH FIRST with FOR UPDATE for this simple
+        claim. Keep rotation disabled until it has a separately validated query
+        that also works on older servers.
         """
         if claimed_ids:
             return await conn.fetch(
@@ -1694,7 +1777,7 @@ class OracleOps(DataAccessOps):
             return []
         # Same ``LIMIT $n ... FOR UPDATE SKIP LOCKED`` shape the claim queries
         # above use, which the Oracle SQL translation layer rewrites into the
-        # row-limited form Oracle accepts (a bare one raises ORA-02014).
+        # native FETCH FIRST form on RU 23.26.4+, or ROWNUM on older servers.
         return await conn.fetch(
             f"""
             SELECT operation_id, task_payload, retry_count

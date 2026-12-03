@@ -615,6 +615,11 @@ ENV_EMBEDDINGS_ONNX_DEVICE = "HINDSIGHT_API_EMBEDDINGS_ONNX_DEVICE"
 ENV_EMBEDDINGS_ONNX_CUDA_DEVICE_ID = "HINDSIGHT_API_EMBEDDINGS_ONNX_CUDA_DEVICE_ID"
 ENV_EMBEDDINGS_TEI_URL = "HINDSIGHT_API_EMBEDDINGS_TEI_URL"
 ENV_EMBEDDINGS_TEI_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_TEI_BATCH_SIZE"
+ENV_EMBEDDINGS_ORACLE_MODEL = "HINDSIGHT_API_EMBEDDINGS_ORACLE_MODEL"
+ENV_EMBEDDINGS_ORACLE_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_ORACLE_BATCH_SIZE"
+ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT = "HINDSIGHT_API_EMBEDDINGS_ORACLE_MAX_CONCURRENT"
+ENV_EMBEDDINGS_ORACLE_DIMENSIONS = "HINDSIGHT_API_EMBEDDINGS_ORACLE_DIMENSIONS"
+ENV_EMBEDDINGS_ORACLE_DATABASE_URL = "HINDSIGHT_API_EMBEDDINGS_ORACLE_DATABASE_URL"
 ENV_EMBEDDINGS_OPENAI_API_KEY = "HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY"
 ENV_EMBEDDINGS_OPENAI_MODEL = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL"
 ENV_EMBEDDINGS_OPENAI_BASE_URL = "HINDSIGHT_API_EMBEDDINGS_OPENAI_BASE_URL"
@@ -742,6 +747,12 @@ ENV_RERANKER_TEI_URL = "HINDSIGHT_API_RERANKER_TEI_URL"
 ENV_RERANKER_TEI_BATCH_SIZE = "HINDSIGHT_API_RERANKER_TEI_BATCH_SIZE"
 ENV_RERANKER_TEI_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_TEI_MAX_CONCURRENT"
 ENV_RERANKER_TEI_HTTP_TIMEOUT = "HINDSIGHT_API_RERANKER_TEI_HTTP_TIMEOUT"
+ENV_RERANKER_ORACLE_MODEL = "HINDSIGHT_API_RERANKER_ORACLE_MODEL"
+ENV_RERANKER_ORACLE_BATCH_SIZE = "HINDSIGHT_API_RERANKER_ORACLE_BATCH_SIZE"
+ENV_RERANKER_ORACLE_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_ORACLE_MAX_CONCURRENT"
+ENV_RERANKER_ORACLE_MAX_CHARS = "HINDSIGHT_API_RERANKER_ORACLE_MAX_CHARS"
+ENV_RERANKER_ORACLE_TIMEOUT = "HINDSIGHT_API_RERANKER_ORACLE_TIMEOUT"
+ENV_RERANKER_ORACLE_DATABASE_URL = "HINDSIGHT_API_RERANKER_ORACLE_DATABASE_URL"
 ENV_RERANKER_COHERE_TIMEOUT = "HINDSIGHT_API_RERANKER_COHERE_TIMEOUT"
 ENV_RERANKER_COHERE_MAX_CONCURRENT = "HINDSIGHT_API_RERANKER_COHERE_MAX_CONCURRENT"
 ENV_RERANKER_OPENROUTER_TIMEOUT = "HINDSIGHT_API_RERANKER_OPENROUTER_TIMEOUT"
@@ -822,6 +833,11 @@ ENV_RECALL_DECISION_MODEL_FALLBACK = "HINDSIGHT_API_RECALL_DECISION_MODEL_FALLBA
 ENV_VECTOR_EXTENSION = "HINDSIGHT_API_VECTOR_EXTENSION"
 ENV_ANN_ITERATIVE_SCAN = "HINDSIGHT_API_ANN_ITERATIVE_SCAN"
 ENV_ANN_MAX_SCAN_TUPLES = "HINDSIGHT_API_ANN_MAX_SCAN_TUPLES"
+ENV_ORACLE_VECTOR_SEARCH = "HINDSIGHT_API_ORACLE_VECTOR_SEARCH"
+ENV_ORACLE_VECTOR_TARGET_ACCURACY = "HINDSIGHT_API_ORACLE_VECTOR_TARGET_ACCURACY"
+ENV_ORACLE_STATEMENT_CACHE_SIZE = "HINDSIGHT_API_ORACLE_STATEMENT_CACHE_SIZE"
+ENV_ORACLE_USE_PROPERTY_GRAPH = "HINDSIGHT_API_ORACLE_USE_PROPERTY_GRAPH"
+ENV_ORACLE_PGQ_MAX_HOPS = "HINDSIGHT_API_ORACLE_PGQ_MAX_HOPS"
 ENV_TEXT_SEARCH_EXTENSION = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION"
 ENV_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_LANGUAGE"
 ENV_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_PG_SEARCH_TOKENIZER"
@@ -1504,6 +1520,9 @@ DEFAULT_EMBEDDINGS_OPENAI_BATCH_SIZE = 100
 # throughput actually came from. Lower it per-deployment if a sweep on your own hardware
 # says so.
 DEFAULT_EMBEDDINGS_TEI_BATCH_SIZE = 32
+DEFAULT_EMBEDDINGS_ORACLE_MODEL = "HS_EMBED_1"
+DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE = 32
+DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT = 4
 # Embedding requests a remote provider issues concurrently for one encode() call. This
 # is what actually buys embedder throughput: the same TEI server measured 903 texts/s at
 # one in-flight request and 2,080 at eight. Bounded here rather than at the caller
@@ -1550,6 +1569,11 @@ DEFAULT_RERANKER_LOCAL_TIMEOUT = 300.0
 DEFAULT_RERANKER_TEI_BATCH_SIZE = 128
 DEFAULT_RERANKER_TEI_MAX_CONCURRENT = 8
 DEFAULT_RERANKER_TEI_HTTP_TIMEOUT = 30.0  # HTTP timeout for TEI reranker requests (seconds)
+DEFAULT_RERANKER_ORACLE_MODEL = "HS_RERANK_1"
+DEFAULT_RERANKER_ORACLE_BATCH_SIZE = 32
+DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT = 4
+DEFAULT_RERANKER_ORACLE_MAX_CHARS = 4000
+DEFAULT_RERANKER_ORACLE_TIMEOUT = 60.0
 # HTTP timeout (seconds) for remote rerank providers. Defaults match the previous
 # hardcoded constructor defaults so unset envs keep current behavior.
 DEFAULT_RERANKER_COHERE_TIMEOUT = 60.0
@@ -1873,6 +1897,21 @@ DEFAULT_ANN_ITERATIVE_SCAN = True
 # Lower it to trade retrieval depth back for latency; the initial scan is not counted,
 # so even 1 leaves the pre-existing behaviour intact. pgvector's own default is 20000.
 DEFAULT_ANN_MAX_SCAN_TUPLES = 4000
+
+# Oracle semantic recall. "exact" orders every candidate row of the bank's partition by
+# VECTOR_DISTANCE; "approx" asks for FETCH APPROX so Oracle may answer from the embedding's
+# vector index (IVF/HNSW) at the given target accuracy. Exact is the default because it
+# needs no index and, with memory_units partitioned by bank, stays cheap for small banks
+# (about 40 ms for 8k rows on an Always Free Autonomous Database); approx pays off on large
+# banks. Without a vector index, FETCH APPROX falls back to the same exact plan.
+VALID_ORACLE_VECTOR_SEARCH = ("exact", "approx")
+DEFAULT_ORACLE_VECTOR_SEARCH = "exact"
+DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY = 95
+# Off (0) by default so multi-tenant pools that switch CURRENT_SCHEMA do not retain
+# unqualified cursors across schemas unless explicitly enabled.
+DEFAULT_ORACLE_STATEMENT_CACHE_SIZE = 0
+DEFAULT_ORACLE_USE_PROPERTY_GRAPH = True
+DEFAULT_ORACLE_PGQ_MAX_HOPS = 2
 
 # Text search extension (native PostgreSQL, vchord BM25, Timescale pg_textsearch,
 # pgroonga, or ParadeDB pg_search). Unused by banks with enable_text_search off.
@@ -3272,6 +3311,35 @@ class OnnxRerankerConfig:
         )
 
 
+@dataclass(frozen=True)
+class OracleRerankerConfig:
+    """Settings for an Oracle 26ai in-database ONNX reranker member.
+
+    Bundled like :class:`OnnxRerankerConfig` so adding Oracle in-DB options does
+    not widen :class:`HindsightConfig` and primary/indexed members share one
+    parser.
+    """
+
+    model: str
+    batch_size: int
+    max_concurrent: int
+    max_chars: int
+    timeout: float
+    database_url: str | None
+
+    @classmethod
+    def from_env(cls, base: str) -> "OracleRerankerConfig":
+        """Read one member's Oracle in-DB reranker settings from *base*."""
+        return cls(
+            model=_member_str(base, "ORACLE_MODEL", DEFAULT_RERANKER_ORACLE_MODEL),
+            batch_size=_member_int(base, "ORACLE_BATCH_SIZE", DEFAULT_RERANKER_ORACLE_BATCH_SIZE),
+            max_concurrent=_member_int(base, "ORACLE_MAX_CONCURRENT", DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT),
+            max_chars=_member_int(base, "ORACLE_MAX_CHARS", DEFAULT_RERANKER_ORACLE_MAX_CHARS),
+            timeout=_member_float(base, "ORACLE_TIMEOUT", DEFAULT_RERANKER_ORACLE_TIMEOUT),
+            database_url=_member_opt_str(base, "ORACLE_DATABASE_URL"),
+        )
+
+
 @dataclass
 class RerankerMemberConfig:
     """One reranker in the failover chain.
@@ -3324,6 +3392,7 @@ class RerankerMemberConfig:
     flashrank_cpu_mem_arena: bool
     flashrank_batch_size: int
     onnx: OnnxRerankerConfig
+    oracle: OracleRerankerConfig
     # litellm (proxy)
     litellm_api_base: str
     litellm_api_key: str | None
@@ -3496,6 +3565,7 @@ def _parse_reranker_members() -> list[RerankerMemberConfig]:
                 ),
                 flashrank_batch_size=_member_int(base, "FLASHRANK_BATCH_SIZE", DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE),
                 onnx=OnnxRerankerConfig.from_env(base),
+                oracle=OracleRerankerConfig.from_env(base),
                 litellm_api_base=_member_str(base, "LITELLM_API_BASE", DEFAULT_LITELLM_API_BASE),
                 litellm_api_key=_member_opt_str(base, "LITELLM_API_KEY"),
                 litellm_model=_member_str(base, "LITELLM_MODEL", DEFAULT_RERANKER_LITELLM_MODEL),
@@ -4433,6 +4503,16 @@ class HindsightConfig:
     bm25_max_query_terms: int = DEFAULT_BM25_MAX_QUERY_TERMS
     bm25_selective_terms: bool = DEFAULT_BM25_SELECTIVE_TERMS
     text_search_extension_native_max_term_doc_freq: float = DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ
+    oracle_vector_search: str = DEFAULT_ORACLE_VECTOR_SEARCH  # "exact" or "approx"
+    oracle_vector_target_accuracy: int = DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY
+    oracle_statement_cache_size: int = DEFAULT_ORACLE_STATEMENT_CACHE_SIZE
+    oracle_use_property_graph: bool = DEFAULT_ORACLE_USE_PROPERTY_GRAPH
+    oracle_pgq_max_hops: int = DEFAULT_ORACLE_PGQ_MAX_HOPS
+    embeddings_oracle_model: str = DEFAULT_EMBEDDINGS_ORACLE_MODEL
+    embeddings_oracle_batch_size: int = DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE
+    embeddings_oracle_max_concurrent: int = DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT
+    embeddings_oracle_dimensions: int | None = None
+    embeddings_oracle_database_url: str | None = None
 
     # Webhook SSRF hardening (static, server-level only — deliberately NOT
     # per-bank configurable: a tenant must not be able to re-open the private
@@ -4604,6 +4684,7 @@ class HindsightConfig:
         "reranker_siliconflow_base_url",
         "reranker_nvidia_base_url",
         "reranker_typesafe_base_url",
+        "embeddings_oracle_database_url",
         # Service Account Keys
         "llm_vertexai_service_account_key",
         "embeddings_vertexai_service_account_key",
@@ -4808,6 +4889,7 @@ class HindsightConfig:
             ),
             # onnx, like flashrank, has no HindsightConfig fields — read from the env directly
             onnx=OnnxRerankerConfig.from_env("HINDSIGHT_API_RERANKER_"),
+            oracle=OracleRerankerConfig.from_env("HINDSIGHT_API_RERANKER_"),
             litellm_api_base=self.reranker_litellm_api_base,
             litellm_api_key=self.reranker_litellm_api_key,
             litellm_model=self.reranker_litellm_model,
@@ -4992,6 +5074,23 @@ class HindsightConfig:
 
         if self.bm25_max_query_terms < 0:
             raise ValueError(f"Invalid bm25_max_query_terms: {self.bm25_max_query_terms}. Must be >= 0")
+
+        if self.oracle_vector_search not in VALID_ORACLE_VECTOR_SEARCH:
+            raise ValueError(
+                f"Invalid oracle_vector_search: {self.oracle_vector_search}. "
+                f"Must be one of: {', '.join(VALID_ORACLE_VECTOR_SEARCH)}"
+            )
+        # Inlined into the SQL text (WITH TARGET ACCURACY <n>), so it must be a plain integer.
+        if type(self.oracle_vector_target_accuracy) is not int or not 1 <= self.oracle_vector_target_accuracy <= 100:
+            raise ValueError(
+                f"Invalid oracle_vector_target_accuracy: {self.oracle_vector_target_accuracy}. Must be an integer between 1 and 100"
+            )
+        if type(self.oracle_statement_cache_size) is not int or self.oracle_statement_cache_size < 0:
+            raise ValueError(
+                f"Invalid oracle_statement_cache_size: {self.oracle_statement_cache_size}. Must be an integer >= 0"
+            )
+        if type(self.oracle_pgq_max_hops) is not int or not 1 <= self.oracle_pgq_max_hops <= 2:
+            raise ValueError(f"Invalid oracle_pgq_max_hops: {self.oracle_pgq_max_hops}. Must be an integer in [1, 2]")
 
         # Validate bedrock_service_tier
         valid_bedrock_tiers = (None, "flex", "priority", "reserved")
@@ -5464,6 +5563,22 @@ class HindsightConfig:
                 getenv(ENV_EMBEDDINGS_TEI_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_TEI_BATCH_SIZE,
             ),
+            embeddings_oracle_model=getenv(ENV_EMBEDDINGS_ORACLE_MODEL, DEFAULT_EMBEDDINGS_ORACLE_MODEL),
+            embeddings_oracle_batch_size=_parse_positive_int(
+                ENV_EMBEDDINGS_ORACLE_BATCH_SIZE,
+                getenv(ENV_EMBEDDINGS_ORACLE_BATCH_SIZE),
+                DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE,
+            ),
+            embeddings_oracle_max_concurrent=_parse_positive_int(
+                ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
+                getenv(ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT),
+                DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
+            ),
+            embeddings_oracle_dimensions=_parse_optional_positive_int(
+                ENV_EMBEDDINGS_ORACLE_DIMENSIONS,
+                getenv(ENV_EMBEDDINGS_ORACLE_DIMENSIONS),
+            ),
+            embeddings_oracle_database_url=getenv(ENV_EMBEDDINGS_ORACLE_DATABASE_URL) or None,
             embeddings_max_concurrent_requests=_parse_positive_int(
                 ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS,
                 getenv(ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS),
@@ -5691,6 +5806,25 @@ class HindsightConfig:
                 ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
                 os.getenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ),
                 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
+            ),
+            oracle_vector_search=os.getenv(ENV_ORACLE_VECTOR_SEARCH, DEFAULT_ORACLE_VECTOR_SEARCH).strip().lower(),
+            oracle_vector_target_accuracy=_parse_non_negative_int(
+                ENV_ORACLE_VECTOR_TARGET_ACCURACY,
+                os.getenv(ENV_ORACLE_VECTOR_TARGET_ACCURACY),
+                DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY,
+            ),
+            oracle_statement_cache_size=_parse_non_negative_int(
+                ENV_ORACLE_STATEMENT_CACHE_SIZE,
+                os.getenv(ENV_ORACLE_STATEMENT_CACHE_SIZE),
+                DEFAULT_ORACLE_STATEMENT_CACHE_SIZE,
+            ),
+            oracle_use_property_graph=_parse_boolean_env(
+                ENV_ORACLE_USE_PROPERTY_GRAPH, DEFAULT_ORACLE_USE_PROPERTY_GRAPH
+            ),
+            oracle_pgq_max_hops=_parse_non_negative_int(
+                ENV_ORACLE_PGQ_MAX_HOPS,
+                os.getenv(ENV_ORACLE_PGQ_MAX_HOPS),
+                DEFAULT_ORACLE_PGQ_MAX_HOPS,
             ),
             recall_max_candidates_per_source=int(
                 os.getenv(ENV_RECALL_MAX_CANDIDATES_PER_SOURCE, str(DEFAULT_RECALL_MAX_CANDIDATES_PER_SOURCE))

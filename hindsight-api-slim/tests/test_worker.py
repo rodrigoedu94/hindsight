@@ -1079,7 +1079,8 @@ class TestWorkerPoller:
         """A retain the store sheds stays pending with its retries untouched (#6528) — until the
         store has refused it so many times it is stuck, not busy, and then it fails saying so (#6529).
         """
-        from hindsight_api.worker import WorkerPoller, poller as poller_module
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker import poller as poller_module
         from hindsight_api.worker.poller import ClaimedTask
 
         monkeypatch.setattr(poller_module, "_STORE_BACKPRESSURE_MAX_DEFERS", 2)
@@ -2118,7 +2119,7 @@ class TestBatchParentRecoveryCandidates:
     """Discovery removes healthy backlog work without changing locked recovery."""
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("child_status", ["pending", "processing", "cancelled"])
+    @pytest.mark.parametrize("child_status", ["pending", "processing"])
     async def test_unfinished_children_do_not_open_parent_transactions(
         self, pool, backend, clean_operations, child_status
     ):
@@ -2389,7 +2390,7 @@ class TestBatchParentRecoveryCandidates:
             assert "FROM pending_parents parent" in compact
             assert 'FROM "tenant".async_operations child' in compact
             assert "child.bank_id = parent.bank_id" in compact
-            assert "child.status NOT IN ('completed', 'failed')" in compact
+            assert "child.status NOT IN ('completed', 'failed', 'cancelled')" in compact
             assert "JSON_VALUE(child.result_metadata, '$.type()') = 'object'" in compact
             assert "JSON_VALUE(child.result_metadata, '$.parent_operation_id') COLLATE BINARY =" in compact
             assert (
@@ -2488,7 +2489,8 @@ class TestTaskReleaseOnStop:
         `self_exit` stops it the way a terminal write that never landed does
         (`_exit_process`); otherwise it is an ordinary signalled stop.
         """
-        from hindsight_api.worker import WorkerPoller, poller as poller_module
+        from hindsight_api.worker import WorkerPoller
+        from hindsight_api.worker import poller as poller_module
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         await _ensure_bank(pool, bank_id)
