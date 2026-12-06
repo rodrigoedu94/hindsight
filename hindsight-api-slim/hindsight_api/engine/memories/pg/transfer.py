@@ -417,6 +417,17 @@ async def document_exists(*, backend: Any, fq_table: Callable[[str], str], bank_
     return bool(exists)
 
 
+async def document_fact_units(
+    *, backend: Any, fq_table: Callable[[str], str], bank_id: str, document_id: str
+) -> list[TransferFact]:
+    """Load persisted fact units for one document in stable (created_at, id) order."""
+    from ...db_utils import acquire_with_retry
+
+    async with acquire_with_retry(backend) as conn:
+        loaded = await _load_facts(conn, fq_table, bank_id, [document_id])
+    return loaded.facts_by_doc.get(document_id, [])
+
+
 async def restore_document_created_at(
     *, conn: Any, fq_table: Callable[[str], str], bank_id: str, document_id: str, created_at: datetime
 ) -> None:
