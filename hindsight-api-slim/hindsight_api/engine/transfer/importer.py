@@ -186,8 +186,11 @@ class ImportCheckpoint(BaseModel):
       (written or skipped, in archive order), so a retry does not insert an already
       committed observation batch a second time.
 
-    A crash between a batch's commit and this checkpoint's save still replays that one
-    batch: the batch writes and the checkpoint are separate transactions.
+    Because batch writes and checkpoint saves are separate transactions, a crash between a
+    batch's commit and the post-commit checkpoint save behaves according to conflict mode:
+    under ``skip``, resume reconciles already-persisted units via ``pending_document_ids``
+    without re-running the document import, whereas under ``replace`` or ``new-id`` that
+    batch is re-executed.
     """
 
     model_config = ConfigDict(extra="ignore")
