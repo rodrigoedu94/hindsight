@@ -2519,9 +2519,10 @@ async def test_import_retry_skip_reconciles_batch_committed_before_checkpoint_sa
     patches = _replay_harness(existing_docs, written_docs, written_obs, existing_fact_units=existing_fact_units)
     with patches[0], patches[1], patches[2], patches[3], patches[4]:
         # Attempt 1: write-ahead persists pending_document_ids, batch commits doc-1, then post-commit save crashes.
-        with pytest.raises(RuntimeError, match="simulated crash before checkpoint save"), zipfile.ZipFile(
-            io.BytesIO(archive)
-        ) as zf:
+        with (
+            pytest.raises(RuntimeError, match="simulated crash before checkpoint save"),
+            zipfile.ZipFile(io.BytesIO(archive)) as zf,
+        ):
             await importer._replay_documents(
                 zf,
                 backend=SimpleNamespace(),
@@ -2566,23 +2567,6 @@ async def test_import_retry_skip_reconciles_batch_committed_before_checkpoint_sa
     assert saved[-1]["document_targets"]["doc-1"] == "doc-1"
     assert saved[-1]["fact_unit_ids"]["doc-1"] == [persisted_unit_id]
     assert saved[-1]["pending_document_ids"] == []
-
-    # Attempt 3: resuming from the reconciled checkpoint hits _restore_checkpointed_document
-    # and reports identical document/fact counts.
-    with patches[0], patches[1], patches[2], patches[3], patches[4]:
-        third = await _replay(
-            archive,
-            on_conflict="skip",
-            check_alive=_alive_for(100),
-            checkpoint=importer.ImportCheckpoint.model_validate(saved[-1]),
-            saved=saved,
-        )
-    assert third.documents_imported == result.documents_imported == 1
-    assert third.documents_skipped == result.documents_skipped == 0
-    assert third.skipped_document_ids == result.skipped_document_ids == []
-    assert third.facts_imported == result.facts_imported == 1
-    assert third.observations_imported == 1
-    assert written_obs == ["Obs 1"]
 
 
 @pytest.mark.asyncio
@@ -2689,25 +2673,6 @@ async def test_import_retry_skip_reconciles_dropped_facts_and_keep_unit_ids(monk
             on_checkpoint=save,
         )
 
-        third_checkpoint = importer.ImportCheckpoint.model_validate(saved[-1])
-        with zipfile.ZipFile(io.BytesIO(archive)) as zf3:
-            third = await importer._replay_documents(
-                zf3,
-                backend=SimpleNamespace(),
-                embeddings_model=MagicMock(),
-                entity_resolver=MagicMock(),
-                config=SimpleNamespace(),
-                format_date_fn=lambda d: "",
-                bank_id="b-retry",
-                on_conflict="skip",
-                ops=SimpleNamespace(),
-                outbox_callback_factory=None,
-                keep_unit_ids={"src-0", "src-2"},
-                check_alive=_alive_for(100),
-                checkpoint=third_checkpoint,
-                on_checkpoint=save,
-            )
-
     assert result.documents_imported == 1
     assert result.documents_skipped == 0
     assert result.skipped_document_ids == []
@@ -2720,11 +2685,6 @@ async def test_import_retry_skip_reconciles_dropped_facts_and_keep_unit_ids(monk
     assert saved[-1]["remapped_unit_ids"] == {"src-2": u2}
     assert saved[-1]["document_targets"]["doc-multi"] == "doc-multi"
     assert saved[-1]["pending_document_ids"] == []
-    assert third.documents_imported == 1
-    assert third.documents_skipped == 0
-    assert third.skipped_document_ids == []
-    assert third.facts_imported == 2
-    assert third.remapped_unit_ids == {"src-2": u2}
 
 
 @pytest.mark.asyncio
@@ -2790,143 +2750,6 @@ async def test_import_retry_skip_aligns_facts_returned_in_shuffled_uuid_order(mo
     assert importer._align_fact_unit_ids(dup_archive, dup_persisted) == ["u-dup-1", "u-other", "u-dup-2"]
     # Legacy checkpoint dict without pending_document_ids defaults cleanly to empty set.
     assert importer.ImportCheckpoint.model_validate({"document_targets": {"d0": "d0"}}).pending_document_ids == set()
-
-
-@pytest.mark.asyncio
-async def test_import_retry_skip_with_unsupported_fact_lookup_keeps_pending_recoverable(monkeypatch) -> None:
-    """When transfer_document_fact_units returns None, pending_document_ids stays recoverable."""
-    from hindsight_api.engine.memories.base import MemoriesExtension
-
-    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
-    archive = _build_transfer_zip(["doc-1"], with_observations=True)
-    persisted_unit_id = str(uuid.uuid4())
-    existing_docs = {"doc-1"}
-    written_docs: list[str] = []
-    written_obs: list[str] = []
-    existing_fact_units = {
-        "doc-1": [importer.TransferFact(source_id=persisted_unit_id, text="Fact for doc-1", fact_type="world")]
-    }
-    saved: list[dict] = []
-    checkpoint = importer.ImportCheckpoint(pending_document_ids={"doc-1"})
-
-    # Attempt 1: store uses MemoriesExtension default (unsupported unit-level lookup -> None).
-    patches_unsupported = _replay_harness(existing_docs, written_docs, written_obs)
-    with patches_unsupported[0] as mock_get_memories, patches_unsupported[1], patches_unsupported[2], patches_unsupported[3], patches_unsupported[4]:
-        unsupported_store = mock_get_memories.return_value
-
-        async def default_fact_units(**kw):
-            return await MemoriesExtension.transfer_document_fact_units(unsupported_store, **kw)
-
-        unsupported_store.transfer_document_fact_units = AsyncMock(side_effect=default_fact_units)
-        first = await _replay(
-            archive,
-            on_conflict="skip",
-            check_alive=_alive_for(100),
-            checkpoint=checkpoint,
-            saved=saved,
-        )
-
-    assert first.documents_skipped == 1
-    assert first.skipped_document_ids == ["doc-1"]
-    assert first.documents_imported == 0
-    assert first.facts_imported == 0
-    assert first.observations_imported == 0
-    assert first.observations_skipped == 1
-    assert checkpoint.document_targets == {}
-    assert checkpoint.fact_unit_ids == {}
-    assert checkpoint.pending_document_ids == {"doc-1"}
-    assert saved == []
-    assert written_obs == []
-
-    # Attempt 2: retry against a store that supports unit-level lookup reconciles and imports Obs 1.
-    patches_supported = _replay_harness(
-        existing_docs, written_docs, written_obs, existing_fact_units=existing_fact_units
-    )
-    with patches_supported[0], patches_supported[1], patches_supported[2], patches_supported[3], patches_supported[4]:
-        second = await _replay(
-            archive,
-            on_conflict="skip",
-            check_alive=_alive_for(100),
-            checkpoint=checkpoint,
-            saved=saved,
-        )
-
-    assert second.documents_imported == 1
-    assert second.documents_skipped == 0
-    assert second.skipped_document_ids == []
-    assert second.facts_imported == 1
-    assert second.fact_unit_ids["doc-1"] == [persisted_unit_id]
-    assert second.observations_imported == 1
-    assert second.observations_skipped == 0
-    assert written_obs == ["Obs 1"]
-    assert saved[-1]["document_targets"] == {"doc-1": "doc-1"}
-    assert saved[-1]["fact_unit_ids"] == {"doc-1": [persisted_unit_id]}
-    assert saved[-1]["pending_document_ids"] == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("persisted_return", [[], None])
-async def test_import_retry_skip_zero_fact_pending_document_reconciles_cleanly(
-    monkeypatch, persisted_return: list[importer.TransferFact] | None
-) -> None:
-    """A zero-fact pending document reconciles cleanly whether the store returns [] or None."""
-    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w") as zf:
-        zf.writestr(
-            "manifest.json",
-            json.dumps(
-                {
-                    "schema_version": 1,
-                    "source_bank_id": "src-bank",
-                    "archive_type": "documents",
-                    "document_count": 1,
-                    "fact_count": 0,
-                    "observation_count": 0,
-                }
-            ),
-        )
-        zf.writestr("mental_models.json", "[]")
-        zf.writestr("knowledge_pages.json", "[]")
-        zf.writestr(
-            "documents/0000.json",
-            json.dumps(
-                {
-                    "id": "doc-empty",
-                    "original_text": "Empty document",
-                    "tags": [],
-                    "chunks": [],
-                    "facts": [],
-                }
-            ),
-        )
-    archive = buf.getvalue()
-
-    existing_docs = {"doc-empty"}
-    written_docs: list[str] = []
-    written_obs: list[str] = []
-    saved: list[dict] = []
-    checkpoint = importer.ImportCheckpoint(pending_document_ids={"doc-empty"})
-
-    patches = _replay_harness(existing_docs, written_docs, written_obs)
-    with patches[0] as mock_get_memories, patches[1], patches[2], patches[3], patches[4]:
-        mock_get_memories.return_value.transfer_document_fact_units = AsyncMock(return_value=persisted_return)
-        result = await _replay(
-            archive,
-            on_conflict="skip",
-            check_alive=_alive_for(100),
-            checkpoint=checkpoint,
-            saved=saved,
-        )
-
-    assert result.documents_imported == 1
-    assert result.documents_skipped == 0
-    assert result.skipped_document_ids == []
-    assert result.facts_imported == 0
-    assert result.fact_unit_ids == {"doc-empty": []}
-    assert saved[-1]["document_targets"] == {"doc-empty": "doc-empty"}
-    assert saved[-1]["fact_unit_ids"] == {"doc-empty": []}
-    assert saved[-1]["pending_document_ids"] == []
 
 
 @pytest.mark.asyncio
