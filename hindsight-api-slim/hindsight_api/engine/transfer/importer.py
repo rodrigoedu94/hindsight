@@ -610,32 +610,32 @@ def _restore_checkpointed_document(state: _ReplayState, document: TransferDocume
         state.result.remapped_document_ids[document.id] = written_as
 
 
-async def _handle_skipped_document(
-    backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState
-) -> bool:
-    """Record a skipped document and reconcile persisted units only for write-ahead pending ids.
+async def _handle_skipped_document(backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState) -> bool:
+    """Record a skipped document or reconcile persisted units for write-ahead pending ids.
 
     Returns True when the checkpoint was updated and should be persisted at batch end.
     """
-    state.result.documents_skipped += 1
-    state.result.skipped_document_ids.append(document.id)
     if document.id in state.progress.fact_unit_ids:
         # Checkpoints written before document_targets existed only carry the
         # facts; under skip, that is still enough to resolve observations.
         restored_ids = list(state.progress.fact_unit_ids[document.id])
         state.result.fact_unit_ids[document.id] = restored_ids
         state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
-        return False
-    if document.id not in state.progress.pending_document_ids:
-        # Pre-existing documents not started by this operation must remain skipped
-        # without reconciling their units into observation resolution.
-        return False
-    # A prior attempt wrote this id write-ahead before committing the batch and
-    # crashed before saving the post-commit checkpoint: reconcile persisted units.
-    unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
-    _record_document_units(state, document, document.id, unit_ids)
-    state.progress.pending_document_ids.discard(document.id)
-    return True
+    elif document.id in state.progress.pending_document_ids:
+        # A prior attempt wrote this id write-ahead before committing the batch and
+        # crashed before saving the post-commit checkpoint: reconcile persisted units.
+        unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
+        if unit_ids is not None:
+            state.result.documents_imported += 1
+            state.result.facts_imported += sum(1 for u in unit_ids if u is not None)
+            _record_document_units(state, document, document.id, unit_ids)
+            state.progress.pending_document_ids.discard(document.id)
+            return True
+    # Legacy fact_unit_ids fallback, pre-existing skip, or unsupported unit lookup
+    # (keep pending_document_ids intact so a supporting retry can still reconcile).
+    state.result.documents_skipped += 1
+    state.result.skipped_document_ids.append(document.id)
+    return False
 
 
 async def _commit_document_batch(
@@ -1914,13 +1914,15 @@ def _align_fact_unit_ids(archive_facts: list[TransferFact], persisted_facts: lis
 
 async def _reconcile_skipped_document(
     backend: Any, bank_id: str, document: TransferDocument
-) -> list[str | None]:
+) -> list[str | None] | None:
     """Resolve persisted unit ids for a skipped document when checkpoint save lagged behind batch commit."""
     from ..memories import get_memories
 
     persisted = await get_memories().transfer_document_fact_units(
         backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document.id
     )
+    if persisted is None:
+        return [] if not document.facts else None
     return _align_fact_unit_ids(document.facts, persisted)
 
 

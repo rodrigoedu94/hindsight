@@ -4585,13 +4585,13 @@ class MemoriesExtension(Extension, ABC):
 
     async def transfer_document_fact_units(
         self, *, backend, fq_table, bank_id: str, document_id: str
-    ) -> list[TransferFact]:
+    ) -> list[TransferFact] | None:
         """Persisted fact units of one document in (created_at, id) order, for skip-retry reconciliation.
 
         Postgres reads `memory_units` on a connection from ``backend``; stores without
-        unit-level lookup fall back to ``[]`` so skipped documents remain unresolved.
+        unit-level lookup return ``None`` so pending documents remain recoverable.
         """
-        return []
+        return None
 
     async def restore_document_created_at(
         self, *, conn, fq_table, bank_id: str, document_id: str, created_at: datetime
