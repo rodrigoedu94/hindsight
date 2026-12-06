@@ -77,7 +77,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..search.graph_retrieval import GraphRetriever
     from ..transfer.export import _LoadedExport, _UnitLocation
     from ..transfer.importer import FactLifecycle, _ObservationOutcome
-    from ..transfer.schema import TransferObservation
+    from ..transfer.schema import TransferFact, TransferObservation
     from .pg.entity_resolver import EntityResolver
 
 logger = logging.getLogger(__name__)
@@ -1875,6 +1875,13 @@ class PostgresMemories(MemoriesExtension):
 
     async def transfer_document_exists(self, *, backend, fq_table, bank_id: str, document_id: str) -> bool:
         return await pg_transfer.document_exists(
+            backend=backend, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
+        )
+
+    async def transfer_document_fact_units(
+        self, *, backend, fq_table, bank_id: str, document_id: str
+    ) -> list[TransferFact]:
+        return await pg_transfer.document_fact_units(
             backend=backend, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
         )
 

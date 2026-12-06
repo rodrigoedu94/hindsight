@@ -2292,18 +2292,29 @@ async def test_delete_bank_with_expected_internal_id_skips_a_replaced_bank() -> 
     assert result_ok["bank_deleted"] is True
 
 
-def _replay_harness(existing_docs: set[str], written_docs: list[str], written_obs: list[str]):
+def _replay_harness(
+    existing_docs: set[str],
+    written_docs: list[str],
+    written_obs: list[str],
+    existing_fact_units: dict[str, list[importer.TransferFact]] | None = None,
+):
     """Fakes for _replay_documents: a store that knows ``existing_docs`` and records writes."""
+    persisted_units = existing_fact_units if existing_fact_units is not None else {}
 
     async def fake_prepare(_emb, _fmt, batch):
         return batch
 
     async def fake_doc_batch(**kwargs):
         out = []
-        for _doc, target_id in kwargs["prepared"]:
+        for doc, target_id in kwargs["prepared"]:
             existing_docs.add(target_id)
             written_docs.append(target_id)
-            out.append(SimpleNamespace(unit_ids=[str(uuid.uuid4())], original_ordinals=[0]))
+            unit_ids = [str(uuid.uuid4()) for _ in doc.facts]
+            persisted_units[target_id] = [
+                importer.TransferFact(source_id=uid, text=fact.text, fact_type=fact.fact_type)
+                for fact, uid in zip(doc.facts, unit_ids, strict=True)
+            ]
+            out.append(SimpleNamespace(unit_ids=unit_ids, original_ordinals=list(range(len(doc.facts)))))
         return out
 
     async def fake_obs_import(**kwargs):
@@ -2313,6 +2324,9 @@ def _replay_harness(existing_docs: set[str], written_docs: list[str], written_ob
 
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(side_effect=lambda **kw: kw["document_id"] in existing_docs),
+        transfer_document_fact_units=AsyncMock(
+            side_effect=lambda **kw: list(persisted_units.get(kw["document_id"], []))
+        ),
         import_transfer_observations=AsyncMock(side_effect=fake_obs_import),
     )
     return (
@@ -2435,6 +2449,188 @@ async def test_import_retry_does_not_reinsert_committed_observation_batches(monk
     assert len(written_docs) == 2
     assert second.observations_imported == 2
     assert second.documents_imported == 2
+
+
+def _build_multi_fact_zip() -> bytes:
+    """Build a single-document archive with three facts (one droppable) and one observation."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr(
+            "manifest.json",
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "source_bank_id": "src-bank",
+                    "archive_type": "documents",
+                    "document_count": 1,
+                    "fact_count": 3,
+                    "observation_count": 1,
+                }
+            ),
+        )
+        zf.writestr("mental_models.json", "[]")
+        zf.writestr("knowledge_pages.json", "[]")
+        zf.writestr(
+            "documents/0000.json",
+            json.dumps(
+                {
+                    "id": "doc-multi",
+                    "original_text": "Doc multi",
+                    "tags": [],
+                    "chunks": [{"chunk_index": 0, "chunk_text": "Doc multi"}],
+                    "facts": [
+                        {"source_id": "src-0", "text": "Dropped fact", "fact_type": "world", "chunk_index": 0},
+                        {"source_id": "src-1", "text": "Kept fact 1", "fact_type": "world", "chunk_index": 0},
+                        {"source_id": "src-2", "text": "Kept fact 2", "fact_type": "experience", "chunk_index": 0},
+                    ],
+                }
+            ),
+        )
+        zf.writestr(
+            "observations.json",
+            json.dumps([{"text": "Obs multi", "sources": [{"document_id": "doc-multi", "fact_index": 2}], "tags": []}]),
+        )
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_import_retry_skip_reconciles_batch_committed_before_checkpoint_save(monkeypatch) -> None:
+    """Retry under skip reconciles persisted fact units when a batch committed before checkpoint save."""
+    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
+    archive = _build_transfer_zip(["doc-1"], with_observations=True)
+    existing_docs: set[str] = set()
+    written_docs: list[str] = []
+    written_obs: list[str] = []
+    existing_fact_units: dict[str, list[importer.TransferFact]] = {}
+    saved: list[dict] = []
+
+    async def drop_checkpoint_save(_progress: importer.ImportCheckpoint) -> None:
+        raise RuntimeError("simulated crash before checkpoint save")
+
+    patches = _replay_harness(existing_docs, written_docs, written_obs, existing_fact_units=existing_fact_units)
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        # Attempt 1: batch commits doc-1, then crashes before on_checkpoint persists it.
+        with pytest.raises(RuntimeError, match="simulated crash before checkpoint save"), zipfile.ZipFile(
+            io.BytesIO(archive)
+        ) as zf:
+            await importer._replay_documents(
+                zf,
+                backend=SimpleNamespace(),
+                embeddings_model=MagicMock(),
+                entity_resolver=MagicMock(),
+                config=SimpleNamespace(),
+                format_date_fn=lambda d: "",
+                bank_id="b-retry",
+                on_conflict="skip",
+                ops=SimpleNamespace(),
+                outbox_callback_factory=None,
+                keep_unit_ids=set(),
+                check_alive=_alive_for(100),
+                checkpoint=importer.ImportCheckpoint(),
+                on_checkpoint=drop_checkpoint_save,
+            )
+        assert existing_docs == {"doc-1"}
+        persisted_unit_id = existing_fact_units["doc-1"][0].source_id
+        assert persisted_unit_id is not None
+
+        # Attempt 2: resumes with empty checkpoint under skip; must reconcile and import Obs 1.
+        result = await _replay(
+            archive,
+            on_conflict="skip",
+            check_alive=_alive_for(100),
+            checkpoint=importer.ImportCheckpoint(),
+            saved=saved,
+        )
+
+    assert result.cancelled is False
+    assert result.documents_skipped == 1
+    assert result.fact_unit_ids["doc-1"] == [persisted_unit_id]
+    assert result.observations_imported == 1
+    assert result.observations_skipped == 0
+    assert written_obs == ["Obs 1"]
+    assert written_docs == ["doc-1"]  # not imported a second time
+    assert saved[-1]["document_targets"]["doc-1"] == "doc-1"
+    assert saved[-1]["fact_unit_ids"]["doc-1"] == [persisted_unit_id]
+
+
+@pytest.mark.asyncio
+async def test_import_skip_without_checkpoint_does_not_reconcile_preexisting_document(monkeypatch) -> None:
+    """When checkpoint is None, skipping a pre-existing document preserves existing behavior."""
+    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
+    archive = _build_transfer_zip(["doc-1"], with_observations=True)
+    existing_docs = {"doc-1"}
+    written_docs: list[str] = []
+    written_obs: list[str] = []
+    existing_fact_units = {
+        "doc-1": [importer.TransferFact(source_id=str(uuid.uuid4()), text="Fact for doc-1", fact_type="world")]
+    }
+    saved: list[dict] = []
+
+    patches = _replay_harness(existing_docs, written_docs, written_obs, existing_fact_units=existing_fact_units)
+    with patches[0], patches[1], patches[2], patches[3], patches[4]:
+        result = await _replay(
+            archive,
+            on_conflict="skip",
+            check_alive=_alive_for(100),
+            checkpoint=None,
+            saved=saved,
+        )
+
+    assert result.documents_skipped == 1
+    assert "doc-1" not in result.fact_unit_ids
+    assert result.observations_imported == 0
+    assert result.observations_skipped == 1
+    assert written_obs == []
+    assert saved == []
+
+
+@pytest.mark.asyncio
+async def test_import_retry_skip_reconciles_dropped_facts_and_keep_unit_ids(monkeypatch) -> None:
+    """Greedy alignment leaves dropped archive facts as None and populates remapped_unit_ids."""
+    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
+    archive = _build_multi_fact_zip()
+    u1, u2 = str(uuid.uuid4()), str(uuid.uuid4())
+    existing_docs = {"doc-multi"}
+    written_docs: list[str] = []
+    written_obs: list[str] = []
+    existing_fact_units = {
+        "doc-multi": [
+            importer.TransferFact(source_id=u1, text="Kept fact 1", fact_type="world"),
+            importer.TransferFact(source_id=u2, text="Kept fact 2", fact_type="experience"),
+        ]
+    }
+    saved: list[dict] = []
+
+    async def save(progress: importer.ImportCheckpoint) -> None:
+        saved.append(progress.model_dump(mode="json"))
+
+    patches = _replay_harness(existing_docs, written_docs, written_obs, existing_fact_units=existing_fact_units)
+    with patches[0], patches[1], patches[2], patches[3], patches[4], zipfile.ZipFile(io.BytesIO(archive)) as zf:
+        result = await importer._replay_documents(
+            zf,
+            backend=SimpleNamespace(),
+            embeddings_model=MagicMock(),
+            entity_resolver=MagicMock(),
+            config=SimpleNamespace(),
+            format_date_fn=lambda d: "",
+            bank_id="b-retry",
+            on_conflict="skip",
+            ops=SimpleNamespace(),
+            outbox_callback_factory=None,
+            keep_unit_ids={"src-0", "src-2"},
+            check_alive=_alive_for(100),
+            checkpoint=importer.ImportCheckpoint(),
+            on_checkpoint=save,
+        )
+
+    assert result.documents_skipped == 1
+    assert result.fact_unit_ids["doc-multi"] == [None, u1, u2]
+    assert result.remapped_unit_ids == {"src-2": u2}
+    assert result.observations_imported == 1
+    assert result.observations_skipped == 0
+    assert written_obs == ["Obs multi"]
+    assert saved[-1]["remapped_unit_ids"] == {"src-2": u2}
+    assert saved[-1]["document_targets"]["doc-multi"] == "doc-multi"
 
 
 @pytest.mark.asyncio

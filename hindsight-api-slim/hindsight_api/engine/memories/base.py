@@ -62,7 +62,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..search.retrieval import GraphRetriever
     from ..transfer.export import _LoadedExport, _UnitLocation
     from ..transfer.importer import FactLifecycle, _ObservationOutcome
-    from ..transfer.schema import TransferObservation
+    from ..transfer.schema import TransferFact, TransferObservation
 
 logger = logging.getLogger(__name__)
 
@@ -4582,6 +4582,16 @@ class MemoriesExtension(Extension, ABC):
         :meth:`get_document_record` and takes no connection.
         """
         return await self.get_document_record(bank_id=bank_id, document_id=document_id) is not None
+
+    async def transfer_document_fact_units(
+        self, *, backend, fq_table, bank_id: str, document_id: str
+    ) -> list[TransferFact]:
+        """Persisted fact units of one document in (created_at, id) order, for skip-retry reconciliation.
+
+        Postgres reads `memory_units` on a connection from ``backend``; stores without
+        unit-level lookup fall back to ``[]`` so skipped documents remain unresolved.
+        """
+        return []
 
     async def restore_document_created_at(
         self, *, conn, fq_table, bank_id: str, document_id: str, created_at: datetime

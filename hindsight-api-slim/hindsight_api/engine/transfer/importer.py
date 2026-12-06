@@ -552,6 +552,77 @@ async def import_documents(
     return result
 
 
+@dataclass
+class _ReplayState:
+    """Mutable progress shared across document batches during replay."""
+
+    result: ImportResult
+    progress: ImportCheckpoint
+    keep_unit_ids: set[str]
+    has_checkpoint: bool
+
+
+def _extract_kept_unit_ids(
+    document: TransferDocument, unit_ids: list[str | None], keep_unit_ids: set[str]
+) -> dict[str, str]:
+    """Return source_id -> unit_id mappings for facts whose ids the caller retains."""
+    kept: dict[str, str] = {}
+    for ordinal, unit_id in enumerate(unit_ids):
+        if ordinal < len(document.facts) and unit_id is not None:
+            source_id = document.facts[ordinal].source_id
+            if source_id is not None and source_id in keep_unit_ids:
+                kept[source_id] = unit_id
+    return kept
+
+
+def _record_document_units(
+    state: _ReplayState, document: TransferDocument, target_id: str, unit_ids: list[str | None]
+) -> None:
+    """Persist resolved unit ids into both the replay result and the cumulative checkpoint."""
+    kept = _extract_kept_unit_ids(document, unit_ids, state.keep_unit_ids)
+    state.result.fact_unit_ids[document.id] = unit_ids
+    state.progress.fact_unit_ids[document.id] = unit_ids
+    state.progress.document_targets[document.id] = target_id
+    state.result.remapped_unit_ids.update(kept)
+    state.progress.remapped_unit_ids.update(kept)
+
+
+def _restore_checkpointed_document(state: _ReplayState, document: TransferDocument, written_as: str) -> None:
+    """Reuse fact unit ids and counts from a previously checkpointed batch."""
+    restored_ids = list(state.progress.fact_unit_ids.get(document.id, []))
+    state.result.fact_unit_ids[document.id] = restored_ids
+    state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
+    state.result.documents_imported += 1
+    state.result.facts_imported += sum(1 for u in restored_ids if u is not None)
+    if written_as != document.id:
+        state.result.remapped_document_ids[document.id] = written_as
+
+
+async def _handle_skipped_document(
+    backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState
+) -> bool:
+    """Record a skipped document and reconcile persisted units when resuming from a checkpoint.
+
+    Returns True when the checkpoint was updated and should be persisted at batch end.
+    """
+    state.result.documents_skipped += 1
+    state.result.skipped_document_ids.append(document.id)
+    if document.id in state.progress.fact_unit_ids:
+        # Checkpoints written before document_targets existed only carry the
+        # facts; under skip, that is still enough to resolve observations.
+        restored_ids = list(state.progress.fact_unit_ids[document.id])
+        state.result.fact_unit_ids[document.id] = restored_ids
+        state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
+        return False
+    if not state.has_checkpoint:
+        return False
+    # A prior attempt may have committed this batch right before saving the
+    # checkpoint: reconcile persisted units so observations still resolve.
+    unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
+    _record_document_units(state, document, document.id, unit_ids)
+    return True
+
+
 async def _replay_documents(
     zf: zipfile.ZipFile,
     *,
@@ -582,15 +653,12 @@ async def _replay_documents(
     for source_id, unit_id in progress.remapped_unit_ids.items():
         if source_id in keep_unit_ids:
             result.remapped_unit_ids[source_id] = unit_id
-
-    def restore_from_checkpoint(document: TransferDocument) -> None:
-        restored_ids = list(progress.fact_unit_ids.get(document.id, []))
-        result.fact_unit_ids[document.id] = restored_ids
-        for ordinal, unit_id in enumerate(restored_ids):
-            if ordinal < len(document.facts):
-                source_id = document.facts[ordinal].source_id
-                if source_id is not None and source_id in keep_unit_ids and unit_id is not None:
-                    result.remapped_unit_ids[source_id] = unit_id
+    state = _ReplayState(
+        result=result,
+        progress=progress,
+        keep_unit_ids=keep_unit_ids,
+        has_checkpoint=checkpoint is not None,
+    )
 
     for batch in _document_batches(_iter_documents(zf)):
         if await _check_cancelled(check_alive):
@@ -604,55 +672,42 @@ async def _replay_documents(
         await assert_job_bank_alive_on_pool(backend, bank_id)
 
         to_import: list[tuple[TransferDocument, str]] = []
+        dirty = False
         for document in batch:
             written_as = progress.document_targets.get(document.id)
             if written_as is not None:
                 # An earlier attempt of this operation committed it: reuse what it wrote
                 # rather than resolving the conflict again (which, under new-id, would
                 # import it a second time under yet another id).
-                restore_from_checkpoint(document)
-                result.documents_imported += 1
-                result.facts_imported += sum(1 for u in result.fact_unit_ids[document.id] if u is not None)
-                if written_as != document.id:
-                    result.remapped_document_ids[document.id] = written_as
+                _restore_checkpointed_document(state, document, written_as)
                 continue
             target_id = await _resolve_target_id(backend, bank_id, document.id, on_conflict)
             if target_id is None:
-                result.documents_skipped += 1
-                result.skipped_document_ids.append(document.id)
-                if document.id in progress.fact_unit_ids:
-                    # Checkpoints written before document_targets existed only carry the
-                    # facts; under skip, that is still enough to resolve observations.
-                    restore_from_checkpoint(document)
+                if await _handle_skipped_document(backend, bank_id, document, state):
+                    dirty = True
                 continue
             if target_id != document.id:
                 result.remapped_document_ids[document.id] = target_id
             to_import.append((document, target_id))
-        if not to_import:
-            continue
-        imported_batch = await _import_document_batch(
-            backend=backend,
-            entity_resolver=entity_resolver,
-            config=config,
-            bank_id=bank_id,
-            prepared=await _prepare_documents(embeddings_model, format_date_fn, to_import),
-            ops=ops,
-            outbox_callback_factory=outbox_callback_factory,
-        )
-        for (document, target_id), imported_facts in zip(to_import, imported_batch, strict=True):
-            result.documents_imported += 1
-            result.facts_imported += len(imported_facts.unit_ids)
-            unit_ids: list[str | None] = [None] * len(document.facts)
-            for ordinal, unit_id in zip(imported_facts.original_ordinals, imported_facts.unit_ids, strict=True):
-                unit_ids[ordinal] = unit_id
-                source_id = document.facts[ordinal].source_id
-                if source_id is not None and source_id in keep_unit_ids:
-                    result.remapped_unit_ids[source_id] = unit_id
-                    progress.remapped_unit_ids[source_id] = unit_id
-            result.fact_unit_ids[document.id] = unit_ids
-            progress.fact_unit_ids[document.id] = unit_ids
-            progress.document_targets[document.id] = target_id
-        if on_checkpoint is not None:
+        if to_import:
+            imported_batch = await _import_document_batch(
+                backend=backend,
+                entity_resolver=entity_resolver,
+                config=config,
+                bank_id=bank_id,
+                prepared=await _prepare_documents(embeddings_model, format_date_fn, to_import),
+                ops=ops,
+                outbox_callback_factory=outbox_callback_factory,
+            )
+            for (document, target_id), imported_facts in zip(to_import, imported_batch, strict=True):
+                result.documents_imported += 1
+                result.facts_imported += len(imported_facts.unit_ids)
+                unit_ids: list[str | None] = [None] * len(document.facts)
+                for ordinal, unit_id in zip(imported_facts.original_ordinals, imported_facts.unit_ids, strict=True):
+                    unit_ids[ordinal] = unit_id
+                _record_document_units(state, document, target_id, unit_ids)
+            dirty = True
+        if dirty and on_checkpoint is not None:
             await on_checkpoint(progress)
 
     if await _check_cancelled(check_alive):
@@ -1787,6 +1842,37 @@ async def _restore_bank(
         result.history_rows_imported,
     )
     return result
+
+
+def _align_fact_unit_ids(archive_facts: list[TransferFact], persisted_facts: list[TransferFact]) -> list[str | None]:
+    """Match archive facts greedily in order against persisted fact units by (text, fact_type)."""
+    aligned: list[str | None] = [None] * len(archive_facts)
+    cursor = 0
+    for idx, fact in enumerate(archive_facts):
+        probe = cursor
+        while probe < len(persisted_facts):
+            candidate = persisted_facts[probe]
+            if candidate.text == fact.text and candidate.fact_type == fact.fact_type:
+                aligned[idx] = candidate.source_id
+                cursor = probe + 1
+                break
+            probe += 1
+    return aligned
+
+
+async def _reconcile_skipped_document(
+    backend: Any, bank_id: str, document: TransferDocument
+) -> list[str | None]:
+    """Resolve persisted unit ids for a skipped document when checkpoint save lagged behind batch commit."""
+    from ..memories import get_memories
+
+    fact_units_fn = getattr(get_memories(), "transfer_document_fact_units", None)
+    if fact_units_fn is None:
+        return [None] * len(document.facts)
+    persisted = await fact_units_fn(
+        backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document.id
+    )
+    return _align_fact_unit_ids(document.facts, persisted)
 
 
 async def _resolve_target_id(backend: Any, bank_id: str, document_id: str, on_conflict: OnConflict) -> str | None:
