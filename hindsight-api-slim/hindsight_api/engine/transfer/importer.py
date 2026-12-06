@@ -587,31 +587,42 @@ def _extract_kept_unit_ids(
     return kept
 
 
+def _record_result_units(
+    state: _ReplayState, document: TransferDocument, unit_ids: list[str | None], *, count_imported: bool
+) -> dict[str, str]:
+    """Record resolved unit ids in the replay result and optionally increment import counts."""
+    kept = _extract_kept_unit_ids(document, unit_ids, state.keep_unit_ids)
+    state.result.fact_unit_ids[document.id] = unit_ids
+    state.result.remapped_unit_ids.update(kept)
+    if count_imported:
+        state.result.documents_imported += 1
+        state.result.facts_imported += sum(1 for u in unit_ids if u is not None)
+    return kept
+
+
 def _record_document_units(
     state: _ReplayState, document: TransferDocument, target_id: str, unit_ids: list[str | None]
 ) -> None:
-    """Persist resolved unit ids into both the replay result and the cumulative checkpoint."""
-    kept = _extract_kept_unit_ids(document, unit_ids, state.keep_unit_ids)
-    state.result.fact_unit_ids[document.id] = unit_ids
+    """Record imported counts and persist resolved unit ids into the cumulative checkpoint."""
+    kept = _record_result_units(state, document, unit_ids, count_imported=True)
     state.progress.fact_unit_ids[document.id] = unit_ids
     state.progress.document_targets[document.id] = target_id
-    state.result.remapped_unit_ids.update(kept)
     state.progress.remapped_unit_ids.update(kept)
+    state.progress.pending_document_ids.discard(document.id)
 
 
 def _restore_checkpointed_document(state: _ReplayState, document: TransferDocument, written_as: str) -> None:
     """Reuse fact unit ids and counts from a previously checkpointed batch."""
     restored_ids = list(state.progress.fact_unit_ids.get(document.id, []))
-    state.result.fact_unit_ids[document.id] = restored_ids
-    state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
-    state.result.documents_imported += 1
-    state.result.facts_imported += sum(1 for u in restored_ids if u is not None)
+    _record_result_units(state, document, restored_ids, count_imported=True)
     if written_as != document.id:
         state.result.remapped_document_ids[document.id] = written_as
 
 
-async def _handle_skipped_document(backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState) -> bool:
-    """Record a skipped document or reconcile persisted units for write-ahead pending ids.
+async def _reconcile_or_skip_document(
+    backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState
+) -> bool:
+    """Reconcile a write-ahead pending document or record a skipped document.
 
     Returns True when the checkpoint was updated and should be persisted at batch end.
     """
@@ -619,17 +630,13 @@ async def _handle_skipped_document(backend: Any, bank_id: str, document: Transfe
         # Checkpoints written before document_targets existed only carry the
         # facts; under skip, that is still enough to resolve observations.
         restored_ids = list(state.progress.fact_unit_ids[document.id])
-        state.result.fact_unit_ids[document.id] = restored_ids
-        state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
+        _record_result_units(state, document, restored_ids, count_imported=False)
     elif document.id in state.progress.pending_document_ids:
         # A prior attempt wrote this id write-ahead before committing the batch and
         # crashed before saving the post-commit checkpoint: reconcile persisted units.
         unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
         if unit_ids is not None:
-            state.result.documents_imported += 1
-            state.result.facts_imported += sum(1 for u in unit_ids if u is not None)
             _record_document_units(state, document, document.id, unit_ids)
-            state.progress.pending_document_ids.discard(document.id)
             return True
     # Legacy fact_unit_ids fallback, pre-existing skip, or unsupported unit lookup
     # (keep pending_document_ids intact so a supporting retry can still reconcile).
@@ -668,13 +675,10 @@ async def _commit_document_batch(
         outbox_callback_factory=outbox_callback_factory,
     )
     for (document, target_id), imported_facts in zip(to_import, imported_batch, strict=True):
-        state.result.documents_imported += 1
-        state.result.facts_imported += len(imported_facts.unit_ids)
         unit_ids: list[str | None] = [None] * len(document.facts)
         for ordinal, unit_id in zip(imported_facts.original_ordinals, imported_facts.unit_ids, strict=True):
             unit_ids[ordinal] = unit_id
         _record_document_units(state, document, target_id, unit_ids)
-    state.progress.pending_document_ids.difference_update(doc.id for doc, _ in to_import)
 
 
 async def _replay_documents(
@@ -736,7 +740,7 @@ async def _replay_documents(
                 continue
             target_id = await _resolve_target_id(backend, bank_id, document.id, on_conflict)
             if target_id is None:
-                if await _handle_skipped_document(backend, bank_id, document, state):
+                if await _reconcile_or_skip_document(backend, bank_id, document, state):
                     dirty = True
                 continue
             if target_id != document.id:
@@ -1916,13 +1920,15 @@ async def _reconcile_skipped_document(
     backend: Any, bank_id: str, document: TransferDocument
 ) -> list[str | None] | None:
     """Resolve persisted unit ids for a skipped document when checkpoint save lagged behind batch commit."""
+    if not document.facts:
+        return []
     from ..memories import get_memories
 
     persisted = await get_memories().transfer_document_fact_units(
         backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document.id
     )
     if persisted is None:
-        return [] if not document.facts else None
+        return None
     return _align_fact_unit_ids(document.facts, persisted)
 
 
