@@ -628,18 +628,21 @@ async def _reconcile_or_skip_document(
     """
     if document.id in state.progress.fact_unit_ids:
         # Checkpoints written before document_targets existed only carry the
-        # facts; under skip, that is still enough to resolve observations.
+        # facts; under skip, that is still enough to resolve observations. The
+        # id is in fact_unit_ids because this operation committed it, so it
+        # counts as imported exactly as _restore_checkpointed_document does.
         restored_ids = list(state.progress.fact_unit_ids[document.id])
-        _record_result_units(state, document, restored_ids, count_imported=False)
-    elif document.id in state.progress.pending_document_ids:
+        _record_result_units(state, document, restored_ids, count_imported=True)
+        return False
+    if document.id in state.progress.pending_document_ids:
         # A prior attempt wrote this id write-ahead before committing the batch and
         # crashed before saving the post-commit checkpoint: reconcile persisted units.
         unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
         if unit_ids is not None:
             _record_document_units(state, document, document.id, unit_ids)
             return True
-    # Legacy fact_unit_ids fallback, pre-existing skip, or unsupported unit lookup
-    # (keep pending_document_ids intact so a supporting retry can still reconcile).
+    # Pre-existing skip or unsupported unit lookup (keep pending_document_ids
+    # intact so a supporting retry can still reconcile).
     state.result.documents_skipped += 1
     state.result.skipped_document_ids.append(document.id)
     return False
