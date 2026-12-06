@@ -1881,6 +1881,8 @@ class PostgresMemories(MemoriesExtension):
     async def transfer_document_fact_units(
         self, *, backend, fq_table, bank_id: str, document_id: str
     ) -> list[TransferFact]:
+        # ``fq_table`` is part of the MemoriesExtension interface; PostgresMemories uses
+        # ``fq_store_table`` for store-owned tables (same pattern as transfer_document_exists).
         return await pg_transfer.document_fact_units(
             backend=backend, fq_table=fq_store_table, bank_id=bank_id, document_id=document_id
         )

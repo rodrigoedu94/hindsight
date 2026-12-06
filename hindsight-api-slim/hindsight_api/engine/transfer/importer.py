@@ -22,13 +22,14 @@ import logging
 import re
 import uuid
 import zipfile
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from typing import IO, TYPE_CHECKING, Any, Literal, cast
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_serializer
 
 from ...schema_context import get_current_schema
 from .. import bank_aliases, schema
@@ -177,6 +178,10 @@ class ImportCheckpoint(BaseModel):
       this bank. Without it a retry re-resolved conflicts, so ``new-id`` generated a fresh
       id again and imported the document (and its facts) a second time, and documents the
       first attempt wrote under their own id looked like pre-existing conflicts.
+    - ``pending_document_ids`` records source document ids write-ahead before a batch
+      commits, so a retry under ``skip`` reconciles only documents written by this
+      operation (if it crashed before the post-commit checkpoint save) and never
+      reconciles pre-existing documents.
     - ``observations_done`` counts the ``observations.json`` entries already handled
       (written or skipped, in archive order), so a retry does not insert an already
       committed observation batch a second time.
@@ -188,11 +193,16 @@ class ImportCheckpoint(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     document_targets: dict[str, str] = Field(default_factory=dict)
+    pending_document_ids: set[str] = Field(default_factory=set)
     fact_unit_ids: dict[str, list[str | None]] = Field(default_factory=dict)
     remapped_unit_ids: dict[str, str] = Field(default_factory=dict)
     observations_done: int = 0
     observations_imported: int = 0
     observations_skipped: int = 0
+
+    @field_serializer("pending_document_ids", when_used="json")
+    def _serialize_pending_document_ids(self, value: set[str]) -> list[str]:
+        return sorted(value)
 
 
 #: Persists the cumulative checkpoint after a committed batch.
@@ -559,7 +569,6 @@ class _ReplayState:
     result: ImportResult
     progress: ImportCheckpoint
     keep_unit_ids: set[str]
-    has_checkpoint: bool
 
 
 def _extract_kept_unit_ids(
@@ -601,7 +610,7 @@ def _restore_checkpointed_document(state: _ReplayState, document: TransferDocume
 async def _handle_skipped_document(
     backend: Any, bank_id: str, document: TransferDocument, state: _ReplayState
 ) -> bool:
-    """Record a skipped document and reconcile persisted units when resuming from a checkpoint.
+    """Record a skipped document and reconcile persisted units only for write-ahead pending ids.
 
     Returns True when the checkpoint was updated and should be persisted at batch end.
     """
@@ -614,13 +623,55 @@ async def _handle_skipped_document(
         state.result.fact_unit_ids[document.id] = restored_ids
         state.result.remapped_unit_ids.update(_extract_kept_unit_ids(document, restored_ids, state.keep_unit_ids))
         return False
-    if not state.has_checkpoint:
+    if document.id not in state.progress.pending_document_ids:
+        # Pre-existing documents not started by this operation must remain skipped
+        # without reconciling their units into observation resolution.
         return False
-    # A prior attempt may have committed this batch right before saving the
-    # checkpoint: reconcile persisted units so observations still resolve.
+    # A prior attempt wrote this id write-ahead before committing the batch and
+    # crashed before saving the post-commit checkpoint: reconcile persisted units.
     unit_ids = await _reconcile_skipped_document(backend, bank_id, document)
     _record_document_units(state, document, document.id, unit_ids)
+    state.progress.pending_document_ids.discard(document.id)
     return True
+
+
+async def _commit_document_batch(
+    to_import: list[tuple[TransferDocument, str]],
+    *,
+    backend: Any,
+    embeddings_model: Any,
+    entity_resolver: Any,
+    config: Any,
+    format_date_fn: Any,
+    bank_id: str,
+    ops: Any,
+    outbox_callback_factory: Any,
+    state: _ReplayState,
+    on_checkpoint: CheckpointSaver | None,
+) -> None:
+    """Persist write-ahead ids, commit one prepared batch, and record committed unit ids."""
+    if on_checkpoint is not None:
+        # Write-ahead: persist pending ids before committing so a skip retry can
+        # distinguish operation-owned writes from pre-existing documents.
+        state.progress.pending_document_ids.update(doc.id for doc, _ in to_import)
+        await on_checkpoint(state.progress)
+    imported_batch = await _import_document_batch(
+        backend=backend,
+        entity_resolver=entity_resolver,
+        config=config,
+        bank_id=bank_id,
+        prepared=await _prepare_documents(embeddings_model, format_date_fn, to_import),
+        ops=ops,
+        outbox_callback_factory=outbox_callback_factory,
+    )
+    for (document, target_id), imported_facts in zip(to_import, imported_batch, strict=True):
+        state.result.documents_imported += 1
+        state.result.facts_imported += len(imported_facts.unit_ids)
+        unit_ids: list[str | None] = [None] * len(document.facts)
+        for ordinal, unit_id in zip(imported_facts.original_ordinals, imported_facts.unit_ids, strict=True):
+            unit_ids[ordinal] = unit_id
+        _record_document_units(state, document, target_id, unit_ids)
+    state.progress.pending_document_ids.difference_update(doc.id for doc, _ in to_import)
 
 
 async def _replay_documents(
@@ -657,7 +708,6 @@ async def _replay_documents(
         result=result,
         progress=progress,
         keep_unit_ids=keep_unit_ids,
-        has_checkpoint=checkpoint is not None,
     )
 
     for batch in _document_batches(_iter_documents(zf)):
@@ -690,22 +740,19 @@ async def _replay_documents(
                 result.remapped_document_ids[document.id] = target_id
             to_import.append((document, target_id))
         if to_import:
-            imported_batch = await _import_document_batch(
+            await _commit_document_batch(
+                to_import,
                 backend=backend,
+                embeddings_model=embeddings_model,
                 entity_resolver=entity_resolver,
                 config=config,
+                format_date_fn=format_date_fn,
                 bank_id=bank_id,
-                prepared=await _prepare_documents(embeddings_model, format_date_fn, to_import),
                 ops=ops,
                 outbox_callback_factory=outbox_callback_factory,
+                state=state,
+                on_checkpoint=on_checkpoint,
             )
-            for (document, target_id), imported_facts in zip(to_import, imported_batch, strict=True):
-                result.documents_imported += 1
-                result.facts_imported += len(imported_facts.unit_ids)
-                unit_ids: list[str | None] = [None] * len(document.facts)
-                for ordinal, unit_id in zip(imported_facts.original_ordinals, imported_facts.unit_ids, strict=True):
-                    unit_ids[ordinal] = unit_id
-                _record_document_units(state, document, target_id, unit_ids)
             dirty = True
         if dirty and on_checkpoint is not None:
             await on_checkpoint(progress)
@@ -1845,18 +1892,20 @@ async def _restore_bank(
 
 
 def _align_fact_unit_ids(archive_facts: list[TransferFact], persisted_facts: list[TransferFact]) -> list[str | None]:
-    """Match archive facts greedily in order against persisted fact units by (text, fact_type)."""
-    aligned: list[str | None] = [None] * len(archive_facts)
-    cursor = 0
-    for idx, fact in enumerate(archive_facts):
-        probe = cursor
-        while probe < len(persisted_facts):
-            candidate = persisted_facts[probe]
-            if candidate.text == fact.text and candidate.fact_type == fact.fact_type:
-                aligned[idx] = candidate.source_id
-                cursor = probe + 1
-                break
-            probe += 1
+    """Match archive facts to persisted fact units by (text, fact_type) FIFO buckets.
+
+    Persisted rows share transaction-level ``created_at`` and sort by random UUID on
+    tie-break, so multiset bucketing is independent of DB return order. Identical
+    ``(text, fact_type)`` duplicates within a document are paired FIFO because
+    ``memory_units`` does not persist archive fact ordinals.
+    """
+    buckets: dict[tuple[str, str], deque[str | None]] = defaultdict(deque)
+    for persisted in persisted_facts:
+        buckets[(persisted.text, persisted.fact_type)].append(persisted.source_id)
+    aligned: list[str | None] = []
+    for fact in archive_facts:
+        queue = buckets.get((fact.text, fact.fact_type))
+        aligned.append(queue.popleft() if queue else None)
     return aligned
 
 
@@ -1866,10 +1915,7 @@ async def _reconcile_skipped_document(
     """Resolve persisted unit ids for a skipped document when checkpoint save lagged behind batch commit."""
     from ..memories import get_memories
 
-    fact_units_fn = getattr(get_memories(), "transfer_document_fact_units", None)
-    if fact_units_fn is None:
-        return [None] * len(document.facts)
-    persisted = await fact_units_fn(
+    persisted = await get_memories().transfer_document_fact_units(
         backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document.id
     )
     return _align_fact_unit_ids(document.facts, persisted)
