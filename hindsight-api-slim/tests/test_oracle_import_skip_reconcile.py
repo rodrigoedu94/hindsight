@@ -126,6 +126,38 @@ async def test_import_retry_skip_reconcile_and_checkpoint_restore_have_parity(mo
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("with_targets", [True, False])
+async def test_import_retry_skip_checkpoint_restore_counts_match_legacy_shape(with_targets: bool) -> None:
+    """A fact_unit_ids-only checkpoint (pre-document_targets) reports the same counts as the current shape."""
+    u1 = str(uuid.uuid4())
+    archive = _build_archive(
+        "doc-1",
+        facts=[{"source_id": "src-0", "text": "Kept fact", "fact_type": "world", "chunk_index": 0}],
+        observations=[{"text": "Obs 1", "sources": [{"document_id": "doc-1", "fact_index": 0}], "tags": []}],
+    )
+    store = SimpleNamespace(
+        transfer_document_exists=AsyncMock(return_value=True),
+        # The checkpoint already carries the mappings; the store must not be consulted.
+        transfer_document_fact_units=AsyncMock(side_effect=AssertionError("unexpected unit lookup")),
+    )
+    env = _ReplayEnv(store=store, keep_unit_ids={"src-0"})
+    checkpoint = importer.ImportCheckpoint(fact_unit_ids={"doc-1": [u1]})
+    if with_targets:
+        checkpoint.document_targets["doc-1"] = "doc-1"
+
+    result = await env.run(archive, checkpoint)
+
+    assert result.documents_imported == 1
+    assert result.documents_skipped == 0
+    assert result.skipped_document_ids == []
+    assert result.facts_imported == 1
+    assert result.fact_unit_ids["doc-1"] == [u1]
+    assert result.remapped_unit_ids == {"src-0": u1}
+    assert result.observations_imported == 1
+    assert env.written_obs == ["Obs 1"]
+
+
+@pytest.mark.asyncio
 async def test_import_retry_skip_with_unsupported_fact_lookup_keeps_pending_recoverable(monkeypatch) -> None:
     """When transfer_document_fact_units returns None, pending_document_ids stays recoverable."""
     monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
@@ -176,25 +208,49 @@ async def test_import_retry_skip_with_unsupported_fact_lookup_keeps_pending_reco
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("persisted_return", [[], None])
-async def test_import_retry_skip_zero_fact_pending_document_reconciles_cleanly(
-    monkeypatch, persisted_return: list[importer.TransferFact] | None
-) -> None:
-    """A zero-fact pending document reconciles cleanly whether the store returns [] or None."""
+async def test_import_retry_skip_zero_fact_pending_document_reconciles_cleanly(monkeypatch) -> None:
+    """A zero-fact pending document reconciles cleanly without calling transfer_document_fact_units."""
     monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
     archive = _build_archive("doc-empty", facts=[], observations=[])
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
-        transfer_document_fact_units=AsyncMock(return_value=persisted_return),
+        transfer_document_fact_units=AsyncMock(side_effect=AssertionError("unexpected unit lookup")),
     )
     env = _ReplayEnv(store=store)
 
     result = await env.run(archive, importer.ImportCheckpoint(pending_document_ids={"doc-empty"}))
 
+    store.transfer_document_fact_units.assert_not_called()
     assert result.documents_imported == 1
     assert result.documents_skipped == 0
     assert result.skipped_document_ids == []
     assert result.facts_imported == 0
     assert result.fact_unit_ids == {"doc-empty": []}
     assert env.saved[-1]["document_targets"] == {"doc-empty": "doc-empty"}
+    assert env.saved[-1]["pending_document_ids"] == []
+
+
+@pytest.mark.asyncio
+async def test_import_retry_skip_supported_empty_lookup_on_fact_doc_reconciles(monkeypatch) -> None:
+    """A supported store returning [] for a fact-bearing doc (all facts dropped) still checkpoints."""
+    monkeypatch.setattr(importer, "_DOCUMENT_BATCH_SIZE", 1)
+    archive = _build_archive(
+        "doc-dropped",
+        facts=[{"source_id": "src-0", "text": "Dropped fact", "fact_type": "world", "chunk_index": 0}],
+        observations=[],
+    )
+    store = SimpleNamespace(
+        transfer_document_exists=AsyncMock(return_value=True),
+        transfer_document_fact_units=AsyncMock(return_value=[]),
+    )
+    env = _ReplayEnv(store=store)
+
+    result = await env.run(archive, importer.ImportCheckpoint(pending_document_ids={"doc-dropped"}))
+
+    store.transfer_document_fact_units.assert_awaited_once()
+    assert result.documents_imported == 1
+    assert result.documents_skipped == 0
+    assert result.facts_imported == 0
+    assert result.fact_unit_ids == {"doc-dropped": [None]}
+    assert env.saved[-1]["document_targets"] == {"doc-dropped": "doc-dropped"}
     assert env.saved[-1]["pending_document_ids"] == []
