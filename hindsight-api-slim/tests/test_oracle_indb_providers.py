@@ -15,7 +15,60 @@ from hindsight_api.config import HindsightConfig
 from hindsight_api.engine import oracle_indb
 from hindsight_api.engine.cross_encoder import OracleInDbCrossEncoder, create_cross_encoder_from_env
 from hindsight_api.engine.embeddings import OracleInDbEmbeddings, create_embeddings_from_env
-from hindsight_api.engine.oracle_indb import validate_oracle_model_name
+from hindsight_api.engine.oracle_indb import (
+    ORACLE_EMBED_MAX_BYTES,
+    ORACLE_RERANK_MAX_BYTES,
+    truncate_utf8_bytes,
+    validate_oracle_model_name,
+)
+
+
+def test_truncate_utf8_bytes_preserves_multibyte_boundaries():
+    assert truncate_utf8_bytes("", 10) == ""
+    assert truncate_utf8_bytes("abc", 0) == ""
+    assert truncate_utf8_bytes("ação", 10) == "ação"
+    assert truncate_utf8_bytes("ááá", 5) == "áá"
+    assert truncate_utf8_bytes("€€", 5) == "€"
+    assert truncate_utf8_bytes("😀😀", 7) == "😀"
+
+
+@pytest.mark.asyncio
+async def test_oracle_reranker_caps_multibyte_documents_within_4000_bytes():
+    ce = OracleInDbCrossEncoder(database_url="oracle://u:p@localhost:1521/FREEPDB1", batch_size=2, max_chars=4000)
+    ce._client = AsyncMock()
+    ce._client.fetch_json_table_batch = AsyncMock(return_value=[0.9, 0.1])
+    ce._initialized = True
+
+    accented = "á" * 4000
+    scores = await ce.predict([("perícia", accented), ("perícia", "curto")])
+
+    assert scores == [0.9, 0.1]
+    sent = ce._client.fetch_json_table_batch.call_args.args[1]
+    assert len(sent[0]["d"].encode("utf-8")) <= ORACLE_RERANK_MAX_BYTES
+    assert sent[0]["d"] == "á" * 2000
+
+
+@pytest.mark.asyncio
+async def test_oracle_embeddings_caps_single_and_batch_texts_within_32000_bytes():
+    emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", batch_size=2)
+    emb._client = AsyncMock()
+    emb._client.fetch_single = AsyncMock(return_value=array.array("f", [0.1, 0.2]))
+    emb._client.fetch_json_table_batch = AsyncMock(
+        return_value=[array.array("f", [0.3, 0.4]), array.array("f", [0.5, 0.6])]
+    )
+    emb._initialized = True
+
+    huge = "á" * 20000
+    out_single = await emb.encode([huge])
+    out_batch = await emb.encode([huge, "ok"])
+
+    assert len(out_single) == 1
+    assert len(out_batch) == 2
+    sent_single = emb._client.fetch_single.call_args.args[1]["txt"]
+    sent_batch = emb._client.fetch_json_table_batch.call_args.args[1]
+    assert len(sent_single.encode("utf-8")) <= ORACLE_EMBED_MAX_BYTES
+    assert len(sent_batch[0].encode("utf-8")) <= ORACLE_EMBED_MAX_BYTES
+    assert sent_batch[1] == "ok"
 
 
 def test_validate_oracle_model_name():
