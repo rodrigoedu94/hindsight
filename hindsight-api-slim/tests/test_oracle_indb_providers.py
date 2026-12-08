@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import json
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -188,6 +189,48 @@ async def test_oracle_indb_closes_connection_if_drop_fails(indb_pool: Mock) -> N
     indb_pool.drop.assert_awaited_once_with(conn)
     conn.close.assert_awaited_once_with()
     indb_pool.release.assert_not_awaited()
+
+
+class _JsonTableCursor:
+    """Stands in for Oracle 26ai: only a native JSON bind survives a payload over 32,000 bytes."""
+
+    def __init__(self) -> None:
+        self._input_types: dict[str, object] = {}
+        self._rows: list[tuple[int, float]] = []
+
+    def setinputsizes(self, **types: object) -> None:
+        self._input_types = types
+
+    async def execute(self, _sql: str, params: dict[str, object]) -> None:
+        payload = params["payload"]
+        native_json = self._input_types.get("payload") == "DB_TYPE_JSON"
+        if not native_json and isinstance(payload, str) and len(payload.encode("utf-8")) > 32000:
+            raise RuntimeError("ORA-01460: unimplemented or unreasonable conversion requested")
+        items = payload if native_json else json.loads(str(payload))
+        self._rows = [(idx, float(item["d"].split()[0])) for idx, item in enumerate(items, 1)]
+
+    async def fetchall(self) -> list[tuple[int, float]]:
+        return self._rows
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("filler", ["x", "ç"])
+@pytest.mark.asyncio
+async def test_oracle_reranker_scores_batches_over_32kb_in_order(
+    filler: str, indb_pool: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    driver = Mock(DB_TYPE_JSON="DB_TYPE_JSON", DB_TYPE_CLOB="DB_TYPE_CLOB")
+    monkeypatch.setattr(oracle_indb, "_import_oracledb", Mock(return_value=driver))
+    indb_pool.acquire.return_value.cursor = Mock(side_effect=_JsonTableCursor)
+    ce = OracleInDbCrossEncoder(database_url="test-dsn", batch_size=32)
+    ce._initialized = True
+    expected = [float((i * 37) % 101) for i in range(40)]
+
+    scores = await ce.predict([("query", f"{score} {filler * 1200}") for score in expected])
+
+    assert scores == expected
 
 
 def test_array_embedding_conversion():
