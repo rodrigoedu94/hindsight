@@ -17,7 +17,94 @@ from hindsight_api.engine.db.oracle import (
 from hindsight_api.engine.oracle_indb import OracleInDbClient, _loop_pools
 
 
+class _DrcpReattachedConnection:
+    """Fresh client handle attached to a server session that kept another tenant's schema.
+
+    The client side reports ``current_schema is None`` until it assigns one, and only an
+    assignment changes the schema on the server session.
+    """
+
+    def __init__(self, server_schema: str) -> None:
+        self.server_schema = server_schema
+        self.stmtcachesize = 0
+        self.call_timeout = 0
+        self._client_schema: str | None = None
+
+    @property
+    def current_schema(self) -> str | None:
+        return self._client_schema
+
+    @current_schema.setter
+    def current_schema(self, value: str) -> None:
+        self._client_schema = value
+        self.server_schema = value
+
+    async def commit(self) -> None:
+        return None
+
+
 class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("HINDSIGHT_API_ORACLE_DRCP_CCLASS", None)
+
+    def _schema_seen_on_acquire(self, url: str, conn: _DrcpReattachedConnection) -> str:
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        fake_oracledb = types.SimpleNamespace(PURITY_SELF=2, create_pool_async=lambda **_: pool)
+        fake_cfg = types.SimpleNamespace(db_acquire_warn_threshold_ms=1000, oracle_statement_cache_size=0)
+        backend = OracleBackend()
+        backend._default_schema = "APP_USER"
+
+        async def _run() -> str:
+            await backend.initialize(url, min_size=1, max_size=2)
+            async with backend.acquire():
+                return conn.server_schema
+
+        with (
+            patch("hindsight_api.engine.db.oracle._import_oracledb", return_value=fake_oracledb),
+            patch("hindsight_api.config.get_config", return_value=fake_cfg),
+        ):
+            return asyncio.run(_run())
+
+    def test_drcp_acquire_resets_schema_left_by_another_tenant(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="TENANT_A")
+        url = "oracle://hindsight:secret@adb.example.com:1522/hindsight_low:pooled"
+        self.assertEqual(self._schema_seen_on_acquire(url, conn), "APP_USER")
+
+    def test_drcp_acquire_resets_schema_when_cclass_is_disabled(self) -> None:
+        os.environ["HINDSIGHT_API_ORACLE_DRCP_CCLASS"] = ""
+        conn = _DrcpReattachedConnection(server_schema="TENANT_A")
+        url = "oracle://hindsight:secret@adb.example.com:1522/hindsight_low:pooled"
+        self.assertEqual(self._schema_seen_on_acquire(url, conn), "APP_USER")
+
+    def test_dedicated_acquire_does_not_reassign_matching_schema(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="UNTOUCHED")
+        url = "oracle://hindsight:secret@adb.example.com:1522/hindsight_low"
+        self.assertEqual(self._schema_seen_on_acquire(url, conn), "UNTOUCHED")
+
+    def test_bare_pooled_dsn_gets_cclass(self) -> None:
+        for dsn in (
+            "adb.example.com:1522/hindsight_low:pooled",
+            "(DESCRIPTION=(CONNECT_DATA=(SERVER=POOLED)(SERVICE_NAME=hindsight_low)))",
+        ):
+            self.assertEqual(_oracle_connect_params(dsn), {"dsn": dsn, "cclass": "HINDSIGHT"})
+        dedicated = "adb.example.com:1522/hindsight_low"
+        self.assertEqual(_oracle_connect_params(dedicated), {"dsn": dedicated})
+
+    def test_dedicated_dsn_ignores_explicit_cclass(self) -> None:
+        params = _oracle_connect_params("oracle://u:p@adb.example.com:1522/hindsight_low?cclass=CUSTOM_POOL")
+        self.assertNotIn("cclass", params)
+
+    def test_invalid_fetch_tuning_env_warns_and_uses_default(self) -> None:
+        os.environ["HINDSIGHT_API_ORACLE_FETCH_ARRAYSIZE"] = "5oo"
+        os.environ.pop("HINDSIGHT_API_ORACLE_FETCH_PREFETCHROWS", None)
+        with self.assertLogs("hindsight_api.engine.db.oracle", level="WARNING") as logs:
+            self.assertEqual(_oracle_fetch_tuning(), (500, 500))
+        self.assertIn("HINDSIGHT_API_ORACLE_FETCH_ARRAYSIZE", logs.output[0])
+        self.assertIn("'5oo'", logs.output[0])
+
     def test_non_drcp_dsn_does_not_inject_cclass_or_purity(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HINDSIGHT_API_ORACLE_DRCP_CCLASS", None)
