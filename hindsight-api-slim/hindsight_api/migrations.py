@@ -768,16 +768,6 @@ def _create_embedding_vector_index(
     conn.commit()
 
 
-from .engine.db.oracle_migrations import (
-    _ORACLE_PENDING_INDEXES_MARKER,
-    _ORACLE_RECONCILE_ATTEMPTS,
-    _OraclePendingIndexesPayload,
-    _ensure_embedding_dimension_oracle,
-    _ensure_oracle_table_embedding_dimension,
-    run_oracle_migrations_for_schemas,
-)
-
-
 def ensure_embedding_dimension(
     database_url: str,
     required_dimension: int,
@@ -807,6 +797,8 @@ def ensure_embedding_dimension(
         RuntimeError: If dimension mismatch with existing data
     """
     if is_oracle_url(database_url):
+        from .engine.db.oracle_migrations import _ensure_embedding_dimension_oracle
+
         _ensure_embedding_dimension_oracle(
             database_url, required_dimension, schema, store_owned_memories=store_owned_memories
         )
@@ -1769,6 +1761,8 @@ def run_migrations_for_schemas(
         return
 
     if is_oracle_url(database_url):
+        from .engine.db.oracle_migrations import run_oracle_migrations_for_schemas
+
         run_oracle_migrations_for_schemas(
             database_url,
             schemas,

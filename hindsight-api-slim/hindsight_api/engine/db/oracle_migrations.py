@@ -13,8 +13,6 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from .oracle import _oracle_connect_params
-
 logger = logging.getLogger(__name__)
 
 
@@ -432,7 +430,7 @@ def _ensure_embedding_dimension_oracle(
     database_url: str, required_dimension: int, schema: str | None, *, store_owned_memories: bool
 ) -> None:
     """Oracle counterpart of the PostgreSQL dimension reconcile (see ensure_embedding_dimension)."""
-    from .engine.db.oracle import _import_oracledb, _oracle_connect_params
+    from .oracle import _import_oracledb, _oracle_connect_params
 
     oracledb = _import_oracledb()
     tables = ["MENTAL_MODELS"] if store_owned_memories else ["MEMORY_UNITS", "MENTAL_MODELS"]
@@ -453,8 +451,6 @@ def _ensure_embedding_dimension_oracle(
                     if attempt == _ORACLE_RECONCILE_ATTEMPTS:
                         raise
                     logger.warning(f"Reconciling {table_name}.embedding raced another DDL ({e}); re-checking")
-
-
 
 
 def run_oracle_migrations_for_schemas(

@@ -59,12 +59,22 @@ def _env_opt_str(base: str, suffix: str) -> str | None:
 
 def _env_int(base: str, suffix: str, default: int) -> int:
     raw = os.getenv(f"{base}{suffix}")
-    return int(raw.strip()) if raw and raw.strip() else default
+    if not raw or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError as e:
+        raise ValueError(f"Invalid {base}{suffix}: expected an integer, got {raw!r}") from e
 
 
 def _env_float(base: str, suffix: str, default: float) -> float:
     raw = os.getenv(f"{base}{suffix}")
-    return float(raw.strip()) if raw and raw.strip() else default
+    if not raw or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError as e:
+        raise ValueError(f"Invalid {base}{suffix}: expected a number, got {raw!r}") from e
 
 
 @dataclass(frozen=True)

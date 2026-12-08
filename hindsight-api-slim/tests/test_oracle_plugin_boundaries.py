@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 
 class TestOracleConfigPlugin(unittest.TestCase):
+    def test_config_imports_first_in_a_fresh_interpreter(self) -> None:
+        result = subprocess.run([sys.executable, "-c", "import hindsight_api.config"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_oracle_config_constants_and_reranker_from_env(self) -> None:
-        from hindsight_api.engine.db import oracle_config
+        from hindsight_api import _oracle_config as oracle_config
 
         self.assertEqual(oracle_config.ENV_ORACLE_VECTOR_SEARCH, "HINDSIGHT_API_ORACLE_VECTOR_SEARCH")
         self.assertEqual(oracle_config.DEFAULT_ORACLE_VECTOR_SEARCH, "exact")
@@ -127,8 +134,19 @@ class TestDecisionModeOracleReadiness(unittest.TestCase):
             / "versions"
             / "e7c3a91f4b62_add_mental_model_last_memory_seen_at.py"
         )
-        source = mig_file.read_text(encoding="utf-8")
-        self.assertIn("def _oracle_upgrade()", source)
-        self.assertIn("USER_TAB_COLUMNS", source.upper())
-        self.assertIn("LAST_MEMORY_SEEN_AT", source.upper())
-        self.assertIn("run_for_dialect(pg=_pg_upgrade, oracle=_oracle_upgrade)", source)
+        spec = importlib.util.spec_from_file_location("_last_memory_seen_at_migration", mig_file)
+        migration = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(migration)
+
+        with patch.object(migration.op, "get_bind") as get_bind:
+            run_sql = get_bind.return_value.exec_driver_sql
+            migration._oracle_upgrade()
+            first_run = list(run_sql.call_args_list)
+            run_sql.reset_mock()
+            migration._oracle_upgrade()
+            second_run = list(run_sql.call_args_list)
+
+        self.assertEqual(first_run, second_run)
+        add_column, backfill = (c.args[0] for c in second_run)
+        self.assertIn("IF n = 0 THEN", add_column)
+        self.assertIn("WHERE last_memory_seen_at IS NULL", backfill)

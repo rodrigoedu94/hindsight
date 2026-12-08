@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 from .._text_search import text_search_index_name
 from .._vector_index import (
@@ -274,6 +274,11 @@ class BankStats:
 
 class KnowledgeStore(ABC):
     """Documents and passages of knowledge banks. Every method is scoped to one bank."""
+
+    @classmethod
+    def from_backend_provider(cls, backend_provider: Any, config: dict[str, str]) -> Self:
+        """Build an extension store. Override when the store needs the database backend."""
+        return cls(config)
 
     @abstractmethod
     async def ensure_ready(self, dimension: int) -> None:
@@ -1537,10 +1542,7 @@ def load_knowledge_store(
         for k, v in os.environ.items()
         if k.startswith(prefix) and k != "HINDSIGHT_API_KB_STORE_EXTENSION"
     }
-    from_provider = getattr(cls, "from_backend_provider", None)
-    if callable(from_provider):
-        return from_provider(backend_provider, config)
-    return cls(config)
+    return cls.from_backend_provider(backend_provider, config)
 
 
 #: Rows per insert. The command timeout (HINDSIGHT_API_DB_COMMAND_TIMEOUT, 60s) bounds one executemany, so a
