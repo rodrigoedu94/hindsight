@@ -22,8 +22,20 @@ from .db.oracle import _apply_drcp_pool_kwargs, _import_oracledb, _oracle_connec
 logger = logging.getLogger(__name__)
 
 _ORACLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
+ORACLE_RERANK_MAX_BYTES = 4000
+ORACLE_EMBED_MAX_BYTES = 32000
 _loop_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = weakref.WeakKeyDictionary()
 _pool_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate *text* so its UTF-8 encoding fits within *max_bytes* without splitting a codepoint."""
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def validate_oracle_model_name(name: str) -> str:

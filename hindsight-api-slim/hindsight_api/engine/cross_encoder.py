@@ -2360,6 +2360,11 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self._initialized = True
         logger.info("Reranker: Oracle in-DB model %s initialized (probe=%.4f)", self.model_name, float(probe))
 
+    def _clip(self, value: str) -> str:
+        from .oracle_indb import ORACLE_RERANK_MAX_BYTES, truncate_utf8_bytes
+
+        return truncate_utf8_bytes(value[: self.max_chars], ORACLE_RERANK_MAX_BYTES)
+
     async def _score_batch(self, batch: list[tuple[str, str]]) -> list[float]:
         assert self._client is not None
         # The driver timeout applies per round trip. Bound the full fetch, including pool acquisition.
@@ -2370,13 +2375,13 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
                 score = await asyncio.wait_for(
                     self._client.fetch_single(
                         f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
-                        {"q": q[: self.max_chars], "d": d[: self.max_chars]},
+                        {"q": self._clip(q), "d": self._clip(d)},
                         timeout=self.timeout,
                     ),
                     timeout=fetch_timeout,
                 )
                 return [float(score)]
-            items = [{"q": q[: self.max_chars], "d": d[: self.max_chars]} for q, d in batch]
+            items = [{"q": self._clip(q), "d": self._clip(d)} for q, d in batch]
             scores = await asyncio.wait_for(
                 self._client.fetch_json_table_batch(
                     f"SELECT jt.idx, PREDICTION({self.model_name} USING jt.q AS DATA1, jt.d AS DATA2) "

@@ -2636,19 +2636,21 @@ class OracleInDbEmbeddings(Embeddings):
         logger.info("Embeddings: Oracle in-DB model %s initialized (dim=%d)", self.model_name, detected)
 
     async def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        from .oracle_indb import ORACLE_EMBED_MAX_BYTES, truncate_utf8_bytes
+
         assert self._client is not None
-        if len(batch) == 1:
-            txt = batch[0]
+        clipped = [truncate_utf8_bytes(txt, ORACLE_EMBED_MAX_BYTES) for txt in batch]
+        if len(clipped) == 1:
             vec = await self._client.fetch_single(
                 f"SELECT VECTOR_EMBEDDING({self.model_name} USING :txt AS DATA) FROM DUAL",
-                {"txt": txt},
+                {"txt": clipped[0]},
             )
             return [[float(x) for x in vec]]
         rows = await self._client.fetch_json_table_batch(
             f"SELECT jt.idx, VECTOR_EMBEDDING({self.model_name} USING jt.txt AS DATA) "
             "FROM JSON_TABLE(:payload, '$[*]' COLUMNS (idx FOR ORDINALITY, txt CLOB PATH '$')) jt "
             "ORDER BY jt.idx",
-            batch,
+            clipped,
         )
         return [[float(x) for x in vec] for vec in rows]
 
