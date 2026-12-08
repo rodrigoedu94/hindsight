@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -24,6 +25,7 @@ from ...db.oracle import (
     _rewrite_pg_to_oracle,
 )
 from ...db.result import DictResultRow as ResultRow
+from ..base import SemanticBm25Result
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +40,7 @@ Arm = Callable[..., Awaitable[Any]]
 class DenseArms:
     """Results of the arms that run on recall's held connection."""
 
-    semantic_bm25: Any
+    semantic_bm25: dict[str, SemanticBm25Result]
     temporal: dict[str, list]
 
 
@@ -166,6 +168,46 @@ class _Lane:
 
     async def fetch(self, query: str, *args: Any) -> list[ResultRow]:
         return await self._batch.fetch(query, args)
+
+
+class _HeldConnectionPool:
+    """A pool that lends out one already acquired connection, to one borrower at a time."""
+
+    # ``acquire_with_retry`` treats this as a backend and calls ``acquire()``.
+    _wraps_backend = True
+
+    def __init__(self, pool: Any, conn: Any) -> None:
+        self._pool = pool
+        self._conn = conn
+        self._lock = asyncio.Lock()
+        self._closed = False
+
+    @property
+    def ops(self) -> Any:
+        return self._pool.ops
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[Any]:
+        async with self._lock:
+            if self._closed:
+                raise ConnectionError("The recall connection was already returned to the pool")
+            yield self._conn
+
+    async def close(self) -> None:
+        """Wait for the current borrower and turn away the ones still queued."""
+        self._closed = True
+        async with self._lock:
+            pass
+
+
+@asynccontextmanager
+async def held_connection_pool(pool: Any, conn: Any) -> AsyncIterator[_HeldConnectionPool]:
+    """Let code that acquires from a pool, such as the graph retriever, reuse ``conn``."""
+    held = _HeldConnectionPool(pool, conn)
+    try:
+        yield held
+    finally:
+        await held.close()
 
 
 async def run_dense_arms(conn: Any, dense: Arm, temporal: Arm | None) -> DenseArms:

@@ -17,7 +17,9 @@ import oracledb
 import pytest
 
 from hindsight_api.engine.db.oracle import OracleConnection
+from hindsight_api.engine.db_utils import acquire_with_retry
 from hindsight_api.engine.memories.postgres import PostgresMemories
+from hindsight_api.engine.search.retrieval import set_default_graph_retriever
 
 WINDOW = (datetime(2026, 1, 1, tzinfo=timezone.utc), datetime(2026, 3, 1, tzinfo=timezone.utc))
 FACT_TYPES = ["world", "experience"]
@@ -163,6 +165,60 @@ async def test_pipelined_rows_ids_and_scores_equal_sequential():
     assert piped_driver.executed == []
 
 
+class _GraphProbe:
+    """Graph retriever that queries through whatever pool recall hands it."""
+
+    def __init__(self, failing: str | None = None) -> None:
+        self.failing = failing
+        self.active = 0
+        self.peak = 0
+
+    async def retrieve(self, *, pool: Any, fact_type: str, **_kwargs: Any) -> SimpleNamespace:
+        async with acquire_with_retry(pool) as conn:
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0)
+            if fact_type == self.failing:
+                self.active -= 1
+                raise RuntimeError("graph expansion failed")
+            await conn.fetch("SELECT 1 FROM DUAL")
+            self.active -= 1
+        return SimpleNamespace(results=[])
+
+
+@pytest.fixture()
+def graph_probe():
+    probe = _GraphProbe()
+    set_default_graph_retriever(probe)
+    yield probe
+    set_default_graph_retriever(None)
+
+
+@pytest.mark.asyncio
+async def test_graph_arm_shares_the_one_connection_one_call_at_a_time(graph_probe):
+    driver = _PipelineDriver()
+
+    _, pool = await _recall(driver, enable_graph=True)
+
+    assert (pool.acquisitions, graph_probe.peak) == (1, 1)
+    assert len(driver.executed) == len(FACT_TYPES)
+
+
+@pytest.mark.asyncio
+async def test_failed_graph_arm_leaves_nothing_running_on_the_released_connection(graph_probe):
+    graph_probe.failing = FACT_TYPES[0]
+    driver = _PipelineDriver()
+
+    with pytest.raises(RuntimeError, match="graph expansion failed"):
+        await _recall(driver, enable_graph=True)
+    assert (driver.released, graph_probe.active) == (True, 0)
+    ran_before_release = list(driver.executed)
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+    assert driver.executed == ran_before_release
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("driver_type", [_Driver, _PipelineDriver])
 async def test_multi_arm_recall_acquires_one_connection(driver_type):
@@ -297,11 +353,13 @@ async def test_cancellation_invalidates_the_connection_without_retrying():
 async def _seed(backend: Any, bank_id: str, embeddings: Any) -> str:
     from hindsight_api.engine.retain.types import embedding_to_pgvector
 
-    texts = [f"The Oracle pipelining project reached milestone {n}." for n in range(12)]
+    # More units per fact type than GRAPH_SEED_LIMIT, so the graph arm has non-seeds to reach.
+    texts = [f"The Oracle pipelining project reached milestone {n}." for n in range(60)]
     vectors = await embeddings.encode(texts)
+    # Direct SQL: the arms need exact dates, tags and links that retain would decide on its own.
     async with backend.acquire() as conn:
         for n, (text, vector) in enumerate(zip(texts, vectors)):
-            when = WINDOW[0] + timedelta(days=4 * n)
+            when = WINDOW[0] + timedelta(days=n % 50)
             await conn.execute(
                 "INSERT INTO memory_units (id, bank_id, text, embedding, fact_type, event_date, "
                 "occurred_start, occurred_end, mentioned_at, tags) "
@@ -314,6 +372,12 @@ async def _seed(backend: Any, bank_id: str, embeddings: Any) -> str:
                 when,
                 ["milestone"] if n % 3 else ["other"],
             )
+        await conn.execute(
+            "INSERT INTO memory_links (from_unit_id, to_unit_id, link_type, weight, bank_id) "
+            "SELECT a.id, b.id, 'semantic', 0.9, a.bank_id FROM memory_units a JOIN memory_units b "
+            "ON b.bank_id = a.bank_id AND b.fact_type = a.fact_type AND b.id <> a.id WHERE a.bank_id = $1",
+            bank_id,
+        )
     query = await embeddings.encode(["Oracle pipelining milestone"])
     return embedding_to_pgvector(query[0])
 
@@ -392,6 +456,15 @@ async def test_live_pipelined_recall_equals_sequential(live_bank, live_pipelines
     assert len(live_pipelines) == 1
     assert piped == sequential
     assert all(_ids(piped, arm) for arm in ("semantic", "bm25", "temporal"))
+
+
+@pytest.mark.oracle
+@pytest.mark.asyncio
+async def test_live_recall_with_graph_uses_one_session(live_bank):
+    arms, acquisitions = await _live_recall(live_bank, enable_graph=True)
+
+    assert acquisitions == 1
+    assert all(arms[fact_type]["graph"] for fact_type in FACT_TYPES)
 
 
 @pytest.mark.oracle

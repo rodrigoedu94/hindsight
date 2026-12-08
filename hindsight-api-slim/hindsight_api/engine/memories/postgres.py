@@ -150,19 +150,19 @@ class PostgresMemories(MemoriesExtension):
 
         The per-arm split is Postgres's own business, kept off the interface: this reproduces the
         exact orchestration recall used before it was unified — one dense+BM25 UNION query and the
-        temporal query share a single connection (pipelined on Oracle), then the graph retriever
-        runs per fact_type on the pool in parallel, seeded by the same dense results. Result is
+        temporal query share a single connection, then the graph retriever runs per fact_type, seeded
+        by the same dense results. PostgreSQL runs the graph on the pool in parallel; Oracle sends
+        dense and temporal in one pipeline and runs the graph on that same connection. Result is
         byte-identical to running the arms separately; fusion/rerank still happen downstream.
         """
-        import asyncio
         from functools import partial
 
         from ..db_utils import acquire_with_retry
         from ..search.retrieval import get_default_graph_retriever
-        from .ora.pipeline import run_dense_arms
+        from .ora.pipeline import held_connection_pool, run_dense_arms
 
         # `conn` is the connection pool: this store owns the per-arm orchestration and acquires its
-        # own connections from it (and runs the graph arm on it).
+        # own connections from it.
         pool = conn
 
         # graph_seed_min_similarity restricts which dense hits seed the graph arm; only the graph
@@ -177,9 +177,9 @@ class PostgresMemories(MemoriesExtension):
             # Resolving the retriever can lazily construct one, so only do it when the arm is on.
             retriever = get_default_graph_retriever()
 
-        # Semantic + BM25 (+ temporal) share ONE connection, released before the graph arm opens its
-        # own. PostgreSQL runs the dense/keyword UNION and then the temporal query; Oracle sends
-        # both statements in one pipeline when the driver can (see ora/pipeline.py).
+        # Semantic + BM25 (+ temporal) share ONE connection. PostgreSQL runs the dense/keyword UNION
+        # and then the temporal query; Oracle sends both statements in one pipeline when the driver
+        # can (see ora/pipeline.py).
         dense = partial(
             self.search,
             bank_id=bank_id,
@@ -216,38 +216,34 @@ class PostgresMemories(MemoriesExtension):
                 created_before=created_before,
             )
 
+        graph = partial(
+            self._graph_arm,
+            retriever=retriever,
+            fact_types=fact_types,
+            query_embedding_str=query_embedding,
+            bank_id=bank_id,
+            budget=limit,
+            query_text=query_text,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=tag_groups,
+            created_after=created_after,
+            created_before=created_before,
+        )
+
         async with acquire_with_retry(pool) as db_conn:
             arms = await run_dense_arms(db_conn, dense, temporal)
+            on_oracle = is_oracle_conn(db_conn)
+            if on_oracle:
+                # Oracle keeps to this one session: the graph arm borrows it per fact_type. It used
+                # to take one pool session per fact_type, in parallel, which was faster for a single
+                # recall but counted against a small session cap.
+                async with held_connection_pool(pool, db_conn) as held:
+                    graph_by_ft = await graph(held, arms.semantic_bm25)
+        if not on_oracle:
+            graph_by_ft = await graph(pool, arms.semantic_bm25)
         semantic_bm25 = arms.semantic_bm25
         temporal_by_ft = arms.temporal
-
-        # Graph per fact_type in parallel, on the pool, after the dense connection is released —
-        # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
-        graph_by_ft: dict[str, list] = {ft: [] for ft in fact_types}
-        if enable_graph:
-            assert retriever is not None  # only resolved when the arm is on
-
-            async def _run_graph(ft: str) -> list:
-                retrieved = await retriever.retrieve(
-                    pool=pool,
-                    query_embedding_str=query_embedding,
-                    bank_id=bank_id,
-                    fact_type=ft,
-                    budget=limit,
-                    query_text=query_text,
-                    tags=tags,
-                    tags_match=tags_match,
-                    tag_groups=tag_groups,
-                    created_after=created_after,
-                    created_before=created_before,
-                    preselected_semantic_seeds=semantic_bm25[ft].graph_seeds,
-                )
-                # Timings are diagnostics for the perf harness; this path drops them.
-                return retrieved.results
-
-            # gather preserves input order, so zip back onto fact_types positionally.
-            graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
-            graph_by_ft = dict(zip(fact_types, graph_lists))
 
         return {
             ft: RecallArms(
@@ -258,6 +254,35 @@ class PostgresMemories(MemoriesExtension):
             )
             for ft in fact_types
         }
+
+    async def _graph_arm(
+        self,
+        pool,
+        semantic_bm25: dict[str, SemanticBm25Result],
+        *,
+        retriever: GraphRetriever | None,
+        fact_types: list[str],
+        **retrieve_args: Any,
+    ) -> dict[str, list]:
+        """The graph arm for every fact_type, seeded by the dense results; empty when it is off."""
+        import asyncio
+
+        if retriever is None:
+            return {ft: [] for ft in fact_types}
+
+        async def _run_graph(ft: str) -> list:
+            retrieved = await retriever.retrieve(
+                pool=pool,
+                fact_type=ft,
+                preselected_semantic_seeds=semantic_bm25[ft].graph_seeds,
+                **retrieve_args,
+            )
+            # Timings are diagnostics for the perf harness; this path drops them.
+            return retrieved.results
+
+        # gather preserves input order, so zip back onto fact_types positionally.
+        graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
+        return dict(zip(fact_types, graph_lists))
 
     def graph_retriever(self) -> GraphRetriever:
         from ...config import get_config
