@@ -1,0 +1,16 @@
+.github/workflows/claude-review.yml
+  h_b23a6a8439c0dd 1-50
+.github/workflows/pr-gate.yml
+  h_b23a6a8439c0dd 1-182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "082db9f654ac8036bc1bf2b4bbb47b3214df1c52",
+  "prompts": {},
+  "humans": {
+    "h_b23a6a8439c0dd": {
+      "author": "unknown"
+    }
+  }
+}
