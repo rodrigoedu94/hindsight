@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, suppress
 from typing import Any
 
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
-from .db.oracle import _import_oracledb, _oracle_connect_params
+from .db.oracle import _apply_drcp_pool_kwargs, _import_oracledb, _oracle_connect_params
 
 logger = logging.getLogger(__name__)
 
@@ -65,7 +65,7 @@ class OracleInDbClient:
             if self.database_url in pools:
                 return pools[self.database_url]
             oracledb = _import_oracledb()
-            kwargs = _oracle_connect_params(self.database_url)
+            kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
             pool = oracledb.create_pool_async(
                 **kwargs,
                 min=1,

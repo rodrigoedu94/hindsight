@@ -21,6 +21,7 @@ import inspect
 import itertools
 import json
 import logging
+import os
 import re
 import time
 import uuid as _uuid_mod
@@ -834,6 +835,7 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
         "password": unquote(parsed.password) if parsed.password else None,
     }
     descriptor = parse_qs(parsed.query).get("dsn")
+    query_params = parse_qs(parsed.query)
     if descriptor and descriptor[0]:
         params["dsn"] = descriptor[0]
     else:
@@ -841,7 +843,42 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
         port = parsed.port or 1521
         service = parsed.path.lstrip("/") if parsed.path else "FREEPDB1"
         params["dsn"] = f"{host}:{port}/{service}"
+    cclass_param = query_params.get("cclass")
+    if cclass_param and cclass_param[0].strip():
+        params["cclass"] = cclass_param[0].strip()
+    elif _is_drcp_dsn(params["dsn"]):
+        env_cclass = os.environ.get("HINDSIGHT_API_ORACLE_DRCP_CCLASS", "HINDSIGHT").strip()
+        if env_cclass:
+            params["cclass"] = env_cclass
     return params
+
+
+def _is_drcp_dsn(dsn: str) -> bool:
+    return bool(re.search(r"\(\s*SERVER\s*=\s*POOLED\s*\)|:POOLED(?:\b|$)", dsn, re.IGNORECASE))
+
+
+def _apply_drcp_pool_kwargs(pool_kwargs: dict[str, Any], oracledb_mod: Any) -> dict[str, Any]:
+    if pool_kwargs.get("cclass") and "purity" not in pool_kwargs:
+        purity_self = getattr(oracledb_mod, "PURITY_SELF", None)
+        if purity_self is not None:
+            pool_kwargs["purity"] = purity_self
+    return pool_kwargs
+
+
+def _oracle_fetch_tuning() -> tuple[int, int]:
+    def _parse_int(env_name: str, default: int, minimum: int) -> int:
+        raw = os.environ.get(env_name)
+        if raw is None or not raw.strip():
+            return default
+        try:
+            return max(minimum, int(raw.strip()))
+        except ValueError:
+            return default
+
+    return (
+        _parse_int("HINDSIGHT_API_ORACLE_FETCH_ARRAYSIZE", 500, 1),
+        _parse_int("HINDSIGHT_API_ORACLE_FETCH_PREFETCHROWS", 500, 0),
+    )
 
 
 async def _disable_parallel_dml(conn: Any, _requested_tag: str | None) -> None:
@@ -1555,6 +1592,9 @@ class OracleConnection(DatabaseConnection):
             query, supports_for_update_row_limit=getattr(self, "_supports_for_update_row_limit", False)
         )
         cursor = self._conn.cursor()
+        arraysize, prefetchrows = _oracle_fetch_tuning()
+        cursor.arraysize = arraysize
+        cursor.prefetchrows = prefetchrows
         try:
             async with self._call_scope(timeout) as deadline:
                 query, params = await self._prepare_statement(cursor, query, args, ret_cols)
@@ -1758,6 +1798,7 @@ class OracleBackend(DatabaseBackend):
 
         pool_kwargs: dict[str, Any] = {"min": min_size, "max": max_size, "stmtcachesize": effective_stmt_cache}
         pool_kwargs.update(_oracle_connect_params(dsn))
+        _apply_drcp_pool_kwargs(pool_kwargs, oracledb)
 
         self._pool = oracledb.create_pool_async(**pool_kwargs, session_callback=_disable_parallel_dml)
 
