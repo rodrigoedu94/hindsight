@@ -1537,6 +1537,9 @@ def load_knowledge_store(
         for k, v in os.environ.items()
         if k.startswith(prefix) and k != "HINDSIGHT_API_KB_STORE_EXTENSION"
     }
+    from_provider = getattr(cls, "from_backend_provider", None)
+    if callable(from_provider):
+        return from_provider(backend_provider, config)
     return cls(config)
 
 
