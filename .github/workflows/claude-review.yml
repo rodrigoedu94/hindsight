@@ -1,0 +1,50 @@
+name: claude-review
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request:
+    types: [labeled]
+
+concurrency:
+  group: claude-review-${{ github.event.issue.number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  claude-on-demand-review:
+    name: On-Demand Claude Pro PR Review
+    if: >-
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.pull_request &&
+       contains(github.event.comment.body, '@claude')) ||
+      (github.event_name == 'pull_request' &&
+       github.event.label.name == 'review:claude')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run Claude Code Review (OAuth Pro Token)
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          prompt: |
+            You are an independent senior engineer performing a high-signal adversarial PR review (poteto-mode standard).
+            Reply in Brazilian Portuguese (pt-BR), keeping code symbols and identifiers in English.
+
+            Rules:
+            - Report ONLY verifiable, high-precision findings: real correctness bugs, null-safety issues, race conditions, idempotency breaks, security/secret leaks, or violations of AGENTS.md / ADRs / repo contracts.
+            - Ignore formatting, style nitpicks, and speculative refactors.
+            - Classify Merge Danger explicitly (two-way door vs one-way door + blast radius).
+            - If no real defect exists, reply with a concise 2-line LGTM confirming no blocking findings.
+            - Never auto-approve or auto-merge.
