@@ -150,14 +150,16 @@ class PostgresMemories(MemoriesExtension):
 
         The per-arm split is Postgres's own business, kept off the interface: this reproduces the
         exact orchestration recall used before it was unified — one dense+BM25 UNION query and the
-        temporal query share a single connection, then the graph retriever runs per fact_type on the
-        pool in parallel, seeded by the same dense results. Result is byte-identical to running the
-        arms separately; fusion/rerank still happen downstream.
+        temporal query share a single connection (pipelined on Oracle), then the graph retriever
+        runs per fact_type on the pool in parallel, seeded by the same dense results. Result is
+        byte-identical to running the arms separately; fusion/rerank still happen downstream.
         """
         import asyncio
+        from functools import partial
 
         from ..db_utils import acquire_with_retry
         from ..search.retrieval import get_default_graph_retriever
+        from .ora.pipeline import run_dense_arms
 
         # `conn` is the connection pool: this store owns the per-arm orchestration and acquires its
         # own connections from it (and runs the graph arm on it).
@@ -175,46 +177,49 @@ class PostgresMemories(MemoriesExtension):
             # Resolving the retriever can lazily construct one, so only do it when the arm is on.
             retriever = get_default_graph_retriever()
 
-        # Semantic + BM25 (+ temporal) share ONE connection, exactly as before: the dense/keyword
-        # UNION runs first, then the temporal query on the same connection, which is then released
-        # before the graph arm opens its own connections.
-        async with acquire_with_retry(pool) as db_conn:
-            semantic_bm25 = await self.search(
-                conn=db_conn,
+        # Semantic + BM25 (+ temporal) share ONE connection, released before the graph arm opens its
+        # own. PostgreSQL runs the dense/keyword UNION and then the temporal query; Oracle sends
+        # both statements in one pipeline when the driver can (see ora/pipeline.py).
+        dense = partial(
+            self.search,
+            bank_id=bank_id,
+            fact_types=fact_types,
+            query_embedding=query_embedding,
+            query_text=query_text,
+            limit=limit,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=tag_groups,
+            created_after=created_after,
+            created_before=created_before,
+            min_semantic=min_semantic,
+            min_keyword=min_keyword,
+            graph_seed_min_similarity=graph_seed_min_similarity,
+            enable_text_search=enable_text_search,
+        )
+        temporal = None
+        if temporal_window is not None:
+            start_date, end_date = temporal_window
+            temporal = partial(
+                self.temporal_search,
                 bank_id=bank_id,
                 fact_types=fact_types,
                 query_embedding=query_embedding,
-                query_text=query_text,
+                start_date=start_date,
+                end_date=end_date,
                 limit=limit,
+                semantic_threshold=temporal_semantic_threshold,
                 tags=tags,
                 tags_match=tags_match,
                 tag_groups=tag_groups,
                 created_after=created_after,
                 created_before=created_before,
-                min_semantic=min_semantic,
-                min_keyword=min_keyword,
-                graph_seed_min_similarity=graph_seed_min_similarity,
-                enable_text_search=enable_text_search,
             )
 
-            temporal_by_ft: dict[str, list] = {}
-            if temporal_window is not None:
-                start_date, end_date = temporal_window
-                temporal_by_ft = await self.temporal_search(
-                    conn=db_conn,
-                    bank_id=bank_id,
-                    fact_types=fact_types,
-                    query_embedding=query_embedding,
-                    start_date=start_date,
-                    end_date=end_date,
-                    limit=limit,
-                    semantic_threshold=temporal_semantic_threshold,
-                    tags=tags,
-                    tags_match=tags_match,
-                    tag_groups=tag_groups,
-                    created_after=created_after,
-                    created_before=created_before,
-                )
+        async with acquire_with_retry(pool) as db_conn:
+            arms = await run_dense_arms(db_conn, dense, temporal)
+        semantic_bm25 = arms.semantic_bm25
+        temporal_by_ft = arms.temporal
 
         # Graph per fact_type in parallel, on the pool, after the dense connection is released —
         # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
