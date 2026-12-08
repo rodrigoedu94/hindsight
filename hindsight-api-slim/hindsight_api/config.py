@@ -18,99 +18,43 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import find_dotenv, load_dotenv
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+# isort: off
+# One block: ruff's isort would otherwise split every ``X as X`` re-export into its own statement.
 from ._oracle_config import (
     DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE as DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE,
-)
-from ._oracle_config import (
     DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT as DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
-)
-from ._oracle_config import (
     DEFAULT_EMBEDDINGS_ORACLE_MODEL as DEFAULT_EMBEDDINGS_ORACLE_MODEL,
-)
-from ._oracle_config import (
     DEFAULT_ORACLE_PGQ_MAX_HOPS as DEFAULT_ORACLE_PGQ_MAX_HOPS,
-)
-from ._oracle_config import (
     DEFAULT_ORACLE_STATEMENT_CACHE_SIZE as DEFAULT_ORACLE_STATEMENT_CACHE_SIZE,
-)
-from ._oracle_config import (
     DEFAULT_ORACLE_USE_PROPERTY_GRAPH as DEFAULT_ORACLE_USE_PROPERTY_GRAPH,
-)
-from ._oracle_config import (
     DEFAULT_ORACLE_VECTOR_SEARCH as DEFAULT_ORACLE_VECTOR_SEARCH,
-)
-from ._oracle_config import (
     DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY as DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY,
-)
-from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_BATCH_SIZE as DEFAULT_RERANKER_ORACLE_BATCH_SIZE,
-)
-from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_MAX_CHARS as DEFAULT_RERANKER_ORACLE_MAX_CHARS,
-)
-from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT as DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT,
-)
-from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_MODEL as DEFAULT_RERANKER_ORACLE_MODEL,
-)
-from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_TIMEOUT as DEFAULT_RERANKER_ORACLE_TIMEOUT,
-)
-from ._oracle_config import (
     ENV_EMBEDDINGS_ORACLE_BATCH_SIZE as ENV_EMBEDDINGS_ORACLE_BATCH_SIZE,
-)
-from ._oracle_config import (
     ENV_EMBEDDINGS_ORACLE_DATABASE_URL as ENV_EMBEDDINGS_ORACLE_DATABASE_URL,
-)
-from ._oracle_config import (
     ENV_EMBEDDINGS_ORACLE_DIMENSIONS as ENV_EMBEDDINGS_ORACLE_DIMENSIONS,
-)
-from ._oracle_config import (
     ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT as ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
-)
-from ._oracle_config import (
     ENV_EMBEDDINGS_ORACLE_MODEL as ENV_EMBEDDINGS_ORACLE_MODEL,
-)
-from ._oracle_config import (
     ENV_ORACLE_PGQ_MAX_HOPS as ENV_ORACLE_PGQ_MAX_HOPS,
-)
-from ._oracle_config import (
     ENV_ORACLE_STATEMENT_CACHE_SIZE as ENV_ORACLE_STATEMENT_CACHE_SIZE,
-)
-from ._oracle_config import (
     ENV_ORACLE_USE_PROPERTY_GRAPH as ENV_ORACLE_USE_PROPERTY_GRAPH,
-)
-from ._oracle_config import (
     ENV_ORACLE_VECTOR_SEARCH as ENV_ORACLE_VECTOR_SEARCH,
-)
-from ._oracle_config import (
     ENV_ORACLE_VECTOR_TARGET_ACCURACY as ENV_ORACLE_VECTOR_TARGET_ACCURACY,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_BATCH_SIZE as ENV_RERANKER_ORACLE_BATCH_SIZE,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_DATABASE_URL as ENV_RERANKER_ORACLE_DATABASE_URL,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_MAX_CHARS as ENV_RERANKER_ORACLE_MAX_CHARS,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_MAX_CONCURRENT as ENV_RERANKER_ORACLE_MAX_CONCURRENT,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_MODEL as ENV_RERANKER_ORACLE_MODEL,
-)
-from ._oracle_config import (
     ENV_RERANKER_ORACLE_TIMEOUT as ENV_RERANKER_ORACLE_TIMEOUT,
-)
-from ._oracle_config import (
     VALID_ORACLE_VECTOR_SEARCH as VALID_ORACLE_VECTOR_SEARCH,
-)
-from ._oracle_config import (
     OracleRerankerConfig as OracleRerankerConfig,
 )
+
+# isort: on
 from ._pg_search import normalize_pg_search_tokenizer
 from ._vector_index import validate_extension
 from .utils import mask_network_location
