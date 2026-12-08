@@ -203,9 +203,16 @@ def _oracle_in_clause(col: str, values: Sequence[str], params: list[Any], *, lit
 class OracleKnowledgeStore(KnowledgeStore):
     """Oracle AI Database 26ai implementation of :class:`KnowledgeStore`."""
 
-    def __init__(self, backend_provider: Any) -> None:
+    def __init__(self, backend_provider: Any, config: dict[str, str] | None = None) -> None:
         self._backend_provider = backend_provider
+        self._config = dict(config or {})
         self._ready: dict[str, int] = {}
+
+    @classmethod
+    def from_backend_provider(
+        cls, backend_provider: Any, config: dict[str, str] | None = None
+    ) -> "OracleKnowledgeStore":
+        return cls(backend_provider, config=config)
 
     async def _pool(self) -> Any:
         return await self._backend_provider()

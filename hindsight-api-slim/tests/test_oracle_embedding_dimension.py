@@ -15,7 +15,7 @@ import uuid
 import pytest
 
 from hindsight_api.engine.db.oracle import _oracle_connect_params
-from hindsight_api.migrations import (
+from hindsight_api.engine.db.oracle_migrations import (
     _ORACLE_PENDING_INDEXES_MARKER,
     _ensure_oracle_table_embedding_dimension,
 )
@@ -277,7 +277,7 @@ def test_resize_restores_the_comment_directly_over_the_marker():
 
 def test_pending_marker_round_trips_through_the_typed_payload():
     """The marker is read back with the same typed model that writes it."""
-    from hindsight_api.migrations import _OraclePendingIndexesPayload
+    from hindsight_api.engine.db.oracle_migrations import _OraclePendingIndexesPayload
 
     payload = _OraclePendingIndexesPayload(ddl=["DDL"], comment="operator note")
     assert _OraclePendingIndexesPayload.from_json(payload.to_json()) == payload
@@ -590,8 +590,7 @@ class _FakeOracleDriver:
 
 def _patch_reconcile(monkeypatch, outcomes: list[Exception | None]) -> list[str]:
     """Replace the per-table reconcile with one that raises (or not) per call, in order."""
-    from hindsight_api import migrations
-    from hindsight_api.engine.db import oracle
+    from hindsight_api.engine.db import oracle, oracle_migrations
 
     driver = _FakeOracleDriver()
     monkeypatch.setattr(oracle, "_import_oracledb", lambda: driver)
@@ -604,32 +603,32 @@ def _patch_reconcile(monkeypatch, outcomes: list[Exception | None]) -> list[str]
         if outcome is not None:
             raise outcome
 
-    monkeypatch.setattr(migrations, "_ensure_oracle_table_embedding_dimension", reconcile)
+    monkeypatch.setattr(oracle_migrations, "_ensure_oracle_table_embedding_dimension", reconcile)
     return calls
 
 
 def test_a_worker_that_raced_another_ddl_re_checks_and_converges(monkeypatch):
-    from hindsight_api import migrations
+    from hindsight_api.engine.db import oracle_migrations
 
     race = _FakeOracleDriver.DatabaseError("ORA-01430: column being added already exists in table")
     calls = _patch_reconcile(monkeypatch, [race, None, None])
-    migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
+    oracle_migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
     assert calls == ["MEMORY_UNITS", "MEMORY_UNITS", "MENTAL_MODELS"]
 
 
 def test_reconcile_gives_up_after_repeated_ddl_failures_and_never_retries_a_data_mismatch(monkeypatch):
-    from hindsight_api import migrations
+    from hindsight_api.engine.db import oracle_migrations
 
     error = _FakeOracleDriver.DatabaseError("ORA-00054: resource busy")
-    attempts = migrations._ORACLE_RECONCILE_ATTEMPTS
+    attempts = oracle_migrations._ORACLE_RECONCILE_ATTEMPTS
     calls = _patch_reconcile(monkeypatch, [error] * attempts)
     with pytest.raises(_FakeOracleDriver.DatabaseError):
-        migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
+        oracle_migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
     assert calls == ["MEMORY_UNITS"] * attempts
 
     calls = _patch_reconcile(monkeypatch, [RuntimeError("Cannot change embedding dimension")])
     with pytest.raises(RuntimeError):
-        migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
+        oracle_migrations._ensure_embedding_dimension_oracle("oracle://x", 1536, None, store_owned_memories=False)
     assert calls == ["MEMORY_UNITS"]
 
 
@@ -707,7 +706,7 @@ def test_admin_migration_of_an_oracle_url_aggregates_per_schema_errors(monkeypat
 
 def test_vector_index_lookup_filters_to_embedding_column():
     """Ensure Oracle vector-index discovery restricts drops/rebuilds to the EMBEDDING column."""
-    from hindsight_api import migrations
+    from hindsight_api.engine.db import oracle_migrations
 
     seen_sql: list[str] = []
 
@@ -717,7 +716,7 @@ def test_vector_index_lookup_filters_to_embedding_column():
             super().execute(sql, binds)
 
     cursor = _SpyCursor(vector_info="VECTOR(384,FLOAT32,DENSE)", vector_indexes=[])
-    migrations._ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    oracle_migrations._ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
     idx_queries = [s for s in seen_sql if "index_type = 'VECTOR'" in s]
     assert len(idx_queries) == 1
     assert "all_ind_columns" in idx_queries[0]
