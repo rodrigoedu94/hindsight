@@ -160,26 +160,37 @@ jobs:
           REPO_FULL_NAME: ${{ github.repository }}
           PR_ACTION: ${{ github.event.action }}
         run: |
-          PAYLOAD=$(python3 -c '
-          import json, os
-          print(json.dumps({
-            "action": os.environ["PR_ACTION"],
-            "repository": {"full_name": os.environ["REPO_FULL_NAME"]},
-            "pull_request": {
-              "number": int(os.environ["PR_NUMBER"]),
-              "head": {"sha": os.environ["PR_HEAD_SHA"]}
-            },
-            "pr_gate": "passed"
-          }))
-          ')
-          CURL_ARGS=(
-            -fsSL
-            -X POST "$T3_WEBHOOK_URL"
-            -H "Content-Type: application/json"
-            -H "x-github-event: pull_request"
-          )
-          if [ -n "$T3_WEBHOOK_SECRET" ]; then
-            SIG=$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$T3_WEBHOOK_SECRET" | awk '{print $NF}')
-            CURL_ARGS+=(-H "x-hub-signature-256: sha256=${SIG}")
-          fi
-          curl "${CURL_ARGS[@]}" -d "$PAYLOAD"
+          python3 - <<'PYTHON'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import subprocess
+
+          secret = os.environ["T3_WEBHOOK_SECRET"]
+          if not secret:
+              raise SystemExit("::error::T3_WEBHOOK_SECRET is required to notify the reviewer.")
+
+          payload = json.dumps({
+              "action": os.environ["PR_ACTION"],
+              "repository": {"full_name": os.environ["REPO_FULL_NAME"]},
+              "pull_request": {
+                  "number": int(os.environ["PR_NUMBER"]),
+                  "head": {"sha": os.environ["PR_HEAD_SHA"]},
+              },
+              "pr_gate": "passed",
+          }).encode()
+          signature = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+          result = subprocess.run([
+              "curl", "--silent", "--show-error", "--fail", "--max-time", "30",
+              "--output", "/dev/null", "--write-out", "%{http_code}",
+              "--header", "Content-Type: application/json",
+              "--header", "X-GitHub-Event: pull_request",
+              "--header", f"X-Hub-Signature-256: sha256={signature}",
+              "--data-binary", "@-", "--url", os.environ["T3_WEBHOOK_URL"],
+          ], input=payload, stdout=subprocess.PIPE)
+          if result.returncode or not result.stdout.startswith(b"2"):
+              status = result.stdout.decode("ascii")
+              raise SystemExit(f"::error::T3 webhook delivery failed (HTTP {status}).")
+          PYTHON
