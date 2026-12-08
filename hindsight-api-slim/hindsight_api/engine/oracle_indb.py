@@ -9,7 +9,6 @@ validate SQL model identifiers identically.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 import weakref
@@ -166,11 +165,10 @@ class OracleInDbClient:
 
     async def fetch_json_table_batch(self, sql: str, items: list[Any], *, timeout: float | None = None) -> list[Any]:
         """Execute a ``JSON_TABLE(:payload, ...)`` batch query and return ordered column-1 values."""
-        payload = json.dumps(items, ensure_ascii=False)
         oracledb = _import_oracledb()
         async with self._cursor(timeout=timeout) as cur:
-            if len(payload.encode("utf-8")) > 32000:
-                cur.setinputsizes(payload=oracledb.DB_TYPE_CLOB)
-            await cur.execute(sql, {"payload": payload})
+            # Native JSON only: Oracle 26ai raises ORA-01460 for a CLOB or BLOB bind over 32 KB here.
+            cur.setinputsizes(payload=oracledb.DB_TYPE_JSON)
+            await cur.execute(sql, {"payload": items})
             rows = await cur.fetchall()
             return [row[1] for row in rows]

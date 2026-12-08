@@ -29,7 +29,7 @@ from typing import Any
 from pydantic import BaseModel, Field, ValidationError
 
 from hindsight_api.engine.llm_interface import ProviderAuthError
-from hindsight_api.engine.providers.cursor_llm import CursorLLM, _CliTurn
+from hindsight_api.engine.providers.cursor_llm import CursorLLM, _CliTurn, redact_url_queries
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +110,55 @@ class _AgyEvent(BaseModel):
     result: _AgyResult | None = None
 
 
+def _last_result(stdout: str) -> _AgyResult | None:
+    result: _AgyResult | None = None
+    for line in stdout.splitlines():
+        if not line.startswith("{"):
+            continue
+        try:
+            event = _AgyEvent.model_validate_json(line)
+        except ValidationError:
+            continue
+        if event.event == "result" and event.result is not None:
+            result = event.result
+    return result
+
+
+def _failure(result: _AgyResult) -> Exception:
+    message = redact_url_queries(f"agy reported an error: {result.error or result.status}")
+    # Signed out, agy opens a browser login on the server and waits 60s for it
+    # ("authentication failed or timed out"). Every retry would repeat that wait,
+    # so a missing login is permanent until someone runs `agy` and signs in.
+    if "authentication" in result.error.lower():
+        return ProviderAuthError(f"{message}. Run `agy` once as the user running Hindsight and sign in.")
+    return RuntimeError(message)
+
+
+def _reply_text(result: _AgyResult, schema: dict[str, Any] | None) -> str:
+    # With a schema, read the validated object, not the reply text: the text can carry
+    # the JSON twice (the model's own answer, then the final structured one), which
+    # json.loads rejects as "Extra data" — seen live on reflect's tool-selection calls.
+    if schema is not None and result.structured_output is not None:
+        return json.dumps(result.structured_output)
+    return result.response
+
+
+def _turn_from_output(returncode: int | None, stdout: bytes, stderr: bytes, schema: dict[str, Any] | None) -> _CliTurn:
+    """Turn a finished ``agy`` process into a reply, or raise with URL queries redacted."""
+    out = stdout.decode(errors="replace")
+    result = _last_result(out)
+    if result is None:
+        output = stderr.decode(errors="replace").strip() or out.strip()
+        raise RuntimeError(f"agy exited with {returncode} and no result: {redact_url_queries(output)[-2000:]}")
+    if result.status != "SUCCESS":
+        raise _failure(result)
+    return _CliTurn(
+        text=_reply_text(result, schema),
+        input_tokens=result.usage.input_tokens,
+        output_tokens=result.usage.output_tokens,
+    )
+
+
 class AntigravityLLM(CursorLLM):
     """LLM provider backed by a Google Antigravity subscription via the ``agy`` CLI."""
 
@@ -162,38 +211,6 @@ class AntigravityLLM(CursorLLM):
             await proc.wait()
             raise
 
-        result: _AgyResult | None = None
-        for line in stdout.decode(errors="replace").splitlines():
-            if not line.startswith("{"):
-                continue
-            try:
-                event = _AgyEvent.model_validate_json(line)
-            except ValidationError:
-                continue
-            if event.event == "result" and event.result is not None:
-                result = event.result
-
-        if result is None:
-            detail = (stderr.decode(errors="replace").strip() or stdout.decode(errors="replace").strip())[-2000:]
-            raise RuntimeError(f"agy exited with {proc.returncode} and no result: {detail}")
-        if result.status != "SUCCESS":
-            message = f"agy reported an error: {result.error or result.status}"
-            # Signed out, agy opens a browser login on the server and waits 60s for it
-            # ("authentication failed or timed out"). Every retry would repeat that wait,
-            # so a missing login is permanent until someone runs `agy` and signs in.
-            if "authentication" in result.error.lower():
-                raise ProviderAuthError(f"{message}. Run `agy` once as the user running Hindsight and sign in.")
-            raise RuntimeError(message)
-
-        # With a schema, read the validated object, not the reply text: the text can carry
-        # the JSON twice (the model's own answer, then the final structured one), which
-        # json.loads rejects as "Extra data" — seen live on reflect's tool-selection calls.
-        text = result.response
-        if schema is not None and result.structured_output is not None:
-            text = json.dumps(result.structured_output)
-        logger.debug(f"Antigravity: scope={scope} returned {len(text)} chars")
-        return _CliTurn(
-            text=text,
-            input_tokens=result.usage.input_tokens,
-            output_tokens=result.usage.output_tokens,
-        )
+        turn = _turn_from_output(proc.returncode, stdout, stderr, schema)
+        logger.debug(f"Antigravity: scope={scope} returned {len(turn.text)} chars")
+        return turn
