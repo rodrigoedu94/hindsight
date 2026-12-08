@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+from typing import NamedTuple
 from unittest.mock import patch
 
 import pytest
@@ -39,32 +40,34 @@ def _cursor_error(error: str) -> str:
 # URL, before its query, so redacting after truncating would no longer recognise a URL.
 TRUNCATED_TAIL = f"{LOGIN_URL} {'.' * 1920}"
 
+
+class _Case(NamedTuple):
+    provider_cls: type[LLMInterface]
+    stdout: str
+    stderr: str
+    returncode: int
+
+
 CASES = {
-    "antigravity-result": (AntigravityLLM, _agy_error(MESSAGE), "", 1),
-    "antigravity-json-detail": (AntigravityLLM, _agy_error(json.dumps({"url": LOGIN_URL, "code": 403})), "", 1),
-    "antigravity-stderr": (AntigravityLLM, "", MESSAGE, 1),
-    "antigravity-truncated": (AntigravityLLM, "", TRUNCATED_TAIL, 1),
-    "cursor-result": (CursorLLM, _cursor_error(MESSAGE), "", 0),
-    "cursor-stderr": (CursorLLM, "", MESSAGE, 1),
-    "cursor-truncated": (CursorLLM, "", TRUNCATED_TAIL, 1),
-    "cursor-no-result": (CursorLLM, MESSAGE, "", 0),
+    "antigravity-result": _Case(AntigravityLLM, _agy_error(MESSAGE), "", 1),
+    "antigravity-json-detail": _Case(AntigravityLLM, _agy_error(json.dumps({"url": LOGIN_URL, "code": 403})), "", 1),
+    "antigravity-stderr": _Case(AntigravityLLM, "", MESSAGE, 1),
+    "antigravity-truncated": _Case(AntigravityLLM, "", TRUNCATED_TAIL, 1),
+    "cursor-result": _Case(CursorLLM, _cursor_error(MESSAGE), "", 0),
+    "cursor-stderr": _Case(CursorLLM, "", MESSAGE, 1),
+    "cursor-truncated": _Case(CursorLLM, "", TRUNCATED_TAIL, 1),
+    "cursor-no-result": _Case(CursorLLM, MESSAGE, "", 0),
 }
 
 
-@pytest.mark.parametrize(("provider_cls", "stdout", "stderr", "returncode"), CASES.values(), ids=CASES.keys())
+@pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 @pytest.mark.asyncio
-async def test_cli_errors_never_expose_url_queries(
-    provider_cls: type[LLMInterface],
-    stdout: str,
-    stderr: str,
-    returncode: int,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
+async def test_cli_errors_never_expose_url_queries(case: _Case, caplog: pytest.LogCaptureFixture) -> None:
     async def spawn(*_args: object, **_kwargs: object) -> _FakeProc:
-        return _FakeProc(stdout, stderr, returncode)
+        return _FakeProc(case.stdout, case.stderr, case.returncode)
 
-    with patch.object(provider_cls, "_resolve_binary", return_value="/usr/bin/cli"):
-        llm = provider_cls(provider="cli", api_key="", base_url="", model="m")
+    with patch.object(case.provider_cls, "_resolve_binary", return_value="/usr/bin/cli"):
+        llm = case.provider_cls(provider="cli", api_key="", base_url="", model="m")
 
     with patch("asyncio.create_subprocess_exec", spawn), caplog.at_level(logging.WARNING):
         with pytest.raises(RuntimeError) as raised:

@@ -134,9 +134,16 @@ def _failure(result: _AgyResult) -> Exception:
     return RuntimeError(message)
 
 
-def _turn_from_output(
-    returncode: int | None, stdout: bytes, stderr: bytes, scope: str, schema: dict[str, Any] | None
-) -> _CliTurn:
+def _reply_text(result: _AgyResult, schema: dict[str, Any] | None) -> str:
+    # With a schema, read the validated object, not the reply text: the text can carry
+    # the JSON twice (the model's own answer, then the final structured one), which
+    # json.loads rejects as "Extra data" — seen live on reflect's tool-selection calls.
+    if schema is not None and result.structured_output is not None:
+        return json.dumps(result.structured_output)
+    return result.response
+
+
+def _turn_from_output(returncode: int | None, stdout: bytes, stderr: bytes, schema: dict[str, Any] | None) -> _CliTurn:
     """Turn a finished ``agy`` process into a reply, or raise with URL queries redacted."""
     out = stdout.decode(errors="replace")
     result = _last_result(out)
@@ -145,16 +152,8 @@ def _turn_from_output(
         raise RuntimeError(f"agy exited with {returncode} and no result: {redact_url_queries(output)[-2000:]}")
     if result.status != "SUCCESS":
         raise _failure(result)
-
-    # With a schema, read the validated object, not the reply text: the text can carry
-    # the JSON twice (the model's own answer, then the final structured one), which
-    # json.loads rejects as "Extra data" — seen live on reflect's tool-selection calls.
-    text = result.response
-    if schema is not None and result.structured_output is not None:
-        text = json.dumps(result.structured_output)
-    logger.debug(f"Antigravity: scope={scope} returned {len(text)} chars")
     return _CliTurn(
-        text=text,
+        text=_reply_text(result, schema),
         input_tokens=result.usage.input_tokens,
         output_tokens=result.usage.output_tokens,
     )
@@ -212,4 +211,6 @@ class AntigravityLLM(CursorLLM):
             await proc.wait()
             raise
 
-        return _turn_from_output(proc.returncode, stdout, stderr, scope, schema)
+        turn = _turn_from_output(proc.returncode, stdout, stderr, schema)
+        logger.debug(f"Antigravity: scope={scope} returned {len(turn.text)} chars")
+        return turn

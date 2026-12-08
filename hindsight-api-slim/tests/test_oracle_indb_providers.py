@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import asyncio
 import json
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -191,6 +192,10 @@ async def test_oracle_indb_closes_connection_if_drop_fails(indb_pool: Mock) -> N
     indb_pool.release.assert_not_awaited()
 
 
+def _exceeds_bind_limit(payload: object) -> bool:
+    return isinstance(payload, str) and len(payload.encode("utf-8")) > 32000
+
+
 class _JsonTableCursor:
     """Stands in for Oracle 26ai: only a native JSON bind survives a payload over 32,000 bytes."""
 
@@ -201,10 +206,10 @@ class _JsonTableCursor:
     def setinputsizes(self, **types: object) -> None:
         self._input_types = types
 
-    async def execute(self, _sql: str, params: dict[str, object]) -> None:
+    async def execute(self, _sql: str, params: dict[str, Any]) -> None:
         payload = params["payload"]
         native_json = self._input_types.get("payload") == "DB_TYPE_JSON"
-        if not native_json and isinstance(payload, str) and len(payload.encode("utf-8")) > 32000:
+        if not native_json and _exceeds_bind_limit(payload):
             raise RuntimeError("ORA-01460: unimplemented or unreasonable conversion requested")
         items = payload if native_json else json.loads(str(payload))
         self._rows = [(idx, float(item["d"].split()[0])) for idx, item in enumerate(items, 1)]
