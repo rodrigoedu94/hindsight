@@ -1,0 +1,14 @@
+.github/workflows/pr-gate.yml
+  h_b23a6a8439c0dd 107-109,182
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.7",
+  "base_commit_sha": "01dc9d6a540995a0efa0a2ac7d41b65d344789e2",
+  "prompts": {},
+  "humans": {
+    "h_b23a6a8439c0dd": {
+      "author": "unknown"
+    }
+  }
+}
