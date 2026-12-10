@@ -81,6 +81,9 @@ jobs:
             git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD > "$CHANGED_FILE"
           elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "$BEFORE_SHA" >/dev/null 2>&1; then
             git diff --name-only --diff-filter=ACMR "$BEFORE_SHA" "${{ github.sha }}" > "$CHANGED_FILE"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ] && git rev-parse --verify "origin/${{ github.event.repository.default_branch }}" >/dev/null 2>&1 && [ "$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD)" != "$(git rev-parse HEAD)" ]; then
+            MERGE_BASE="$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD)"
+            git diff --name-only --diff-filter=ACMR "$MERGE_BASE" HEAD > "$CHANGED_FILE"
           elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             git diff --name-only --diff-filter=ACMR HEAD^1 HEAD > "$CHANGED_FILE"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
@@ -109,6 +112,10 @@ jobs:
               TARGETS+=("$p")
             fi
           done
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -d hindsight-api-slim ]; then
+            TARGETS+=("hindsight-api-slim")
+          fi
 
           if [ -s "$RUNNER_TEMP/changed_files.txt" ]; then
             while IFS= read -r f; do
