@@ -67,7 +67,8 @@ jobs:
             --permission-mode default
             --setting-sources user
             --tools "Read,Glob,Grep,Bash"
-            --allowedTools "Read,Glob,Grep,Bash(gh pr diff ${{ env.PR_NUMBER }} --repo ${{ github.repository }})"
+            --allowedTools "Read(./**),Read(/${{ github.workspace }}/**),Glob(./**),Glob(/${{ github.workspace }}/**),Grep(./**),Grep(/${{ github.workspace }}/**),Bash(gh pr diff ${{ env.PR_NUMBER }} --repo ${{ github.repository }})"
+            --disallowedTools "Read(//proc/**),Read(//sys/**),Read(//dev/**),Read(//etc/**),Read(//root/**),Read(//tmp/**),Read(//var/**),Read(//run/**),Grep(//proc/**),Grep(//sys/**),Grep(//dev/**),Grep(//etc/**),Grep(//root/**),Grep(//tmp/**),Grep(//var/**),Grep(//run/**)"
             --json-schema '{"type":"object","properties":{"review_markdown":{"type":"string"}},"required":["review_markdown"]}'
           prompt: |
             Faça uma revisão adversarial independente no padrão poteto-mode.
