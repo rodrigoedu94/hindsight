@@ -25,7 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Guard against backup files inside repository
         run: |
@@ -44,7 +44,7 @@ jobs:
 
       - name: Validate fork workflow YAML files
         run: |
-          uv run --no-project --with pyyaml python - <<'PY'
+          uv run --no-project --with pyyaml==6.0.3 python - <<'PY'
           from pathlib import Path
           import sys
           import yaml
@@ -74,10 +74,19 @@ jobs:
           CHANGED_FILE="$RUNNER_TEMP/changed_files.txt"
           : > "$CHANGED_FILE"
 
-          if [ "${{ github.event_name }}" = "pull_request" ] && git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+          BEFORE_SHA="${{ github.event.before }}"
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "$BASE_SHA" ] && git rev-parse --verify "$BASE_SHA" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD > "$CHANGED_FILE"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "$BEFORE_SHA" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=ACMR "$BEFORE_SHA" "${{ github.sha }}" > "$CHANGED_FILE"
+          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             git diff --name-only --diff-filter=ACMR HEAD^1 HEAD > "$CHANGED_FILE"
           elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
             git diff --name-only --diff-filter=ACMR HEAD~1 HEAD > "$CHANGED_FILE"
+          else
+            git ls-files > "$CHANGED_FILE"
           fi
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
@@ -122,7 +131,7 @@ jobs:
           fi
 
           echo "Linting targets: ${TARGETS[*]}"
-          uvx ruff check "${TARGETS[@]}"
+          uvx ruff==0.14.9 check "${TARGETS[@]}"
 
       - name: Set up Python (for API unit gate)
         if: steps.changes.outputs.run_oracle_tests == 'true'
