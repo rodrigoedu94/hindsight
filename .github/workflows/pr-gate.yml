@@ -178,7 +178,8 @@ jobs:
 
           secret = os.environ["T3_WEBHOOK_SECRET"]
           if not secret:
-              raise SystemExit("::error::T3_WEBHOOK_SECRET is required to notify the reviewer.")
+              print("Skipping T3 webhook: T3_WEBHOOK_SECRET unavailable")
+              raise SystemExit(0)
 
           payload = json.dumps({
               "action": os.environ["PR_ACTION"],

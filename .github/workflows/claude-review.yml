@@ -43,7 +43,7 @@ jobs:
             --permission-mode default
             --setting-sources user
             --tools "Read,Glob,Grep,Bash"
-            --allowedTools "Read,Glob,Grep,Bash(gh pr diff ${{ env.PR_NUMBER }} --repo ${{ github.repository }}),Bash(gh pr comment ${{ env.PR_NUMBER }} --repo ${{ github.repository }} --body *)"
+            --allowedTools "Read,Glob,Grep,Bash(gh pr diff ${{ env.PR_NUMBER }} --repo ${{ github.repository }})"
           prompt: |
             Faça uma revisão adversarial independente no padrão poteto-mode.
             Use português do Brasil e preserve os identificadores de código.
@@ -59,6 +59,6 @@ jobs:
             reverter (one-way door) e descreva o alcance do impacto.
             Se não houver bloqueios, dê um LGTM em duas linhas, incluindo a classificação.
 
-            Publique a revisão em um único comentário com
-            `gh pr comment ${{ env.PR_NUMBER }} --repo ${{ github.repository }} --body ...`.
+            Sua resposta final será publicada automaticamente como comentário único
+            no PR pela action; não publique comentários via `gh pr comment`.
             Nunca modifique código, aprove ou faça merge do PR.
