@@ -821,16 +821,19 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
 
     Accepts ``oracle://user:pass@host:port/service`` and, for Autonomous
     Database / TCPS setups that need a full connect descriptor or TNS alias,
-    ``oracle://user:pass@/?dsn=<descriptor-or-alias>``. Credentials are
-    URL-decoded, so passwords containing ``#``, ``@`` or ``%`` work when
-    percent-encoded in the URL. Anything that is not an ``oracle://`` URL is
-    passed through as the dsn. DRCP DSNs in either form also get a ``cclass``.
+    ``oracle://user:pass@/?dsn=<descriptor-or-alias>``. Optional mTLS/wallet
+    parameters (``config_dir``, ``wallet_location``, ``wallet_password``) may
+    be supplied as URL query parameters or via
+    ``HINDSIGHT_API_ORACLE_{CONFIG_DIR,WALLET_LOCATION,WALLET_PASSWORD}``.
+    Credentials are URL-decoded, so passwords containing ``#``, ``@`` or ``%``
+    work when percent-encoded in the URL. Anything that is not an ``oracle://``
+    URL is passed through as the dsn. DRCP DSNs in either form also get a ``cclass``.
     """
     from urllib.parse import parse_qs, unquote, urlparse
 
     parsed = urlparse(dsn)
     if parsed.scheme not in ("oracle", "oracle+oracledb"):
-        return _with_drcp_cclass({"dsn": dsn}, {})
+        return _with_wallet_params(_with_drcp_cclass({"dsn": dsn}, {}), {})
     params: dict[str, Any] = {
         "user": unquote(parsed.username) if parsed.username else None,
         "password": unquote(parsed.password) if parsed.password else None,
@@ -844,7 +847,23 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
         port = parsed.port or 1521
         service = parsed.path.lstrip("/") if parsed.path else "FREEPDB1"
         params["dsn"] = f"{host}:{port}/{service}"
-    return _with_drcp_cclass(params, query_params)
+    return _with_wallet_params(_with_drcp_cclass(params, query_params), query_params)
+
+
+_ORACLE_WALLET_PARAMS = (
+    ("config_dir", "HINDSIGHT_API_ORACLE_CONFIG_DIR"),
+    ("wallet_location", "HINDSIGHT_API_ORACLE_WALLET_LOCATION"),
+    ("wallet_password", "HINDSIGHT_API_ORACLE_WALLET_PASSWORD"),
+)
+
+
+def _with_wallet_params(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
+    for key, env_name in _ORACLE_WALLET_PARAMS:
+        raw = query_params.get(key, [""])[0] or os.environ.get(env_name, "")
+        val = raw.strip()
+        if val:
+            params[key] = val
+    return params
 
 
 def _with_drcp_cclass(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
@@ -1824,6 +1843,11 @@ class OracleBackend(DatabaseBackend):
         effective_stmt_cache = statement_cache_size if statement_cache_size > 0 else cfg.oracle_statement_cache_size
 
         pool_kwargs: dict[str, Any] = {"min": min_size, "max": max_size, "stmtcachesize": effective_stmt_cache}
+        if acquire_timeout > 0:
+            pool_kwargs["wait_timeout"] = max(1, int(acquire_timeout * 1000))
+            timedwait_mode = getattr(oracledb, "POOL_GETMODE_TIMEDWAIT", None)
+            if timedwait_mode is not None:
+                pool_kwargs["getmode"] = timedwait_mode
         pool_kwargs.update(_oracle_connect_params(dsn))
         _apply_drcp_pool_kwargs(pool_kwargs, oracledb)
         # Keyed on the DSN, not cclass: an empty cclass override still uses pooled servers.

@@ -11,7 +11,7 @@ import logging
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
 from ...config import get_config
 from ...schema_context import get_current_schema
@@ -1125,6 +1125,20 @@ class OracleOps(DataAccessOps):
 
     # -- Webhook operations ------------------------------------------------
 
+    @staticmethod
+    def _normalize_utc_timestamp(value: datetime | str) -> datetime:
+        dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _format_cursor_timestamp(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+            return dt.isoformat()
+        return str(value)
+
     async def create_webhook(
         self,
         conn,
@@ -1146,7 +1160,7 @@ class OracleOps(DataAccessOps):
                       http_config::text, created_at::text, updated_at::text
             """,
             webhook_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
             url,
             secret,
             event_types,
@@ -1164,13 +1178,16 @@ class OracleOps(DataAccessOps):
             ORDER BY created_at, id
             LIMIT $2 OFFSET $3
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             limit,
             offset,
         )
 
     async def count_webhooks_for_bank(self, conn, table, bank_id):
-        row = await conn.fetchrow(f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1", bank_id)
+        row = await conn.fetchrow(
+            f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1",
+            OracleLiteralStr(bank_id),
+        )
         return int(row["total"]) if row else 0
 
     async def get_webhooks_for_dispatch(self, conn, webhook_table, bank_id):
@@ -1180,11 +1197,14 @@ class OracleOps(DataAccessOps):
             FROM {webhook_table}
             WHERE (bank_id = $1 OR bank_id IS NULL) AND enabled = true
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
 
     async def update_webhook(self, conn, table, webhook_id, bank_id, set_clauses, params):
         set_clauses_with_ts = set_clauses + ["updated_at = NOW()"]
+        oracle_params = list(params)
+        if len(oracle_params) >= 2 and isinstance(oracle_params[1], str):
+            oracle_params[1] = OracleLiteralStr(oracle_params[1])
         return await conn.fetchrow(
             f"""
             UPDATE {table}
@@ -1193,21 +1213,24 @@ class OracleOps(DataAccessOps):
             RETURNING id, bank_id, url, secret, event_types, enabled,
                       http_config::text, created_at::text, updated_at::text
             """,
-            *params,
+            *oracle_params,
         )
 
     async def delete_webhook(self, conn, table, webhook_id, bank_id):
         result = await conn.execute(
             f"DELETE FROM {table} WHERE id = $1 AND bank_id = $2",
             webhook_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
         return int(result.split()[-1]) > 0 if result else False
 
     async def list_webhook_deliveries(self, conn, ops_table, webhook_id, bank_id, limit, cursor):
         fetch_limit = limit + 1
+        lit_bank_id = OracleLiteralStr(bank_id)
+        lit_webhook_id = OracleLiteralStr(str(webhook_id))
         if cursor:
-            return await conn.fetch(
+            cursor_ts = self._normalize_utc_timestamp(cursor)
+            rows = await conn.fetch(
                 f"""
                 SELECT operation_id, status, retry_count, next_retry_at::text,
                        error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
@@ -1215,30 +1238,39 @@ class OracleOps(DataAccessOps):
                 WHERE operation_type = 'webhook_delivery'
                   AND bank_id = $1
                   AND task_payload->>'webhook_id' = $2
-                  AND created_at < $3::timestamptz
+                  AND created_at < CAST($3 AS TIMESTAMP WITH TIME ZONE)
                 ORDER BY created_at DESC
                 LIMIT $4
                 """,
-                bank_id,
-                webhook_id,
-                cursor,
+                lit_bank_id,
+                lit_webhook_id,
+                cursor_ts,
                 fetch_limit,
             )
-        return await conn.fetch(
-            f"""
-            SELECT operation_id, status, retry_count, next_retry_at::text,
-                   error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
-            FROM {ops_table}
-            WHERE operation_type = 'webhook_delivery'
-              AND bank_id = $1
-              AND task_payload->>'webhook_id' = $2
-            ORDER BY created_at DESC
-            LIMIT $3
-            """,
-            bank_id,
-            webhook_id,
-            fetch_limit,
-        )
+        else:
+            rows = await conn.fetch(
+                f"""
+                SELECT operation_id, status, retry_count, next_retry_at::text,
+                       error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
+                FROM {ops_table}
+                WHERE operation_type = 'webhook_delivery'
+                  AND bank_id = $1
+                  AND task_payload->>'webhook_id' = $2
+                ORDER BY created_at DESC
+                LIMIT $3
+                """,
+                lit_bank_id,
+                lit_webhook_id,
+                fetch_limit,
+            )
+        normalized: list[ResultRow] = []
+        for row in rows:
+            item = dict(row)
+            for col in ("next_retry_at", "created_at", "updated_at"):
+                if col in item:
+                    item[col] = self._format_cursor_timestamp(item[col])
+            normalized.append(ResultRow(item))
+        return normalized
 
     async def insert_webhook_delivery_task(self, conn, ops_table, operation_id, bank_id, payload_json, timestamp):
         await conn.execute(
@@ -1248,7 +1280,7 @@ class OracleOps(DataAccessOps):
             VALUES ($1, $2, 'webhook_delivery', 'pending', $3::jsonb, '{{}}'::jsonb, $4, $4)
             """,
             operation_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
             payload_json,
             timestamp,
         )

@@ -14,10 +14,22 @@ import re
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from .aiohttp_session import LoopLocal
+from .cross_encoder import CrossEncoderModel
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
-from .db.oracle import _apply_drcp_pool_kwargs, _import_oracledb, _oracle_connect_params
+from .db.oracle import (
+    _apply_drcp_pool_kwargs,
+    _flush_statement_cache,
+    _import_oracledb,
+    _is_drcp_dsn,
+    _oracle_connect_params,
+)
+from .embeddings import Embeddings
+
+if TYPE_CHECKING:
+    from ..config import ConfigLike, RerankerMemberConfig
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +63,14 @@ def validate_oracle_model_name(name: str) -> str:
     return cleaned.upper()
 
 
+def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> None:
+    active = conn.current_schema
+    if active is not None and active != target_schema:
+        _flush_statement_cache(conn)
+    if drcp_enabled or active != target_schema:
+        conn.current_schema = target_schema
+
+
 class OracleInDbClient:
     """Lightweight per-loop async Oracle client for in-DB ONNX SQL calls."""
 
@@ -64,6 +84,8 @@ class OracleInDbClient:
         self.database_url = database_url
         self.schema = schema if schema and schema.lower() != "public" else None
         self.max_concurrent = max(1, max_concurrent)
+        self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
+        self._default_schema: str | None = None
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
@@ -87,9 +109,24 @@ class OracleInDbClient:
             logger.info("OracleInDbClient: created async pool (max=%s)", max(4, self.max_concurrent))
             return pool
 
-    def _apply_schema(self, conn: Any) -> None:
-        if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
-            conn.current_schema = self.schema
+    async def _resolve_default_schema(self, conn: Any) -> str:
+        if self._default_schema is None:
+            cursor = conn.cursor()
+            try:
+                await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
+                row = await cursor.fetchone()
+                if not row or not row[0]:
+                    raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
+                self._default_schema = str(row[0])
+            finally:
+                cursor.close()
+        return self._default_schema
+
+    async def _apply_schema(self, conn: Any) -> None:
+        if not isinstance(getattr(conn, "current_schema", False), (str, type(None))):
+            return
+        target_schema = self.schema if self.schema is not None else await self._resolve_default_schema(conn)
+        _apply_target_schema(conn, target_schema, self._drcp_enabled)
 
     async def _release(self, pool: Any, conn: Any, previous_timeout: int | None) -> None:
         restore_call_timeout(conn, conn, previous_timeout)
@@ -118,7 +155,7 @@ class OracleInDbClient:
         cancelled = False
         try:
             previous_timeout = apply_call_timeout(conn, timeout)
-            self._apply_schema(conn)
+            await self._apply_schema(conn)
             yield conn
         except asyncio.CancelledError:
             cancelled = True
@@ -184,3 +221,228 @@ class OracleInDbClient:
             await cur.execute(sql, {"payload": items})
             rows = await cur.fetchall()
             return [row[1] for row in rows]
+
+
+class OracleInDbCrossEncoder(CrossEncoderModel):
+    """In-database Oracle AI Database 26ai ONNX reranker via ``PREDICTION``."""
+
+    def __init__(
+        self,
+        *,
+        database_url: str | None,
+        schema: str | None = None,
+        model_name: str = "HS_RERANK_1",
+        batch_size: int = 32,
+        max_concurrent: int = 4,
+        max_chars: int = 4000,
+        timeout: float = 60.0,
+    ) -> None:
+        self.model_name = validate_oracle_model_name(model_name)
+        self.batch_size = max(1, batch_size)
+        self.max_concurrent = max(1, max_concurrent)
+        self.max_chars = max(1, max_chars)
+        self.timeout = timeout
+        self._database_url = database_url
+        self._schema = schema
+        self._client: OracleInDbClient | None = (
+            OracleInDbClient(database_url, schema=schema, max_concurrent=self.max_concurrent) if database_url else None
+        )
+        self._slots: LoopLocal[asyncio.Semaphore] | None = None
+        self._initialized = False
+
+    @property
+    def provider_name(self) -> str:
+        return "oracle"
+
+    def _get_slots(self) -> asyncio.Semaphore:
+        if self._slots is None:
+            limit = self.max_concurrent
+            self._slots = LoopLocal(lambda: asyncio.Semaphore(limit))
+        return self._slots.get()
+
+    async def initialize(self) -> None:
+        if self._initialized:
+            return
+        if not self._database_url or self._client is None:
+            raise ValueError(
+                "HINDSIGHT_API_RERANKER_ORACLE_DATABASE_URL or HINDSIGHT_API_DATABASE_URL is required "
+                "when HINDSIGHT_API_RERANKER_PROVIDER is 'oracle'"
+            )
+        await self._client.verify_mining_model(self.model_name, "REGRESSION")
+        probe = await self._client.fetch_single(
+            f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
+            {"q": "hindsight startup probe", "d": "hindsight startup probe"},
+        )
+        if probe is None:
+            raise RuntimeError(f"Oracle PREDICTION({self.model_name}) probe returned NULL")
+        self._initialized = True
+        logger.info("Reranker: Oracle in-DB model %s initialized (probe=%.4f)", self.model_name, float(probe))
+
+    def _clip(self, value: str) -> str:
+        return truncate_utf8_bytes(value[: self.max_chars], ORACLE_RERANK_MAX_BYTES)
+
+    async def _score_batch(self, batch: list[tuple[str, str]]) -> list[float]:
+        assert self._client is not None
+        # The driver timeout applies per round trip. Bound the full fetch, including pool acquisition.
+        fetch_timeout = self.timeout * 2
+        async with self._get_slots():
+            if len(batch) == 1:
+                q, d = batch[0]
+                score = await asyncio.wait_for(
+                    self._client.fetch_single(
+                        f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
+                        {"q": self._clip(q), "d": self._clip(d)},
+                        timeout=self.timeout,
+                    ),
+                    timeout=fetch_timeout,
+                )
+                return [float(score)]
+            items = [{"q": self._clip(q), "d": self._clip(d)} for q, d in batch]
+            scores = await asyncio.wait_for(
+                self._client.fetch_json_table_batch(
+                    f"SELECT jt.idx, PREDICTION({self.model_name} USING jt.q AS DATA1, jt.d AS DATA2) "
+                    "FROM JSON_TABLE(:payload, '$[*]' COLUMNS "
+                    "(idx FOR ORDINALITY, q CLOB PATH '$.q', d CLOB PATH '$.d')) jt ORDER BY jt.idx",
+                    items,
+                    timeout=self.timeout,
+                ),
+                timeout=fetch_timeout,
+            )
+            return [float(s) for s in scores]
+
+    async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
+        if not self._initialized:
+            raise RuntimeError("OracleInDbCrossEncoder not initialized. Call initialize() first.")
+        if not pairs:
+            return []
+        batches = [pairs[i : i + self.batch_size] for i in range(0, len(pairs), self.batch_size)]
+        results = await asyncio.gather(*(self._score_batch(batch) for batch in batches))
+        return [score for batch_scores in results for score in batch_scores]
+
+
+class OracleInDbEmbeddings(Embeddings):
+    """In-database Oracle AI Database 26ai ONNX embeddings via ``VECTOR_EMBEDDING``."""
+
+    def __init__(
+        self,
+        *,
+        database_url: str | None,
+        schema: str | None = None,
+        model_name: str = "HS_EMBED_1",
+        batch_size: int = 32,
+        max_concurrent: int = 4,
+        dimensions: int | None = None,
+        query_prefix: str = "",
+        passage_prefix: str = "",
+    ) -> None:
+        self.model_name = validate_oracle_model_name(model_name)
+        self.batch_size = max(1, batch_size)
+        self.max_concurrent_requests = max(1, max_concurrent)
+        self.query_prefix = query_prefix
+        self.passage_prefix = passage_prefix
+        self._database_url = database_url
+        self._schema = schema
+        self._explicit_dimensions = dimensions
+        self._dimension: int | None = dimensions
+        self._client: OracleInDbClient | None = (
+            OracleInDbClient(database_url, schema=schema, max_concurrent=self.max_concurrent_requests)
+            if database_url
+            else None
+        )
+        self._initialized = False
+
+    @property
+    def provider_name(self) -> str:
+        return "oracle"
+
+    @property
+    def dimension(self) -> int:
+        if self._dimension is None:
+            raise RuntimeError("OracleInDbEmbeddings not initialized. Call initialize() first.")
+        return self._dimension
+
+    async def initialize(self) -> None:
+        if self._initialized:
+            return
+        if not self._database_url or self._client is None:
+            from ..config import ENV_EMBEDDINGS_ORACLE_DATABASE_URL
+
+            raise ValueError(
+                f"{ENV_EMBEDDINGS_ORACLE_DATABASE_URL} or HINDSIGHT_API_DATABASE_URL is required "
+                "when HINDSIGHT_API_EMBEDDINGS_PROVIDER is 'oracle'"
+            )
+        await self._client.verify_mining_model(self.model_name, "EMBEDDING")
+        probe = await self._client.fetch_single(
+            f"SELECT VECTOR_EMBEDDING({self.model_name} USING :txt AS DATA) FROM DUAL",
+            {"txt": "hindsight startup probe"},
+        )
+        if probe is None:
+            raise RuntimeError(f"Oracle VECTOR_EMBEDDING({self.model_name}) probe returned NULL")
+        detected = len(probe)
+        if self._explicit_dimensions is not None and detected != self._explicit_dimensions:
+            raise ValueError(
+                f"Oracle model {self.model_name} produced {detected}d vectors, expected {self._explicit_dimensions}d"
+            )
+        self._dimension = detected
+        self._initialized = True
+        logger.info("Embeddings: Oracle in-DB model %s initialized (dim=%d)", self.model_name, detected)
+
+    async def _embed_batch(self, batch: list[str]) -> list[list[float]]:
+        assert self._client is not None
+        clipped = [truncate_utf8_bytes(txt, ORACLE_EMBED_MAX_BYTES) for txt in batch]
+        if len(clipped) == 1:
+            vec = await self._client.fetch_single(
+                f"SELECT VECTOR_EMBEDDING({self.model_name} USING :txt AS DATA) FROM DUAL",
+                {"txt": clipped[0]},
+            )
+            return [[float(x) for x in vec]]
+        rows = await self._client.fetch_json_table_batch(
+            f"SELECT jt.idx, VECTOR_EMBEDDING({self.model_name} USING jt.txt AS DATA) "
+            "FROM JSON_TABLE(:payload, '$[*]' COLUMNS (idx FOR ORDINALITY, txt CLOB PATH '$')) jt "
+            "ORDER BY jt.idx",
+            clipped,
+        )
+        return [[float(x) for x in vec] for vec in rows]
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        if not self._initialized:
+            raise RuntimeError("OracleInDbEmbeddings not initialized. Call initialize() first.")
+        if not texts:
+            return []
+        return await self._encode_batched(texts, self._embed_batch)
+
+
+def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCrossEncoder:
+    """Build an :class:`OracleInDbCrossEncoder` from a resolved reranker member config."""
+    from ..config import get_config
+
+    cfg = get_config()
+    oracle_cfg = member.oracle
+    return OracleInDbCrossEncoder(
+        database_url=oracle_cfg.database_url or cfg.database_url,
+        schema=cfg.database_schema,
+        model_name=oracle_cfg.model,
+        batch_size=oracle_cfg.batch_size,
+        max_concurrent=oracle_cfg.max_concurrent,
+        max_chars=oracle_cfg.max_chars,
+        timeout=oracle_cfg.timeout,
+    )
+
+
+def create_oracle_embeddings(
+    config: ConfigLike,
+    *,
+    query_prefix: str = "",
+    passage_prefix: str = "",
+) -> OracleInDbEmbeddings:
+    """Build an :class:`OracleInDbEmbeddings` from resolved embeddings config."""
+    return OracleInDbEmbeddings(
+        database_url=config.embeddings_oracle_database_url or config.database_url,
+        schema=config.database_schema,
+        model_name=config.embeddings_oracle_model,
+        batch_size=config.embeddings_oracle_batch_size,
+        max_concurrent=config.embeddings_oracle_max_concurrent,
+        dimensions=config.embeddings_oracle_dimensions,
+        query_prefix=query_prefix,
+        passage_prefix=passage_prefix,
+    )
