@@ -625,23 +625,9 @@ async def compute_semantic_links_ann(
 
     candidates: list[tuple[str, str, float]] = []  # (from_id, to_id, similarity)
     if getattr(conn, "backend_type", None) == "oracle":
-        # No temp tables, COPY or LATERAL-with-GUC tuning here: probe the vector
-        # index once per seed with an approximate top-k.
-        # ponytail: one round trip per seed; batch seeds through JSON_TABLE if retain batches get large.
-        for uid, emb, ft in zip(unit_ids, embeddings, fact_types):
-            ft_rows = await conn.fetch(
-                f"""
-                SELECT id, 1 - VECTOR_DISTANCE(embedding, TO_VECTOR($3), COSINE) AS similarity
-                FROM {fq_table("memory_units")}
-                WHERE bank_id = $1 AND fact_type = $2 AND embedding IS NOT NULL
-                ORDER BY VECTOR_DISTANCE(embedding, TO_VECTOR($3), COSINE)
-                FETCH APPROX FIRST {int(top_k)} ROWS ONLY
-                """,
-                bank_id,
-                ft,
-                embedding_to_pgvector(emb),
-            )
-            candidates.extend((uid, str(r["id"]), r["similarity"]) for r in ft_rows)
+        from ..ora.links import ann_rows_ora
+
+        candidates = await ann_rows_ora(conn, bank_id, unit_ids, embeddings, fact_types, top_k)
     else:
         rows = await _ann_rows_pg(conn, bank_id, unit_ids, embeddings, fact_types, top_k)
         candidates = [(r["from_id"], r["to_id"], r["similarity"]) for r in rows]
