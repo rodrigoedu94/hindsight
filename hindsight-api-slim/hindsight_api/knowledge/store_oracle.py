@@ -16,6 +16,7 @@ from ..engine.db_utils import acquire_with_retry
 from ..engine.schema import fq_table
 from ..engine.search.tags import TagGroup, TagGroupAnd, TagGroupLeaf, TagGroupNot, TagGroupOr, TagsMatch
 from ..schema_context import get_current_schema
+from ._oracle_vector_config import format_vector_fetch_clause, resolve_vector_search_options
 from .store import (
     _DOC_COLUMNS,
     _MOVE_WINDOW,
@@ -207,38 +208,7 @@ class OracleKnowledgeStore(KnowledgeStore):
         self._backend_provider = backend_provider
         self._config: Any = dict(config) if isinstance(config, Mapping) else (config if config is not None else {})
         self._ready: dict[str, int] = {}
-        self._vector_mode()
-        self._vector_target_accuracy()
-
-    def _config_value(self, *keys: str) -> Any:
-        for key in keys:
-            val = getattr(self._config, key, None)
-            if val is None and isinstance(self._config, Mapping):
-                val = self._config.get(key)
-            if val is not None:
-                return val
-        return None
-
-    def _vector_mode(self) -> str:
-        raw = self._config_value("vector_mode")
-        mode = (str(raw).strip().lower() if raw is not None else "") or "exact"
-        if mode not in ("exact", "approx"):
-            raise ValueError(f"Invalid OracleKnowledgeStore vector_mode {mode!r}; expected 'exact' or 'approx'.")
-        return mode
-
-    def _vector_target_accuracy(self) -> int:
-        raw = self._config_value("vector_target_accuracy", "target_accuracy")
-        if raw is None or (isinstance(raw, str) and not raw.strip()):
-            return 95
-        accuracy = int(raw)
-        if not 1 <= accuracy <= 100:
-            raise ValueError(f"Invalid OracleKnowledgeStore vector_target_accuracy {accuracy!r}; expected 1..100.")
-        return accuracy
-
-    def _vector_fetch_clause(self, pool_size: int) -> str:
-        if self._vector_mode() == "approx":
-            return f"FETCH APPROX FIRST {pool_size} ROWS ONLY WITH TARGET ACCURACY {self._vector_target_accuracy()}"
-        return f"FETCH EXACT FIRST {pool_size} ROWS ONLY"
+        self._vector_mode, self._vector_target_accuracy = resolve_vector_search_options(self._config)
 
     @classmethod
     def from_backend_provider(
@@ -805,7 +775,7 @@ class OracleKnowledgeStore(KnowledgeStore):
             # Arm 1: primary passage embeddings (respects configured vector_mode).
             vec_params = [qvec, *filter_params]
             p_where = re.sub(r"\$(\d+)", lambda m: f"${int(m.group(1)) + 1}", where)
-            vector_fetch_clause = self._vector_fetch_clause(pool_size)
+            vector_fetch_clause = format_vector_fetch_clause(self._vector_mode, self._vector_target_accuracy, pool_size)
             primary_rows = await conn.fetch(
                 f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
                 f"FROM {passages_table} x "

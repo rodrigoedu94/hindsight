@@ -57,6 +57,14 @@ def validate_oracle_model_name(name: str) -> str:
     return cleaned.upper()
 
 
+def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> None:
+    active = conn.current_schema
+    if active is not None and active != target_schema:
+        _flush_statement_cache(conn)
+    if drcp_enabled or active != target_schema:
+        conn.current_schema = target_schema
+
+
 class OracleInDbClient:
     """Lightweight per-loop async Oracle client for in-DB ONNX SQL calls."""
 
@@ -114,11 +122,7 @@ class OracleInDbClient:
         if self.schema is None and not self._drcp_enabled:
             return
         target_schema = self.schema if self.schema is not None else await self._resolve_default_schema(conn)
-        active = conn.current_schema
-        if active is not None and active != target_schema:
-            _flush_statement_cache(conn)
-        if self._drcp_enabled or active != target_schema:
-            conn.current_schema = target_schema
+        _apply_target_schema(conn, target_schema, self._drcp_enabled)
 
     async def _release(self, pool: Any, conn: Any, previous_timeout: int | None) -> None:
         restore_call_timeout(conn, conn, previous_timeout)
