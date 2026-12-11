@@ -268,3 +268,45 @@ async def retrieve_semantic_bm25_combined_sql(
             ][:GRAPH_SEED_LIMIT]
 
     return result_dict
+
+
+async def fetch_temporal_spreading_neighbors_ora(
+    conn,
+    params: list[Any],
+    extra_where: str = "",
+) -> list[Any]:
+    """Fetch one BFS hop of temporal/causal spreading neighbors via Oracle JSON_TABLE + CROSS APPLY."""
+    if not params[1]:
+        return []
+    ora_params = list(params)
+    ora_params[5] = OracleLiteralStr(ora_params[5])
+    return await conn.fetch(
+        f"""
+        SELECT src.from_unit_id, mu.id, mu.text, mu.context, mu.event_date,
+               mu.occurred_start, mu.occurred_end, mu.mentioned_at, mu.fact_type,
+               mu.document_id, mu.chunk_id, mu.tags, mu.metadata, mu.proof_count,
+               l.weight, l.link_type,
+               1 - VECTOR_DISTANCE(mu.embedding, $1, COSINE) AS similarity
+        FROM (
+            SELECT HEXTORAW(REPLACE(jt.from_unit_id, '-', '')) AS from_unit_id
+            FROM JSON_TABLE($2, '$[*]' COLUMNS (from_unit_id VARCHAR2(64) PATH '$')) jt
+            WHERE jt.from_unit_id IS NOT NULL
+        ) src
+        CROSS APPLY (
+            SELECT ml.to_unit_id, ml.weight, ml.link_type
+            FROM {fq_table("memory_links")} ml
+            WHERE ml.from_unit_id = src.from_unit_id
+              AND ml.link_type IN ('temporal', 'causes', 'caused_by', 'enables', 'prevents')
+              AND ml.weight >= 0.1
+            ORDER BY ml.weight DESC
+            FETCH FIRST $5 ROWS ONLY
+        ) l
+        JOIN {fq_table("memory_units")} mu ON mu.id = l.to_unit_id
+        WHERE mu.bank_id = $6
+          AND mu.fact_type = $3
+          AND mu.embedding IS NOT NULL
+          AND (1 - VECTOR_DISTANCE(mu.embedding, $1, COSINE)) >= $4
+          {extra_where}
+        """,
+        *ora_params,
+    )

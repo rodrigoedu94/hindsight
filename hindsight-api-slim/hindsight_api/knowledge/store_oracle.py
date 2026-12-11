@@ -490,13 +490,82 @@ class OracleKnowledgeStore(KnowledgeStore):
             await self._insert_passages(conn, bank_id, kept, staged, fq_table("kb_staged_passage_vectors"))
         return skipped
 
+    @staticmethod
+    async def _move_staged_passages(
+        conn: Any,
+        bank_id: str,
+        with_staged: list[PassageReplacement],
+    ) -> tuple[dict[str, int], set[str]]:
+        moved_count: dict[str, int] = {}
+        moved_keys: set[str] = set()
+        if not with_staged:
+            return moved_count, moved_keys
+        table = fq_table("kb_passages")
+        staged_table = fq_table("kb_staged_passages")
+        vectors_table = fq_table("kb_passage_vectors")
+        staged_vectors_table = fq_table("kb_staged_passage_vectors")
+        lit_bank_id = _lit(bank_id)
+        payload_items: list[dict[str, Any]] = []
+        max_staged = 0
+        for item in with_staged:
+            payload_items.append({"document_id": item.document_id, "staged": item.staged})
+            max_staged = max(max_staged, item.staged)
+        staged_payload = json.dumps(payload_items)
+        staged_join = (
+            "JOIN JSON_TABLE($2, '$[*]' COLUMNS ("
+            "document_id VARCHAR2(512) PATH '$.document_id', "
+            "staged NUMBER(10) PATH '$.staged'"
+            ")) u ON {alias}.document_id = u.document_id AND {alias}.idx < u.staged"
+        )
+        default_doc = with_staged[0].document_id
+        for lo in range(0, max_staged, _MOVE_WINDOW):
+            hi = min(max_staged, lo + _MOVE_WINDOW)
+            staged_rows = await conn.fetch(
+                f"SELECT s.document_id, s.media_key FROM {staged_table} s "
+                f"{staged_join.format(alias='s')} "
+                "WHERE s.bank_id = $1 AND s.idx >= $3 AND s.idx < $4",
+                lit_bank_id,
+                staged_payload,
+                lo,
+                hi,
+            )
+            for r in staged_rows:
+                doc_id = r.get("document_id") or default_doc
+                moved_count[doc_id] = moved_count.get(doc_id, 0) + 1
+                if r["media_key"]:
+                    moved_keys.add(r["media_key"])
+            await conn.execute(
+                f"INSERT INTO {table} (bank_id, document_id, idx, modality, text, page, start_ms, end_ms, "
+                "media_key, embedding) "
+                "SELECT s.bank_id, s.document_id, s.idx, s.modality, s.text, s.page, s.start_ms, "
+                "s.end_ms, s.media_key, s.embedding "
+                f"FROM {staged_table} s "
+                f"{staged_join.format(alias='s')} "
+                "WHERE s.bank_id = $1 AND s.idx >= $3 AND s.idx < $4",
+                lit_bank_id,
+                staged_payload,
+                lo,
+                hi,
+            )
+            await conn.execute(
+                f"INSERT INTO {vectors_table} (bank_id, document_id, idx, role, n, embedding) "
+                "SELECT v.bank_id, v.document_id, v.idx, v.role, v.n, v.embedding "
+                f"FROM {staged_vectors_table} v "
+                f"{staged_join.format(alias='v')} "
+                "WHERE v.bank_id = $1 AND v.idx >= $3 AND v.idx < $4",
+                lit_bank_id,
+                staged_payload,
+                lo,
+                hi,
+            )
+        return moved_count, moved_keys
+
     async def replace_passages(self, bank_id: str, items: list[PassageReplacement]) -> PassagesReplaced:
         if not items:
             return PassagesReplaced()
         table = fq_table("kb_passages")
         staged_table = fq_table("kb_staged_passages")
         vectors_table = fq_table("kb_passage_vectors")
-        staged_vectors_table = fq_table("kb_staged_passage_vectors")
         async with acquire_with_retry(await self._pool()) as conn, conn.transaction():
             held = await self._held(conn, bank_id, [i.document_id for i in items])
 
@@ -521,43 +590,7 @@ class OracleKnowledgeStore(KnowledgeStore):
                 await conn.execute(f"DELETE FROM {table} WHERE bank_id = $1 AND {in_sql}", *params)
 
             with_staged = [i for i in kept if i.staged]
-            moved_count: dict[str, int] = {}
-            moved_keys: set[str] = set()
-            lit_bank_id = _lit(bank_id)
-            for item in with_staged:
-                lit_doc_id = _lit(item.document_id)
-                for lo in range(0, item.staged, _MOVE_WINDOW):
-                    hi = min(item.staged, lo + _MOVE_WINDOW)
-                    staged_rows = await conn.fetch(
-                        f"SELECT media_key FROM {staged_table} "
-                        "WHERE bank_id = $1 AND document_id = $2 AND idx >= $3 AND idx < $4",
-                        lit_bank_id,
-                        lit_doc_id,
-                        lo,
-                        hi,
-                    )
-                    moved_count[item.document_id] = moved_count.get(item.document_id, 0) + len(staged_rows)
-                    moved_keys.update(r["media_key"] for r in staged_rows if r["media_key"])
-                    await conn.execute(
-                        f"INSERT INTO {table} (bank_id, document_id, idx, modality, text, page, start_ms, end_ms, "
-                        "media_key, embedding) "
-                        "SELECT bank_id, document_id, idx, modality, text, page, start_ms, end_ms, media_key, embedding "
-                        f"FROM {staged_table} WHERE bank_id = $1 AND document_id = $2 AND idx >= $3 AND idx < $4",
-                        lit_bank_id,
-                        lit_doc_id,
-                        lo,
-                        hi,
-                    )
-                    await conn.execute(
-                        f"INSERT INTO {vectors_table} (bank_id, document_id, idx, role, n, embedding) "
-                        "SELECT bank_id, document_id, idx, role, n, embedding "
-                        f"FROM {staged_vectors_table} "
-                        "WHERE bank_id = $1 AND document_id = $2 AND idx >= $3 AND idx < $4",
-                        lit_bank_id,
-                        lit_doc_id,
-                        lo,
-                        hi,
-                    )
+            moved_count, moved_keys = await self._move_staged_passages(conn, bank_id, with_staged)
 
             for chunk in _in_chunks(document_ids):
                 params = [_lit(bank_id)]
@@ -904,25 +937,27 @@ class OracleKnowledgeStore(KnowledgeStore):
                 return StoreSearchResult([])
 
             candidate_keys = list(found_by.keys())
+            candidate_payload = json.dumps([{"document_id": doc_id, "idx": idx} for doc_id, idx in candidate_keys])
+            keys_join = (
+                "JOIN JSON_TABLE($3, '$[*]' COLUMNS ("
+                "document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx'"
+                ")) k ON k.document_id = {alias}.document_id AND k.idx = {alias}.idx"
+            )
             doc_cols = ", ".join(f"d.{col.strip()}" for col in _DOC_COLUMNS.split(",") if col.strip() != "document_id")
             passage_cols = ", ".join(f"p.{col.strip()}" for col in _PASSAGE_COLUMNS.split(","))
-            rows: list[Any] = []
-            for key_batch in _in_chunks(candidate_keys, 200):
-                params = [qvec, _lit(bank_id)]
-                conds = []
-                for doc_id, idx in key_batch:
-                    params.extend([_lit(doc_id), idx])
-                    b = len(params)
-                    conds.append(f"(p.document_id = ${b - 1} AND p.idx = ${b})")
-                fetched = await conn.fetch(
+            rows = list(
+                await conn.fetch(
                     f"SELECT {passage_cols}, {doc_cols}, p.document_id, "
                     f"1 - VECTOR_DISTANCE(p.embedding, $1, COSINE) AS score "
                     f"FROM {passages_table} p "
                     f"JOIN {docs_table} d ON d.bank_id = p.bank_id AND d.document_id = p.document_id "
-                    f"WHERE p.bank_id = $2 AND (" + " OR ".join(conds) + ")",
-                    *params,
+                    f"{keys_join.format(alias='p')} "
+                    f"WHERE p.bank_id = $2",
+                    qvec,
+                    _lit(bank_id),
+                    candidate_payload,
                 )
-                rows.extend(fetched)
+            )
 
             if not rows:
                 return StoreSearchResult([])
@@ -932,22 +967,18 @@ class OracleKnowledgeStore(KnowledgeStore):
             # Fetch extra non-sentence vector role scores for candidates.
             role_scores: dict[tuple[str, int], dict[str, list[float]]] = {}
             extra_filter = CANDIDATE_ROLES_SQL.replace("role", "v.role")
-            for key_batch in _in_chunks(candidate_keys, 200):
-                params = [qvec, _lit(bank_id)]
-                conds = []
-                for doc_id, idx in key_batch:
-                    params.extend([_lit(doc_id), idx])
-                    b = len(params)
-                    conds.append(f"(v.document_id = ${b - 1} AND v.idx = ${b})")
-                vrows = await conn.fetch(
-                    f"SELECT v.document_id, v.idx, v.role, 1 - VECTOR_DISTANCE(v.embedding, $1, COSINE) AS sim "
-                    f"FROM {vectors_table} v "
-                    f"WHERE v.bank_id = $2 AND {extra_filter} AND (" + " OR ".join(conds) + ")",
-                    *params,
-                )
-                for vr in vrows:
-                    key = (vr["document_id"], int(vr["idx"]))
-                    role_scores.setdefault(key, {}).setdefault(vr["role"], []).append(float(vr["sim"] or 0.0))
+            vrows = await conn.fetch(
+                f"SELECT v.document_id, v.idx, v.role, 1 - VECTOR_DISTANCE(v.embedding, $1, COSINE) AS sim "
+                f"FROM {vectors_table} v "
+                f"{keys_join.format(alias='v')} "
+                f"WHERE v.bank_id = $2 AND {extra_filter}",
+                qvec,
+                _lit(bank_id),
+                candidate_payload,
+            )
+            for vr in vrows:
+                key = (vr["document_id"], int(vr["idx"]))
+                role_scores.setdefault(key, {}).setdefault(vr["role"], []).append(float(vr["sim"] or 0.0))
 
             roles = [role_scores.get((r["document_id"], int(r["idx"])), {}) for r in rows]
             first = [page_score(float(r["score"] or 0.0), ro, text_weight) for r, ro in zip(rows, roles, strict=True)]
@@ -957,23 +988,20 @@ class OracleKnowledgeStore(KnowledgeStore):
             top_indices = [i for i in top_indices if rows[i]["page"] is not None]
             if top_indices:
                 rescore_roles = ", ".join(f"'{r}'" for r in RESCORE_ONLY_ROLES)
-                best: dict[tuple[str, int], float] = {}
-                for idx_batch in _in_chunks(top_indices, 200):
-                    s_params: list[Any] = [qvec, _lit(bank_id)]
-                    conds = []
-                    for i in idx_batch:
-                        s_params.extend([_lit(rows[i]["document_id"]), int(rows[i]["idx"])])
-                        b = len(s_params)
-                        conds.append(f"(v.document_id = ${b - 1} AND v.idx = ${b})")
-                    srows = await conn.fetch(
-                        f"SELECT v.document_id, v.idx, MAX(1 - VECTOR_DISTANCE(v.embedding, $1, COSINE)) AS best "
-                        f"FROM {vectors_table} v "
-                        f"WHERE v.bank_id = $2 AND v.role IN ({rescore_roles}) AND (" + " OR ".join(conds) + ") "
-                        "GROUP BY v.document_id, v.idx",
-                        *s_params,
-                    )
-                    for sr in srows:
-                        best[(sr["document_id"], int(sr["idx"]))] = float(sr["best"] or 0.0)
+                rescore_payload = json.dumps(
+                    [{"document_id": rows[i]["document_id"], "idx": int(rows[i]["idx"])} for i in top_indices]
+                )
+                srows = await conn.fetch(
+                    f"SELECT v.document_id, v.idx, MAX(1 - VECTOR_DISTANCE(v.embedding, $1, COSINE)) AS best "
+                    f"FROM {vectors_table} v "
+                    f"{keys_join.format(alias='v')} "
+                    f"WHERE v.bank_id = $2 AND v.role IN ({rescore_roles}) "
+                    "GROUP BY v.document_id, v.idx",
+                    qvec,
+                    _lit(bank_id),
+                    rescore_payload,
+                )
+                best = {(sr["document_id"], int(sr["idx"])): float(sr["best"] or 0.0) for sr in srows}
                 for i in top_indices:
                     sentence = best.get((rows[i]["document_id"], int(rows[i]["idx"])))
                     if sentence is not None:
