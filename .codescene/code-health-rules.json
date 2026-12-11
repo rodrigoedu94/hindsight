@@ -1,0 +1,9 @@
+{
+  "rule_sets": [
+    {
+      "matching_content_path": "**/*",
+      "rules": [],
+      "thresholds": []
+    }
+  ]
+}
