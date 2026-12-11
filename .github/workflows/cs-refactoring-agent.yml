@@ -1,0 +1,80 @@
+name: cs-refactoring-agent
+
+on:
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number
+        required: true
+        type: string
+      command:
+        description: Refactoring command
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  refactor:
+    name: CodeScene PR Refactoring Agent
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request &&
+       (github.event.comment.body == '/cs-agent' ||
+        startsWith(github.event.comment.body, '/cs-agent ') ||
+        startsWith(github.event.comment.body, format('/cs-agent{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/cs-agent{0}', fromJSON('"\r"'))) ||
+        startsWith(github.event.comment.body, format('/cs-agent{0}', fromJSON('"\t"')))) &&
+       contains(fromJSON('["OWNER"]'), github.event.comment.author_association))
+    concurrency:
+      group: cs-agent-${{ inputs.pr_number || github.event.issue.number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Validate PR head ref safety
+        id: preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number || github.event.issue.number }}
+          REPO: ${{ github.repository }}
+          RAW_COMMAND: ${{ inputs.command || github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid PR_NUMBER"
+            exit 1
+          fi
+          PR_JSON=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}")
+          HEAD_REPO=$(printf '%s\n' "$PR_JSON" | jq -r '.head.repo.full_name // ""')
+          if [[ "$HEAD_REPO" != "$REPO" ]]; then
+            echo "::error::Refusing fork PR head repository"
+            exit 1
+          fi
+          HEAD_REF=$(printf '%s\n' "$PR_JSON" | jq -j '(.head.ref // "") + "x"')
+          HEAD_REF="${HEAD_REF%x}"
+          if [[ -z "$HEAD_REF" || "$HEAD_REF" == -* || "$HEAD_REF" == *..* || ! "$HEAD_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::Unsafe PR head ref"
+            exit 1
+          fi
+          DELIM=$(openssl rand -hex 16)
+          {
+            printf 'command<<%s\n' "$DELIM"
+            python3 -c 'import os, re; print(re.sub(r"^/cs-agent\s+", "/cs-agent ", os.environ.get("RAW_COMMAND", "")))'
+            printf '%s\n' "$DELIM"
+          } >> "$GITHUB_OUTPUT"
+      - uses: codescene-oss/pr-refactoring-agent@c4aebba9da460d5e8eea59e53e1e834b1af3366f
+        with:
+          version: v1.2.0
+          pr_number: ${{ inputs.pr_number || github.event.issue.number }}
+          command: ${{ steps.preflight.outputs.command }}
+          model: ${{ vars.CS_AGENT_MODEL || 'opencode/muse-ember-1.1-free' }}
+          codescene_token: ${{ secrets.CODESCENE_ACCESS_TOKEN }}
+          opencode_auth_json: ${{ secrets.OPENCODE_AUTH_JSON }}

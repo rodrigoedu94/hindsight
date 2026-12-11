@@ -35,6 +35,7 @@ except ImportError:
     ORACLEDB_AVAILABLE = False
 
 pytestmark = [
+    pytest.mark.oracle,
     pytest.mark.skipif(not ORACLEDB_AVAILABLE, reason="oracledb not installed"),
     pytest.mark.skipif(not os.getenv("ORACLE_TEST_DSN"), reason="ORACLE_TEST_DSN not set"),
     # Talks to the backend's own tables in SQL, down to VECTOR_DISTANCE over the

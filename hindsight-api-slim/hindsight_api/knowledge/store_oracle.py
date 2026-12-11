@@ -393,8 +393,7 @@ class OracleKnowledgeStore(KnowledgeStore):
 
             if to_update:
                 batch = [
-                    (u.status, u.error, 1 if u.drop_file else 0, _lit(bank_id), _lit(u.document_id))
-                    for u in to_update
+                    (u.status, u.error, 1 if u.drop_file else 0, _lit(bank_id), _lit(u.document_id)) for u in to_update
                 ]
                 for chunk in _chunks(batch):
                     await conn.executemany(
