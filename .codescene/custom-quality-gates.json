@@ -1,0 +1,9 @@
+{
+  "usage": "Persist this file inside your repositories as .codescene/custom-quality-gates.json",
+  "rule_sets": [
+    {
+      "quality_gates": "clean_code_collective",
+      "matching_content_path": "**/*"
+    }
+  ]
+}
