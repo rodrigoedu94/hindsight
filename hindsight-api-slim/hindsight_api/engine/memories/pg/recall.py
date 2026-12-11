@@ -596,13 +596,9 @@ async def retrieve_temporal_combined_sql(
             first_param_index=spreading_groups_param_start + len(spreading_groups_params),
         )
 
-        # Multi-hop temporal spreading expands a batch of seed ids with
-        # ``FROM unnest($2::uuid[])``, which has no Oracle equivalent. On backends
-        # without unnest, skip the spread: the temporal entry points are still
-        # returned above, and the semantic/keyword/graph retrievers cover the rest.
-        supports_unnest = getattr(conn, "backend_type", "postgresql") != "oracle"
+        is_oracle = getattr(conn, "backend_type", "postgresql") == "oracle"
 
-        while frontier and budget_remaining > 0 and iteration < max_iterations and supports_unnest:
+        while frontier and budget_remaining > 0 and iteration < max_iterations:
             iteration += 1
             batch_ids = frontier[:batch_size]
             frontier = frontier[batch_size:]
@@ -614,36 +610,42 @@ async def retrieve_temporal_combined_sql(
             spreading_params.extend(spreading_groups_params)
             spreading_params.extend(spreading_window.params)
 
-            # LATERAL join: for each source node, fetch top-K neighbors by weight using
-            # the existing idx_memory_links_from_type_weight index with early-exit semantics.
-            # This avoids scanning all temporal links from all source nodes before sorting.
-            # bank_id on memory_units lets the planner use idx_memory_units_bank_fact_type.
-            neighbors = await conn.fetch(
-                f"""
-                SELECT src.from_unit_id, mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start, mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.metadata, mu.proof_count,
-                       l.weight, l.link_type,
-                       1 - (mu.embedding <=> $1::vector) AS similarity
-                FROM unnest($2::uuid[]) AS src(from_unit_id)
-                CROSS JOIN LATERAL (
-                    SELECT ml.to_unit_id, ml.weight, ml.link_type
-                    FROM {fq_table("memory_links")} ml
-                    WHERE ml.from_unit_id = src.from_unit_id
-                      AND ml.link_type IN ('temporal', 'causes', 'caused_by', 'enables', 'prevents')
-                      AND ml.weight >= 0.1
-                    ORDER BY ml.weight DESC
-                    LIMIT $5
-                ) l
-                JOIN {fq_table("memory_units")} mu ON mu.id = l.to_unit_id
-                WHERE mu.bank_id = $6
-                  AND mu.fact_type = $3
-                  AND mu.embedding IS NOT NULL
-                  AND (1 - (mu.embedding <=> $1::vector)) >= $4
-                  {spreading_tags_clause}
-                  {spreading_groups_clause}
-                  {spreading_window.clause("mu")}
-                """,
-                *spreading_params,
-            )
+            if is_oracle:
+                from ..ora.recall import fetch_temporal_spreading_neighbors_ora
+
+                extra_where = f"{spreading_tags_clause}\n{spreading_groups_clause}\n{spreading_window.clause('mu')}"
+                neighbors = await fetch_temporal_spreading_neighbors_ora(conn, spreading_params, extra_where)
+            else:
+                # LATERAL join: for each source node, fetch top-K neighbors by weight using
+                # the existing idx_memory_links_from_type_weight index with early-exit semantics.
+                # This avoids scanning all temporal links from all source nodes before sorting.
+                # bank_id on memory_units lets the planner use idx_memory_units_bank_fact_type.
+                neighbors = await conn.fetch(
+                    f"""
+                    SELECT src.from_unit_id, mu.id, mu.text, mu.context, mu.event_date, mu.occurred_start, mu.occurred_end, mu.mentioned_at, mu.fact_type, mu.document_id, mu.chunk_id, mu.tags, mu.metadata, mu.proof_count,
+                           l.weight, l.link_type,
+                           1 - (mu.embedding <=> $1::vector) AS similarity
+                    FROM unnest($2::uuid[]) AS src(from_unit_id)
+                    CROSS JOIN LATERAL (
+                        SELECT ml.to_unit_id, ml.weight, ml.link_type
+                        FROM {fq_table("memory_links")} ml
+                        WHERE ml.from_unit_id = src.from_unit_id
+                          AND ml.link_type IN ('temporal', 'causes', 'caused_by', 'enables', 'prevents')
+                          AND ml.weight >= 0.1
+                        ORDER BY ml.weight DESC
+                        LIMIT $5
+                    ) l
+                    JOIN {fq_table("memory_units")} mu ON mu.id = l.to_unit_id
+                    WHERE mu.bank_id = $6
+                      AND mu.fact_type = $3
+                      AND mu.embedding IS NOT NULL
+                      AND (1 - (mu.embedding <=> $1::vector)) >= $4
+                      {spreading_tags_clause}
+                      {spreading_groups_clause}
+                      {spreading_window.clause("mu")}
+                    """,
+                    *spreading_params,
+                )
 
             # Several eligible links can reach the same target (e.g. a `temporal` and a
             # `caused_by` edge from the same source). Keep the strongest path per target
