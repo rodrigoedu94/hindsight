@@ -15,6 +15,7 @@ from hindsight_api.engine.db.oracle import (
     _oracle_fetch_tuning,
 )
 from hindsight_api.engine.oracle_indb import OracleInDbClient, _loop_pools
+from hindsight_api.utils import mask_network_location
 
 
 class _DrcpReattachedConnection:
@@ -237,6 +238,157 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
         self.assertEqual(captured.get("cclass"), "HINDSIGHT")
         self.assertEqual(captured.get("purity"), 2)
         self.assertEqual(captured.get("max"), 8)
+        self.assertEqual(captured.get("wait_timeout"), 30000)
+
+    def test_oracle_backend_initialize_sets_wait_timeout_and_timedwait_getmode(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_create_pool_async(**kwargs: object) -> object:
+            captured.update(kwargs)
+            return object()
+
+        fake_oracledb = types.SimpleNamespace(
+            PURITY_SELF=2,
+            POOL_GETMODE_TIMEDWAIT=3,
+            create_pool_async=fake_create_pool_async,
+        )
+        fake_cfg = types.SimpleNamespace(
+            db_acquire_warn_threshold_ms=1000,
+            oracle_statement_cache_size=0,
+        )
+        backend = OracleBackend()
+
+        with (
+            patch("hindsight_api.engine.db.oracle._import_oracledb", return_value=fake_oracledb),
+            patch("hindsight_api.config.get_config", return_value=fake_cfg),
+        ):
+            asyncio.run(backend.initialize("oracle://u:p@localhost:1521/FREEPDB1", acquire_timeout=12.5))
+
+        self.assertEqual(captured.get("wait_timeout"), 12500)
+        self.assertEqual(captured.get("getmode"), 3)
+
+        captured.clear()
+        with (
+            patch("hindsight_api.engine.db.oracle._import_oracledb", return_value=fake_oracledb),
+            patch("hindsight_api.config.get_config", return_value=fake_cfg),
+        ):
+            asyncio.run(backend.initialize("oracle://u:p@localhost:1521/FREEPDB1", acquire_timeout=0))
+
+        self.assertNotIn("wait_timeout", captured)
+        self.assertNotIn("getmode", captured)
+
+    def test_wallet_params_from_url_and_env_are_optional_and_masked(self) -> None:
+        base = "oracle://u:p@/?dsn=atp26ai_tp"
+        self.assertEqual(_oracle_connect_params(base), {"user": "u", "password": "p", "dsn": "atp26ai_tp"})
+
+        url_with_wallet = f"{base}&config_dir=/opt/atp-wallet&wallet_location=/opt/atp-wallet&wallet_password=s3cr3t"
+        self.assertEqual(
+            _oracle_connect_params(url_with_wallet),
+            {
+                "user": "u",
+                "password": "p",
+                "dsn": "atp26ai_tp",
+                "config_dir": "/opt/atp-wallet",
+                "wallet_location": "/opt/atp-wallet",
+                "wallet_password": "s3cr3t",
+            },
+        )
+        masked = mask_network_location(url_with_wallet)
+        self.assertNotIn("s3cr3t", masked)
+        self.assertIn("wallet_password=***", masked)
+
+        with patch.dict(
+            os.environ,
+            {
+                "HINDSIGHT_API_ORACLE_CONFIG_DIR": "/env/wallet",
+                "HINDSIGHT_API_ORACLE_WALLET_LOCATION": "/env/wallet",
+                "HINDSIGHT_API_ORACLE_WALLET_PASSWORD": "envpw",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                _oracle_connect_params(base),
+                {
+                    "user": "u",
+                    "password": "p",
+                    "dsn": "atp26ai_tp",
+                    "config_dir": "/env/wallet",
+                    "wallet_location": "/env/wallet",
+                    "wallet_password": "envpw",
+                },
+            )
+
+    def test_oracle_indb_client_drcp_reassigns_explicit_schema_unconditionally(self) -> None:
+        class _ReusedDrcpConn(_DrcpReattachedConnection):
+            def __init__(self, client_schema: str | None, server_schema: str) -> None:
+                super().__init__(server_schema)
+                self._client_schema = client_schema
+                self.assign_count = 0
+
+            @_DrcpReattachedConnection.current_schema.setter
+            def current_schema(self, value: str) -> None:
+                self.assign_count += 1
+                self._client_schema = value
+                self.server_schema = value
+
+        # Even when the client handle still says TENANT_B, DRCP must reassign on acquire().
+        conn = _ReusedDrcpConn(client_schema="TENANT_B", server_schema="TENANT_A")
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        descriptor = "(DESCRIPTION=(CONNECT_DATA=(SERVER=POOLED)(SERVICE_NAME=hindsight_low)))"
+        client = OracleInDbClient(database_url=f"oracle://u:p@/?dsn={descriptor}", schema="TENANT_B")
+
+        async def _run() -> None:
+            with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
+                async with client.acquire():
+                    pass
+
+        asyncio.run(_run())
+        self.assertEqual(conn.server_schema, "TENANT_B")
+        self.assertEqual(conn.assign_count, 1)
+
+    def test_oracle_indb_client_drcp_resets_default_schema_and_flushes_cache(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="TENANT_A")
+        conn._client_schema = "TENANT_A"
+        cursor = MagicMock()
+        cursor.execute = AsyncMock(return_value=None)
+        cursor.fetchone = AsyncMock(return_value=("APP_USER",))
+        cursor.close = MagicMock()
+        conn.cursor = MagicMock(return_value=cursor)  # type: ignore[method-assign]
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        descriptor = "(DESCRIPTION=(CONNECT_DATA=(SERVER=POOLED)(SERVICE_NAME=hindsight_low)))"
+        client = OracleInDbClient(database_url=f"oracle://u:p@/?dsn={descriptor}", schema=None)
+
+        async def _run() -> None:
+            with (
+                patch.object(client, "_get_pool", AsyncMock(return_value=pool)),
+                patch("hindsight_api.engine.oracle_indb._flush_statement_cache") as flush_mock,
+            ):
+                async with client.acquire():
+                    pass
+                # Second acquire reuses cached _default_schema without querying DUAL again,
+                # and still reassigns current_schema unconditionally.
+                conn.server_schema = "TENANT_B"
+                async with client.acquire():
+                    pass
+                self.assertEqual(flush_mock.call_count, 1)
+
+        asyncio.run(_run())
+        self.assertEqual(conn.server_schema, "APP_USER")
+        cursor.execute.assert_awaited_once()
+
+    def test_oracle_indb_client_dedicated_skips_redundant_schema_assignment(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="UNTOUCHED")
+        conn._client_schema = "TENANT_B"
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        client = OracleInDbClient(database_url="oracle://u:p@localhost:1521/FREEPDB1", schema="TENANT_B")
+
+        async def _run() -> None:
+            with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
+                async with client.acquire():
+                    pass
+
+        asyncio.run(_run())
+        self.assertEqual(conn.server_schema, "UNTOUCHED")
 
 
 if __name__ == "__main__":

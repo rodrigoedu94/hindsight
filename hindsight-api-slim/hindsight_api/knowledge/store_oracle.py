@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, cast
 
@@ -203,10 +203,42 @@ def _oracle_in_clause(col: str, values: Sequence[str], params: list[Any], *, lit
 class OracleKnowledgeStore(KnowledgeStore):
     """Oracle AI Database 26ai implementation of :class:`KnowledgeStore`."""
 
-    def __init__(self, backend_provider: Any, config: dict[str, str] | None = None) -> None:
+    def __init__(self, backend_provider: Any, config: Any | None = None) -> None:
         self._backend_provider = backend_provider
-        self._config = dict(config or {})
+        self._config: Any = dict(config) if isinstance(config, Mapping) else (config if config is not None else {})
         self._ready: dict[str, int] = {}
+        self._vector_mode()
+        self._vector_target_accuracy()
+
+    def _config_value(self, *keys: str) -> Any:
+        for key in keys:
+            val = getattr(self._config, key, None)
+            if val is None and isinstance(self._config, Mapping):
+                val = self._config.get(key)
+            if val is not None:
+                return val
+        return None
+
+    def _vector_mode(self) -> str:
+        raw = self._config_value("vector_mode")
+        mode = (str(raw).strip().lower() if raw is not None else "") or "exact"
+        if mode not in ("exact", "approx"):
+            raise ValueError(f"Invalid OracleKnowledgeStore vector_mode {mode!r}; expected 'exact' or 'approx'.")
+        return mode
+
+    def _vector_target_accuracy(self) -> int:
+        raw = self._config_value("vector_target_accuracy", "target_accuracy")
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return 95
+        accuracy = int(raw)
+        if not 1 <= accuracy <= 100:
+            raise ValueError(f"Invalid OracleKnowledgeStore vector_target_accuracy {accuracy!r}; expected 1..100.")
+        return accuracy
+
+    def _vector_fetch_clause(self, pool_size: int) -> str:
+        if self._vector_mode() == "approx":
+            return f"FETCH APPROX FIRST {pool_size} ROWS ONLY WITH TARGET ACCURACY {self._vector_target_accuracy()}"
+        return f"FETCH EXACT FIRST {pool_size} ROWS ONLY"
 
     @classmethod
     def from_backend_provider(
@@ -770,28 +802,36 @@ class OracleKnowledgeStore(KnowledgeStore):
                 else ""
             )
 
-            # Arm 1: primary passage embeddings (EXACT cosine distance).
+            # Arm 1: primary passage embeddings (respects configured vector_mode).
             vec_params = [qvec, *filter_params]
             p_where = re.sub(r"\$(\d+)", lambda m: f"${int(m.group(1)) + 1}", where)
+            vector_fetch_clause = self._vector_fetch_clause(pool_size)
             primary_rows = await conn.fetch(
                 f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
                 f"FROM {passages_table} x "
                 f"{join_docs}"
                 f"WHERE x.bank_id = $2{p_where} "
                 f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
-                f"FETCH EXACT FIRST {pool_size} ROWS ONLY",
+                f"{vector_fetch_clause}",
                 *vec_params,
             )
 
             # Arm 2: extra role vectors (bands, page_text, units, windows).
+            # Apply FETCH EXACT/APPROX FIRST on the inner distance sort before GROUP BY
+            # so Oracle honors vector_mode when a vector index exists.
             extra_roles_sql = CANDIDATE_ROLES_SQL.replace("role", "x.role")
             extra_rows = await conn.fetch(
-                f"SELECT x.document_id, x.idx, MAX(1 - VECTOR_DISTANCE(x.embedding, $1, COSINE)) AS arm_score "
+                f"SELECT v.document_id, v.idx, MAX(v.arm_score) AS arm_score "
+                f"FROM ("
+                f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
                 f"FROM {vectors_table} x "
                 f"{join_docs}"
                 f"WHERE x.bank_id = $2{p_where} AND {extra_roles_sql} "
-                f"GROUP BY x.document_id, x.idx "
-                f"ORDER BY MAX(1 - VECTOR_DISTANCE(x.embedding, $1, COSINE)) DESC, x.document_id ASC, x.idx ASC "
+                f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
+                f"{vector_fetch_clause}"
+                f") v "
+                f"GROUP BY v.document_id, v.idx "
+                f"ORDER BY MAX(v.arm_score) DESC, v.document_id ASC, v.idx ASC "
                 f"FETCH FIRST {pool_size} ROWS ONLY",
                 *vec_params,
             )

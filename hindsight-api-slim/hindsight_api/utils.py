@@ -2,7 +2,7 @@ import io
 import logging
 import os
 import sys
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 
 def configure_stdio() -> None:
@@ -88,4 +88,8 @@ def mask_network_location(url):
         masked_network_location += f":{parsed_url.port}"
     if parsed_url.username or parsed_url.password:
         masked_network_location = f"***:***@{masked_network_location}"
-    return urlunparse(parsed_url._replace(netloc=masked_network_location))
+    query = parsed_url.query
+    if "wallet_password" in query:
+        pairs = parse_qsl(query, keep_blank_values=True)
+        query = urlencode([(k, "***" if k == "wallet_password" else v) for k, v in pairs], safe="*/")
+    return urlunparse(parsed_url._replace(netloc=masked_network_location, query=query))
