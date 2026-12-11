@@ -71,6 +71,17 @@ def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> N
         conn.current_schema = target_schema
 
 
+def _resolve_indb_statement_cache_size() -> int:
+    from ..config import get_config
+
+    configured = getattr(get_config(), "oracle_statement_cache_size", None)
+    if isinstance(configured, bool):
+        return 50
+    if not isinstance(configured, int):
+        return 50
+    return configured if configured > 0 else 50
+
+
 class OracleInDbClient:
     """Lightweight per-loop async Oracle client for in-DB ONNX SQL calls."""
 
@@ -99,11 +110,12 @@ class OracleInDbClient:
                 return pools[self.database_url]
             oracledb = _import_oracledb()
             kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
+            stmtcachesize = _resolve_indb_statement_cache_size()
             pool = oracledb.create_pool_async(
                 **kwargs,
                 min=1,
                 max=max(4, self.max_concurrent),
-                stmtcachesize=50,
+                stmtcachesize=stmtcachesize,
             )
             pools[self.database_url] = pool
             logger.info("OracleInDbClient: created async pool (max=%s)", max(4, self.max_concurrent))
@@ -216,6 +228,8 @@ class OracleInDbClient:
         """Execute a ``JSON_TABLE(:payload, ...)`` batch query and return ordered column-1 values."""
         oracledb = _import_oracledb()
         async with self._cursor(timeout=timeout) as cur:
+            cur.arraysize = max(len(items), 1)
+            cur.prefetchrows = len(items) + 1
             # Native JSON only: Oracle 26ai raises ORA-01460 for a CLOB or BLOB bind over 32 KB here.
             cur.setinputsizes(payload=oracledb.DB_TYPE_JSON)
             await cur.execute(sql, {"payload": items})
