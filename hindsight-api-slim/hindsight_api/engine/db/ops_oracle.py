@@ -9,7 +9,7 @@ import json
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
 from .base import DatabaseConnection
 from .ops import (
@@ -22,7 +22,7 @@ from .ops import (
     key_serialization_sql,
     memory_unit_columns,
 )
-from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection
+from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection, OracleLiteralStr
 from .result import DictResultRow as ResultRow
 from .result import ResultRow as DatabaseResultRow
 
@@ -63,7 +63,7 @@ class OracleOps(DataAccessOps):
                 SELECT 1
                 FROM {table} child
                 WHERE child.bank_id = parent.bank_id
-                  AND child.status NOT IN ('completed', 'failed')
+                  AND child.status NOT IN ('completed', 'failed', 'cancelled')
                   AND JSON_VALUE(child.result_metadata, '$.type()') = 'object'
                   AND JSON_VALUE(child.result_metadata, '$.parent_operation_id') COLLATE BINARY =
                       SUBSTR(parent.uuid_hex, 1, 8) || '-' ||
@@ -286,6 +286,7 @@ class OracleOps(DataAccessOps):
         # Can't use RETURNING with ON CONFLICT DO NOTHING reliably,
         # so INSERT (ignoring dups) then SELECT all IDs at the end.
         id_by_name: dict[str, str] = {}
+        lit_bank_id = OracleLiteralStr(bank_id)
         for name, event_date, kind in zip(entity_names, entity_dates, entity_kinds):
             ts = event_date if event_date else datetime.now(UTC)
             await conn.execute(
@@ -294,7 +295,7 @@ class OracleOps(DataAccessOps):
                 VALUES ($1, $2, $3, $3, 0, $4)
                 ON CONFLICT (bank_id, LOWER(canonical_name)) DO NOTHING
                 """,
-                bank_id,
+                lit_bank_id,
                 name,
                 ts,
                 kind,
@@ -303,15 +304,15 @@ class OracleOps(DataAccessOps):
         for name in entity_names:
             row = await conn.fetchrow(
                 f"""
-                SELECT id, LOWER(canonical_name) AS name_lower
+                SELECT id
                 FROM {table}
                 WHERE bank_id = $1 AND LOWER(canonical_name) = LOWER($2)
                 """,
-                bank_id,
+                lit_bank_id,
                 name,
             )
             if row:
-                id_by_name[row["name_lower"]] = row["id"]
+                id_by_name[name.lower()] = row["id"]
         return id_by_name
 
     async def fetch_missing_entity_ids(
@@ -323,6 +324,7 @@ class OracleOps(DataAccessOps):
     ) -> list[ResultRow]:
         # Query each missing entity individually
         results: list[ResultRow] = []
+        lit_bank_id = OracleLiteralStr(bank_id)
         for orig_name in missing_names:
             row = await conn.fetchrow(
                 f"""
@@ -330,12 +332,12 @@ class OracleOps(DataAccessOps):
                 FROM {table}
                 WHERE bank_id = $1 AND LOWER(canonical_name) = LOWER($2)
                 """,
-                bank_id,
+                lit_bank_id,
                 orig_name,
             )
             if row:
                 # `fetchrow` hands back the base row type; these tables are read as dicts.
-                results.append(cast(ResultRow, row))
+                results.append(ResultRow({**cast(ResultRow, row), "input_name": orig_name}))
         return results
 
     async def bulk_reassert_entities(
@@ -511,22 +513,35 @@ class OracleOps(DataAccessOps):
         # takes the row locks in array order, and claim_entity_maintenance_batch
         # deletes in that same order, so overlapping mutation/worker sets cannot
         # cycle.
-        deltas = sorted((str(row["entity_id"]), int(row["n"])) for row in rows)
+        counts: dict[str, int] = {}
+        for row in rows:
+            entity_id = str(row["entity_id"])
+            counts[entity_id] = counts.get(entity_id, 0) + int(row["n"])
+        deltas = sorted(counts.items())
         if not deltas:
             return 0
-        # MERGE is the Oracle analogue of ON CONFLICT DO UPDATE: WHEN MATCHED
-        # locks the existing queue row (the SET is a no-op preserving
-        # enqueued_at) so a re-enqueue serialises against a concurrent claim
-        # instead of being silently dropped (#3034).
+        lit_bank_id = OracleLiteralStr(bank_id)
+        # Keep the queue row locked until the posting debit commits. If another
+        # transaction inserts the key after MERGE chose its insert branch, run
+        # a fresh MERGE that can lock the winning row or reinsert a drained key.
         await conn.executemany(
             f"""
-            MERGE INTO {queue_table} q
-            USING (SELECT $1 AS bank_id, $2 AS entity_id FROM dual) s
-            ON (q.bank_id = s.bank_id AND q.entity_id = s.entity_id)
-            WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
-            WHEN NOT MATCHED THEN INSERT (bank_id, entity_id) VALUES (s.bank_id, s.entity_id)
+            BEGIN
+                LOOP
+                    BEGIN
+                        MERGE INTO {queue_table} q
+                        USING (SELECT $1 AS bank_id, $2 AS entity_id FROM dual) s
+                        ON (q.bank_id = s.bank_id AND q.entity_id = s.entity_id)
+                        WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
+                        WHEN NOT MATCHED THEN INSERT (bank_id, entity_id) VALUES (s.bank_id, s.entity_id);
+                        EXIT;
+                    EXCEPTION
+                        WHEN DUP_VAL_ON_INDEX THEN NULL;
+                    END;
+                END LOOP;
+            END;
             """,
-            [(bank_id, eid) for eid, _ in deltas],
+            [(lit_bank_id, eid) for eid, _ in deltas],
         )
         # Queue rows first, then entity rows — the order the drain takes them,
         # which is what keeps a delete from cycling against a worker.
@@ -536,7 +551,7 @@ class OracleOps(DataAccessOps):
             SET mention_count = GREATEST(mention_count - $3, 0)
             WHERE id = $1 AND bank_id = $2
             """,
-            [(eid, bank_id, n) for eid, n in deltas],
+            [(eid, lit_bank_id, n) for eid, n in deltas],
         )
         return len(deltas)
 
@@ -1045,6 +1060,20 @@ class OracleOps(DataAccessOps):
 
     # -- Webhook operations ------------------------------------------------
 
+    @staticmethod
+    def _normalize_utc_timestamp(value: datetime | str) -> datetime:
+        dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+    @staticmethod
+    def _format_cursor_timestamp(value: Any) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, datetime):
+            dt = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
+            return dt.isoformat()
+        return str(value)
+
     async def create_webhook(
         self,
         conn,
@@ -1066,7 +1095,7 @@ class OracleOps(DataAccessOps):
                       http_config::text, created_at::text, updated_at::text
             """,
             webhook_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
             url,
             secret,
             event_types,
@@ -1084,13 +1113,16 @@ class OracleOps(DataAccessOps):
             ORDER BY created_at, id
             LIMIT $2 OFFSET $3
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             limit,
             offset,
         )
 
     async def count_webhooks_for_bank(self, conn, table, bank_id):
-        row = await conn.fetchrow(f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1", bank_id)
+        row = await conn.fetchrow(
+            f"SELECT COUNT(*) AS total FROM {table} WHERE bank_id = $1",
+            OracleLiteralStr(bank_id),
+        )
         return int(row["total"]) if row else 0
 
     async def get_webhooks_for_dispatch(self, conn, webhook_table, bank_id):
@@ -1100,11 +1132,14 @@ class OracleOps(DataAccessOps):
             FROM {webhook_table}
             WHERE (bank_id = $1 OR bank_id IS NULL) AND enabled = true
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
 
     async def update_webhook(self, conn, table, webhook_id, bank_id, set_clauses, params):
         set_clauses_with_ts = set_clauses + ["updated_at = NOW()"]
+        oracle_params = list(params)
+        if len(oracle_params) >= 2 and isinstance(oracle_params[1], str):
+            oracle_params[1] = OracleLiteralStr(oracle_params[1])
         return await conn.fetchrow(
             f"""
             UPDATE {table}
@@ -1113,21 +1148,24 @@ class OracleOps(DataAccessOps):
             RETURNING id, bank_id, url, secret, event_types, enabled,
                       http_config::text, created_at::text, updated_at::text
             """,
-            *params,
+            *oracle_params,
         )
 
     async def delete_webhook(self, conn, table, webhook_id, bank_id):
         result = await conn.execute(
             f"DELETE FROM {table} WHERE id = $1 AND bank_id = $2",
             webhook_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
         return int(result.split()[-1]) > 0 if result else False
 
     async def list_webhook_deliveries(self, conn, ops_table, webhook_id, bank_id, limit, cursor):
         fetch_limit = limit + 1
+        lit_bank_id = OracleLiteralStr(bank_id)
+        lit_webhook_id = OracleLiteralStr(str(webhook_id))
         if cursor:
-            return await conn.fetch(
+            cursor_ts = self._normalize_utc_timestamp(cursor)
+            rows = await conn.fetch(
                 f"""
                 SELECT operation_id, status, retry_count, next_retry_at::text,
                        error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
@@ -1135,30 +1173,39 @@ class OracleOps(DataAccessOps):
                 WHERE operation_type = 'webhook_delivery'
                   AND bank_id = $1
                   AND task_payload->>'webhook_id' = $2
-                  AND created_at < $3::timestamptz
+                  AND created_at < CAST($3 AS TIMESTAMP WITH TIME ZONE)
                 ORDER BY created_at DESC
                 LIMIT $4
                 """,
-                bank_id,
-                webhook_id,
-                cursor,
+                lit_bank_id,
+                lit_webhook_id,
+                cursor_ts,
                 fetch_limit,
             )
-        return await conn.fetch(
-            f"""
-            SELECT operation_id, status, retry_count, next_retry_at::text,
-                   error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
-            FROM {ops_table}
-            WHERE operation_type = 'webhook_delivery'
-              AND bank_id = $1
-              AND task_payload->>'webhook_id' = $2
-            ORDER BY created_at DESC
-            LIMIT $3
-            """,
-            bank_id,
-            webhook_id,
-            fetch_limit,
-        )
+        else:
+            rows = await conn.fetch(
+                f"""
+                SELECT operation_id, status, retry_count, next_retry_at::text,
+                       error_message, task_payload, result_metadata::text, created_at::text, updated_at::text
+                FROM {ops_table}
+                WHERE operation_type = 'webhook_delivery'
+                  AND bank_id = $1
+                  AND task_payload->>'webhook_id' = $2
+                ORDER BY created_at DESC
+                LIMIT $3
+                """,
+                lit_bank_id,
+                lit_webhook_id,
+                fetch_limit,
+            )
+        normalized: list[ResultRow] = []
+        for row in rows:
+            item = dict(row)
+            for col in ("next_retry_at", "created_at", "updated_at"):
+                if col in item:
+                    item[col] = self._format_cursor_timestamp(item[col])
+            normalized.append(ResultRow(item))
+        return normalized
 
     async def insert_webhook_delivery_task(self, conn, ops_table, operation_id, bank_id, payload_json, timestamp):
         await conn.execute(
@@ -1168,7 +1215,7 @@ class OracleOps(DataAccessOps):
             VALUES ($1, $2, 'webhook_delivery', 'pending', $3::jsonb, '{{}}'::jsonb, $4, $4)
             """,
             operation_id,
-            bank_id,
+            OracleLiteralStr(bank_id),
             payload_json,
             timestamp,
         )

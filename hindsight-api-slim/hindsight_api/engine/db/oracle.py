@@ -19,6 +19,7 @@ import inspect
 import itertools
 import json
 import logging
+import os
 import re
 import uuid as _uuid_mod
 from collections.abc import AsyncIterator, Callable
@@ -107,16 +108,30 @@ _ORACLE_IN_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, ORACLE_IN_LIST_LIMI
 _UUID_STR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
+class OracleLiteralStr(str):
+    """String value bound as VARCHAR2/CLOB without UUID-to-RAW(16) conversion."""
+
+
+def _convert_list_arg(value: list[Any]) -> str:
+    if value and isinstance(value[0], (_uuid_mod.UUID, str)):
+        if isinstance(value[0], _uuid_mod.UUID) or _UUID_STR_RE.match(value[0]):
+            return json.dumps([str(v) for v in value])
+    return json.dumps(value, cls=_OracleJSONEncoder)
+
+
 def _convert_arg(value: Any) -> Any:
     """Convert a single Python value to an Oracle-compatible bind value.
 
     Handles:
+    - OracleLiteralStr → str (preserved verbatim, even if UUID-formatted)
     - uuid.UUID → bytes (RAW(16))
     - UUID-formatted strings (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) → bytes
     - dict → JSON string
     - list of UUIDs → list of bytes
     - list → JSON string
     """
+    if isinstance(value, OracleLiteralStr):
+        return str(value)
     if isinstance(value, _uuid_mod.UUID):
         return value.bytes
     if isinstance(value, str) and _UUID_STR_RE.match(value):
@@ -127,13 +142,7 @@ def _convert_arg(value: Any) -> Any:
         # Always serialize lists as JSON strings for Oracle compatibility.
         # JSON_TABLE (used by && and @> rewrites) needs JSON strings,
         # and _expand_any_lists handles re-parsing for IN () expansion.
-        if value and isinstance(value[0], _uuid_mod.UUID):
-            return json.dumps([str(v) for v in value])
-        if value and isinstance(value[0], str) and _UUID_STR_RE.match(value[0]):
-            return json.dumps([str(v) for v in value])
-        return json.dumps(value, cls=_OracleJSONEncoder)
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value
+        return _convert_list_arg(value)
     return value
 
 
@@ -187,6 +196,7 @@ _UUID_COL_EXACT = {"id", "internal_id"}
 # Columns that store JSON arrays/objects as CLOB in Oracle and need deserialization
 _JSON_COL_NAMES = {
     "tags",
+    "mm_tags",
     "metadata",
     "disposition",
     "retain_params",
@@ -748,21 +758,25 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
 
     Accepts ``oracle://user:pass@host:port/service`` and, for Autonomous
     Database / TCPS setups that need a full connect descriptor or TNS alias,
-    ``oracle://user:pass@/?dsn=<descriptor-or-alias>``. Credentials are
-    URL-decoded, so passwords containing ``#``, ``@`` or ``%`` work when
-    percent-encoded in the URL. Anything that is not an ``oracle://`` URL is
-    passed through as the dsn.
+    ``oracle://user:pass@/?dsn=<descriptor-or-alias>``. Optional mTLS/wallet
+    parameters (``config_dir``, ``wallet_location``, ``wallet_password``) may
+    be supplied as URL query parameters or via
+    ``HINDSIGHT_API_ORACLE_{CONFIG_DIR,WALLET_LOCATION,WALLET_PASSWORD}``.
+    Credentials are URL-decoded, so passwords containing ``#``, ``@`` or ``%``
+    work when percent-encoded in the URL. Anything that is not an ``oracle://``
+    URL is passed through as the dsn. DRCP DSNs in either form also get a ``cclass``.
     """
     from urllib.parse import parse_qs, unquote, urlparse
 
     parsed = urlparse(dsn)
     if parsed.scheme not in ("oracle", "oracle+oracledb"):
-        return {"dsn": dsn}
+        return _with_wallet_params(_with_drcp_cclass({"dsn": dsn}, {}), {})
     params: dict[str, Any] = {
         "user": unquote(parsed.username) if parsed.username else None,
         "password": unquote(parsed.password) if parsed.password else None,
     }
-    descriptor = parse_qs(parsed.query).get("dsn")
+    query_params = parse_qs(parsed.query)
+    descriptor = query_params.get("dsn")
     if descriptor and descriptor[0]:
         params["dsn"] = descriptor[0]
     else:
@@ -770,7 +784,82 @@ def _oracle_connect_params(dsn: str) -> dict[str, Any]:
         port = parsed.port or 1521
         service = parsed.path.lstrip("/") if parsed.path else "FREEPDB1"
         params["dsn"] = f"{host}:{port}/{service}"
+    return _with_wallet_params(_with_drcp_cclass(params, query_params), query_params)
+
+
+_ORACLE_WALLET_PARAMS = (
+    ("config_dir", "HINDSIGHT_API_ORACLE_CONFIG_DIR"),
+    ("wallet_location", "HINDSIGHT_API_ORACLE_WALLET_LOCATION"),
+    ("wallet_password", "HINDSIGHT_API_ORACLE_WALLET_PASSWORD"),
+)
+
+
+def _with_wallet_params(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
+    for key, env_name in _ORACLE_WALLET_PARAMS:
+        raw = query_params.get(key, [""])[0] or os.environ.get(env_name, "")
+        val = raw.strip()
+        if val:
+            params[key] = val
     return params
+
+
+def _with_drcp_cclass(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
+    cclass = _resolve_drcp_cclass(params["dsn"], query_params)
+    if cclass:
+        params["cclass"] = cclass
+    return params
+
+
+def _resolve_drcp_cclass(dsn: str, query_params: dict[str, list[str]]) -> str | None:
+    """Connection class for a DRCP DSN; dedicated DSNs never get one, even with ``?cclass=``."""
+    if not _is_drcp_dsn(dsn):
+        return None
+    explicit = query_params.get("cclass", [""])[0].strip()
+    return explicit or os.environ.get("HINDSIGHT_API_ORACLE_DRCP_CCLASS", "HINDSIGHT").strip() or None
+
+
+def _is_drcp_dsn(dsn: str) -> bool:
+    return bool(re.search(r"\(\s*SERVER\s*=\s*POOLED\s*\)|:POOLED(?:\b|$)", dsn, re.IGNORECASE))
+
+
+def _apply_drcp_pool_kwargs(pool_kwargs: dict[str, Any], oracledb_mod: Any) -> dict[str, Any]:
+    if pool_kwargs.get("cclass") and "purity" not in pool_kwargs:
+        purity_self = getattr(oracledb_mod, "PURITY_SELF", None)
+        if purity_self is not None:
+            pool_kwargs["purity"] = purity_self
+    return pool_kwargs
+
+
+@functools.lru_cache(maxsize=32)
+def _warn_invalid_int_env(env_name: str, raw: str, default: int) -> None:
+    # Cached so a typo is reported once, not on every fetch().
+    logger.warning(f"Invalid integer in {env_name}={raw!r}; using default {default}")
+
+
+def _parse_positive_int_env(env_name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(env_name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        _warn_invalid_int_env(env_name, raw, default)
+        return default
+
+
+def _oracle_fetch_tuning() -> tuple[int, int]:
+    return (
+        _parse_positive_int_env("HINDSIGHT_API_ORACLE_FETCH_ARRAYSIZE", 500, 1),
+        _parse_positive_int_env("HINDSIGHT_API_ORACLE_FETCH_PREFETCHROWS", 500, 0),
+    )
+
+
+def _flush_statement_cache(conn: Any) -> None:
+    """Drop cached cursors so SQL parsed under a previous schema cannot be reused."""
+    cache_size = getattr(conn, "stmtcachesize", 0)
+    if isinstance(cache_size, int) and cache_size > 0:
+        conn.stmtcachesize = 0
+        conn.stmtcachesize = cache_size
 
 
 async def _disable_parallel_dml(conn: Any, _requested_tag: str | None) -> None:
@@ -1344,6 +1433,9 @@ class OracleConnection(DatabaseConnection):
     async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list[ResultRow]:
         query, ignore_dup, ret_cols = _rewrite_pg_to_oracle(query)
         cursor = self._conn.cursor()
+        arraysize, prefetchrows = _oracle_fetch_tuning()
+        cursor.arraysize = arraysize
+        cursor.prefetchrows = prefetchrows
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
@@ -1534,6 +1626,8 @@ class OracleBackend(DatabaseBackend):
         # SESSION_USER so default-schema acquisitions can explicitly reset a
         # connection that was previously used for a tenant schema.
         self._default_schema: str | None = None
+        # Under DRCP the server session can carry a schema this client handle never set.
+        self._drcp_enabled = False
         self._acquire_warn_threshold_s: float = 1.0
 
     async def initialize(
@@ -1555,7 +1649,15 @@ class OracleBackend(DatabaseBackend):
         self._acquire_warn_threshold_s = get_config().db_acquire_warn_threshold_ms / 1000.0
 
         pool_kwargs: dict[str, Any] = {"min": min_size, "max": max_size, "stmtcachesize": statement_cache_size}
+        if acquire_timeout > 0:
+            pool_kwargs["wait_timeout"] = max(1, int(acquire_timeout * 1000))
+            timedwait_mode = getattr(oracledb, "POOL_GETMODE_TIMEDWAIT", None)
+            if timedwait_mode is not None:
+                pool_kwargs["getmode"] = timedwait_mode
         pool_kwargs.update(_oracle_connect_params(dsn))
+        _apply_drcp_pool_kwargs(pool_kwargs, oracledb)
+        # Keyed on the DSN, not cclass: an empty cclass override still uses pooled servers.
+        self._drcp_enabled = _is_drcp_dsn(pool_kwargs["dsn"])
 
         self._pool = oracledb.create_pool_async(**pool_kwargs, session_callback=_disable_parallel_dml)
 
@@ -1573,31 +1675,66 @@ class OracleBackend(DatabaseBackend):
     def is_ready(self) -> bool:
         return self._pool is not None
 
+    async def _query_default_schema(self, cursor: Any) -> str:
+        if self._default_schema is not None:
+            return self._default_schema
+        await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
+        row = await cursor.fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
+        self._default_schema = str(row[0])
+        return self._default_schema
+
+    def _apply_native_current_schema(self, conn: Any, target_schema: str) -> None:
+        active_schema = conn.current_schema or self._default_schema
+        if active_schema != target_schema:
+            _flush_statement_cache(conn)
+            conn.current_schema = target_schema
+        elif self._drcp_enabled:
+            # The client-side value proves nothing about a reattached server session.
+            conn.current_schema = target_schema
+
     async def _set_session_schema(self, conn: Any) -> None:
         """Set the session schema on an Oracle connection.
 
-        Uses ALTER SESSION SET CURRENT_SCHEMA so that all unqualified table
-        references resolve to the tenant's schema. This is Oracle's equivalent
-        of PostgreSQL's SET search_path — fq_table() returns bare table names
-        for Oracle, relying on this session-level setting for isolation.
+        Uses ``conn.current_schema`` when available (python-oracledb piggybacks a
+        changed ``CURRENT_SCHEMA`` onto the next SQL execution with zero extra
+        round-trips). A dedicated session that already uses ``target_schema`` is left
+        alone; under DRCP the schema is assigned on every acquire. Falls back to
+        ``ALTER SESSION SET CURRENT_SCHEMA`` for minimal connection stubs that do not
+        expose ``current_schema``.
         """
         schema = get_current_schema()
+        is_default = not schema or schema == "public"
+        # Real python-oracledb connections expose ``current_schema`` as ``str | None``;
+        # bare test doubles (e.g. MagicMock) answer ``hasattr`` with a non-str mock object.
+        if isinstance(getattr(conn, "current_schema", False), (str, type(None))):
+            if self._default_schema is None:
+                cursor = conn.cursor()
+                try:
+                    await self._query_default_schema(cursor)
+                finally:
+                    cursor.close()
+            target_schema = self._default_schema if is_default else schema
+            assert target_schema is not None
+            self._apply_native_current_schema(conn, target_schema)
+            return
+
         cursor = conn.cursor()
         try:
-            if self._default_schema is None:
-                await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
-                row = await cursor.fetchone()
-                if not row or not row[0]:
-                    raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
-                self._default_schema = str(row[0])
-
-            target_schema = self._default_schema if not schema or schema == "public" else schema
+            target_schema = await self._query_default_schema(cursor) if is_default else schema
+            assert target_schema is not None
+            prev_schema = getattr(conn, "_hindsight_current_schema", self._default_schema)
+            if prev_schema != target_schema:
+                _flush_statement_cache(conn)
             safe_schema = target_schema.replace('"', '""')
             await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
+            try:
+                conn._hindsight_current_schema = target_schema
+            except AttributeError:
+                pass
         finally:
-            # oracledb's AsyncCursor.close() is synchronous (not a coroutine);
-            # awaiting it raises "object NoneType can't be used in 'await'
-            # expression" and aborts every acquire().
+            # oracledb's AsyncCursor.close() is synchronous (not a coroutine).
             cursor.close()
 
     def _pool_stats(self) -> PoolStats | None:
