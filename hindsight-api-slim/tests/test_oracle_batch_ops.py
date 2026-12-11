@@ -290,6 +290,10 @@ async def test_oracle_gather_table_stats_helper() -> None:
     assert "DBMS_STATS.GATHER_TABLE_STATS" in non_oracle_conn.executed[0][0]
     assert non_oracle_conn.executed[0][2] == {}
 
+    postgres_conn = _RecordingConn(backend_type="postgresql")
+    await gather_oracle_table_stats(postgres_conn, ["memory_units"], timeout=15.0)
+    assert postgres_conn.executed == []
+
     oracle_conn = _RecordingConn(backend_type="oracle")
     await gather_oracle_table_stats(oracle_conn, ["memory_units"], timeout=15.0)
     assert len(oracle_conn.executed) == 1

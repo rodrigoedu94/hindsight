@@ -254,8 +254,11 @@ async def gather_oracle_table_stats(
     timeout: float | None = None,
 ) -> None:
     """Gather table and local-index optimizer statistics after bulk Oracle loads."""
+    backend_type = getattr(conn, "backend_type", None)
+    if backend_type is not None and backend_type != "oracle":
+        return
     plsql = build_gather_table_stats_plsql(table_names)
-    if timeout is not None and getattr(conn, "backend_type", None) == "oracle":
+    if timeout is not None and backend_type == "oracle":
         await conn.execute(plsql, timeout=timeout)
         return
     await conn.execute(plsql)
