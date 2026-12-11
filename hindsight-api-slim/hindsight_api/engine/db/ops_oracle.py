@@ -15,6 +15,14 @@ from typing import cast
 
 from ...config import get_config
 from ...schema_context import get_current_schema
+from ._oracle_helpers import (
+    build_temporal_neighbor_payload,
+    build_temporal_neighbors_sql,
+    dedup_sorted_reassert_items,
+    execute_oracle_batch_insert,
+    lock_existing_entity_ids,
+    map_entity_ids_by_name,
+)
 from .base import DatabaseConnection
 from .ops import (
     ClaimedOperations,
@@ -286,11 +294,6 @@ class OracleOps(DataAccessOps):
                 if not _VANISHED_UNIT_FK.search(str(e)):
                     raise
 
-    @staticmethod
-    def _normalize_utc_timestamp(value: datetime | str) -> datetime:
-        dt = datetime.fromisoformat(value) if isinstance(value, str) else value
-        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-
     async def _fetch_entities_by_names(
         self,
         conn: DatabaseConnection,
@@ -346,31 +349,11 @@ class OracleOps(DataAccessOps):
             VALUES ($1, $2, $3, $3, 0, $4)
             ON CONFLICT (bank_id, LOWER(canonical_name)) DO NOTHING
             """
-        if isinstance(conn, OracleConnection):
-            for start in range(0, len(rows_data), 5000):
-                await conn.executemany_filtered(
-                    insert_query,
-                    rows_data[start : start + 5000],
-                    is_ignored_error=lambda _err: False,
-                )
-        else:
-            for start in range(0, len(rows_data), 5000):
-                await conn.executemany(insert_query, rows_data[start : start + 5000])
-
+        await execute_oracle_batch_insert(
+            conn, insert_query, rows_data, use_filtered=isinstance(conn, OracleConnection)
+        )
         rows = await self._fetch_entities_by_names(conn, table, bank_id, [name for name, _, _ in sorted_entries])
-        id_by_name: dict[str, str] = {}
-        for row in rows:
-            row_id = row["id"]
-            input_name = row.get("input_name")
-            if isinstance(input_name, str) and input_name:
-                id_by_name[input_name.lower()] = row_id
-            canonical_name = row.get("canonical_name")
-            if isinstance(canonical_name, str) and canonical_name:
-                id_by_name.setdefault(canonical_name.lower(), row_id)
-            name_lower = row.get("name_lower")
-            if isinstance(name_lower, str) and name_lower:
-                id_by_name.setdefault(name_lower, row_id)
-        return id_by_name
+        return map_entity_ids_by_name(rows)
 
     async def fetch_missing_entity_ids(
         self,
@@ -393,28 +376,10 @@ class OracleOps(DataAccessOps):
         if not entity_ids:
             return
         # Deduplicate and sort ascending by id so concurrent reasserts lock in deterministic order (ORA-00060).
-        seen_ids: set[str] = set()
-        sorted_items: list[tuple[str, str, str]] = []
-        for entity_id, canonical_name, kind in sorted(
-            zip(entity_ids, canonical_names, entity_kinds),
-            key=lambda item: str(item[0]),
-        ):
-            eid_str = str(entity_id)
-            if eid_str in seen_ids:
-                continue
-            seen_ids.add(eid_str)
-            sorted_items.append((eid_str, canonical_name, kind))
-
-        locked_ids: set[str] = set()
-        sorted_ids = [item[0] for item in sorted_items]
-        for start in range(0, len(sorted_ids), ORACLE_IN_LIST_LIMIT):
-            locked_rows = await conn.fetch(
-                f"SELECT id FROM {table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
-                sorted_ids[start : start + ORACLE_IN_LIST_LIMIT],
-            )
-            for row in locked_rows:
-                locked_ids.add(str(row["id"]))
-
+        sorted_items = dedup_sorted_reassert_items(entity_ids, canonical_names, entity_kinds)
+        locked_ids = await lock_existing_entity_ids(
+            conn, table, [item[0] for item in sorted_items], ORACLE_IN_LIST_LIMIT
+        )
         lit_bank_id = OracleLiteralStr(bank_id)
         missing_rows = [
             (eid, lit_bank_id, canonical_name, kind)
@@ -423,21 +388,14 @@ class OracleOps(DataAccessOps):
         ]
         if not missing_rows:
             return
-
         insert_query = f"""
             INSERT INTO {table} (id, bank_id, canonical_name, entity_kind)
             VALUES ($1, $2, $3, $4)
             ON CONFLICT DO NOTHING
             """
-        if isinstance(conn, OracleConnection):
-            for start in range(0, len(missing_rows), 5000):
-                await conn.executemany_filtered(
-                    insert_query,
-                    missing_rows[start : start + 5000],
-                    is_ignored_error=lambda _err: False,
-                )
-            return
-        await conn.executemany(insert_query, missing_rows)
+        await execute_oracle_batch_insert(
+            conn, insert_query, missing_rows, use_filtered=isinstance(conn, OracleConnection)
+        )
 
     async def bulk_insert_unit_entities(
         self,
@@ -775,83 +733,16 @@ class OracleOps(DataAccessOps):
             return []
         lit_bank_id = OracleLiteralStr(bank_id)
         step = max(1, batch_size)
+        sql = build_temporal_neighbors_sql(mu_table)
         rows: list[ResultRow] = []
         for start in range(0, len(lateral_unit_ids), step):
             end = min(start + step, len(lateral_unit_ids))
-            payload = [
-                {
-                    "id": str(uid),
-                    "edate": self._normalize_utc_timestamp(edate)
-                    .astimezone(UTC)
-                    .strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
-                    "ftype": ftype,
-                }
-                for uid, edate, ftype in zip(
-                    lateral_unit_ids[start:end],
-                    lateral_event_dates[start:end],
-                    lateral_fact_types[start:end],
-                )
-            ]
-            batch_rows = await conn.fetch(
-                f"""
-                WITH src AS (
-                    SELECT jt.unit_id AS from_id,
-                           HEXTORAW(REPLACE(jt.unit_id, '-', '')) AS unit_raw,
-                           TO_TIMESTAMP_TZ(jt.event_date_str, 'YYYY-MM-DD"T"HH24:MI:SS.FFTZH:TZM') AS event_date,
-                           jt.fact_type AS fact_type
-                    FROM JSON_TABLE(
-                        $1, '$[*]' COLUMNS (
-                            unit_id VARCHAR2(36) PATH '$.id',
-                            event_date_str VARCHAR2(64) PATH '$.edate',
-                            fact_type VARCHAR2(64) PATH '$.ftype'
-                        )
-                    ) jt
-                ),
-                combined AS (
-                    SELECT src.from_id, bwd.id, bwd.event_date, bwd.time_diff_hours
-                    FROM src
-                    CROSS APPLY (
-                        SELECT mu.id, mu.event_date,
-                               ABS(EXTRACT(DAY FROM (mu.event_date - src.event_date)) * 24
-                                   + EXTRACT(HOUR FROM (mu.event_date - src.event_date))) AS time_diff_hours
-                        FROM {mu_table} mu
-                        WHERE mu.bank_id = $2
-                          AND mu.fact_type = src.fact_type
-                          AND mu.event_date <= src.event_date
-                          AND mu.id != src.unit_raw
-                        ORDER BY mu.event_date DESC
-                        FETCH FIRST $3 ROWS ONLY
-                    ) bwd
-                    UNION ALL
-                    SELECT src.from_id, fwd.id, fwd.event_date, fwd.time_diff_hours
-                    FROM src
-                    CROSS APPLY (
-                        SELECT mu.id, mu.event_date,
-                               ABS(EXTRACT(DAY FROM (mu.event_date - src.event_date)) * 24
-                                   + EXTRACT(HOUR FROM (mu.event_date - src.event_date))) AS time_diff_hours
-                        FROM {mu_table} mu
-                        WHERE mu.bank_id = $2
-                          AND mu.fact_type = src.fact_type
-                          AND mu.event_date > src.event_date
-                          AND mu.id != src.unit_raw
-                        ORDER BY mu.event_date ASC
-                        FETCH FIRST $3 ROWS ONLY
-                    ) fwd
-                )
-                SELECT from_id, id, event_date, time_diff_hours FROM (
-                    SELECT combined.*,
-                           ROW_NUMBER() OVER (
-                               PARTITION BY combined.from_id
-                               ORDER BY combined.time_diff_hours
-                           ) AS rn
-                    FROM combined
-                ) ranked
-                WHERE rn <= $3
-                """,
-                payload,
-                lit_bank_id,
-                half_limit,
+            payload = build_temporal_neighbor_payload(
+                lateral_unit_ids[start:end],
+                lateral_event_dates[start:end],
+                lateral_fact_types[start:end],
             )
+            batch_rows = await conn.fetch(sql, payload, lit_bank_id, half_limit)
             rows.extend(cast("list[ResultRow]", batch_rows))
         return rows
 

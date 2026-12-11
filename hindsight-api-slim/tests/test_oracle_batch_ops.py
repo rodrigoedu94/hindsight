@@ -9,6 +9,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -19,6 +20,10 @@ from hindsight_api.engine.db._oracle_helpers import (
 )
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr
+
+_UUID_BANK = "11111111-2222-3333-4444-555555555555"
+_ID_A = "00000000-0000-0000-0000-000000000001"
+_ID_B = "00000000-0000-0000-0000-000000000002"
 
 
 @contextmanager
@@ -48,6 +53,45 @@ def _fake_oracledb_module():
         sys.modules.pop("oracledb", None)
 
 
+def _stub_entity_lookup(n: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    desc = [("ID",), ("CANONICAL_NAME",), ("NAME_LOWER",), ("INPUT_NAME",)]
+    return desc, [(uuid.uuid4().bytes, f"Entity {i}", f"entity {i}", f"Entity {i}") for i in range(n)]
+
+
+def _stub_entity_locks(n: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    # Leave one row unreturned so reassert also exercises the batch re-insert path.
+    return [("ID",)], [(uuid.uuid4().bytes,) for _ in range(max(0, n - 1))]
+
+
+def _stub_unit_locks(n: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    return [("ID",)], [(uuid.uuid4().bytes,) for _ in range(n)]
+
+
+def _stub_postings(n: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    return [("ENTITY_ID",), ("N",)], [(uuid.uuid4().bytes, 1) for _ in range(n)]
+
+
+def _stub_temporal(_n: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    desc = [("FROM_ID",), ("ID",), ("EVENT_DATE",), ("TIME_DIFF_HOURS",)]
+    return desc, [(str(uuid.uuid4()), uuid.uuid4().bytes, datetime.now(UTC), 1.0)]
+
+
+_STUB_HANDLERS = (
+    ("INPUT_NAME", _stub_entity_lookup),
+    ("FROM ENTITIES", _stub_entity_locks),
+    ("FROM MEMORY_UNITS", _stub_unit_locks),
+    ("FROM UNIT_ENTITIES", _stub_postings),
+    ("TIME_DIFF_HOURS", _stub_temporal),
+)
+
+
+def _stub_rows_for_query(upper: str, entity_count: int) -> tuple[list[tuple[str, ...]], list[tuple]]:
+    for marker, builder in _STUB_HANDLERS:
+        if marker in upper:
+            return builder(entity_count)
+    return [], []
+
+
 class _CountingRawCursor:
     def __init__(self, conn: "_CountingRawConn") -> None:
         self._conn = conn
@@ -62,30 +106,10 @@ class _CountingRawCursor:
 
     async def execute(self, query: str, params: dict | None = None) -> None:
         upper = query.lstrip().upper()
-        if upper.startswith("SAVEPOINT") or upper.startswith("ROLLBACK"):
+        if upper.startswith(("SAVEPOINT", "ROLLBACK")):
             return
         self._conn.execute_calls.append((query, params))
-        self._rows = []
-        if "FROM ENTITIES" in upper and "INPUT_NAME" in upper:
-            self.description = [("ID",), ("CANONICAL_NAME",), ("NAME_LOWER",), ("INPUT_NAME",)]
-            self._rows = [
-                (uuid.uuid4().bytes, f"Entity {i}", f"entity {i}", f"Entity {i}")
-                for i in range(self._conn.entity_count)
-            ]
-        elif "FROM ENTITIES" in upper and "FOR UPDATE" in upper:
-            self.description = [("ID",)]
-            # Leave one row unreturned so reassert also exercises the batch re-insert path.
-            self._rows = [(uuid.uuid4().bytes,) for _ in range(max(0, self._conn.entity_count - 1))]
-        elif "FROM MEMORY_UNITS" in upper and "FOR UPDATE" in upper:
-            self.description = [("ID",)]
-            self._rows = [(uuid.uuid4().bytes,) for _ in range(self._conn.entity_count)]
-        elif "FROM UNIT_ENTITIES" in upper:
-            self.description = [("ENTITY_ID",), ("N",)]
-            self._rows = [(uuid.uuid4().bytes, 1) for _ in range(self._conn.entity_count)]
-        elif "TIME_DIFF_HOURS" in upper:
-            self.description = [("FROM_ID",), ("ID",), ("EVENT_DATE",), ("TIME_DIFF_HOURS",)]
-            now = datetime.now(UTC)
-            self._rows = [(str(uuid.uuid4()), uuid.uuid4().bytes, now, 1.0)]
+        self.description, self._rows = _stub_rows_for_query(upper, self._conn.entity_count)
 
     async def executemany(self, query: str, params_list: list[dict], batcherrors: bool = False) -> None:
         self._conn.executemany_calls.append((query, params_list, batcherrors))
@@ -148,20 +172,22 @@ class _RecordingConn:
 
 
 @pytest.mark.asyncio
-async def test_oracle_ops_batch_methods_o1_behavior_and_lock_ordering() -> None:
+async def test_oracle_batch_ops_empty_inputs_are_noops() -> None:
     ops = OracleOps()
-
-    # Empty inputs cost zero DB round-trips.
     empty_conn = _RecordingConn()
     assert await ops.bulk_insert_entities(empty_conn, "entities", "b", [], [], []) == {}
     assert await ops.fetch_missing_entity_ids(empty_conn, "entities", "b", []) == []
     await ops.bulk_reassert_entities(empty_conn, "entities", "b", [], [], [])
     assert await ops.release_entity_postings(empty_conn, "q", "entities", "ue", "mu", "b", []) == 0
     assert await ops.fetch_temporal_neighbors(empty_conn, "mu", "b", [], [], [], 5) == []
-    assert not empty_conn.executed and not empty_conn.fetched and not empty_conn.executemany_calls
+    assert not empty_conn.executed
+    assert not empty_conn.fetched
+    assert not empty_conn.executemany_calls
 
-    # bulk_insert_entities sorts deterministically and uses OracleLiteralStr(bank_id).
-    uuid_bank = "11111111-2222-3333-4444-555555555555"
+
+@pytest.mark.asyncio
+async def test_oracle_bulk_insert_entities_sorts_and_wraps_bank_id() -> None:
+    ops = OracleOps()
     conn = _RecordingConn()
     conn.fetch_responses.append(
         [
@@ -170,67 +196,77 @@ async def test_oracle_ops_batch_methods_o1_behavior_and_lock_ordering() -> None:
         ]
     )
     out = await ops.bulk_insert_entities(
-        conn, "entities", uuid_bank, ["Bob", "Alice"], [None, None], ["label", "regular"]
+        conn, "entities", _UUID_BANK, ["Bob", "Alice"], [None, None], ["label", "regular"]
     )
     assert out == {"alice": "e-a", "bob": "e-b"}
     assert len(conn.executemany_calls) == 1
     assert [row[1] for row in conn.executemany_calls[0][1]] == ["Alice", "Bob"]
     assert isinstance(conn.executemany_calls[0][1][0][0], OracleLiteralStr)
-    assert len(conn.fetched) == 1 and "JSON_TABLE" in conn.fetched[0][0]
+    assert len(conn.fetched) == 1
+    assert "JSON_TABLE" in conn.fetched[0][0]
     assert isinstance(conn.fetched[0][1][0], OracleLiteralStr)
 
-    # bulk_reassert_entities locks ascending ORDER BY id FOR UPDATE and re-inserts only missing rows.
-    id_a = "00000000-0000-0000-0000-000000000001"
-    id_b = "00000000-0000-0000-0000-000000000002"
-    reassert_conn = _RecordingConn()
-    reassert_conn.fetch_responses.append([{"id": id_a}])
+
+@pytest.mark.asyncio
+async def test_oracle_bulk_reassert_entities_locks_in_id_order() -> None:
+    ops = OracleOps()
+    conn = _RecordingConn()
+    conn.fetch_responses.append([{"id": _ID_A}])
     await ops.bulk_reassert_entities(
-        reassert_conn,
+        conn,
         "entities",
-        uuid_bank,
-        [id_b, id_a, id_b],
+        _UUID_BANK,
+        [_ID_B, _ID_A, _ID_B],
         ["Bob", "Alice", "Bob"],
         ["label", "regular", "label"],
     )
-    assert len(reassert_conn.fetched) == 1
-    lock_sql, lock_args = reassert_conn.fetched[0]
+    assert len(conn.fetched) == 1
+    lock_sql, lock_args = conn.fetched[0]
     assert "ORDER BY id FOR UPDATE" in lock_sql
-    assert lock_args == ([id_a, id_b],)
-    assert len(reassert_conn.executemany_calls) == 1
-    reinsert_rows = reassert_conn.executemany_calls[0][1]
+    assert lock_args == ([_ID_A, _ID_B],)
+    assert len(conn.executemany_calls) == 1
+    reinsert_rows = conn.executemany_calls[0][1]
     assert len(reinsert_rows) == 1
-    assert reinsert_rows[0][0] == id_b
+    assert reinsert_rows[0][0] == _ID_B
     assert isinstance(reinsert_rows[0][1], OracleLiteralStr)
 
-    # release_entity_postings locks units ascending ORDER BY id FOR UPDATE before reading unit_entities.
-    rel_conn = _RecordingConn()
-    rel_conn.fetch_responses.append([{"id": "u1"}, {"id": "u2"}])
-    rel_conn.fetch_responses.append([{"entity_id": id_b, "n": 2}, {"entity_id": id_a, "n": 1}])
+
+@pytest.mark.asyncio
+async def test_oracle_release_entity_postings_locks_units_before_postings() -> None:
+    ops = OracleOps()
+    conn = _RecordingConn()
+    conn.fetch_responses.append([{"id": "u1"}, {"id": "u2"}])
+    conn.fetch_responses.append([{"entity_id": _ID_B, "n": 2}, {"entity_id": _ID_A, "n": 1}])
     enqueued = await ops.release_entity_postings(
-        rel_conn, "entity_maintenance_queue", "entities", "unit_entities", "memory_units", uuid_bank, ["u2", "u1", "u2"]
+        conn, "entity_maintenance_queue", "entities", "unit_entities", "memory_units", _UUID_BANK, ["u2", "u1", "u2"]
     )
     assert enqueued == 2
-    assert "ORDER BY id FOR UPDATE" in rel_conn.fetched[0][0]
-    assert rel_conn.fetched[0][1] == (["u1", "u2"],)
-    assert "FROM unit_entities" in rel_conn.fetched[1][0]
-    assert len(rel_conn.executemany_calls) == 2
+    assert "ORDER BY id FOR UPDATE" in conn.fetched[0][0]
+    assert conn.fetched[0][1] == (["u1", "u2"],)
+    assert "FROM unit_entities" in conn.fetched[1][0]
+    assert len(conn.executemany_calls) == 2
 
-    # fetch_temporal_neighbors batches into JSON_TABLE + CROSS APPLY with UTC ISO timestamps.
-    t_conn = _RecordingConn()
+
+@pytest.mark.asyncio
+async def test_oracle_fetch_temporal_neighbors_batches_with_utc_iso() -> None:
+    ops = OracleOps()
+    conn = _RecordingConn()
     t0 = datetime(2026, 12, 11, 10, 0, 0)  # naive datetime normalized to UTC
     t1 = datetime(2026, 12, 11, 11, 0, 0, tzinfo=UTC)
     await ops.fetch_temporal_neighbors(
-        t_conn,
+        conn,
         "memory_units",
-        uuid_bank,
+        _UUID_BANK,
         ["00000000-0000-0000-0000-000000000010", "00000000-0000-0000-0000-000000000011"],
         [t0, t1],
         ["world", "experience"],
         5,
     )
-    assert len(t_conn.fetched) == 1
-    t_sql, t_args = t_conn.fetched[0]
-    assert "JSON_TABLE" in t_sql and "CROSS APPLY" in t_sql and "PARTITION BY combined.from_id" in t_sql
+    assert len(conn.fetched) == 1
+    t_sql, t_args = conn.fetched[0]
+    assert "JSON_TABLE" in t_sql
+    assert "CROSS APPLY" in t_sql
+    assert "PARTITION BY combined.from_id" in t_sql
     assert t_args[0][0]["edate"] == "2026-12-11T10:00:00.000000+00:00"
     assert isinstance(t_args[1], OracleLiteralStr)
     assert t_args[2] == 5
@@ -260,20 +296,32 @@ async def test_oracle_gather_table_stats_helper() -> None:
     assert oracle_conn.executed[0][2] == {"timeout": 15.0}
 
 
+def _build_ops_benchmark_cases(ops: OracleOps, n: int) -> dict[str, Any]:
+    now = datetime.now(UTC)
+    names = [f"Entity {i}" for i in range(n)]
+    dates = [now] * n
+    kinds = ["regular"] * n
+    eids = sorted(str(uuid.uuid4()) for _ in range(n))
+    uids = [uuid.uuid4() for _ in range(n)]
+    edates = [now + timedelta(minutes=i) for i in range(n)]
+    ftypes = ["world"] * n
+    return {
+        "bulk_insert_entities": lambda c: ops.bulk_insert_entities(c, "entities", "bank-1", names, dates, kinds),
+        "fetch_missing_entity_ids": lambda c: ops.fetch_missing_entity_ids(c, "entities", "bank-1", names),
+        "bulk_reassert_entities": lambda c: ops.bulk_reassert_entities(c, "entities", "bank-1", eids, names, kinds),
+        "release_entity_postings": lambda c: ops.release_entity_postings(
+            c, "entity_maintenance_queue", "entities", "unit_entities", "memory_units", "bank-1", [str(u) for u in uids]
+        ),
+        "fetch_temporal_neighbors": lambda c: ops.fetch_temporal_neighbors(
+            c, "memory_units", "bank-1", uids, edates, ftypes, 5
+        ),
+    }
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("n", [50, 200])
 async def test_oracle_ops_batch_round_trip_benchmark_is_o1(n: int) -> None:
     """Deterministic round-trip count & timing proof: all 5 operations stay O(1) for N=50 and N=200."""
-    ops = OracleOps()
-    now = datetime.now(UTC)
-    names = [f"Entity {i}" for i in range(n)]
-    dates = [now for _ in range(n)]
-    kinds = ["regular" for _ in range(n)]
-    eids = sorted(str(uuid.uuid4()) for _ in range(n))
-    uids = [uuid.uuid4() for _ in range(n)]
-    edates = [now + timedelta(minutes=i) for i in range(n)]
-    ftypes = ["world" for _ in range(n)]
-
     expected_counts = {
         "bulk_insert_entities": (1, 1, 2),
         "fetch_missing_entity_ids": (1, 0, 1),
@@ -281,37 +329,17 @@ async def test_oracle_ops_batch_round_trip_benchmark_is_o1(n: int) -> None:
         "release_entity_postings": (2, 2, 4),
         "fetch_temporal_neighbors": (1, 0, 1),
     }
-
     with _fake_oracledb_module():
-        cases = {
-            "bulk_insert_entities": lambda c: ops.bulk_insert_entities(c, "entities", "bank-1", names, dates, kinds),
-            "fetch_missing_entity_ids": lambda c: ops.fetch_missing_entity_ids(c, "entities", "bank-1", names),
-            "bulk_reassert_entities": lambda c: ops.bulk_reassert_entities(c, "entities", "bank-1", eids, names, kinds),
-            "release_entity_postings": lambda c: ops.release_entity_postings(
-                c,
-                "entity_maintenance_queue",
-                "entities",
-                "unit_entities",
-                "memory_units",
-                "bank-1",
-                [str(u) for u in uids],
-            ),
-            "fetch_temporal_neighbors": lambda c: ops.fetch_temporal_neighbors(
-                c, "memory_units", "bank-1", uids, edates, ftypes, 5
-            ),
-        }
+        cases = _build_ops_benchmark_cases(OracleOps(), n)
         total_round_trips = 0
         for label, fn in cases.items():
             raw = _CountingRawConn(n)
-            conn = OracleConnection(raw)
             t0 = time.perf_counter()
-            await fn(conn)
+            await fn(OracleConnection(raw))
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            exp_exec, exp_em, exp_tot = expected_counts[label]
-            assert (len(raw.execute_calls), len(raw.executemany_calls), raw.total_round_trips) == (
-                exp_exec,
-                exp_em,
-                exp_tot,
-            ), f"{label} (N={n}) exceeded O(1) round-trip budget in {elapsed_ms:.3f} ms"
+            actual = (len(raw.execute_calls), len(raw.executemany_calls), raw.total_round_trips)
+            assert actual == expected_counts[label], (
+                f"{label} (N={n}) exceeded O(1) round-trip budget in {elapsed_ms:.3f} ms"
+            )
             total_round_trips += raw.total_round_trips
         assert total_round_trips == 10

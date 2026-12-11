@@ -8,6 +8,7 @@ import re
 import time
 import uuid as _uuid_mod
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -258,3 +259,158 @@ async def gather_oracle_table_stats(
         await conn.execute(plsql, timeout=timeout)
         return
     await conn.execute(plsql)
+
+
+_BATCH_INSERT_CHUNK_SIZE = 5000
+
+
+async def execute_oracle_batch_insert(
+    conn: Any,
+    query: str,
+    rows_data: Sequence[tuple[Any, ...]],
+    *,
+    use_filtered: bool = False,
+) -> None:
+    """Execute a chunked batch insert via ``executemany_filtered`` when requested."""
+    for start in range(0, len(rows_data), _BATCH_INSERT_CHUNK_SIZE):
+        chunk = rows_data[start : start + _BATCH_INSERT_CHUNK_SIZE]
+        if use_filtered:
+            await conn.executemany_filtered(query, chunk, is_ignored_error=lambda _err: False)
+        else:
+            await conn.executemany(query, chunk)
+
+
+def map_entity_ids_by_name(rows: Sequence[Any]) -> dict[str, str]:
+    """Map fetched entity rows to their lowercase lookup names."""
+    id_by_name: dict[str, str] = {}
+    for row in rows:
+        row_id = row["id"]
+        _record_name_key(id_by_name, row.get("input_name"), row_id, overwrite=True)
+        _record_name_key(id_by_name, row.get("canonical_name"), row_id, overwrite=False)
+        _record_name_key(id_by_name, row.get("name_lower"), row_id, overwrite=False)
+    return id_by_name
+
+
+def _record_name_key(target: dict[str, str], raw_name: Any, row_id: str, *, overwrite: bool) -> None:
+    if not isinstance(raw_name, str) or not raw_name:
+        return
+    key = raw_name.lower()
+    if overwrite:
+        target[key] = row_id
+    else:
+        target.setdefault(key, row_id)
+
+
+def dedup_sorted_reassert_items(
+    entity_ids: Sequence[Any],
+    canonical_names: Sequence[str],
+    entity_kinds: Sequence[str],
+) -> list[tuple[str, str, str]]:
+    """Deduplicate and sort entity reassertion rows ascending by id for deterministic locking."""
+    seen_ids: set[str] = set()
+    sorted_items: list[tuple[str, str, str]] = []
+    for entity_id, canonical_name, kind in sorted(
+        zip(entity_ids, canonical_names, entity_kinds),
+        key=lambda item: str(item[0]),
+    ):
+        eid_str = str(entity_id)
+        if eid_str not in seen_ids:
+            seen_ids.add(eid_str)
+            sorted_items.append((eid_str, canonical_name, kind))
+    return sorted_items
+
+
+async def lock_existing_entity_ids(
+    conn: Any,
+    table: str,
+    sorted_ids: Sequence[str],
+    in_list_limit: int,
+) -> set[str]:
+    """Lock existing entity rows in deterministic id chunks and return the locked id set."""
+    locked_ids: set[str] = set()
+    for start in range(0, len(sorted_ids), in_list_limit):
+        locked_rows = await conn.fetch(
+            f"SELECT id FROM {table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
+            sorted_ids[start : start + in_list_limit],
+        )
+        locked_ids.update(str(row["id"]) for row in locked_rows)
+    return locked_ids
+
+
+def build_temporal_neighbor_payload(
+    unit_ids: Sequence[Any],
+    event_dates: Sequence[datetime | str],
+    fact_types: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Serialize a batch of temporal neighbor query seeds into JSON_TABLE rows."""
+    payload: list[dict[str, Any]] = []
+    for uid, edate, ftype in zip(unit_ids, event_dates, fact_types):
+        dt = datetime.fromisoformat(edate) if isinstance(edate, str) else edate
+        utc_dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+        payload.append(
+            {
+                "id": str(uid),
+                "edate": utc_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+                "ftype": ftype,
+            }
+        )
+    return payload
+
+
+def build_temporal_neighbors_sql(mu_table: str) -> str:
+    """Return the batched JSON_TABLE + CROSS APPLY query for temporal neighbors."""
+    return f"""
+                WITH src AS (
+                    SELECT jt.unit_id AS from_id,
+                           HEXTORAW(REPLACE(jt.unit_id, '-', '')) AS unit_raw,
+                           TO_TIMESTAMP_TZ(jt.event_date_str, 'YYYY-MM-DD"T"HH24:MI:SS.FFTZH:TZM') AS event_date,
+                           jt.fact_type AS fact_type
+                    FROM JSON_TABLE(
+                        $1, '$[*]' COLUMNS (
+                            unit_id VARCHAR2(36) PATH '$.id',
+                            event_date_str VARCHAR2(64) PATH '$.edate',
+                            fact_type VARCHAR2(64) PATH '$.ftype'
+                        )
+                    ) jt
+                ),
+                combined AS (
+                    SELECT src.from_id, bwd.id, bwd.event_date, bwd.time_diff_hours
+                    FROM src
+                    CROSS APPLY (
+                        SELECT mu.id, mu.event_date,
+                               ABS(EXTRACT(DAY FROM (mu.event_date - src.event_date)) * 24
+                                   + EXTRACT(HOUR FROM (mu.event_date - src.event_date))) AS time_diff_hours
+                        FROM {mu_table} mu
+                        WHERE mu.bank_id = $2
+                          AND mu.fact_type = src.fact_type
+                          AND mu.event_date <= src.event_date
+                          AND mu.id != src.unit_raw
+                        ORDER BY mu.event_date DESC
+                        FETCH FIRST $3 ROWS ONLY
+                    ) bwd
+                    UNION ALL
+                    SELECT src.from_id, fwd.id, fwd.event_date, fwd.time_diff_hours
+                    FROM src
+                    CROSS APPLY (
+                        SELECT mu.id, mu.event_date,
+                               ABS(EXTRACT(DAY FROM (mu.event_date - src.event_date)) * 24
+                                   + EXTRACT(HOUR FROM (mu.event_date - src.event_date))) AS time_diff_hours
+                        FROM {mu_table} mu
+                        WHERE mu.bank_id = $2
+                          AND mu.fact_type = src.fact_type
+                          AND mu.event_date > src.event_date
+                          AND mu.id != src.unit_raw
+                        ORDER BY mu.event_date ASC
+                        FETCH FIRST $3 ROWS ONLY
+                    ) fwd
+                )
+                SELECT from_id, id, event_date, time_diff_hours FROM (
+                    SELECT combined.*,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY combined.from_id
+                               ORDER BY combined.time_diff_hours
+                           ) AS rn
+                    FROM combined
+                ) ranked
+                WHERE rn <= $3
+                """
