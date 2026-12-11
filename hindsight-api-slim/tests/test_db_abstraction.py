@@ -766,6 +766,123 @@ class TestOracleQueryRewriter:
         assert list(rows[0]["4"]) == pytest.approx([0.123456789, -0.5])
         assert rows[0]["5"] == "t1"
 
+    def test_executemany_ignore_dup_uses_batcherrors_in_single_call(self, monkeypatch):
+        """ON CONFLICT DO NOTHING batches via executemany(..., batcherrors=True) and drops only ORA-00001."""
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        class _FakeDatabaseError(Exception):
+            pass
+
+        monkeypatch.setitem(
+            sys.modules,
+            "oracledb",
+            types.SimpleNamespace(
+                DatabaseError=_FakeDatabaseError,
+                DB_TYPE_CLOB="CLOB",
+                defaults=types.SimpleNamespace(fetch_lobs=False),
+            ),
+        )
+
+        cursor = MagicMock()
+        cursor.execute = AsyncMock()
+        cursor.executemany = AsyncMock()
+        cursor.getbatcherrors = MagicMock(
+            return_value=[types.SimpleNamespace(code=1, offset=1, message="ORA-00001: unique constraint violated")]
+        )
+        raw = MagicMock()
+        raw.cursor.return_value = cursor
+        conn = OracleConnection(raw)
+
+        asyncio.run(
+            conn.executemany(
+                "INSERT INTO unit_entities (unit_id, entity_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                [("u1", "e1"), ("u2", "e2"), ("u3", "e3")],
+            )
+        )
+
+        cursor.execute.assert_not_awaited()
+        cursor.executemany.assert_awaited_once()
+        assert cursor.executemany.await_args.kwargs == {"batcherrors": True}
+        assert len(cursor.executemany.await_args.args[1]) == 3
+
+        # Empty input stays a zero-roundtrip no-op.
+        cursor.executemany.reset_mock()
+        asyncio.run(
+            conn.executemany(
+                "INSERT INTO unit_entities (unit_id, entity_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                [],
+            )
+        )
+        cursor.executemany.assert_not_awaited()
+        cursor.execute.assert_not_awaited()
+
+        # Non-ORA-00001 batch errors propagate as DatabaseError with code and offset.
+        cursor.getbatcherrors.return_value = [
+            types.SimpleNamespace(code=2291, offset=2, message="ORA-02291: integrity constraint violated")
+        ]
+        with pytest.raises(_FakeDatabaseError) as exc_info:
+            asyncio.run(
+                conn.executemany(
+                    "INSERT INTO unit_entities (unit_id, entity_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                    [("u1", "e1"), ("u2", "e2"), ("u3", "e3")],
+                )
+            )
+        assert exc_info.value.code == 2291
+        assert exc_info.value.offset == 2
+
+    def test_executemany_ignore_dup_falls_back_only_for_large_lob_rows(self, monkeypatch):
+        """Rows with >32 KB text use temporary LOBs row-by-row while normal rows batch in one call."""
+        import sys
+        import types
+        from unittest.mock import MagicMock
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        class _FakeLob:
+            def __init__(self) -> None:
+                self.written: object = None
+
+            async def write(self, data: object) -> None:
+                self.written = data
+
+        monkeypatch.setitem(
+            sys.modules,
+            "oracledb",
+            types.SimpleNamespace(
+                DatabaseError=RuntimeError,
+                DB_TYPE_CLOB="CLOB",
+                DB_TYPE_BLOB="BLOB",
+                defaults=types.SimpleNamespace(fetch_lobs=False),
+            ),
+        )
+
+        cursor = MagicMock()
+        cursor.execute = AsyncMock()
+        cursor.executemany = AsyncMock()
+        cursor.getbatcherrors = MagicMock(return_value=[])
+        raw = MagicMock()
+        raw.cursor.return_value = cursor
+        raw.createlob = AsyncMock(side_effect=lambda _t: _FakeLob())
+        conn = OracleConnection(raw)
+
+        huge_text = "x" * 33000
+        asyncio.run(
+            conn.executemany(
+                "INSERT INTO attachments (id, payload) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                [("a1", "small-1"), ("a2", huge_text), ("a3", "small-2")],
+            )
+        )
+
+        assert cursor.executemany.await_count == 2
+        assert [len(call.args[1]) for call in cursor.executemany.await_args_list] == [1, 1]
+        cursor.execute.assert_awaited_once()
+        assert isinstance(cursor.execute.await_args.args[1]["2"], _FakeLob)
+        assert cursor.execute.await_args.args[1]["2"].written == huge_text
+
     def test_merge_upsert_binds_the_using_embedding_as_native_vector(self):
         """ON CONFLICT DO UPDATE rewrites to MERGE: the bind key hides in `SELECT :N AS
         embedding` — not in an assignment or INSERT column list — so a SET clause that

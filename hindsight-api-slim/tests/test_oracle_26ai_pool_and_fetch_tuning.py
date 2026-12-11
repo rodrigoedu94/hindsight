@@ -424,6 +424,58 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
         asyncio.run(_run())
         cursor.execute.assert_awaited_once()
 
+    def test_oracle_indb_client_fetch_json_table_batch_sets_arraysize_and_prefetchrows(self) -> None:
+        fake_cursor = MagicMock()
+        fake_cursor.execute = AsyncMock(return_value=None)
+        fake_cursor.fetchall = AsyncMock(return_value=[(1, 0.9), (2, 0.8), (3, 0.7)])
+        fake_cursor.close = MagicMock()
+        fake_conn = MagicMock()
+        fake_conn.cursor.return_value = fake_cursor
+        fake_conn.call_timeout = 0
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=fake_conn), release=AsyncMock())
+        client = OracleInDbClient(database_url="oracle://u:p@localhost:1521/FREEPDB1", schema="TENANT_B")
+
+        async def _run() -> list[object]:
+            with (
+                patch.object(client, "_get_pool", AsyncMock(return_value=pool)),
+                patch(
+                    "hindsight_api.engine.oracle_indb._import_oracledb",
+                    return_value=types.SimpleNamespace(DB_TYPE_JSON="DB_TYPE_JSON"),
+                ),
+            ):
+                return await client.fetch_json_table_batch("SELECT 1 FROM DUAL", ["a", "b", "c"])
+
+        result = asyncio.run(_run())
+        self.assertEqual(result, [0.9, 0.8, 0.7])
+        self.assertEqual(fake_cursor.arraysize, 3)
+        self.assertEqual(fake_cursor.prefetchrows, 4)
+
+    def test_oracle_indb_client_stmtcachesize_uses_config_with_fallback_50(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_create_pool_async(**kwargs: object) -> object:
+            captured.update(kwargs)
+            return object()
+
+        fake_oracledb = types.SimpleNamespace(PURITY_SELF=2, create_pool_async=fake_create_pool_async)
+
+        async def _create_with_cfg(stmt_cache_value: object) -> object:
+            loop = asyncio.get_running_loop()
+            _loop_pools.pop(loop, None)
+            captured.clear()
+            client = OracleInDbClient(database_url="oracle://u:p@localhost:1521/FREEPDB1", max_concurrent=4)
+            fake_cfg = types.SimpleNamespace(oracle_statement_cache_size=stmt_cache_value)
+            with (
+                patch("hindsight_api.engine.oracle_indb._import_oracledb", return_value=fake_oracledb),
+                patch("hindsight_api.config.get_config", return_value=fake_cfg),
+            ):
+                await client._get_pool()
+            return captured.get("stmtcachesize")
+
+        self.assertEqual(asyncio.run(_create_with_cfg(120)), 120)
+        self.assertEqual(asyncio.run(_create_with_cfg(0)), 50)
+        self.assertEqual(asyncio.run(_create_with_cfg(None)), 50)
+
 
 if __name__ == "__main__":
     unittest.main()
