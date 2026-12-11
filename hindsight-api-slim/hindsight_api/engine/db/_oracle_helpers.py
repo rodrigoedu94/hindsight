@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 import uuid as _uuid_mod
+from collections.abc import Sequence
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -186,3 +188,73 @@ async def finalize_session_conn(release_or_drop: Any, pool: Any, conn: Any, outc
         await _release_or_drop_on_error(release_or_drop, pool, conn)
         return
     await release_or_drop(pool, conn, broken=False)
+
+
+ORACLE_POST_LOAD_STATS_TABLES: tuple[str, ...] = (
+    "MEMORY_UNITS",
+    "ENTITIES",
+    "UNIT_ENTITIES",
+    "MEMORY_LINKS",
+    "KB_DOCUMENTS",
+    "KB_PASSAGES",
+    "KB_PASSAGE_VECTORS",
+)
+_ORACLE_TABLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
+
+
+def build_gather_table_stats_plsql(
+    table_names: Sequence[str] = ORACLE_POST_LOAD_STATS_TABLES,
+) -> str:
+    """Build an idempotent PL/SQL block to gather Oracle CBO stats on existing tables."""
+    normalized: list[str] = []
+    for name in table_names:
+        cleaned = name.strip().upper()
+        if not _ORACLE_TABLE_IDENT_RE.fullmatch(cleaned):
+            raise ValueError(f"Invalid Oracle table identifier {name!r}")
+        normalized.append(cleaned)
+    if not normalized:
+        return "BEGIN NULL; END;"
+
+    stmts = []
+    for table in normalized:
+        stmts.append(
+            "SELECT COUNT(*) INTO v_exists FROM all_tables "
+            f"WHERE owner = v_owner AND table_name = '{table}';\n"
+            "    IF v_exists > 0 THEN\n"
+            "        BEGIN\n"
+            "            DBMS_STATS.GATHER_TABLE_STATS(\n"
+            "                ownname          => v_owner,\n"
+            f"                tabname          => '{table}',\n"
+            "                estimate_percent => DBMS_STATS.AUTO_SAMPLE_SIZE,\n"
+            "                method_opt       => 'FOR ALL COLUMNS SIZE AUTO',\n"
+            "                cascade          => TRUE\n"
+            "            );\n"
+            "        EXCEPTION\n"
+            "            WHEN OTHERS THEN\n"
+            "                IF SQLCODE IN (-20005) THEN NULL; ELSE RAISE; END IF;\n"
+            "        END;\n"
+            "    END IF;"
+        )
+    body = "\n    ".join(stmts)
+    return (
+        "DECLARE\n"
+        "    v_owner VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');\n"
+        "    v_exists NUMBER;\n"
+        "BEGIN\n"
+        f"    {body}\n"
+        "END;"
+    )
+
+
+async def gather_oracle_table_stats(
+    conn: Any,
+    table_names: Sequence[str] = ORACLE_POST_LOAD_STATS_TABLES,
+    *,
+    timeout: float | None = None,
+) -> None:
+    """Gather table and local-index optimizer statistics after bulk Oracle loads."""
+    plsql = build_gather_table_stats_plsql(table_names)
+    if timeout is not None and getattr(conn, "backend_type", None) == "oracle":
+        await conn.execute(plsql, timeout=timeout)
+        return
+    await conn.execute(plsql)
