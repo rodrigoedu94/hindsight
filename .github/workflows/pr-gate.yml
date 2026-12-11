@@ -82,8 +82,7 @@ jobs:
             git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD > "$CHANGED_FILE"
           elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "$BEFORE_SHA" >/dev/null 2>&1; then
             git diff --name-only --diff-filter=ACMR "$BEFORE_SHA" "${{ github.sha }}" > "$CHANGED_FILE"
-          elif git rev-parse --verify "origin/${{ github.event.repository.default_branch }}" >/dev/null 2>&1 && [ "$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD)" != "$(git rev-parse HEAD)" ]; then
-            MERGE_BASE="$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD)"
+          elif MERGE_BASE="$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD 2>/dev/null)" && [ "$MERGE_BASE" != "$(git rev-parse HEAD)" ]; then
             git diff --name-only --diff-filter=ACMR "$MERGE_BASE" HEAD > "$CHANGED_FILE"
           elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
             FULL_API_CHECK=true
