@@ -8,11 +8,17 @@ variable-length edges) to avoid ``ORA-40998``.
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 from typing import Any, cast
 
 from ...db.ops import LinkExpansionRows, UpdatedWindow, memory_unit_columns
 from ...db.oracle import OracleLiteralStr
+
+
+def _pgq_window_clause(window: UpdatedWindow, alias: str) -> str:
+    # GRAPH_TABLE rejects the driver's inferred DATE bind in timestamp predicates.
+    return re.sub(r"\$\d+", r"CAST(\g<0> AS TIMESTAMP WITH TIME ZONE)", window.clause(alias))
 
 
 def build_pgq_entity_expansion_cte(
@@ -34,7 +40,7 @@ def build_pgq_entity_expansion_cte(
                     WHERE src.id = ANY($1::uuid[])
                       AND dst.id != ALL($1::uuid[])
                       AND dst.fact_type = $2
-                      {window.clause("dst")}
+                      {_pgq_window_clause(window, "dst")}
                     COLUMNS (
                         e.id AS entity_id,
                         dst.id AS unit_id
@@ -89,7 +95,7 @@ def _pgq_semantic_scores_cte(graph_name: str, fact_type_sql: str, window: Update
                           AND l.link_type = 'semantic'
                           AND dst.fact_type = {fact_type_sql}
                           AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
+                          {_pgq_window_clause(window, "dst")}
                         COLUMNS (
                             dst.id AS id,
                             l.weight AS weight
@@ -126,7 +132,7 @@ def build_pgq_semantic_causal_cte(
                           AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = $2
                           AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
+                          {_pgq_window_clause(window, "dst")}
                         COLUMNS (
                             dst.id AS id,
                             (l1.weight * l2.weight * 0.7) AS weight
@@ -154,7 +160,7 @@ def build_pgq_semantic_causal_cte(
                           AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = $2
                           AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
+                          {_pgq_window_clause(window, "dst")}
                         COLUMNS (
                             dst.id AS id,
                             l1.weight AS weight
@@ -196,7 +202,7 @@ def _build_observation_expansion_sql(
                           AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = 'observation'
                           AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
+                          {_pgq_window_clause(window, "dst")}
                         COLUMNS (
                             dst.id AS id,
                             (l1.weight * l2.weight * 0.7) AS weight
@@ -283,7 +289,7 @@ def _build_observation_expansion_sql(
                           AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = 'observation'
                           AND dst.id != ALL($1::uuid[])
-                          {window.clause("dst")}
+                          {_pgq_window_clause(window, "dst")}
                         COLUMNS (
                             dst.id AS id,
                             l1.weight AS weight
