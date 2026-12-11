@@ -95,9 +95,7 @@ def _build_pgq_combined_queries(
     mu = fq_table("memory_units")
     graph_name = fq_table("hindsight_memory_graph")
     window = UpdatedWindow(after=created_after, before=created_before, first_param_index=4)
-    entity_cte = build_pgq_entity_expansion_cte(
-        graph_name, mu, config.link_expansion_per_entity_limit, window
-    )
+    entity_cte = build_pgq_entity_expansion_cte(graph_name, mu, config.link_expansion_per_entity_limit, window)
     semantic_causal_cte = build_pgq_semantic_causal_cte(
         graph_name, mu, window, max_causal_hops=getattr(config, "oracle_pgq_max_hops", 2)
     )
@@ -184,9 +182,7 @@ class OracleLinkExpansionRetriever(LinkExpansionRetriever):
                 )
             except Exception as pgq_err:
                 if (
-                    _classify_pgq_error(
-                        pgq_err, "Oracle SQL/PGQ observation expansion", config.link_expansion_timeout
-                    )
+                    _classify_pgq_error(pgq_err, "Oracle SQL/PGQ observation expansion", config.link_expansion_timeout)
                     == "timeout"
                 ):
                     return LinkExpansionRows(entity=[], semantic=[], causal=[])
