@@ -22,7 +22,7 @@ import logging
 import os
 import re
 import uuid as _uuid_mod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Any, NamedTuple, cast
 
@@ -919,7 +919,7 @@ class OracleConnection(DatabaseConnection):
     # -- helpers ----------------------------------------------------------
 
     def _make_bind_params(
-        self, cursor: Any, args: tuple[Any, ...], returning_cols: tuple[str, ...] | None
+        self, cursor: Any, args: tuple[Any, ...], returning_cols: Sequence[str] | None
     ) -> dict[str, Any] | None:
         """Build bind params as a dict (named binding).
 
@@ -1317,38 +1317,110 @@ class OracleConnection(DatabaseConnection):
         finally:
             cursor.close()
 
+    @staticmethod
+    def _prepare_batch_dicts(args: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
+        """Convert batch row tuples into named bind dicts."""
+        return [{str(i + 1): v for i, v in enumerate(row)} for row in _convert_args_list(args)]
+
+    @staticmethod
+    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]]) -> None:
+        # The driver types each column from the first row, so any column holding
+        # a CLOB-sized value in the chunk must be declared CLOB for the whole batch.
+        clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
+        if clob_keys:
+            oracledb = _import_oracledb()
+            cursor.setinputsizes(**dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB))
+
+    @staticmethod
+    def _is_duplicate_batch_error(err: Any) -> bool:
+        code = getattr(err, "code", None)
+        if code == 1:
+            return True
+        if code is not None:
+            return False
+        return "ORA-00001" in str(getattr(err, "message", err))
+
+    @classmethod
+    def _should_ignore_batch_error(
+        cls,
+        err: Any,
+        ignore_dup: bool,
+        is_ignored_error: Callable[[Any], bool] | None,
+    ) -> bool:
+        if ignore_dup and cls._is_duplicate_batch_error(err):
+            return True
+        if is_ignored_error is None:
+            return False
+        return bool(is_ignored_error(err))
+
+    @classmethod
+    def _raise_unexpected_batch_errors(
+        cls,
+        cursor: Any,
+        query: str,
+        ignore_dup: bool,
+        is_ignored_error: Callable[[Any], bool] | None = None,
+    ) -> None:
+        oracledb: Any = None
+        for err in cursor.getbatcherrors():
+            if cls._should_ignore_batch_error(err, ignore_dup, is_ignored_error):
+                continue
+            logger.error(
+                "Oracle batch error at offset %s. Query: %s\nError: %s",
+                getattr(err, "offset", "?"),
+                query[:500],
+                getattr(err, "message", err),
+            )
+            if oracledb is None:
+                oracledb = _import_oracledb()
+            exc = oracledb.DatabaseError(err)
+            exc.code = getattr(err, "code", None)
+            exc.offset = getattr(err, "offset", None)
+            raise exc
+
+    async def _execute_ignore_dup_lob_row(self, cursor: Any, query: str, params: dict[str, Any]) -> None:
+        await self._bind_large_values_as_lobs(params)
+        self._apply_clob_input_sizes(cursor, query, params)
+        try:
+            await cursor.execute(query, params)
+        except Exception as e:
+            if "ORA-00001" not in str(e):
+                raise
+
+    async def _executemany_ignore_dup(self, cursor: Any, query: str, converted_dicts: list[dict[str, Any]]) -> None:
+        async def _flush_batch(batch_rows: list[dict[str, Any]]) -> None:
+            if not batch_rows:
+                return
+            self._set_batch_clob_inputsizes(cursor, batch_rows)
+            await cursor.executemany(query, batch_rows, batcherrors=True)
+            self._raise_unexpected_batch_errors(cursor, query, True)
+
+        pending_batch: list[dict[str, Any]] = []
+        for params in converted_dicts:
+            if any(_needs_blob_bind(v) or _needs_clob_lob(v) for v in params.values()):
+                await _flush_batch(pending_batch)
+                pending_batch.clear()
+                await self._execute_ignore_dup_lob_row(cursor, query, params)
+            else:
+                pending_batch.append(params)
+        await _flush_batch(pending_batch)
+
     async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
+        if not args:
+            return
         query, ignore_dup, _ = _rewrite_pg_to_oracle(query)
-        converted = _convert_args_list(args)
+        converted_dicts = self._prepare_batch_dicts(args)
         cursor = self._conn.cursor()
         try:
             if ignore_dup:
-                # Row-by-row with individual dup suppression
-                for row in converted:
-                    params = {str(i + 1): v for i, v in enumerate(row)}
-                    await self._bind_large_values_as_lobs(params)
-                    self._apply_clob_input_sizes(cursor, query, params)
-                    try:
-                        await cursor.execute(query, params)
-                    except Exception as e:
-                        if "ORA-00001" not in str(e):
-                            raise
-            else:
-                # Convert tuples to dicts for named binding (:1, :2, ...). No temporary
-                # LOBs here: the batched callers are plain INSERT ... VALUES (chunks,
-                # attachments, links), where a CLOB input size binds long text fine —
-                # ORA-01461 only hits a bind in a select list such as MERGE ... USING.
-                converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
-                # The driver types each column from the first row, so a column holding
-                # any CLOB-sized value must be declared CLOB for the whole batch.
-                clob_keys = {k for row in converted_dicts for k, v in row.items() if _needs_clob_bind(v)}
-                if clob_keys:
-                    cursor.setinputsizes(**dict.fromkeys(clob_keys, _import_oracledb().DB_TYPE_CLOB))
-                try:
-                    await cursor.executemany(query, converted_dicts)
-                except Exception as e:
-                    logger.error("Oracle executemany failed. Query: %s\nError: %s", query[:500], e)
-                    raise
+                await self._executemany_ignore_dup(cursor, query, converted_dicts)
+                return
+            self._set_batch_clob_inputsizes(cursor, converted_dicts)
+            try:
+                await cursor.executemany(query, converted_dicts)
+            except Exception as e:
+                logger.error("Oracle executemany failed. Query: %s\nError: %s", query[:500], e)
+                raise
         finally:
             cursor.close()
 
@@ -1369,29 +1441,13 @@ class OracleConnection(DatabaseConnection):
         if not args:
             return
         query, ignore_dup, _ = _rewrite_pg_to_oracle(query)
-        converted = _convert_args_list(args)
-        converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
-        oracledb = _import_oracledb()
+        converted_dicts = self._prepare_batch_dicts(args)
         async with self.transaction():
             cursor = self._conn.cursor()
             try:
-                clob_keys = {k for row in converted_dicts for k, v in row.items() if _needs_clob_bind(v)}
-                if clob_keys:
-                    cursor.setinputsizes(**dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB))
+                self._set_batch_clob_inputsizes(cursor, converted_dicts)
                 await cursor.executemany(query, converted_dicts, batcherrors=True)
-                for err in cursor.getbatcherrors():
-                    if (ignore_dup and getattr(err, "code", None) == 1) or is_ignored_error(err):
-                        continue
-                    logger.error(
-                        "Oracle batch error at offset %s. Query: %s\nError: %s",
-                        getattr(err, "offset", "?"),
-                        query[:500],
-                        getattr(err, "message", err),
-                    )
-                    exc = oracledb.DatabaseError(err)
-                    exc.code = getattr(err, "code", None)
-                    exc.offset = getattr(err, "offset", None)
-                    raise exc
+                self._raise_unexpected_batch_errors(cursor, query, ignore_dup, is_ignored_error)
             finally:
                 cursor.close()
 

@@ -265,6 +265,63 @@ internal details differ:
   retain uses Oracle's text matching rather than PostgreSQL's `pg_trgm` trigram
   matching. Behaviour is equivalent; the underlying mechanism differs.
 
+## Vector index benchmarks
+
+Measured on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP) with
+`15,500` × `1536d` vectors across three banks (`12,000`, `3,000`, and `500`
+rows) for top-20 queries (`TARGET ACCURACY 95` where approximate search applies):
+
+| Strategy | Recall (top-20) | Latency (p50, p95) | Index storage | Verdict |
+|---|---|---|---|---|
+| `EXACT` partitioned (`LIST (bank_id) AUTOMATIC`, no index) | `100%` | `8.9 to 9.9 ms`, `36 to 38 ms` | `0 MB` | Recommended default up to tens of thousands of rows per bank. |
+| `IVF Global` (post-filtered by `bank_id`) | `89.3%` overall (`67.8%` on 500 rows, `29.8%` on 50 rows) | `13.2 ms`, `17.1 ms` | `296.9 MB` | Avoid. Global centroids degrade recall on small banks. |
+| `IVF LOCAL` (default parameters) | Not benchmarked at 15.5k | Not benchmarked | `> 6 GB` (`2,027.5 MB` across 83 subpartitions at 1,550 rows) | Impractical on Always Free 20 GB storage. |
+| `IVF LOCAL` (`NEIGHBOR PARTITIONS 4`) | `100%` | `11.7 ms`, `45.0 ms` | `273.1 MB` | Optional for very large banks, not the default. |
+| `DBMS_VECTOR_DATABASE` (`VecDB`) | `97.1%` overall (`91.2%` on small bank) | `33.8 ms` p50 (3.6x slower than `EXACT`) | `527.3 MB` duplicated | **NO-GO** (see below). |
+
+`DBMS_VECTOR_DATABASE` (`VecDB`) is a **NO-GO** for Hindsight on Oracle 26ai for
+four reasons:
+
+- **Latency and recall regression.** At `33.8 ms` p50, it runs 3.6x slower than
+  partitioned `EXACT` and drops recall on the small bank to `91.2%`.
+- **Duplicated storage.** Storing vectors through `VecDB` duplicates `527.3 MB`
+  on the Always Free `20 GB` quota.
+- **No `bank_id` partition pruning.** Queries require explicit `partitions`
+  arguments to avoid `ORA-51938` rather than pruning automatically by `bank_id`.
+- **No native `SQL/PGQ` joins.** Graph traversals over `SQL/PGQ` cannot join
+  natively against `DBMS_VECTOR_DATABASE` results.
+
+## Batch round-trip performance
+
+`ops_oracle.py` batches entity resolution, reassertion, posting cleanup, and
+temporal neighbor lookups into bounded-per-chunk SQL round trips with `executemany`,
+`JSON_TABLE`, and `CROSS APPLY` instead of one call per item.
+
+Measured on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP) over TCPS
+(`0.79 ms` p50 network RTT, client and database in the same cloud region, median
+of 10 runs after 2 warmup runs, identical result sets before and after):
+
+| Operation (`ops_oracle.py`) | Batch size (`N`) | Baseline p50 (round trips) | Batched p50 (round trips) |
+|---|---:|---:|---:|
+| `bulk_insert_entities` | `50` | `91.6 ms` (`100`) | `8.7 ms` (`3`) |
+| `bulk_insert_entities` | `200` | `388.8 ms` (`400`) | `51.6 ms` (`3`) |
+| `fetch_missing_entity_ids` | `50` | `47.3 ms` (`50`) | `2.5 ms` (`1`) |
+| `fetch_missing_entity_ids` | `200` | `187.1 ms` (`200`) | `17.6 ms` (`1`) |
+| `bulk_reassert_entities` | `50` | `131.5 ms` (`50`) | `2.6 ms` (`1`) |
+| `bulk_reassert_entities` | `200` | `527.9 ms` (`200`) | `7.3 ms` (`1`) |
+| `release_entity_postings` | `50` | `50.4 ms` (`54`) | `11.8 ms` (`5`) |
+| `release_entity_postings` | `200` | `223.4 ms` (`204`) | `39.6 ms` (`5`) |
+| `fetch_temporal_neighbors` | `50` | `132.1 ms` (`50`) | `46.8 ms` (`3`) |
+| `fetch_temporal_neighbors` | `200` | `557.9 ms` (`200`) | `198.5 ms` (`9`) |
+
+Across `N=50` and `N=200`, p50 latency drops by `64.4%` to `98.6%`
+(`fetch_temporal_neighbors` drops `64.6%` at `N=50` and `64.4%` at `N=200`, and
+`bulk_reassert_entities` drops `98.6%` at `N=200`). Eliminating per-item TCPS
+round trips drives most of the speedup. For `fetch_temporal_neighbors`,
+server-side `CROSS APPLY` execution dominates once round trips become constant.
+The `9` round trips at `N=200` are array fetches that return `4,000` rows, not
+per-item queries.
+
 ## Troubleshooting
 
 | Symptom | Cause / Fix |

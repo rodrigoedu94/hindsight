@@ -23,12 +23,12 @@ from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.ops_postgresql import PostgreSQLOps
 from hindsight_api.engine.db.postgresql import PostgresConnection
 from hindsight_api.engine.memories.pg.entity_resolver import EntityResolver
-from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.engine.retain.orchestrator import (
     _insert_facts_and_links,
     _pre_resolve_phase1,
 )
 from hindsight_api.engine.retain.types import EntityRef, ProcessedFact, ResolvedEntity, RetainContent
+from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.pg0 import resolve_database_url
 
 _ID_A = "00000000-0000-0000-0000-000000000001"
@@ -37,8 +37,7 @@ _ID_B = "00000000-0000-0000-0000-000000000002"
 
 @pytest.mark.asyncio
 async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
-    """Oracle adapter: lock every parent (FOR UPDATE) in sorted id order, then
-    idempotently re-insert the same rows in that order."""
+    """Oracle adapter: lock or idempotently re-insert every parent in strict ascending id order."""
     resolver = EntityResolver(pool=SimpleNamespace(ops=OracleOps()))
     conn = AsyncMock()
     # Deliberately out of order and duplicated on the way in. Bob is a label
@@ -52,12 +51,11 @@ async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
 
     await resolver.reassert_entities_batch("bank-1", resolved_entities, conn)
 
-    lock_ids = [call.args[1] for call in conn.fetchrow.await_args_list]
-    assert lock_ids == [_ID_A, _ID_B], "parents must be locked once each, in stable id order"
-    assert all("FOR UPDATE" in call.args[0] for call in conn.fetchrow.await_args_list)
-
-    insert_sql, rows = conn.executemany.await_args.args
-    assert "ON CONFLICT DO NOTHING" in insert_sql
+    conn.fetchrow.assert_not_awaited()
+    conn.fetch.assert_not_awaited()
+    reassert_sql, rows = conn.executemany.await_args.args
+    assert "WHERE id = $1 FOR UPDATE" in reassert_sql
+    assert "WHEN NO_DATA_FOUND THEN" in reassert_sql
     assert rows == [(_ID_A, "bank-1", "Alice", "regular"), (_ID_B, "bank-1", "Bob", "label")]
 
 
@@ -69,6 +67,7 @@ async def test_reassert_of_empty_batch_is_a_noop():
 
     await resolver.reassert_entities_batch("bank-1", [], conn)
 
+    conn.fetch.assert_not_awaited()
     conn.fetchrow.assert_not_awaited()
     conn.executemany.assert_not_awaited()
 

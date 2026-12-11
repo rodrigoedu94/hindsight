@@ -11,6 +11,18 @@ import uuid as uuid_mod
 from datetime import UTC, datetime
 from typing import Any, cast
 
+from ._oracle_helpers import (
+    _BATCH_INSERT_CHUNK_SIZE,
+    LinkDeleteSpec,
+    build_reassert_entity_plsql,
+    build_temporal_neighbor_payload,
+    build_temporal_neighbors_sql,
+    dedup_sorted_reassert_items,
+    delete_unit_links_in_order,
+    execute_oracle_batch_insert,
+    lock_rows_in_id_order,
+    map_entity_ids_by_name,
+)
 from .base import DatabaseConnection
 from .ops import (
     ClaimedOperations,
@@ -208,14 +220,15 @@ class OracleOps(DataAccessOps):
     ) -> None:
         if not unit_ids:
             return
-        # No ordered-lock form here (see prune_stale_cooccurrences): a plain delete.
-        keep = " AND NOT (link_type = ANY($3::text[]))" if keep_link_types else ""
-        await conn.execute(
-            f"DELETE FROM {table} WHERE bank_id = $2 "
-            f"AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}",
-            unit_ids,
-            bank_id,
-            *([keep_link_types] if keep_link_types else []),
+        await delete_unit_links_in_order(
+            conn,
+            LinkDeleteSpec(
+                table=table,
+                lit_bank_id=OracleLiteralStr(bank_id),
+                unit_ids=unit_ids,
+                keep_link_types=keep_link_types,
+                in_list_limit=ORACLE_IN_LIST_LIMIT,
+            ),
         )
 
     async def bulk_insert_links(
@@ -273,6 +286,35 @@ class OracleOps(DataAccessOps):
                 if not _VANISHED_UNIT_FK.search(str(e)):
                     raise
 
+    async def _fetch_entities_by_names(
+        self,
+        conn: DatabaseConnection,
+        table: str,
+        bank_id: str,
+        names: list[str],
+    ) -> list[ResultRow]:
+        if not names:
+            return []
+        lit_bank_id = OracleLiteralStr(bank_id)
+        results: list[ResultRow] = []
+        for start in range(0, len(names), ORACLE_IN_LIST_LIMIT):
+            chunk_names = names[start : start + ORACLE_IN_LIST_LIMIT]
+            rows = await conn.fetch(
+                f"""
+                SELECT e.id, e.canonical_name, LOWER(e.canonical_name) AS name_lower, inputs.input_name
+                FROM {table} e
+                JOIN JSON_TABLE(
+                    $2, '$[*]' COLUMNS (input_name VARCHAR2(4000) PATH '$')
+                ) inputs ON LOWER(e.canonical_name) = LOWER(inputs.input_name)
+                WHERE e.bank_id = $1
+                """,
+                lit_bank_id,
+                chunk_names,
+            )
+            for row in rows:
+                results.append(row if isinstance(row, ResultRow) else ResultRow(cast(dict, row)))
+        return results
+
     async def bulk_insert_entities(
         self,
         conn: DatabaseConnection,
@@ -282,38 +324,28 @@ class OracleOps(DataAccessOps):
         entity_dates: list,
         entity_kinds: list[str],
     ) -> dict[str, str]:
-        # Row-by-row insert with duplicate suppression.
-        # Can't use RETURNING with ON CONFLICT DO NOTHING reliably,
-        # so INSERT (ignoring dups) then SELECT all IDs at the end.
-        id_by_name: dict[str, str] = {}
+        if not entity_names:
+            return {}
+        now = datetime.now(UTC)
         lit_bank_id = OracleLiteralStr(bank_id)
-        for name, event_date, kind in zip(entity_names, entity_dates, entity_kinds):
-            ts = event_date if event_date else datetime.now(UTC)
-            await conn.execute(
-                f"""
-                INSERT INTO {table} (bank_id, canonical_name, first_seen, last_seen, mention_count, entity_kind)
-                VALUES ($1, $2, $3, $3, 0, $4)
-                ON CONFLICT (bank_id, LOWER(canonical_name)) DO NOTHING
-                """,
-                lit_bank_id,
-                name,
-                ts,
-                kind,
-            )
-        # Now SELECT all the entities we just inserted (or that already existed)
-        for name in entity_names:
-            row = await conn.fetchrow(
-                f"""
-                SELECT id
-                FROM {table}
-                WHERE bank_id = $1 AND LOWER(canonical_name) = LOWER($2)
-                """,
-                lit_bank_id,
-                name,
-            )
-            if row:
-                id_by_name[name.lower()] = row["id"]
-        return id_by_name
+        # Sort by lowercase name so concurrent batches acquire unique-index locks in deterministic order.
+        sorted_entries = sorted(
+            zip(entity_names, entity_dates, entity_kinds),
+            key=lambda item: item[0].lower(),
+        )
+        rows_data = [
+            (lit_bank_id, name, event_date if event_date else now, kind) for name, event_date, kind in sorted_entries
+        ]
+        insert_query = f"""
+            INSERT INTO {table} (bank_id, canonical_name, first_seen, last_seen, mention_count, entity_kind)
+            VALUES ($1, $2, $3, $3, 0, $4)
+            ON CONFLICT (bank_id, LOWER(canonical_name)) DO NOTHING
+            """
+        await execute_oracle_batch_insert(
+            conn, insert_query, rows_data, use_filtered=isinstance(conn, OracleConnection)
+        )
+        rows = await self._fetch_entities_by_names(conn, table, bank_id, [name for name, _, _ in sorted_entries])
+        return map_entity_ids_by_name(rows)
 
     async def fetch_missing_entity_ids(
         self,
@@ -322,23 +354,7 @@ class OracleOps(DataAccessOps):
         bank_id: str,
         missing_names: list[str],
     ) -> list[ResultRow]:
-        # Query each missing entity individually
-        results: list[ResultRow] = []
-        lit_bank_id = OracleLiteralStr(bank_id)
-        for orig_name in missing_names:
-            row = await conn.fetchrow(
-                f"""
-                SELECT id, canonical_name, LOWER(canonical_name) AS name_lower
-                FROM {table}
-                WHERE bank_id = $1 AND LOWER(canonical_name) = LOWER($2)
-                """,
-                lit_bank_id,
-                orig_name,
-            )
-            if row:
-                # `fetchrow` hands back the base row type; these tables are read as dicts.
-                results.append(ResultRow({**cast(ResultRow, row), "input_name": orig_name}))
-        return results
+        return await self._fetch_entities_by_names(conn, table, bank_id, missing_names)
 
     async def bulk_reassert_entities(
         self,
@@ -349,28 +365,17 @@ class OracleOps(DataAccessOps):
         canonical_names: list[str],
         entity_kinds: list[str],
     ) -> None:
-        # Oracle has no FOR KEY SHARE; FOR UPDATE is the row-lock equivalent that
-        # blocks a concurrent prune DELETE until this transaction commits. Lock
-        # each surviving parent in the caller's stable id order (pruned ids are
-        # simply absent here), then re-insert any that vanished. The translation
-        # layer rewrites ON CONFLICT DO NOTHING to strip-and-catch ORA-00001, so
-        # a name recreated under a new id is suppressed rather than raising.
-        for entity_id in entity_ids:
-            await conn.fetchrow(
-                f"SELECT id FROM {table} WHERE id = $1 FOR UPDATE",
-                entity_id,
-            )
-        await conn.executemany(
-            f"""
-            INSERT INTO {table} (id, bank_id, canonical_name, entity_kind)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT DO NOTHING
-            """,
-            [
-                (entity_id, bank_id, canonical_name, kind)
-                for entity_id, canonical_name, kind in zip(entity_ids, canonical_names, entity_kinds)
-            ],
-        )
+        if not entity_ids:
+            return
+        # Deduplicate and sort ascending by id, then execute a single-row lock-or-insert
+        # PL/SQL block per element via executemany so Oracle acquires locks strictly in
+        # ascending id order without multi-row FOR UPDATE scan-order deadlocks (ORA-00060).
+        sorted_items = dedup_sorted_reassert_items(entity_ids, canonical_names, entity_kinds)
+        lit_bank_id = OracleLiteralStr(bank_id)
+        plsql = build_reassert_entity_plsql(table)
+        rows = [(item.entity_id, lit_bank_id, item.canonical_name, item.entity_kind) for item in sorted_items]
+        for start in range(0, len(rows), _BATCH_INSERT_CHUNK_SIZE):
+            await conn.executemany(plsql, rows[start : start + _BATCH_INSERT_CHUNK_SIZE])
 
     async def bulk_insert_unit_entities(
         self,
@@ -489,34 +494,26 @@ class OracleOps(DataAccessOps):
         # MERGE has no RETURNING to hang the second write off — so it stays two
         # executemany calls over this one result.
         #
-        # The memories are locked first, so two transactions retiring one memory
-        # cannot both debit its postings (#6229, see the PG side for why the
-        # memory row is the lock that matters). One row per statement, in
-        # ascending id order: an Oracle SELECT ... FOR UPDATE locks every row it
-        # matches when the cursor opens, and ORDER BY does not govern that
-        # order, so a multi-row lock could take overlapping sets in different
-        # orders and cycle. Same per-row loop as bulk_reassert_entities.
-        # ponytail: one round trip per memory; a PL/SQL block if bulk deletes on
-        # Oracle get slow.
-        for unit_id in sorted(str(u) for u in unit_ids):
-            await conn.fetchrow(f"SELECT id FROM {units_table} WHERE id = $1 FOR UPDATE", unit_id)
-        rows = await conn.fetch(
-            f"""
-            SELECT entity_id, COUNT(*) AS n
-            FROM {ue_table}
-            WHERE unit_id = ANY($1::uuid[])
-            GROUP BY entity_id
-            """,
-            unit_ids,
-        )
-        # Sorted for the same reason as enqueue_graph_maintenance: executemany
-        # takes the row locks in array order, and claim_entity_maintenance_batch
-        # deletes in that same order, so overlapping mutation/worker sets cannot
-        # cycle.
+        # The memories are locked first in strict ascending id order via per-row
+        # PL/SQL executemany, so two transactions retiring overlapping memories
+        # cannot both debit postings (#6229) or deadlock on scan-order FOR UPDATE.
+        sorted_unit_ids = sorted({str(u) for u in unit_ids})
+        await lock_rows_in_id_order(conn, units_table, sorted_unit_ids)
         counts: dict[str, int] = {}
-        for row in rows:
-            entity_id = str(row["entity_id"])
-            counts[entity_id] = counts.get(entity_id, 0) + int(row["n"])
+        for start in range(0, len(sorted_unit_ids), ORACLE_IN_LIST_LIMIT):
+            chunk_ids = sorted_unit_ids[start : start + ORACLE_IN_LIST_LIMIT]
+            rows = await conn.fetch(
+                f"""
+                SELECT entity_id, COUNT(*) AS n
+                FROM {ue_table}
+                WHERE unit_id = ANY($1::uuid[])
+                GROUP BY entity_id
+                """,
+                chunk_ids,
+            )
+            for row in rows:
+                entity_id = str(row["entity_id"])
+                counts[entity_id] = counts.get(entity_id, 0) + int(row["n"])
         deltas = sorted(counts.items())
         if not deltas:
             return 0
@@ -708,54 +705,21 @@ class OracleOps(DataAccessOps):
         half_limit: int,
         batch_size: int = 500,
     ) -> list[ResultRow]:
-        # Per-unit queries (no unnest/LATERAL in Oracle).
-        # Fetch up to half_limit in each direction, then combine and keep the
-        # half_limit closest overall via ROW_NUMBER — matching the PG behavior.
+        if not lateral_unit_ids or half_limit <= 0:
+            return []
+        lit_bank_id = OracleLiteralStr(bank_id)
+        step = max(1, batch_size)
+        sql = build_temporal_neighbors_sql(mu_table)
         rows: list[ResultRow] = []
-        for uid, edate, ftype in zip(lateral_unit_ids, lateral_event_dates, lateral_fact_types):
-            uid_str = str(uid) if not isinstance(uid, str) else uid
-            unit_rows = await conn.fetch(
-                f"""
-                SELECT from_id, id, event_date, time_diff_hours FROM (
-                    SELECT combined.*, ROW_NUMBER() OVER (ORDER BY combined.time_diff_hours) AS rn
-                    FROM (
-                        SELECT * FROM (
-                            SELECT $1 AS from_id, mu.id, mu.event_date,
-                                   ABS(EXTRACT(DAY FROM (mu.event_date - $2)) * 24
-                                       + EXTRACT(HOUR FROM (mu.event_date - $2))) AS time_diff_hours
-                            FROM {mu_table} mu
-                            WHERE mu.bank_id = $4
-                              AND mu.fact_type = $3
-                              AND mu.event_date <= $2
-                              AND mu.id != $6
-                            ORDER BY mu.event_date DESC
-                            FETCH FIRST $5 ROWS ONLY
-                        ) bwd
-                        UNION ALL
-                        SELECT * FROM (
-                            SELECT $1 AS from_id, mu.id, mu.event_date,
-                                   ABS(EXTRACT(DAY FROM (mu.event_date - $2)) * 24
-                                       + EXTRACT(HOUR FROM (mu.event_date - $2))) AS time_diff_hours
-                            FROM {mu_table} mu
-                            WHERE mu.bank_id = $4
-                              AND mu.fact_type = $3
-                              AND mu.event_date > $2
-                              AND mu.id != $6
-                            ORDER BY mu.event_date ASC
-                            FETCH FIRST $5 ROWS ONLY
-                        ) fwd
-                    ) combined
-                ) ranked
-                WHERE rn <= $5
-                """,
-                uid_str,
-                edate,
-                ftype,
-                bank_id,
-                half_limit,
-                uid,
+        for start in range(0, len(lateral_unit_ids), step):
+            end = min(start + step, len(lateral_unit_ids))
+            seeds = build_temporal_neighbor_payload(
+                lateral_unit_ids[start:end],
+                lateral_event_dates[start:end],
+                lateral_fact_types[start:end],
             )
-            rows.extend(cast("list[ResultRow]", unit_rows))
+            batch_rows = await conn.fetch(sql, [seed.to_json_dict() for seed in seeds], lit_bank_id, half_limit)
+            rows.extend(cast("list[ResultRow]", batch_rows))
         return rows
 
     def build_entity_expansion_cte(

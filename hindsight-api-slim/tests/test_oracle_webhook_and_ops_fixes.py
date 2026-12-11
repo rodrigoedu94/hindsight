@@ -164,9 +164,9 @@ def test_convert_row_from_oracle_parses_mm_tags_json() -> None:
 async def test_oracle_entity_resolution_keys_results_by_requested_name() -> None:
     ops = OracleOps()
     conn = AsyncMock()
-    conn.fetchrow.side_effect = [
-        {"id": "entity-1"},
-        {"id": "entity-1", "canonical_name": "İstanbul", "name_lower": "istanbul"},
+    conn.fetch.side_effect = [
+        [{"id": "entity-1", "canonical_name": "İstanbul", "name_lower": "istanbul", "input_name": "İstanbul"}],
+        [{"id": "entity-1", "canonical_name": "İstanbul", "name_lower": "istanbul", "input_name": "İstanbul"}],
     ]
 
     inserted = await ops.bulk_insert_entities(conn, "entities", "bank-1", ["İstanbul"], [None], ["regular"])
@@ -197,7 +197,10 @@ async def test_oracle_release_entity_postings_aggregates_and_retries_dup_val() -
         conn, "entity_maintenance_queue", "entities", "unit_entities", "memory_units", "bank-1", ["u1"]
     )
     assert enqueued == 1
-    (queue_sql, queue_rows), (_debit_sql, debit_rows) = (call.args for call in conn.executemany.await_args_list)
+    (_lock_sql, lock_rows), (queue_sql, queue_rows), (_debit_sql, debit_rows) = (
+        call.args for call in conn.executemany.await_args_list
+    )
+    assert lock_rows == [("u1",)]
     assert "WHEN DUP_VAL_ON_INDEX THEN NULL" in queue_sql
     assert type(queue_rows[0][0]) is OracleLiteralStr
     assert debit_rows == [(eid, "bank-1", 5)]
