@@ -92,10 +92,11 @@ async def test_oracle_release_reads_the_postings_once_and_queues_before_it_debit
     conn = AsyncMock()
     id_a = "00000000-0000-0000-0000-00000000000a"
     id_b = "00000000-0000-0000-0000-00000000000b"
-    # Deliberately returned out of id order.
+    # Out-of-order entries include the same key in two driver representations.
     conn.fetch.return_value = [
         {"entity_id": id_b, "n": 1},
-        {"entity_id": id_a, "n": 3},
+        {"entity_id": id_a, "n": 2},
+        {"entity_id": uuid.UUID(id_a), "n": 1},
     ]
 
     enqueued = await ops.release_entity_postings(
@@ -112,6 +113,7 @@ async def test_oracle_release_reads_the_postings_once_and_queues_before_it_debit
 
     (queue_sql, queue_rows), (debit_sql, debit_rows) = (call.args for call in conn.executemany.await_args_list)
     assert "MERGE INTO entity_maintenance_queue" in queue_sql
+    assert "WHEN DUP_VAL_ON_INDEX THEN NULL" in queue_sql
     assert queue_rows == [("bank-1", id_a), ("bank-1", id_b)]
     assert "GREATEST(mention_count - $3, 0)" in debit_sql
     assert debit_rows == [(id_a, "bank-1", 3), (id_b, "bank-1", 1)]

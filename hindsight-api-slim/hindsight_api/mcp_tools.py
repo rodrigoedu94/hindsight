@@ -2707,7 +2707,9 @@ async def _do_get_page(
     memory: MemoryEngine, target_bank: str, request_context: RequestContext, *, page_id: str
 ) -> dict[str, Any]:
     """Shared implementation for the get_page MCP tool variants."""
-    node = await memory.get_page(bank_id=target_bank, page_id=page_id, request_context=request_context)
+    node = await memory.get_page(
+        bank_id=target_bank, page_id=page_id, with_staleness=True, request_context=request_context
+    )
     if node is None:
         return {"error": f"Page '{page_id}' not found in bank '{target_bank}'"}
     page = page_markdown.page_type(node.get("tags"))
@@ -2719,6 +2721,7 @@ async def _do_get_page(
         "type": page.type,
         "description": node.get("source_query"),
         "tags": page.display_tags,
+        "is_stale": node.get("is_stale"),
         "timestamp": node.get("last_refreshed_at") or node.get("created_at"),
         "markdown": page_markdown.render_document(node, notice_when_empty=True),
     }
