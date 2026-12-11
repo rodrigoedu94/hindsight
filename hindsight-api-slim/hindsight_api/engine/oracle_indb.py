@@ -19,7 +19,13 @@ from typing import TYPE_CHECKING, Any
 from .aiohttp_session import LoopLocal
 from .cross_encoder import CrossEncoderModel
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
-from .db.oracle import _apply_drcp_pool_kwargs, _import_oracledb, _oracle_connect_params
+from .db.oracle import (
+    _apply_drcp_pool_kwargs,
+    _flush_statement_cache,
+    _import_oracledb,
+    _is_drcp_dsn,
+    _oracle_connect_params,
+)
 from .embeddings import Embeddings
 
 if TYPE_CHECKING:
@@ -57,6 +63,14 @@ def validate_oracle_model_name(name: str) -> str:
     return cleaned.upper()
 
 
+def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> None:
+    active = conn.current_schema
+    if active is not None and active != target_schema:
+        _flush_statement_cache(conn)
+    if drcp_enabled or active != target_schema:
+        conn.current_schema = target_schema
+
+
 class OracleInDbClient:
     """Lightweight per-loop async Oracle client for in-DB ONNX SQL calls."""
 
@@ -70,6 +84,8 @@ class OracleInDbClient:
         self.database_url = database_url
         self.schema = schema if schema and schema.lower() != "public" else None
         self.max_concurrent = max(1, max_concurrent)
+        self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
+        self._default_schema: str | None = None
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
@@ -93,9 +109,24 @@ class OracleInDbClient:
             logger.info("OracleInDbClient: created async pool (max=%s)", max(4, self.max_concurrent))
             return pool
 
-    def _apply_schema(self, conn: Any) -> None:
-        if self.schema and hasattr(conn, "current_schema") and conn.current_schema != self.schema:
-            conn.current_schema = self.schema
+    async def _resolve_default_schema(self, conn: Any) -> str:
+        if self._default_schema is None:
+            cursor = conn.cursor()
+            try:
+                await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
+                row = await cursor.fetchone()
+                if not row or not row[0]:
+                    raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
+                self._default_schema = str(row[0])
+            finally:
+                cursor.close()
+        return self._default_schema
+
+    async def _apply_schema(self, conn: Any) -> None:
+        if not isinstance(getattr(conn, "current_schema", False), (str, type(None))):
+            return
+        target_schema = self.schema if self.schema is not None else await self._resolve_default_schema(conn)
+        _apply_target_schema(conn, target_schema, self._drcp_enabled)
 
     async def _release(self, pool: Any, conn: Any, previous_timeout: int | None) -> None:
         restore_call_timeout(conn, conn, previous_timeout)
@@ -124,7 +155,7 @@ class OracleInDbClient:
         cancelled = False
         try:
             previous_timeout = apply_call_timeout(conn, timeout)
-            self._apply_schema(conn)
+            await self._apply_schema(conn)
             yield conn
         except asyncio.CancelledError:
             cancelled = True
