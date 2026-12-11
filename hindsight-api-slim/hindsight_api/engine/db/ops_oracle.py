@@ -316,7 +316,7 @@ class OracleOps(DataAccessOps):
         for name in entity_names:
             row = await conn.fetchrow(
                 f"""
-                SELECT id, LOWER(canonical_name) AS name_lower
+                SELECT id
                 FROM {table}
                 WHERE bank_id = $1 AND LOWER(canonical_name) = LOWER($2)
                 """,
@@ -324,7 +324,7 @@ class OracleOps(DataAccessOps):
                 name,
             )
             if row:
-                id_by_name[row["name_lower"]] = row["id"]
+                id_by_name[name.lower()] = row["id"]
         return id_by_name
 
     async def fetch_missing_entity_ids(
@@ -348,7 +348,7 @@ class OracleOps(DataAccessOps):
             )
             if row:
                 # `fetchrow` hands back the base row type; these tables are read as dicts.
-                results.append(cast(ResultRow, row))
+                results.append(ResultRow({**cast(ResultRow, row), "input_name": orig_name}))
         return results
 
     async def bulk_reassert_entities(
@@ -524,20 +524,32 @@ class OracleOps(DataAccessOps):
         # takes the row locks in array order, and claim_entity_maintenance_batch
         # deletes in that same order, so overlapping mutation/worker sets cannot
         # cycle.
-        deltas = sorted((str(row["entity_id"]), int(row["n"])) for row in rows)
+        counts: dict[str, int] = {}
+        for row in rows:
+            entity_id = str(row["entity_id"])
+            counts[entity_id] = counts.get(entity_id, 0) + int(row["n"])
+        deltas = sorted(counts.items())
         if not deltas:
             return 0
-        # MERGE is the Oracle analogue of ON CONFLICT DO UPDATE: WHEN MATCHED
-        # locks the existing queue row (the SET is a no-op preserving
-        # enqueued_at) so a re-enqueue serialises against a concurrent claim
-        # instead of being silently dropped (#3034).
+        # Keep the queue row locked until the posting debit commits. If another
+        # transaction inserts the key after MERGE chose its insert branch, run
+        # a fresh MERGE that can lock the winning row or reinsert a drained key.
         await conn.executemany(
             f"""
-            MERGE INTO {queue_table} q
-            USING (SELECT $1 AS bank_id, $2 AS entity_id FROM dual) s
-            ON (q.bank_id = s.bank_id AND q.entity_id = s.entity_id)
-            WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
-            WHEN NOT MATCHED THEN INSERT (bank_id, entity_id) VALUES (s.bank_id, s.entity_id)
+            BEGIN
+                LOOP
+                    BEGIN
+                        MERGE INTO {queue_table} q
+                        USING (SELECT $1 AS bank_id, $2 AS entity_id FROM dual) s
+                        ON (q.bank_id = s.bank_id AND q.entity_id = s.entity_id)
+                        WHEN MATCHED THEN UPDATE SET q.enqueued_at = q.enqueued_at
+                        WHEN NOT MATCHED THEN INSERT (bank_id, entity_id) VALUES (s.bank_id, s.entity_id);
+                        EXIT;
+                    EXCEPTION
+                        WHEN DUP_VAL_ON_INDEX THEN NULL;
+                    END;
+                END LOOP;
+            END;
             """,
             [(bank_id, eid) for eid, _ in deltas],
         )

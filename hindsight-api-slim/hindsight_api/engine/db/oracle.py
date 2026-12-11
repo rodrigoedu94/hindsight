@@ -304,6 +304,7 @@ _UUID_COL_EXACT = {"id", "internal_id"}
 # Columns that store JSON arrays/objects as CLOB in Oracle and need deserialization
 _JSON_COL_NAMES = {
     "tags",
+    "mm_tags",
     "metadata",
     "disposition",
     "retain_params",

@@ -2458,6 +2458,16 @@ def _mental_model_stale_scope_from_row(mm_row: Any, *, key: str) -> "MemoryScope
     )
 
 
+def _page_stale_scope(row: Any) -> "MemoryScopeWatermark | None":
+    return _mental_model_stale_scope(
+        key=row["id"],
+        tags=row["mm_tags"],
+        trigger=row["mm_trigger"],
+        last_memory_seen_at=row["mm_last_memory_seen_at"],
+        last_refreshed_at=row["mm_last_refreshed_at"],
+    )
+
+
 def _count_retrieved_facts(tool_trace: list[ToolCallTrace]) -> dict[str, int]:
     """Count what a refresh's tool calls actually returned, by fact type.
 
@@ -12112,14 +12122,15 @@ class MemoryEngine(MemoryEngineInterface):
             # which would otherwise bury it inside a RuntimeError (issue #2122).
             raise
         except Exception as e:
-            # Use repr(e) so exceptions with empty __str__ (e.g. raise SomeError())
-            # still emit a discriminating class+args string into operations.error_message.
+            # Oracle's exception repr renders the driver's error payload as an
+            # object address. Its string carries the ORA code and message.
+            error_text = str(e) or repr(e)
             log_buffer.append(
-                f"[RECALL {request.recall_id}] ERROR after {time.perf_counter() - recall_start:.3f}s: {type(e).__name__}: {e!r}"
+                f"[RECALL {request.recall_id}] ERROR after {time.perf_counter() - recall_start:.3f}s: {type(e).__name__}: {error_text}"
             )
             if not request.quiet:
                 logger.error("\n" + "\n".join(log_buffer), exc_info=True)
-            raise RuntimeError(f"Failed to search memories ({type(e).__name__}): {e!r}") from e
+            raise RuntimeError(f"Failed to search memories ({type(e).__name__}): {error_text}") from e
 
     async def get_document(
         self,
@@ -21832,23 +21843,20 @@ class MemoryEngine(MemoryEngineInterface):
             if with_staleness:
                 by_id = {n["id"]: n for n in nodes}
                 # Folders have no mental model and so no staleness; only pages ask.
-                page_scopes = {
-                    r["id"]: _mental_model_stale_scope(
-                        key=r["id"],
-                        tags=r["mm_tags"],
-                        trigger=r["mm_trigger"],
-                        last_memory_seen_at=r["mm_last_memory_seen_at"],
-                        last_refreshed_at=r["mm_last_refreshed_at"],
-                    )
-                    for r in rows
-                    if r["kind"] == "page"
-                }
+                page_scopes = {r["id"]: _page_stale_scope(r) for r in rows if r["kind"] == "page"}
                 stale = await self.compute_mental_models_are_stale(conn, bank_id, page_scopes)
                 for page_id, is_stale in stale.items():
                     by_id[page_id]["is_stale"] = is_stale
         return nodes
 
-    async def get_page(self, bank_id: str, page_id: str, *, request_context: "RequestContext") -> dict[str, Any] | None:
+    async def get_page(
+        self,
+        bank_id: str,
+        page_id: str,
+        *,
+        with_staleness: bool = False,
+        request_context: "RequestContext",
+    ) -> dict[str, Any] | None:
         """Return a page node merged with its mental model's content (for markdown rendering)."""
         await self._authenticate_tenant(request_context)
         if self._operation_validator and not _nested_operation_authorized.get():
@@ -21892,6 +21900,10 @@ class MemoryEngine(MemoryEngineInterface):
 
         node = self._row_to_page_node(row)
         node["content"] = row["mm_content"]
+        if with_staleness:
+            async with acquire_with_retry(backend) as conn:
+                stale = await self.compute_mental_models_are_stale(conn, bank_id, {page_id: _page_stale_scope(row)})
+            node["is_stale"] = stale[page_id]
 
         if meter:
             await self._record_mental_model_read(
