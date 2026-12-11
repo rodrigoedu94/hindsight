@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -21,6 +21,12 @@ from hindsight_api.engine.memories.ora.pgq import (
     query_entity_neighborhood_pgq,
 )
 from hindsight_api.engine.memories.pg.link_expansion import LinkExpansionRetriever
+
+PGQ_TEST_WINDOW = UpdatedWindow(
+    after=datetime(2000, 1, 1, tzinfo=timezone.utc),
+    before=datetime(2100, 1, 1, tzinfo=timezone.utc),
+    first_param_index=3,
+)
 
 
 def _arm_projections(sql: str) -> dict[str, list[str]]:
@@ -248,7 +254,11 @@ async def test_oracle_link_expansion_retriever_empty_seeds_and_non_positive_budg
 @pytest.mark.asyncio
 async def test_oracle_link_expansion_retriever_narrows_errors_and_avoids_timeout_cascade(monkeypatch):
     monkeypatch.setattr(ora_le, "fq_table", lambda t: t)
-    monkeypatch.setattr(ora_le, "get_config", lambda: MagicMock(link_expansion_timeout=2.5, link_expansion_per_entity_limit=5, oracle_pgq_max_hops=2))
+    monkeypatch.setattr(
+        ora_le,
+        "get_config",
+        lambda: MagicMock(link_expansion_timeout=2.5, link_expansion_per_entity_limit=5, oracle_pgq_max_hops=2),
+    )
     ops = OracleOps()
     monkeypatch.setattr(ops, "has_property_graph", AsyncMock(return_value=True))
 
@@ -265,7 +275,9 @@ async def test_oracle_link_expansion_retriever_narrows_errors_and_avoids_timeout
     # timeout returns empty without cascading to relational super()._expand_combined.
     relational_combined = AsyncMock()
     monkeypatch.setattr(LinkExpansionRetriever, "_expand_combined", relational_combined)
-    conn.fetch = AsyncMock(side_effect=[RuntimeError("DPY-4024: call timeout exceeded"), RuntimeError("ORA-03156: OCI call timed out")])
+    conn.fetch = AsyncMock(
+        side_effect=[RuntimeError("DPY-4024: call timeout exceeded"), RuntimeError("ORA-03156: OCI call timed out")]
+    )
     res = await retriever._expand_combined(conn, ["seed-1"], "world", 10, ops=ops)
     assert res.entity == [] and res.semantic == [] and res.causal == []
     assert conn.fetch.await_count == 2
@@ -279,7 +291,10 @@ async def test_oracle_link_expansion_retriever_narrows_errors_and_avoids_timeout
         await retriever._expand_combined(conn, ["seed-1"], "world", 10, ops=ops)
         relational_combined.assert_awaited_once()
 
-    for fatal in (RuntimeError("ORA-01002: fetch out of sequence"), RuntimeError("ORA-03113: end-of-file on communication channel")):
+    for fatal in (
+        RuntimeError("ORA-01002: fetch out of sequence"),
+        RuntimeError("ORA-03113: end-of-file on communication channel"),
+    ):
         conn.fetch = AsyncMock(side_effect=fatal)
         with pytest.raises(RuntimeError):
             await retriever._expand_combined(conn, ["seed-1"], "world", 10, ops=ops)
@@ -415,8 +430,7 @@ async def test_pgq_expansion_matches_relational_on_oracle(oracle_memory, request
             return {by_id[i]: s for i, s in _ids(rows).items()}
 
         window = UpdatedWindow(after=None, before=None, first_param_index=4)
-        now = datetime.now(timezone.utc)
-        obs_window = UpdatedWindow(after=now - timedelta(days=1), before=now + timedelta(days=1), first_param_index=3)
+        obs_window = PGQ_TEST_WINDOW
         async with backend.acquire() as conn:
             if not await ops.has_property_graph(conn):
                 # The migration skips the graph without CREATE PROPERTY GRAPH (ORA-01031).
@@ -516,7 +530,9 @@ async def test_pgq_expansion_matches_relational_on_oracle(oracle_memory, request
 async def test_oracle_ops_has_property_graph_narrows_errors_and_passes_timeout(monkeypatch):
     from hindsight_api.engine.db import ops_oracle as ops_oracle_mod
 
-    monkeypatch.setattr(ops_oracle_mod, "get_config", lambda: MagicMock(oracle_use_property_graph=True, link_expansion_timeout=3.25))
+    monkeypatch.setattr(
+        ops_oracle_mod, "get_config", lambda: MagicMock(oracle_use_property_graph=True, link_expansion_timeout=3.25)
+    )
     ops = OracleOps()
     conn = MagicMock()
 

@@ -8,17 +8,14 @@ variable-length edges) to avoid ``ORA-40998``.
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from typing import Any, cast
 
 from ...db.ops import LinkExpansionRows, UpdatedWindow, memory_unit_columns
 from ...db.oracle import OracleLiteralStr
 
-
-def _pgq_window_clause(window: UpdatedWindow, alias: str) -> str:
-    # GRAPH_TABLE rejects the driver's inferred DATE bind in timestamp predicates.
-    return re.sub(r"\$\d+", r"CAST(\g<0> AS TIMESTAMP WITH TIME ZONE)", window.clause(alias))
+# GRAPH_TABLE rejects the driver's inferred DATE bind in timestamp predicates.
+_PGQ_TIMESTAMP_BIND = "CAST({} AS TIMESTAMP WITH TIME ZONE)"
 
 
 def build_pgq_entity_expansion_cte(
@@ -40,7 +37,7 @@ def build_pgq_entity_expansion_cte(
                     WHERE src.id = ANY($1::uuid[])
                       AND dst.id != ALL($1::uuid[])
                       AND dst.fact_type = $2
-                      {_pgq_window_clause(window, "dst")}
+                      {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                     COLUMNS (
                         e.id AS entity_id,
                         dst.id AS unit_id
@@ -95,7 +92,7 @@ def _pgq_semantic_scores_cte(graph_name: str, fact_type_sql: str, window: Update
                           AND l.link_type = 'semantic'
                           AND dst.fact_type = {fact_type_sql}
                           AND dst.id != ALL($1::uuid[])
-                          {_pgq_window_clause(window, "dst")}
+                          {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
                             dst.id AS id,
                             l.weight AS weight
@@ -116,8 +113,10 @@ def build_pgq_semantic_causal_cte(
     window: UpdatedWindow,
     *,
     max_causal_hops: int = 2,
+    observation: bool = False,
 ) -> str:
     """Build semantic and multi-hop causal CTEs using Oracle 26ai SQL/PGQ GRAPH_TABLE."""
+    fact_type_sql, budget_bind = ("'observation'", "$2") if observation else ("$2", "$3")
     causal_two_hop = ""
     if max_causal_hops >= 2:
         causal_two_hop = f"""
@@ -130,9 +129,9 @@ def build_pgq_semantic_causal_cte(
                         WHERE src.id = ANY($1::uuid[])
                           AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = $2
+                          AND dst.fact_type = {fact_type_sql}
                           AND dst.id != ALL($1::uuid[])
-                          {_pgq_window_clause(window, "dst")}
+                          {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
                             dst.id AS id,
                             (l1.weight * l2.weight * 0.7) AS weight
@@ -140,14 +139,14 @@ def build_pgq_semantic_causal_cte(
                     )"""
 
     return f"""
-            {_pgq_semantic_scores_cte(graph_name, "$2", window)},
+            {_pgq_semantic_scores_cte(graph_name, fact_type_sql, window)},
             semantic_expanded AS (
                 SELECT {memory_unit_columns("mu", indent=23)},
                        ss.score, 'semantic' AS source
                 FROM sem_scores ss
                 JOIN {mu_table} mu ON mu.id = ss.id
                 ORDER BY ss.score DESC
-                FETCH FIRST $3 ROWS ONLY
+                FETCH FIRST {budget_bind} ROWS ONLY
             ),
             causal_scores AS (
                 SELECT id, MAX(weight) AS score
@@ -158,9 +157,9 @@ def build_pgq_semantic_causal_cte(
                         MATCH (src IS memory_unit) -[l1 IS memory_link]-> (dst IS memory_unit)
                         WHERE src.id = ANY($1::uuid[])
                           AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = $2
+                          AND dst.fact_type = {fact_type_sql}
                           AND dst.id != ALL($1::uuid[])
-                          {_pgq_window_clause(window, "dst")}
+                          {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
                             dst.id AS id,
                             l1.weight AS weight
@@ -175,7 +174,7 @@ def build_pgq_semantic_causal_cte(
                 FROM causal_scores cs
                 JOIN {mu_table} mu ON mu.id = cs.id
                 ORDER BY cs.score DESC
-                FETCH FIRST $3 ROWS ONLY
+                FETCH FIRST {budget_bind} ROWS ONLY
             )"""
 
 
@@ -188,27 +187,6 @@ def _build_observation_expansion_sql(
     max_causal_hops: int,
 ) -> str:
     """Build the SQL/PGQ query string for observation entity, semantic, and causal expansion."""
-    causal_two_hop = ""
-    if max_causal_hops >= 2:
-        causal_two_hop = f"""
-                    UNION ALL
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
-                        {graph_name}
-                        MATCH (src IS memory_unit) -[l1 IS memory_link]-> (mid IS memory_unit)
-                              -[l2 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = 'observation'
-                          AND dst.id != ALL($1::uuid[])
-                          {_pgq_window_clause(window, "dst")}
-                        COLUMNS (
-                            dst.id AS id,
-                            (l1.weight * l2.weight * 0.7) AS weight
-                        )
-                    )"""
-
     return f"""
             WITH seed_sources AS (
                 SELECT DISTINCT source_id
@@ -269,43 +247,7 @@ def _build_observation_expansion_sql(
                 ORDER BY s.score DESC
                 FETCH FIRST $2 ROWS ONLY
             ),
-            {_pgq_semantic_scores_cte(graph_name, "'observation'", window)},
-            semantic_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       ss.score, 'semantic' AS source
-                FROM sem_scores ss
-                JOIN {mu_table} mu ON mu.id = ss.id
-                ORDER BY ss.score DESC
-                FETCH FIRST $2 ROWS ONLY
-            ),
-            causal_scores AS (
-                SELECT id, MAX(weight) AS score
-                FROM (
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
-                        {graph_name}
-                        MATCH (src IS memory_unit) -[l1 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
-                          AND dst.fact_type = 'observation'
-                          AND dst.id != ALL($1::uuid[])
-                          {_pgq_window_clause(window, "dst")}
-                        COLUMNS (
-                            dst.id AS id,
-                            l1.weight AS weight
-                        )
-                    ){causal_two_hop}
-                ) causal_raw
-                GROUP BY id
-            ),
-            causal_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       cs.score, 'causal' AS source
-                FROM causal_scores cs
-                JOIN {mu_table} mu ON mu.id = cs.id
-                ORDER BY cs.score DESC
-                FETCH FIRST $2 ROWS ONLY
-            )
+            {build_pgq_semantic_causal_cte(graph_name, mu_table, window, max_causal_hops=max_causal_hops, observation=True)}
             SELECT * FROM observation_entity_expanded
             UNION ALL
             SELECT * FROM semantic_expanded
