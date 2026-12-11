@@ -796,11 +796,10 @@ async def test_oracle_store_search_arms_include_sql_tie_breakers():
     await store.search("bank-1", query_text="alpha beta", vector=[0.1, 0.2], top_k=3, around=0, filters=SearchFilters())
 
     arm1_sql = next(sql for sql, _ in conn.executed if "kb_passages x" in sql and "FETCH EXACT FIRST" in sql)
-    arm2_sql = next(sql for sql, _ in conn.executed if "GROUP BY v.document_id, v.idx" in sql)
+    arm2_sql = next(sql for sql, _ in conn.executed if "kb_passage_vectors x" in sql and "GROUP BY x.document_id, x.idx" in sql)
     arm3_sql = next(sql for sql, _ in conn.executed if "ORDER BY SCORE(1) DESC" in sql)
     assert "ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC FETCH EXACT FIRST" in arm1_sql
-    assert "ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC FETCH EXACT FIRST" in arm2_sql
-    assert "ORDER BY MAX(v.arm_score) DESC, v.document_id ASC, v.idx ASC FETCH FIRST" in arm2_sql
+    assert "GROUP BY x.document_id, x.idx ORDER BY MAX(1 - VECTOR_DISTANCE(x.embedding, $1, COSINE)) DESC, x.document_id ASC, x.idx ASC FETCH FIRST" in arm2_sql
     assert "ORDER BY SCORE(1) DESC, x.document_id ASC, x.idx ASC FETCH FIRST" in arm3_sql
 
 
