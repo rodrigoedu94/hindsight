@@ -23,12 +23,12 @@ from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.ops_postgresql import PostgreSQLOps
 from hindsight_api.engine.db.postgresql import PostgresConnection
 from hindsight_api.engine.memories.pg.entity_resolver import EntityResolver
-from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.engine.retain.orchestrator import (
     _insert_facts_and_links,
     _pre_resolve_phase1,
 )
 from hindsight_api.engine.retain.types import EntityRef, ProcessedFact, ResolvedEntity, RetainContent
+from hindsight_api.engine.schema import fq_store_table
 from hindsight_api.pg0 import resolve_database_url
 
 _ID_A = "00000000-0000-0000-0000-000000000001"
@@ -37,10 +37,11 @@ _ID_B = "00000000-0000-0000-0000-000000000002"
 
 @pytest.mark.asyncio
 async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
-    """Oracle adapter: lock every parent (FOR UPDATE) in sorted id order, then
-    idempotently re-insert the same rows in that order."""
+    """Oracle adapter: lock every parent in deterministic ORDER BY id FOR UPDATE order,
+    then idempotently re-insert any vanished rows in that order."""
     resolver = EntityResolver(pool=SimpleNamespace(ops=OracleOps()))
     conn = AsyncMock()
+    conn.fetch.return_value = []
     # Deliberately out of order and duplicated on the way in. Bob is a label
     # entity: the re-insert must carry each parent's entity_kind, or a pruned
     # label row would resurrect as 'regular' and re-enter fuzzy matching.
@@ -52,9 +53,11 @@ async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
 
     await resolver.reassert_entities_batch("bank-1", resolved_entities, conn)
 
-    lock_ids = [call.args[1] for call in conn.fetchrow.await_args_list]
+    conn.fetchrow.assert_not_awaited()
+    conn.fetch.assert_awaited_once()
+    lock_sql, lock_ids = conn.fetch.await_args.args
+    assert "ORDER BY id FOR UPDATE" in lock_sql
     assert lock_ids == [_ID_A, _ID_B], "parents must be locked once each, in stable id order"
-    assert all("FOR UPDATE" in call.args[0] for call in conn.fetchrow.await_args_list)
 
     insert_sql, rows = conn.executemany.await_args.args
     assert "ON CONFLICT DO NOTHING" in insert_sql
@@ -69,6 +72,7 @@ async def test_reassert_of_empty_batch_is_a_noop():
 
     await resolver.reassert_entities_batch("bank-1", [], conn)
 
+    conn.fetch.assert_not_awaited()
     conn.fetchrow.assert_not_awaited()
     conn.executemany.assert_not_awaited()
 

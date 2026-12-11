@@ -425,16 +425,23 @@ def _vector_indexes(cursor, table: str) -> list[str]:
 
 
 def _vector_index_params(cursor, table: str) -> dict[str, tuple[str, int]]:
-    """DISTANCE_METRIC/ACCURACY of the table's vector indexes, as ALL_VECTOR_INDEXES reports them."""
-    try:
-        cursor.execute(
-            "SELECT index_name, distance_metric, accuracy FROM all_vector_indexes "
-            "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND target_table = :t",
-            {"t": table},
-        )
-    except Exception:
-        return {}
-    return {name: (metric, acc) for name, metric, acc in cursor.fetchall()}
+    """DISTANCE/ACCURACY of the table's vector indexes, from ALL_VECTOR_INDEXES or, on Autonomous
+    AI Database where that view is not exposed, V$VECTOR_INDEX (the migration's own fallback order)."""
+    for sql in (
+        "SELECT index_name, distance_metric, accuracy FROM all_vector_indexes "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND target_table = :t",
+        "SELECT DISTINCT v.index_name, v.distance_type, v.default_accuracy FROM v$vector_index v "
+        "JOIN user_indexes i ON i.index_name = v.index_name AND i.table_name = :t "
+        "WHERE v.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')",
+    ):
+        try:
+            cursor.execute(sql, {"t": table})
+        except Exception:
+            continue
+        rows = cursor.fetchall()
+        if rows:
+            return {name: (metric, acc) for name, metric, acc in rows}
+    return {}
 
 
 @pytest.mark.oracle

@@ -125,14 +125,16 @@ async def test_search_observations_reports_literal_recall_error(monkeypatch, err
 async def test_oracle_entity_resolution_keys_results_by_the_requested_name():
     ops = OracleOps()
     conn = AsyncMock()
-    conn.fetchrow.side_effect = [
-        {"id": "entity-1", "name_lower": "istanbul"},
-        {"id": "entity-1", "name_lower": "istanbul", "canonical_name": "İstanbul"},
+    conn.fetch.side_effect = [
+        [{"id": "entity-1", "canonical_name": "İstanbul", "name_lower": "istanbul", "input_name": "İstanbul"}],
+        [{"id": "entity-1", "canonical_name": "İstanbul", "name_lower": "istanbul", "input_name": "İstanbul"}],
     ]
 
     inserted = await ops.bulk_insert_entities(conn, "entities", "bank-1", ["İstanbul"], [None], ["regular"])
     (fallback,) = await ops.fetch_missing_entity_ids(conn, "entities", "bank-1", ["İstanbul"])
 
-    assert inserted == {"İstanbul".lower(): "entity-1"}
+    assert inserted["İstanbul".lower()] == "entity-1"
     assert fallback["id"] == "entity-1"
     assert fallback["input_name"] == "İstanbul"
+    conn.executemany.assert_awaited_once()
+    assert conn.fetch.await_count == 2

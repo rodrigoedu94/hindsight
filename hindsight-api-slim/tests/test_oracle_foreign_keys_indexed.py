@@ -7,8 +7,6 @@ take a table-level share lock on the child for the statement, so retains and del
 d3f8a1c6e9b2 indexed the keys that had the gap; this keeps a new table from adding one.
 """
 
-from urllib.parse import urlparse
-
 import pytest
 
 _UNINDEXED_FOREIGN_KEYS = """
@@ -37,8 +35,9 @@ ORDER BY c.table_name, c.constraint_name
 def test_every_foreign_key_has_a_leading_index(oracle_db_url: str) -> None:
     import oracledb
 
-    url = urlparse(oracle_db_url)
-    with oracledb.connect(user=url.username, password=url.password, dsn=f"{url.hostname}:{url.port}{url.path}") as conn:
+    from hindsight_api.engine.db.oracle import _oracle_connect_params
+
+    with oracledb.connect(**_oracle_connect_params(oracle_db_url)) as conn:
         rows = conn.cursor().execute(_UNINDEXED_FOREIGN_KEYS).fetchall()
 
     assert rows == [], f"foreign keys with no index leading with their columns: {rows}"
