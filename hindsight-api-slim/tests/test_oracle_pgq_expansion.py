@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -74,7 +74,7 @@ async def test_expand_observations_pgq_uses_derived_from_and_guards_empty(max_ho
     )
     window = UpdatedWindow(
         after=datetime(2026, 1, 1, tzinfo=timezone.utc),
-        before=None,
+        before=datetime(2026, 2, 1, tzinfo=timezone.utc),
         first_param_index=3,
     )
     empty = await expand_observations_pgq(conn, "hindsight_memory_graph", "mu_t", [], 15, 5, window)
@@ -92,7 +92,12 @@ async def test_expand_observations_pgq_uses_derived_from_and_guards_empty(max_ho
         max_causal_hops=max_hops,
     )
     assert len(rows.entity) == 1 and len(rows.semantic) == 1 and len(rows.causal) == 1
-    sql = conn.fetch.await_args.args[0]
+    sql, seeds, budget, *bounds = conn.fetch.await_args.args
+    assert (seeds, budget, bounds) == (["seed-obs-1"], 15, window.params)
+    graph_arms = 4 if max_hops == 2 else 3
+    assert sql.count("dst.updated_at > CAST($3 AS TIMESTAMP WITH TIME ZONE)") == graph_arms
+    assert sql.count("dst.updated_at < CAST($4 AS TIMESTAMP WITH TIME ZONE)") == graph_arms
+    assert "mu.updated_at > $3 AND mu.updated_at < $4" in sql
     assert "-[d IS derived_from]->" in sql
     assert "-[m1 IS mentions]-> (e IS entity)" in sql
     # The last hop back to observations reads observation_sources by source_id.
@@ -410,7 +415,8 @@ async def test_pgq_expansion_matches_relational_on_oracle(oracle_memory, request
             return {by_id[i]: s for i, s in _ids(rows).items()}
 
         window = UpdatedWindow(after=None, before=None, first_param_index=4)
-        obs_window = UpdatedWindow(after=None, before=None, first_param_index=3)
+        now = datetime.now(timezone.utc)
+        obs_window = UpdatedWindow(after=now - timedelta(days=1), before=now + timedelta(days=1), first_param_index=3)
         async with backend.acquire() as conn:
             if not await ops.has_property_graph(conn):
                 # The migration skips the graph without CREATE PROPERTY GRAPH (ORA-01031).
