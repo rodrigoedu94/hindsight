@@ -1,0 +1,217 @@
+name: pr-gate
+
+on:
+  push:
+    branches:
+      - main
+      - 'deploy/**'
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+concurrency:
+  group: pr-gate-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pr-gate:
+    name: Deterministic Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Guard against backup files inside repository
+        run: |
+          BAD_FILES=$(git ls-files | grep -E '\.(bak|backup|orig)$|_old\.[^/]+$' || true)
+          if [ -n "$BAD_FILES" ]; then
+            echo "::error::Backup files are forbidden inside Git (store TTL backups outside the repo):"
+            echo "$BAD_FILES"
+            exit 1
+          fi
+          echo "No forbidden backup files found."
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: true
+
+      - name: Validate fork workflow YAML files
+        run: |
+          uv run --no-project --with pyyaml==6.0.3 python - <<'PY'
+          from pathlib import Path
+          import sys
+          import yaml
+
+          workflows = [
+              Path(".github/workflows/pr-gate.yml"),
+              Path(".github/workflows/claude-review.yml"),
+          ]
+          for wf in workflows:
+              if not wf.is_file():
+                  print(f"::error::Missing required workflow: {wf}")
+                  sys.exit(1)
+              data = yaml.safe_load(wf.read_text(encoding="utf-8"))
+              if not isinstance(data, dict):
+                  print(f"::error::Workflow {wf} did not parse to a YAML mapping")
+                  sys.exit(1)
+              has_on = ("on" in data) or (True in data)
+              if not has_on or "jobs" not in data:
+                  print(f"::error::Workflow {wf} missing required 'on' or 'jobs' keys")
+                  sys.exit(1)
+              print(f"Validated YAML: {wf}")
+          PY
+
+      - name: Detect fork-scoped changes
+        id: changes
+        run: |
+          CHANGED_FILE="$RUNNER_TEMP/changed_files.txt"
+          : > "$CHANGED_FILE"
+
+          BEFORE_SHA="${{ github.event.before }}"
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          FULL_API_CHECK=false
+
+          if [ "${{ github.event_name }}" = "pull_request" ] && [ -n "$BASE_SHA" ] && git rev-parse --verify "$BASE_SHA" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD > "$CHANGED_FILE"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git rev-parse --verify "$BEFORE_SHA" >/dev/null 2>&1; then
+            git diff --name-only --diff-filter=ACMR "$BEFORE_SHA" "${{ github.sha }}" > "$CHANGED_FILE"
+          elif MERGE_BASE="$(git merge-base "origin/${{ github.event.repository.default_branch }}" HEAD 2>/dev/null)" && [ "$MERGE_BASE" != "$(git rev-parse HEAD)" ]; then
+            git diff --name-only --diff-filter=ACMR "$MERGE_BASE" HEAD > "$CHANGED_FILE"
+          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            FULL_API_CHECK=true
+            git diff --name-only --diff-filter=ACMR HEAD^1 HEAD > "$CHANGED_FILE"
+          elif git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+            FULL_API_CHECK=true
+            git diff --name-only --diff-filter=ACMR HEAD~1 HEAD > "$CHANGED_FILE"
+          else
+            FULL_API_CHECK=true
+            git ls-files > "$CHANGED_FILE"
+          fi
+
+          echo "full_api_check=$FULL_API_CHECK" >> "$GITHUB_OUTPUT"
+          if [ "$FULL_API_CHECK" = "true" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ] || \
+             grep -Eq '^(hindsight-api-slim/|pyproject\.toml$|uv\.lock$|\.python-version$)' "$CHANGED_FILE"; then
+            echo "run_oracle_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run_oracle_tests=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          echo "Changed files detected:"
+          cat "$CHANGED_FILE" || true
+
+      - name: Fast Ruff lint (fork Oracle surface + changed API Python files)
+        run: |
+          TARGETS=()
+          for p in \
+            hindsight-api-slim/hindsight_api/engine/db \
+            hindsight-api-slim/tests/test_db_abstraction.py; do
+            if [ -e "$p" ]; then
+              TARGETS+=("$p")
+            fi
+          done
+
+          if { [ "${{ github.event_name }}" = "workflow_dispatch" ] || [ "${{ steps.changes.outputs.full_api_check }}" = "true" ]; } && [ -d hindsight-api-slim ]; then
+            TARGETS+=("hindsight-api-slim")
+          fi
+
+          if [ -s "$RUNNER_TEMP/changed_files.txt" ]; then
+            while IFS= read -r f; do
+              case "$f" in
+                hindsight-api-slim/hindsight_api/engine/db/*|hindsight-api-slim/tests/test_db_abstraction.py)
+                  continue
+                  ;;
+                hindsight-api-slim/*.py)
+                  if [ -f "$f" ]; then
+                    TARGETS+=("$f")
+                  fi
+                  ;;
+              esac
+            done < "$RUNNER_TEMP/changed_files.txt"
+          fi
+
+          if [ "${#TARGETS[@]}" -eq 0 ]; then
+            echo "No Python targets to lint."
+            exit 0
+          fi
+
+          echo "Linting targets: ${TARGETS[*]}"
+          uvx ruff==0.14.9 check "${TARGETS[@]}"
+
+      - name: Set up Python (for API unit gate)
+        if: steps.changes.outputs.run_oracle_tests == 'true'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: ".python-version"
+
+      - name: Run fast DB abstraction & Oracle unit tests
+        if: steps.changes.outputs.run_oracle_tests == 'true'
+        working-directory: ./hindsight-api-slim
+        run: |
+          if [ ! -f tests/test_db_abstraction.py ]; then
+            echo "tests/test_db_abstraction.py not present on this branch; skipping."
+            exit 0
+          fi
+          uv sync --frozen --extra oracle
+          uv run pytest tests/test_db_abstraction.py -q
+
+  notify-t3-reviewer:
+    name: Notify T3 Code PR Reviewer (Post-Gate)
+    needs: pr-gate
+    if: >-
+      github.event_name == 'pull_request' &&
+      !github.event.pull_request.draft &&
+      vars.T3_WEBHOOK_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Dispatch HMAC-signed webhook to T3 Code [BOT] Revisor de PRs
+        env:
+          T3_WEBHOOK_URL: ${{ vars.T3_WEBHOOK_URL }}
+          T3_WEBHOOK_SECRET: ${{ secrets.T3_WEBHOOK_SECRET }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO_FULL_NAME: ${{ github.repository }}
+          PR_ACTION: ${{ github.event.action }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib
+          import hmac
+          import json
+          import os
+          import subprocess
+
+          secret = os.environ["T3_WEBHOOK_SECRET"]
+          if not secret:
+              print("Skipping T3 webhook: T3_WEBHOOK_SECRET unavailable")
+              raise SystemExit(0)
+
+          payload = json.dumps({
+              "action": os.environ["PR_ACTION"],
+              "repository": {"full_name": os.environ["REPO_FULL_NAME"]},
+              "pull_request": {
+                  "number": int(os.environ["PR_NUMBER"]),
+                  "head": {"sha": os.environ["PR_HEAD_SHA"]},
+              },
+              "pr_gate": "passed",
+          }).encode()
+          signature = hmac.new(secret.encode(), payload, hashlib.sha256).hexdigest()
+
+          result = subprocess.run([
+              "curl", "--silent", "--show-error", "--fail", "--max-time", "30",
+              "--output", "/dev/null", "--write-out", "%{http_code}",
+              "--header", "Content-Type: application/json",
+              "--header", "X-GitHub-Event: pull_request",
+              "--header", f"X-Hub-Signature-256: sha256={signature}",
+              "--data-binary", "@-", "--url", os.environ["T3_WEBHOOK_URL"],
+          ], input=payload, stdout=subprocess.PIPE)
+          if result.returncode or not result.stdout.startswith(b"2"):
+              status = result.stdout.decode("ascii")
+              raise SystemExit(f"::error::T3 webhook delivery failed (HTTP {status}).")
+          PYTHON
