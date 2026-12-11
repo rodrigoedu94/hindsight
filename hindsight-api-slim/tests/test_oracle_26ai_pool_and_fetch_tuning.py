@@ -297,6 +297,11 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
         self.assertNotIn("s3cr3t", masked)
         self.assertIn("wallet_password=***", masked)
 
+        for encoded_key in ("wallet%5Fpassword", "%77allet_password"):
+            masked_encoded = mask_network_location(f"{base}&{encoded_key}=s3cr3t")
+            self.assertNotIn("s3cr3t", masked_encoded)
+            self.assertIn("wallet_password=***", masked_encoded)
+
         with patch.dict(
             os.environ,
             {
@@ -389,6 +394,35 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertEqual(conn.server_schema, "UNTOUCHED")
+
+    def test_oracle_indb_client_dedicated_default_schema_resets_shared_pool_tenant_schema(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="TENANT_A")
+        conn._client_schema = "TENANT_A"
+        cursor = MagicMock()
+        cursor.execute = AsyncMock(return_value=None)
+        cursor.fetchone = AsyncMock(return_value=("APP_USER",))
+        cursor.close = MagicMock()
+        conn.cursor = MagicMock(return_value=cursor)  # type: ignore[method-assign]
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        client = OracleInDbClient(database_url="oracle://u:p@localhost:1521/FREEPDB1", schema=None)
+
+        async def _run() -> None:
+            with (
+                patch.object(client, "_get_pool", AsyncMock(return_value=pool)),
+                patch("hindsight_api.engine.oracle_indb._flush_statement_cache") as flush_mock,
+            ):
+                async with client.acquire():
+                    pass
+                self.assertEqual(flush_mock.call_count, 1)
+                self.assertEqual(conn.server_schema, "APP_USER")
+
+                # Subsequent acquire on the clean default schema does not flush again.
+                async with client.acquire():
+                    pass
+                self.assertEqual(flush_mock.call_count, 1)
+
+        asyncio.run(_run())
+        cursor.execute.assert_awaited_once()
 
 
 if __name__ == "__main__":

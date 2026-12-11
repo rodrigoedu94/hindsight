@@ -119,8 +119,6 @@ class OracleInDbClient:
     async def _apply_schema(self, conn: Any) -> None:
         if not isinstance(getattr(conn, "current_schema", False), (str, type(None))):
             return
-        if self.schema is None and not self._drcp_enabled:
-            return
         target_schema = self.schema if self.schema is not None else await self._resolve_default_schema(conn)
         _apply_target_schema(conn, target_schema, self._drcp_enabled)
 
