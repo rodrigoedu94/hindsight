@@ -25,9 +25,9 @@ import os
 import re
 import time
 import uuid as _uuid_mod
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple
 
 from ...schema_context import get_current_schema
 from ._oracle_helpers import (
@@ -860,7 +860,7 @@ _ORACLE_WALLET_PARAMS = (
 def _with_wallet_params(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
     for key, env_name in _ORACLE_WALLET_PARAMS:
         raw = query_params.get(key, [""])[0] or os.environ.get(env_name, "")
-        val = raw.strip()
+        val = raw if key == "wallet_password" else raw.strip()
         if val:
             params[key] = val
     return params
@@ -991,7 +991,7 @@ class OracleConnection(DatabaseConnection):
     # -- helpers ----------------------------------------------------------
 
     def _make_bind_params(
-        self, cursor: Any, args: tuple[Any, ...], returning_cols: tuple[str, ...] | None
+        self, cursor: Any, args: tuple[Any, ...], returning_cols: Sequence[str] | None
     ) -> dict[str, Any] | None:
         """Build bind params as a dict (named binding).
 
@@ -1503,11 +1503,12 @@ class OracleConnection(DatabaseConnection):
         return converted_dicts
 
     @staticmethod
-    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]], oracledb: Any) -> None:
+    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]]) -> None:
         # The driver types each column from the first row, so any column holding
         # a CLOB-sized value in the chunk must be declared CLOB for the whole batch.
         clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
         if clob_keys:
+            oracledb = _import_oracledb()
             cursor.setinputsizes(**dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB))
 
     @staticmethod
@@ -1563,13 +1564,11 @@ class OracleConnection(DatabaseConnection):
         self._apply_clob_input_sizes(cursor, query, params)
         await execute_ignoring_dup(cursor, query, params)
 
-    async def _executemany_ignore_dup(
-        self, cursor: Any, query: str, converted_dicts: list[dict[str, Any]], oracledb: Any
-    ) -> None:
+    async def _executemany_ignore_dup(self, cursor: Any, query: str, converted_dicts: list[dict[str, Any]]) -> None:
         async def _flush_batch(batch_rows: list[dict[str, Any]]) -> None:
             if not batch_rows:
                 return
-            self._set_batch_clob_inputsizes(cursor, batch_rows, oracledb)
+            self._set_batch_clob_inputsizes(cursor, batch_rows)
             await cursor.executemany(query, batch_rows, batcherrors=True)
             self._raise_unexpected_batch_errors(cursor, query, True)
 
@@ -1594,14 +1593,13 @@ class OracleConnection(DatabaseConnection):
         # Batch writes carry the same str() embeddings as single writes (e.g.
         # insert_facts_batch), so they need the same native VECTOR binding.
         converted_dicts = self._prepare_batch_dicts(query, args)
-        oracledb = _import_oracledb()
         cursor = self._conn.cursor()
         try:
             async with self._call_scope(timeout):
                 if ignore_dup:
-                    await self._executemany_ignore_dup(cursor, query, converted_dicts, oracledb)
+                    await self._executemany_ignore_dup(cursor, query, converted_dicts)
                     return
-                self._set_batch_clob_inputsizes(cursor, converted_dicts, oracledb)
+                self._set_batch_clob_inputsizes(cursor, converted_dicts)
                 try:
                     await cursor.executemany(query, converted_dicts)
                 except Exception as e:
@@ -1632,12 +1630,11 @@ class OracleConnection(DatabaseConnection):
             query, supports_for_update_row_limit=getattr(self, "_supports_for_update_row_limit", False)
         )
         converted_dicts = self._prepare_batch_dicts(query, args)
-        oracledb = _import_oracledb()
         async with self.transaction():
             cursor = self._conn.cursor()
             try:
                 async with self._call_scope():
-                    self._set_batch_clob_inputsizes(cursor, converted_dicts, oracledb)
+                    self._set_batch_clob_inputsizes(cursor, converted_dicts)
                     await cursor.executemany(query, converted_dicts, batcherrors=True)
                     self._raise_unexpected_batch_errors(cursor, query, ignore_dup, is_ignored_error)
             finally:
@@ -1708,7 +1705,7 @@ class OracleConnection(DatabaseConnection):
                     raise
 
                 if ret_cols is not None:
-                    rows = await self._read_returning_rows(ret_cols, cast("dict[str, Any]", params))
+                    rows = await self._read_returning_rows(ret_cols, params)
                     return [ResultRow(row) for row in rows]
 
                 columns = [col[0].lower() for col in cursor.description or []]
@@ -1743,7 +1740,7 @@ class OracleConnection(DatabaseConnection):
                     raise
 
                 if ret_cols is not None:
-                    row_dict = await self._read_returning_values(ret_cols, cast("dict[str, Any]", params))
+                    row_dict = await self._read_returning_values(ret_cols, params)
                     return ResultRow(row_dict) if row_dict else None
 
                 columns = [col[0].lower() for col in cursor.description or []]
@@ -1771,7 +1768,7 @@ class OracleConnection(DatabaseConnection):
 
                 await cursor.execute(query, params)
                 if ret_cols is not None:
-                    row_dict = await self._read_returning_values(ret_cols, cast("dict[str, Any]", params))
+                    row_dict = await self._read_returning_values(ret_cols, params)
                     if row_dict is None:
                         return None
                     vals = list(row_dict.values())
@@ -1946,16 +1943,15 @@ class OracleBackend(DatabaseBackend):
             assert target_schema is not None
             if has_native_current_schema:
                 active_schema = conn.current_schema or self._default_schema
-                if active_schema != target_schema:
+                if active_schema != target_schema or self._drcp_enabled:
+                    # Flush on every DRCP schema assignment as well: the client-side
+                    # value proves nothing about a reattached server session's cache.
                     _flush_statement_cache(conn)
-                    conn.current_schema = target_schema
-                elif self._drcp_enabled:
-                    # The client-side value proves nothing about a reattached server session.
                     conn.current_schema = target_schema
                 return
 
             prev_schema = getattr(conn, "_hindsight_current_schema", self._default_schema)
-            if prev_schema != target_schema:
+            if self._drcp_enabled or prev_schema != target_schema:
                 _flush_statement_cache(conn)
             if cursor is None:
                 cursor = conn.cursor()

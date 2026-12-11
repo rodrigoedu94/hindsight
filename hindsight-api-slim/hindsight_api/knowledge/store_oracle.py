@@ -16,7 +16,13 @@ from ..engine.db_utils import acquire_with_retry
 from ..engine.schema import fq_table
 from ..engine.search.tags import TagGroup, TagGroupAnd, TagGroupLeaf, TagGroupNot, TagGroupOr, TagsMatch
 from ..schema_context import get_current_schema
-from ._oracle_vector_config import format_vector_fetch_clause, resolve_vector_search_options
+from ._oracle_vector_config import (
+    ExtraVectorsQuerySpec,
+    OracleVectorSearchOptions,
+    build_extra_vectors_search_sql,
+    format_vector_fetch_clause,
+    resolve_vector_search_options,
+)
 from .store import (
     _DOC_COLUMNS,
     _MOVE_WINDOW,
@@ -206,9 +212,19 @@ class OracleKnowledgeStore(KnowledgeStore):
 
     def __init__(self, backend_provider: Any, config: Any | None = None) -> None:
         self._backend_provider = backend_provider
-        self._config: Any = dict(config) if isinstance(config, Mapping) else (config if config is not None else {})
+        if config is None:
+            from ..config import get_config
+
+            effective_config: Any = get_config()
+        elif isinstance(config, Mapping):
+            effective_config = dict(config)
+        else:
+            effective_config = config
+        self._config: Any = effective_config
         self._ready: dict[str, int] = {}
-        self._vector_mode, self._vector_target_accuracy = resolve_vector_search_options(self._config)
+        options = resolve_vector_search_options(self._config)
+        self._vector_mode = options.mode
+        self._vector_target_accuracy = options.target_accuracy
 
     @classmethod
     def from_backend_provider(
@@ -819,24 +835,18 @@ class OracleKnowledgeStore(KnowledgeStore):
             )
 
             # Arm 2: extra role vectors (bands, page_text, units, windows).
-            # Apply FETCH EXACT/APPROX FIRST on the inner distance sort before GROUP BY
-            # so Oracle honors vector_mode when a vector index exists.
             extra_roles_sql = CANDIDATE_ROLES_SQL.replace("role", "x.role")
-            extra_rows = await conn.fetch(
-                f"SELECT v.document_id, v.idx, MAX(v.arm_score) AS arm_score "
-                f"FROM ("
-                f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
-                f"FROM {vectors_table} x "
-                f"{join_docs}"
-                f"WHERE x.bank_id = $2{p_where} AND {extra_roles_sql} "
-                f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
-                f"{vector_fetch_clause}"
-                f") v "
-                f"GROUP BY v.document_id, v.idx "
-                f"ORDER BY MAX(v.arm_score) DESC, v.document_id ASC, v.idx ASC "
-                f"FETCH FIRST {pool_size} ROWS ONLY",
-                *vec_params,
+            extra_sql = build_extra_vectors_search_sql(
+                ExtraVectorsQuerySpec(
+                    vectors_table=vectors_table,
+                    join_docs=join_docs,
+                    p_where=p_where,
+                    extra_roles_sql=extra_roles_sql,
+                ),
+                OracleVectorSearchOptions(mode=self._vector_mode, target_accuracy=self._vector_target_accuracy),
+                pool_size,
             )
+            extra_rows = await conn.fetch(extra_sql, *vec_params)
 
             # Arm 3: Oracle Text keyword search with BM25 IDF filtering.
             terms_idf: dict[str, float] = {}

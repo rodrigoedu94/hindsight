@@ -160,6 +160,22 @@ class _CooccurrenceIndex:
     degree_by_name: dict[str, int] = field(default_factory=dict)
 
 
+def _add_cooccurrence_direction(
+    by_entity: dict[str, set[str]],
+    neighbours: dict[str, set[str]],
+    edge: tuple[str, str],
+    id_to_name: dict[str, str],
+) -> None:
+    src, dst = edge
+    if src not in id_to_name:
+        return
+    neighbours[src].add(dst)
+    partners = by_entity.setdefault(src, set())
+    dst_name = id_to_name.get(dst)
+    if dst_name is not None:
+        partners.add(dst_name)
+
+
 def _build_cooccurrence_index(rows: list[Any], id_to_name: dict[str, str]) -> _CooccurrenceIndex:
     """Index co-occurrence rows by entity, and count each named entity's degree.
 
@@ -169,22 +185,20 @@ def _build_cooccurrence_index(rows: list[Any], id_to_name: dict[str, str]) -> _C
     partners, including ones outside ``id_to_name``: it measures how indiscriminate an entity
     is, which is the whole point of the weighting in ``_cooccurrence_weight``.
     """
-    index = _CooccurrenceIndex()
-    neighbours: dict[str, set[str]] = defaultdict(set)
+    by_entity: dict[str, set[str]] = {}
+    neighbours: dict[str, set[str]] = {entity_id: set() for entity_id in id_to_name}
     for row in rows:
-        eid1, eid2 = row["entity_id_1"], row["entity_id_2"]
-        neighbours[eid1].add(eid2)
-        neighbours[eid2].add(eid1)
-        index.by_entity.setdefault(eid1, set())
-        index.by_entity.setdefault(eid2, set())
-        if eid2 in id_to_name:
-            index.by_entity[eid1].add(id_to_name[eid2])
-        if eid1 in id_to_name:
-            index.by_entity[eid2].add(id_to_name[eid1])
+        eid1 = row["entity_id_1"]
+        eid2 = row["entity_id_2"]
+        _add_cooccurrence_direction(by_entity, neighbours, (eid1, eid2), id_to_name)
+        _add_cooccurrence_direction(by_entity, neighbours, (eid2, eid1), id_to_name)
+    degree_by_name: dict[str, int] = {}
     for entity_id, name in id_to_name.items():
         # Same name from two ids can only happen mid-merge; keep the larger degree.
-        index.degree_by_name[name] = max(index.degree_by_name.get(name, 0), len(neighbours[entity_id]))
-    return index
+        deg = len(neighbours[entity_id])
+        if deg > degree_by_name.get(name, -1):
+            degree_by_name[name] = deg
+    return _CooccurrenceIndex(by_entity=by_entity, degree_by_name=degree_by_name)
 
 
 def _cooccurrence_weight(degree: int) -> float:
@@ -420,6 +434,14 @@ class _CooccurrencePair:
     event_date: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _PendingStatsSnapshot:
+    """Snapshot of per-task pending stats for safe rollback/retry on deadlock."""
+
+    stats: list[_EntityStat]
+    cooccurrences: list[_CooccurrencePair]
+
+
 # Load spaCy model (singleton)
 _nlp = None
 
@@ -508,6 +530,26 @@ class EntityResolver:
         """Return a unique key for the current asyncio task (or 0 for non-task context)."""
         task = asyncio.current_task()
         return id(task) if task is not None else 0
+
+    def snapshot_pending_stats(self) -> _PendingStatsSnapshot:
+        """Copy pending entity stats for the current task so a deadlock retry can restore them."""
+        key = self._task_key()
+        return _PendingStatsSnapshot(
+            stats=list(self._pending_stats.get(key, ())),
+            cooccurrences=list(self._pending_cooccurrences.get(key, ())),
+        )
+
+    def restore_pending_stats(self, snapshot: _PendingStatsSnapshot) -> None:
+        """Restore a previously snapshotted pending stats object for the current task."""
+        key = self._task_key()
+        if snapshot.stats:
+            self._pending_stats[key] = list(snapshot.stats)
+        else:
+            self._pending_stats.pop(key, None)
+        if snapshot.cooccurrences:
+            self._pending_cooccurrences[key] = list(snapshot.cooccurrences)
+        else:
+            self._pending_cooccurrences.pop(key, None)
 
     def discard_pending_stats(self) -> None:
         """
@@ -787,8 +829,8 @@ class EntityResolver:
         # Build entity ID to name mapping for co-occurrence lookups
         entity_id_to_name = {row["id"]: row["canonical_name"].lower() for row in all_entities}
 
-        # Build co-occurrence map: entity_id -> set of co-occurring entity names (lowercase)
-        cooccurrences = _build_cooccurrence_index(all_cooccurrences, entity_id_to_name)
+        # Build co-occurrence map off the event loop: large banks can have millions of rows (#7290).
+        cooccurrences = await asyncio.to_thread(_build_cooccurrence_index, all_cooccurrences, entity_id_to_name)
         cooccurrence_map = cooccurrences.by_entity
         cooccurrence_degrees = cooccurrences.degree_by_name
 
@@ -946,12 +988,8 @@ class EntityResolver:
                     candidate_id_list,
                 )
             # Build name lookup for co-occurrence mapping
-            id_to_name = {
-                row["id"]: row["canonical_name"].lower()
-                for cands in all_candidates.values()
-                for row in [{"id": c[0], "canonical_name": c[1]} for c in cands]
-            }
-            cooccurrences = _build_cooccurrence_index(cooc_rows, id_to_name)
+            id_to_name = {c[0]: c[1].lower() for cands in all_candidates.values() for c in cands}
+            cooccurrences = await asyncio.to_thread(_build_cooccurrence_index, cooc_rows, id_to_name)
             cooccurrence_map = cooccurrences.by_entity
             cooccurrence_degrees = cooccurrences.degree_by_name
 
@@ -1093,12 +1131,8 @@ class EntityResolver:
                     candidate_id_list,
                 )
             # Build name lookup for co-occurrence mapping
-            id_to_name = {
-                row["id"]: row["canonical_name"].lower()
-                for cands in all_candidates.values()
-                for row in [{"id": c[0], "canonical_name": c[1]} for c in cands]
-            }
-            cooccurrences = _build_cooccurrence_index(cooc_rows, id_to_name)
+            id_to_name = {c[0]: c[1].lower() for cands in all_candidates.values() for c in cands}
+            cooccurrences = await asyncio.to_thread(_build_cooccurrence_index, cooc_rows, id_to_name)
             cooccurrence_map = cooccurrences.by_entity
             cooccurrence_degrees = cooccurrences.degree_by_name
 

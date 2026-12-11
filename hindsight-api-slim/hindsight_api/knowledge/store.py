@@ -1521,9 +1521,10 @@ def load_knowledge_store(
     """The configured store: an extension class when one is named, else Oracle or Postgres."""
     if not extension_path:
         if backend_type == "oracle":
+            from ..config import get_config
             from .store_oracle import OracleKnowledgeStore
 
-            return OracleKnowledgeStore(backend_provider)
+            return OracleKnowledgeStore(backend_provider, config=get_config())
         return PostgresKnowledgeStore(backend_provider)
     import importlib
     import os

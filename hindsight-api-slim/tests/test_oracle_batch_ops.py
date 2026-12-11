@@ -15,8 +15,13 @@ import pytest
 
 from hindsight_api.engine.db._oracle_helpers import (
     ORACLE_POST_LOAD_STATS_TABLES,
+    ReassertEntityRecord,
+    TemporalNeighborSeed,
     build_gather_table_stats_plsql,
+    build_temporal_neighbor_payload,
+    dedup_sorted_reassert_items,
     gather_oracle_table_stats,
+    maybe_gather_oracle_post_load_stats,
 )
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr
@@ -211,7 +216,6 @@ async def test_oracle_bulk_insert_entities_sorts_and_wraps_bank_id() -> None:
 async def test_oracle_bulk_reassert_entities_locks_in_id_order() -> None:
     ops = OracleOps()
     conn = _RecordingConn()
-    conn.fetch_responses.append([{"id": _ID_A}])
     await ops.bulk_reassert_entities(
         conn,
         "entities",
@@ -220,31 +224,82 @@ async def test_oracle_bulk_reassert_entities_locks_in_id_order() -> None:
         ["Bob", "Alice", "Bob"],
         ["label", "regular", "label"],
     )
-    assert len(conn.fetched) == 1
-    lock_sql, lock_args = conn.fetched[0]
-    assert "ORDER BY id FOR UPDATE" in lock_sql
-    assert lock_args == ([_ID_A, _ID_B],)
+    assert conn.fetched == []
     assert len(conn.executemany_calls) == 1
-    reinsert_rows = conn.executemany_calls[0][1]
-    assert len(reinsert_rows) == 1
-    assert reinsert_rows[0][0] == _ID_B
-    assert isinstance(reinsert_rows[0][1], OracleLiteralStr)
+    reassert_sql, reassert_rows = conn.executemany_calls[0]
+    assert "WHERE id = $1 FOR UPDATE" in reassert_sql
+    assert "WHEN NO_DATA_FOUND THEN" in reassert_sql
+    assert "WHEN DUP_VAL_ON_INDEX THEN" in reassert_sql
+    assert [row[0] for row in reassert_rows] == [_ID_A, _ID_B]
+    assert all(isinstance(row[1], OracleLiteralStr) for row in reassert_rows)
 
 
 @pytest.mark.asyncio
 async def test_oracle_release_entity_postings_locks_units_before_postings() -> None:
     ops = OracleOps()
     conn = _RecordingConn()
-    conn.fetch_responses.append([{"id": "u1"}, {"id": "u2"}])
     conn.fetch_responses.append([{"entity_id": _ID_B, "n": 2}, {"entity_id": _ID_A, "n": 1}])
     enqueued = await ops.release_entity_postings(
         conn, "entity_maintenance_queue", "entities", "unit_entities", "memory_units", _UUID_BANK, ["u2", "u1", "u2"]
     )
     assert enqueued == 2
-    assert "ORDER BY id FOR UPDATE" in conn.fetched[0][0]
-    assert conn.fetched[0][1] == (["u1", "u2"],)
-    assert "FROM unit_entities" in conn.fetched[1][0]
-    assert len(conn.executemany_calls) == 2
+    assert len(conn.executemany_calls) == 3
+    lock_sql, lock_rows = conn.executemany_calls[0]
+    assert "WHERE id = $1 FOR UPDATE" in lock_sql
+    assert lock_rows == [("u1",), ("u2",)]
+    assert "FROM unit_entities" in conn.fetched[0][0]
+
+
+@pytest.mark.asyncio
+async def test_oracle_delete_unit_links_deletes_in_canonical_rowid_order() -> None:
+    ops = OracleOps()
+    conn = _RecordingConn()
+    conn.fetch_responses.append([{"rid": "AAAR1"}, {"rid": "AAAR2"}])
+    await ops.delete_unit_links(conn, "memory_links", _UUID_BANK, [_ID_B, _ID_A], keep_link_types=["causal"])
+    assert len(conn.fetched) == 1
+    sel_sql, sel_args = conn.fetched[0]
+    assert "LEAST(from_unit_id, to_unit_id)" in sel_sql
+    assert "GREATEST(from_unit_id, to_unit_id)" in sel_sql
+    assert sel_args[0] == [_ID_A, _ID_B]
+    assert isinstance(sel_args[1], OracleLiteralStr)
+    assert len(conn.executemany_calls) == 1
+    del_sql, del_rows = conn.executemany_calls[0]
+    assert "CHARTOROWID($1)" in del_sql
+    assert del_rows == [("AAAR1",), ("AAAR2",)]
+
+
+def test_oracle_named_helper_records_replace_untyped_tuples_and_dicts() -> None:
+    records = dedup_sorted_reassert_items([_ID_B, _ID_A, _ID_B], ["Bob", "Alice", "Bob"], ["label", "regular", "label"])
+    assert records == [
+        ReassertEntityRecord(entity_id=_ID_A, canonical_name="Alice", entity_kind="regular"),
+        ReassertEntityRecord(entity_id=_ID_B, canonical_name="Bob", entity_kind="label"),
+    ]
+    seeds = build_temporal_neighbor_payload([_ID_A], [datetime(2026, 12, 11, 10, 0, 0)], ["world"])
+    assert seeds == [TemporalNeighborSeed(id=_ID_A, edate="2026-12-11T10:00:00.000000+00:00", ftype="world")]
+    assert seeds[0].to_json_dict() == {"id": _ID_A, "edate": "2026-12-11T10:00:00.000000+00:00", "ftype": "world"}
+
+
+@pytest.mark.asyncio
+async def test_maybe_gather_oracle_post_load_stats_guards_backend_and_threshold() -> None:
+    from contextlib import asynccontextmanager
+
+    oracle_conn = _RecordingConn(backend_type="oracle")
+
+    class _FakeBackend:
+        def __init__(self, backend_type: str) -> None:
+            self.backend_type = backend_type
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield oracle_conn
+
+    assert await maybe_gather_oracle_post_load_stats(_FakeBackend("postgresql"), 500) is False
+    assert await maybe_gather_oracle_post_load_stats(_FakeBackend("oracle"), 50) is False
+    assert oracle_conn.executed == []
+
+    assert await maybe_gather_oracle_post_load_stats(_FakeBackend("oracle"), 100) is True
+    assert len(oracle_conn.executed) == 1
+    assert "DBMS_STATS.GATHER_TABLE_STATS" in oracle_conn.executed[0][0]
 
 
 @pytest.mark.asyncio
@@ -324,13 +379,13 @@ def _build_ops_benchmark_cases(ops: OracleOps, n: int) -> dict[str, Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("n", [50, 200])
-async def test_oracle_ops_batch_round_trip_benchmark_is_o1(n: int) -> None:
-    """Deterministic round-trip count & timing proof: all 5 operations stay O(1) for N=50 and N=200."""
+async def test_oracle_ops_batch_round_trip_benchmark_is_bounded_per_chunk(n: int) -> None:
+    """Deterministic round-trip proof: all 5 ops stay bounded per chunk for N=50 and N=200."""
     expected_counts = {
         "bulk_insert_entities": (1, 1, 2),
         "fetch_missing_entity_ids": (1, 0, 1),
-        "bulk_reassert_entities": (1, 1, 2),
-        "release_entity_postings": (2, 2, 4),
+        "bulk_reassert_entities": (0, 1, 1),
+        "release_entity_postings": (1, 3, 4),
         "fetch_temporal_neighbors": (1, 0, 1),
     }
     with _fake_oracledb_module():
@@ -343,7 +398,7 @@ async def test_oracle_ops_batch_round_trip_benchmark_is_o1(n: int) -> None:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             actual = (len(raw.execute_calls), len(raw.executemany_calls), raw.total_round_trips)
             assert actual == expected_counts[label], (
-                f"{label} (N={n}) exceeded O(1) round-trip budget in {elapsed_ms:.3f} ms"
+                f"{label} (N={n}) exceeded bounded per-chunk round-trip budget in {elapsed_ms:.3f} ms"
             )
             total_round_trips += raw.total_round_trips
-        assert total_round_trips == 10
+        assert total_round_trips == 9

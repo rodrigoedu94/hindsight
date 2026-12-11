@@ -8,6 +8,7 @@ import re
 import time
 import uuid as _uuid_mod
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -247,6 +248,10 @@ def build_gather_table_stats_plsql(
     )
 
 
+ORACLE_POST_LOAD_STATS_MIN_ROWS = 100
+ORACLE_POST_LOAD_STATS_TIMEOUT_S = 30.0
+
+
 async def gather_oracle_table_stats(
     conn: Any,
     table_names: Sequence[str] = ORACLE_POST_LOAD_STATS_TABLES,
@@ -264,7 +269,55 @@ async def gather_oracle_table_stats(
     await conn.execute(plsql)
 
 
+async def maybe_gather_oracle_post_load_stats(
+    backend: Any,
+    row_count: int,
+    *,
+    min_rows: int = ORACLE_POST_LOAD_STATS_MIN_ROWS,
+    timeout: float = ORACLE_POST_LOAD_STATS_TIMEOUT_S,
+) -> bool:
+    """Gather Oracle optimizer stats post-commit when a bulk load meets *min_rows*.
+
+    No-op on non-Oracle backends or small writes below *min_rows*. Runs best-effort
+    on a fresh connection so stats collection never fails a committed write.
+    """
+    if getattr(backend, "backend_type", None) != "oracle" or row_count < min_rows:
+        return False
+    try:
+        async with backend.acquire() as conn:
+            await gather_oracle_table_stats(conn, timeout=timeout)
+        return True
+    except Exception:
+        logger.warning(
+            "Oracle post-load DBMS_STATS gathering failed after %d rows",
+            row_count,
+            exc_info=True,
+        )
+        return False
+
+
 _BATCH_INSERT_CHUNK_SIZE = 5000
+
+
+@dataclass(frozen=True, slots=True)
+class ReassertEntityRecord:
+    """Named record for deterministic entity reassertion."""
+
+    entity_id: str
+    canonical_name: str
+    entity_kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class TemporalNeighborSeed:
+    """Typed seed row serialized to JSON_TABLE for Oracle temporal neighbor lookup."""
+
+    id: str
+    edate: str
+    ftype: str
+
+    def to_json_dict(self) -> dict[str, str]:
+        return {"id": self.id, "edate": self.edate, "ftype": self.ftype}
 
 
 async def execute_oracle_batch_insert(
@@ -308,10 +361,10 @@ def dedup_sorted_reassert_items(
     entity_ids: Sequence[Any],
     canonical_names: Sequence[str],
     entity_kinds: Sequence[str],
-) -> list[tuple[str, str, str]]:
+) -> list[ReassertEntityRecord]:
     """Deduplicate and sort entity reassertion rows ascending by id for deterministic locking."""
     seen_ids: set[str] = set()
-    sorted_items: list[tuple[str, str, str]] = []
+    sorted_items: list[ReassertEntityRecord] = []
     for entity_id, canonical_name, kind in sorted(
         zip(entity_ids, canonical_names, entity_kinds),
         key=lambda item: str(item[0]),
@@ -319,43 +372,128 @@ def dedup_sorted_reassert_items(
         eid_str = str(entity_id)
         if eid_str not in seen_ids:
             seen_ids.add(eid_str)
-            sorted_items.append((eid_str, canonical_name, kind))
+            sorted_items.append(
+                ReassertEntityRecord(entity_id=eid_str, canonical_name=canonical_name, entity_kind=kind)
+            )
     return sorted_items
 
 
-async def lock_existing_entity_ids(
+def build_reassert_entity_plsql(table: str) -> str:
+    """Return a single-row PL/SQL block that locks an entity by id or re-inserts it."""
+    return (
+        f"DECLARE\n"
+        f"    v_id {table}.id%TYPE;\n"
+        f"BEGIN\n"
+        f"    SELECT id INTO v_id FROM {table} WHERE id = $1 FOR UPDATE;\n"
+        f"EXCEPTION\n"
+        f"    WHEN NO_DATA_FOUND THEN\n"
+        f"        BEGIN\n"
+        f"            INSERT INTO {table} (id, bank_id, canonical_name, entity_kind)\n"
+        f"            VALUES ($1, $2, $3, $4);\n"
+        f"        EXCEPTION\n"
+        f"            WHEN DUP_VAL_ON_INDEX THEN\n"
+        f"                BEGIN\n"
+        f"                    SELECT id INTO v_id FROM {table} WHERE id = $1 FOR UPDATE;\n"
+        f"                EXCEPTION\n"
+        f"                    WHEN NO_DATA_FOUND THEN NULL;\n"
+        f"                END;\n"
+        f"        END;\n"
+        f"END;"
+    )
+
+
+async def lock_rows_in_id_order(
     conn: Any,
     table: str,
     sorted_ids: Sequence[str],
-    in_list_limit: int,
-) -> set[str]:
-    """Lock existing entity rows in deterministic id chunks and return the locked id set."""
-    locked_ids: set[str] = set()
-    for start in range(0, len(sorted_ids), in_list_limit):
-        locked_rows = await conn.fetch(
-            f"SELECT id FROM {table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
-            sorted_ids[start : start + in_list_limit],
+    chunk_size: int = _BATCH_INSERT_CHUNK_SIZE,
+) -> None:
+    """Lock rows one-by-one in strict *sorted_ids* order via PL/SQL ``executemany``.
+
+    Oracle acquires row locks during scan before sorting ``ORDER BY ... FOR UPDATE``,
+    so a multi-row ``FOR UPDATE`` cannot guarantee lock order. Executing a single-row
+    ``SELECT ... WHERE id = $1 FOR UPDATE`` per array element in ``executemany`` keeps
+    round trips bounded per chunk while enforcing strict deterministic lock ordering.
+    """
+    if not sorted_ids:
+        return
+    plsql = (
+        f"DECLARE\n"
+        f"    v_id {table}.id%TYPE;\n"
+        f"BEGIN\n"
+        f"    SELECT id INTO v_id FROM {table} WHERE id = $1 FOR UPDATE;\n"
+        f"EXCEPTION\n"
+        f"    WHEN NO_DATA_FOUND THEN NULL;\n"
+        f"END;"
+    )
+    step = max(1, chunk_size)
+    for start in range(0, len(sorted_ids), step):
+        chunk = sorted_ids[start : start + step]
+        await conn.executemany(plsql, [(row_id,) for row_id in chunk])
+
+
+@dataclass(frozen=True, slots=True)
+class LinkDeleteSpec:
+    """Parameters for ordered Oracle ``memory_links`` deletion."""
+
+    table: str
+    lit_bank_id: Any
+    unit_ids: Sequence[Any]
+    keep_link_types: list[str] | None
+    in_list_limit: int
+
+
+async def delete_unit_links_in_order(conn: Any, spec: LinkDeleteSpec) -> None:
+    """Delete Oracle ``memory_links`` rows in canonical pair order to prevent ORA-00060 deadlocks."""
+    keep = " AND NOT (link_type = ANY($3::text[]))" if spec.keep_link_types else ""
+    sorted_unit_ids = sorted({str(uid) for uid in spec.unit_ids})
+    ordered_rids: list[str] = []
+    seen_rids: set[str] = set()
+    select_sql = f"""
+        SELECT ROWIDTOCHAR(ROWID) AS rid
+        FROM {spec.table}
+        WHERE bank_id = $2
+          AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}
+        ORDER BY
+            LEAST(from_unit_id, to_unit_id),
+            GREATEST(from_unit_id, to_unit_id),
+            link_type,
+            COALESCE(entity_id, HEXTORAW('00000000000000000000000000000000')),
+            from_unit_id
+    """
+    extra_args: tuple[Any, ...] = (spec.keep_link_types,) if spec.keep_link_types else ()
+    for start in range(0, len(sorted_unit_ids), spec.in_list_limit):
+        chunk = sorted_unit_ids[start : start + spec.in_list_limit]
+        rows = await conn.fetch(select_sql, chunk, spec.lit_bank_id, *extra_args)
+        for row in rows:
+            rid = str(row["rid"])
+            if rid not in seen_rids:
+                seen_rids.add(rid)
+                ordered_rids.append(rid)
+    for start in range(0, len(ordered_rids), _BATCH_INSERT_CHUNK_SIZE):
+        rid_chunk = ordered_rids[start : start + _BATCH_INSERT_CHUNK_SIZE]
+        await conn.executemany(
+            f"DELETE FROM {spec.table} WHERE ROWID = CHARTOROWID($1)",
+            [(rid,) for rid in rid_chunk],
         )
-        locked_ids.update(str(row["id"]) for row in locked_rows)
-    return locked_ids
 
 
 def build_temporal_neighbor_payload(
     unit_ids: Sequence[Any],
     event_dates: Sequence[datetime | str],
     fact_types: Sequence[str],
-) -> list[dict[str, Any]]:
-    """Serialize a batch of temporal neighbor query seeds into JSON_TABLE rows."""
-    payload: list[dict[str, Any]] = []
+) -> list[TemporalNeighborSeed]:
+    """Validate and normalize temporal neighbor seeds into typed records."""
+    payload: list[TemporalNeighborSeed] = []
     for uid, edate, ftype in zip(unit_ids, event_dates, fact_types):
         dt = datetime.fromisoformat(edate) if isinstance(edate, str) else edate
         utc_dt = dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
         payload.append(
-            {
-                "id": str(uid),
-                "edate": utc_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
-                "ftype": ftype,
-            }
+            TemporalNeighborSeed(
+                id=str(uid),
+                edate=utc_dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%f+00:00"),
+                ftype=str(ftype),
+            )
         )
     return payload
 

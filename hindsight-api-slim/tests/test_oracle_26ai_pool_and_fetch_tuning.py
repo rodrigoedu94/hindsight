@@ -302,12 +302,29 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
             self.assertNotIn("s3cr3t", masked_encoded)
             self.assertIn("wallet_password=***", masked_encoded)
 
+        # Wallet password preserves leading/trailing spaces while path params are trimmed.
+        spaced_url = (
+            f"{base}&config_dir=%20/opt/atp-wallet%20"
+            f"&wallet_location=%20/opt/atp-wallet%20&wallet_password=%20s3cr3t%20"
+        )
+        self.assertEqual(
+            _oracle_connect_params(spaced_url),
+            {
+                "user": "u",
+                "password": "p",
+                "dsn": "atp26ai_tp",
+                "config_dir": "/opt/atp-wallet",
+                "wallet_location": "/opt/atp-wallet",
+                "wallet_password": " s3cr3t ",
+            },
+        )
+
         with patch.dict(
             os.environ,
             {
-                "HINDSIGHT_API_ORACLE_CONFIG_DIR": "/env/wallet",
-                "HINDSIGHT_API_ORACLE_WALLET_LOCATION": "/env/wallet",
-                "HINDSIGHT_API_ORACLE_WALLET_PASSWORD": "envpw",
+                "HINDSIGHT_API_ORACLE_CONFIG_DIR": " /env/wallet ",
+                "HINDSIGHT_API_ORACLE_WALLET_LOCATION": " /env/wallet ",
+                "HINDSIGHT_API_ORACLE_WALLET_PASSWORD": " envpw ",
             },
             clear=False,
         ):
@@ -319,7 +336,7 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
                     "dsn": "atp26ai_tp",
                     "config_dir": "/env/wallet",
                     "wallet_location": "/env/wallet",
-                    "wallet_password": "envpw",
+                    "wallet_password": " envpw ",
                 },
             )
 
@@ -336,20 +353,49 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
                 self._client_schema = value
                 self.server_schema = value
 
-        # Even when the client handle still says TENANT_B, DRCP must reassign on acquire().
+        # Even when the client handle still says TENANT_B, DRCP must flush the statement
+        # cache and reassign on acquire() so cached cursors from another tenant cannot leak.
         conn = _ReusedDrcpConn(client_schema="TENANT_B", server_schema="TENANT_A")
         pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
         descriptor = "(DESCRIPTION=(CONNECT_DATA=(SERVER=POOLED)(SERVICE_NAME=hindsight_low)))"
         client = OracleInDbClient(database_url=f"oracle://u:p@/?dsn={descriptor}", schema="TENANT_B")
 
         async def _run() -> None:
-            with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
+            with (
+                patch.object(client, "_get_pool", AsyncMock(return_value=pool)),
+                patch("hindsight_api.engine.oracle_indb._flush_statement_cache") as flush_mock,
+            ):
                 async with client.acquire():
                     pass
+                self.assertEqual(flush_mock.call_count, 1)
 
         asyncio.run(_run())
         self.assertEqual(conn.server_schema, "TENANT_B")
         self.assertEqual(conn.assign_count, 1)
+
+    def test_oracle_backend_drcp_flushes_statement_cache_even_when_client_schema_matches(self) -> None:
+        conn = _DrcpReattachedConnection(server_schema="TENANT_A")
+        conn._client_schema = "APP_USER"
+        pool = types.SimpleNamespace(acquire=AsyncMock(return_value=conn), release=AsyncMock())
+        fake_oracledb = types.SimpleNamespace(PURITY_SELF=2, create_pool_async=lambda **_: pool)
+        fake_cfg = types.SimpleNamespace(db_acquire_warn_threshold_ms=1000, oracle_statement_cache_size=50)
+        backend = OracleBackend()
+        backend._default_schema = "APP_USER"
+        url = "oracle://hindsight:secret@adb.example.com:1522/hindsight_low:pooled"
+
+        async def _run() -> None:
+            await backend.initialize(url, min_size=1, max_size=2)
+            with patch("hindsight_api.engine.db.oracle._flush_statement_cache") as flush_mock:
+                async with backend.acquire():
+                    pass
+                self.assertEqual(flush_mock.call_count, 1)
+
+        with (
+            patch("hindsight_api.engine.db.oracle._import_oracledb", return_value=fake_oracledb),
+            patch("hindsight_api.config.get_config", return_value=fake_cfg),
+        ):
+            asyncio.run(_run())
+        self.assertEqual(conn.server_schema, "APP_USER")
 
     def test_oracle_indb_client_drcp_resets_default_schema_and_flushes_cache(self) -> None:
         conn = _DrcpReattachedConnection(server_schema="TENANT_A")
@@ -371,11 +417,11 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
                 async with client.acquire():
                     pass
                 # Second acquire reuses cached _default_schema without querying DUAL again,
-                # and still reassigns current_schema unconditionally.
+                # and flushes + reassigns current_schema unconditionally under DRCP.
                 conn.server_schema = "TENANT_B"
                 async with client.acquire():
                     pass
-                self.assertEqual(flush_mock.call_count, 1)
+                self.assertEqual(flush_mock.call_count, 2)
 
         asyncio.run(_run())
         self.assertEqual(conn.server_schema, "APP_USER")

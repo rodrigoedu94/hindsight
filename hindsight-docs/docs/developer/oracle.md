@@ -459,8 +459,11 @@ the embeddings Hindsight produces with its configured provider.
 ## Batch round-trip performance
 
 `ops_oracle.py` batches entity resolution, reassertion, posting cleanup, and
-temporal neighbor lookups into `O(1)` SQL round trips with `executemany`,
-`JSON_TABLE`, and `CROSS APPLY` instead of one call per item.
+temporal neighbor lookups into a bounded number of SQL round trips per chunk
+with `executemany`, `JSON_TABLE`, and `CROSS APPLY` instead of one call per
+item (chunk limits: `1,000` IDs per `IN`/`JSON_TABLE` lookup chunk, `5,000` rows
+per `executemany` DML/PL/SQL chunk, and `500` temporal seeds per `CROSS APPLY`
+chunk).
 
 Measured on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP) over TCPS
 (`0.79 ms` p50 network RTT, client and database in the same cloud region, median

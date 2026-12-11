@@ -182,22 +182,30 @@ class _FakeKbBackend:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("config", "expected_clause"),
+    ("config", "expected_mode", "expected_clause"),
     [
-        (None, "FETCH EXACT FIRST 100 ROWS ONLY"),
-        ({"vector_mode": "exact"}, "FETCH EXACT FIRST 100 ROWS ONLY"),
+        (None, "exact", "FETCH EXACT FIRST 100 ROWS ONLY"),
+        ({"vector_mode": "exact"}, "exact", "FETCH EXACT FIRST 100 ROWS ONLY"),
         (
             {"vector_mode": "approx", "vector_target_accuracy": "82"},
+            "approx",
             "FETCH APPROX FIRST 100 ROWS ONLY WITH TARGET ACCURACY 82",
         ),
         (
             SimpleNamespace(vector_mode="approx", vector_target_accuracy=88),
+            "approx",
             "FETCH APPROX FIRST 100 ROWS ONLY WITH TARGET ACCURACY 88",
+        ),
+        (
+            SimpleNamespace(oracle_vector_search="approx", oracle_vector_target_accuracy=91),
+            "approx",
+            "FETCH APPROX FIRST 100 ROWS ONLY WITH TARGET ACCURACY 91",
         ),
     ],
 )
 async def test_oracle_knowledge_store_respects_vector_mode_in_both_vector_arms(
     config: Any,
+    expected_mode: str,
     expected_clause: str,
 ) -> None:
     conn = _CapturingConn()
@@ -246,8 +254,39 @@ async def test_oracle_knowledge_store_respects_vector_mode_in_both_vector_arms(
     arm2_sql = next(sql for sql in fetch_sqls if "kb_passage_vectors x" in sql)
 
     assert expected_clause in arm1_sql
-    assert expected_clause in arm2_sql
-    assert arm2_sql.index(expected_clause) < arm2_sql.index("GROUP BY v.document_id, v.idx")
+    if expected_mode == "approx":
+        assert expected_clause in arm2_sql
+        assert arm2_sql.index(expected_clause) < arm2_sql.index("GROUP BY v.document_id, v.idx")
+    else:
+        # Exact mode must group duplicate role vectors per passage BEFORE limiting rows.
+        assert "GROUP BY x.document_id, x.idx" in arm2_sql
+        assert "FETCH FIRST 100 ROWS ONLY" in arm2_sql
+        assert arm2_sql.index("GROUP BY x.document_id, x.idx") < arm2_sql.index("FETCH FIRST 100 ROWS ONLY")
+        assert "FETCH EXACT FIRST" not in arm2_sql
+
+
+def test_resolve_vector_search_options_returns_named_dataclass_and_load_store_propagates_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hindsight_api.knowledge._oracle_vector_config import (
+        OracleVectorSearchOptions,
+        resolve_vector_search_options,
+    )
+    from hindsight_api.knowledge.store import load_knowledge_store
+
+    opts = resolve_vector_search_options(
+        SimpleNamespace(oracle_vector_search="approx", oracle_vector_target_accuracy=87)
+    )
+    assert isinstance(opts, OracleVectorSearchOptions)
+    assert opts.mode == "approx"
+    assert opts.target_accuracy == 87
+
+    fake_cfg = SimpleNamespace(oracle_vector_search="approx", oracle_vector_target_accuracy=84)
+    monkeypatch.setattr("hindsight_api.config.get_config", lambda: fake_cfg)
+    store = load_knowledge_store(AsyncMock(), None, backend_type="oracle")
+    assert isinstance(store, OracleKnowledgeStore)
+    assert store._vector_mode == "approx"
+    assert store._vector_target_accuracy == 84
 
 
 def test_oracle_knowledge_store_validates_vector_mode_and_accuracy() -> None:

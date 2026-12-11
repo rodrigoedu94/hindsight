@@ -1875,6 +1875,10 @@ async def _restore_bank(
             logger.info("[transfer] Bank import cancelled for %s during final restore", bank_id)
             return result
 
+    from ..db._oracle_helpers import maybe_gather_oracle_post_load_stats
+
+    await maybe_gather_oracle_post_load_stats(backend, result.facts_imported + result.observations_imported)
+
     logger.info(
         "[transfer] Imported bank %s (data=%s, bank_config=%s, history=%s): %d doc(s), %d fact(s), "
         "%d observation(s), %d attachment(s), %d operation(s), %d queue row(s), %d invalidated fact(s), "

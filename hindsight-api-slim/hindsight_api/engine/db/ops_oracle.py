@@ -16,11 +16,15 @@ from typing import Any, cast
 from ...config import get_config
 from ...schema_context import get_current_schema
 from ._oracle_helpers import (
+    _BATCH_INSERT_CHUNK_SIZE,
+    LinkDeleteSpec,
+    build_reassert_entity_plsql,
     build_temporal_neighbor_payload,
     build_temporal_neighbors_sql,
     dedup_sorted_reassert_items,
+    delete_unit_links_in_order,
     execute_oracle_batch_insert,
-    lock_existing_entity_ids,
+    lock_rows_in_id_order,
     map_entity_ids_by_name,
 )
 from .base import DatabaseConnection
@@ -229,14 +233,15 @@ class OracleOps(DataAccessOps):
     ) -> None:
         if not unit_ids:
             return
-        # No ordered-lock form here (see prune_stale_cooccurrences): a plain delete.
-        keep = " AND NOT (link_type = ANY($3::text[]))" if keep_link_types else ""
-        await conn.execute(
-            f"DELETE FROM {table} WHERE bank_id = $2 "
-            f"AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}",
-            unit_ids,
-            bank_id,
-            *([keep_link_types] if keep_link_types else []),
+        await delete_unit_links_in_order(
+            conn,
+            LinkDeleteSpec(
+                table=table,
+                lit_bank_id=OracleLiteralStr(bank_id),
+                unit_ids=unit_ids,
+                keep_link_types=keep_link_types,
+                in_list_limit=ORACLE_IN_LIST_LIMIT,
+            ),
         )
 
     async def bulk_insert_links(
@@ -375,27 +380,15 @@ class OracleOps(DataAccessOps):
     ) -> None:
         if not entity_ids:
             return
-        # Deduplicate and sort ascending by id so concurrent reasserts lock in deterministic order (ORA-00060).
+        # Deduplicate and sort ascending by id, then execute a single-row lock-or-insert
+        # PL/SQL block per element via executemany so Oracle acquires locks strictly in
+        # ascending id order without multi-row FOR UPDATE scan-order deadlocks (ORA-00060).
         sorted_items = dedup_sorted_reassert_items(entity_ids, canonical_names, entity_kinds)
-        locked_ids = await lock_existing_entity_ids(
-            conn, table, [item[0] for item in sorted_items], ORACLE_IN_LIST_LIMIT
-        )
         lit_bank_id = OracleLiteralStr(bank_id)
-        missing_rows = [
-            (eid, lit_bank_id, canonical_name, kind)
-            for eid, canonical_name, kind in sorted_items
-            if eid not in locked_ids
-        ]
-        if not missing_rows:
-            return
-        insert_query = f"""
-            INSERT INTO {table} (id, bank_id, canonical_name, entity_kind)
-            VALUES ($1, $2, $3, $4)
-            ON CONFLICT DO NOTHING
-            """
-        await execute_oracle_batch_insert(
-            conn, insert_query, missing_rows, use_filtered=isinstance(conn, OracleConnection)
-        )
+        plsql = build_reassert_entity_plsql(table)
+        rows = [(item.entity_id, lit_bank_id, item.canonical_name, item.entity_kind) for item in sorted_items]
+        for start in range(0, len(rows), _BATCH_INSERT_CHUNK_SIZE):
+            await conn.executemany(plsql, rows[start : start + _BATCH_INSERT_CHUNK_SIZE])
 
     async def bulk_insert_unit_entities(
         self,
@@ -514,18 +507,14 @@ class OracleOps(DataAccessOps):
         # MERGE has no RETURNING to hang the second write off — so it stays two
         # executemany calls over this one result.
         #
-        # The memories are locked first, so two transactions retiring one memory
-        # cannot both debit its postings (#6229, see the PG side for why the
-        # memory row is the lock that matters). Lock and scan in deterministic
-        # ascending id order per chunk.
+        # The memories are locked first in strict ascending id order via per-row
+        # PL/SQL executemany, so two transactions retiring overlapping memories
+        # cannot both debit postings (#6229) or deadlock on scan-order FOR UPDATE.
         sorted_unit_ids = sorted({str(u) for u in unit_ids})
+        await lock_rows_in_id_order(conn, units_table, sorted_unit_ids)
         counts: dict[str, int] = {}
         for start in range(0, len(sorted_unit_ids), ORACLE_IN_LIST_LIMIT):
             chunk_ids = sorted_unit_ids[start : start + ORACLE_IN_LIST_LIMIT]
-            await conn.fetch(
-                f"SELECT id FROM {units_table} WHERE id = ANY($1::uuid[]) ORDER BY id FOR UPDATE",
-                chunk_ids,
-            )
             rows = await conn.fetch(
                 f"""
                 SELECT entity_id, COUNT(*) AS n
@@ -737,12 +726,12 @@ class OracleOps(DataAccessOps):
         rows: list[ResultRow] = []
         for start in range(0, len(lateral_unit_ids), step):
             end = min(start + step, len(lateral_unit_ids))
-            payload = build_temporal_neighbor_payload(
+            seeds = build_temporal_neighbor_payload(
                 lateral_unit_ids[start:end],
                 lateral_event_dates[start:end],
                 lateral_fact_types[start:end],
             )
-            batch_rows = await conn.fetch(sql, payload, lit_bank_id, half_limit)
+            batch_rows = await conn.fetch(sql, [seed.to_json_dict() for seed in seeds], lit_bank_id, half_limit)
             rows.extend(cast("list[ResultRow]", batch_rows))
         return rows
 
