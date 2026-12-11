@@ -152,6 +152,21 @@ def test_resize_keeps_a_local_hnsw_index_local():
     )
 
 
+def test_resize_bounds_local_ivf_neighbor_partitions():
+    """Rebuilding a LOCAL IVF index must bound NEIGHBOR PARTITIONS rather than emitting bare LOCAL."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("MU_IVF_LOCAL", "NEIGHBOR_PARTITIONS_IVF", "YES")],
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    rebuilt = _ddl(cursor)[-1]
+    assert rebuilt == (
+        'CREATE VECTOR INDEX "MU_IVF_LOCAL" ON MEMORY_UNITS (embedding) '
+        "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95 "
+        "PARAMETERS (TYPE IVF, NEIGHBOR PARTITIONS 4) LOCAL"
+    )
+
+
 def test_resize_keeps_a_custom_index_distance_and_accuracy():
     """A non-baseline DISTANCE/TARGET ACCURACY must survive the rebuild, not revert to COSINE/95."""
     cursor = _ScriptedCursor(

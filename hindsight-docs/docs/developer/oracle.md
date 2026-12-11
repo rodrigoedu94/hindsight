@@ -303,17 +303,65 @@ manage the schema, users, grants and the connection.
   leaving capacity for other clients.
 - **Storage.** Always Free instances have 20 GB. `memory_units` uses
   `LIST (bank_id) AUTOMATIC` partitioning. On Oracle AI Database 26ai
-  `23.26.4.1.0` Always Free (ATP), each empty partition preallocates roughly
-  `78 MB` of base segments (including LOB storage). Avoid unnecessary vector
-  indexes on Always Free because the 20 GB quota fills fast. A global IVF index
-  adds `296.9 MB` at 15,500 rows, and a default `IVF LOCAL` index expands past
-  `2 GB` even at 1,550 rows and exceeds `6 GB` at 15,500 rows. The audit log
+  `23.26.4.1.0` Always Free (ATP), Autonomous Database locks
+  `_partition_large_extents=TRUE` (`ORA-01031` on `ALTER SESSION`), enforcing
+  an `8 MB` initial extent floor on every materialized table partition and
+  every LOB/VECTOR/JSON partition — `STORAGE (INITIAL 64K NEXT 64K)`,
+  `MODIFY DEFAULT ATTRIBUTES`, `MOVE PARTITION`, `DEALLOCATE UNUSED`, and
+  `SHRINK SPACE` do not lower that floor once a partition receives its first
+  row. Dropping the unused `search_vector` CLOB column (migration
+  `c4d5e6f7a8b9`) reduces materialized empty-bank overhead from `88.6 MB`
+  (10 LOBs) to `80.6 MB` (9 LOBs) per bank; see
+  [Always Free (20 GB) storage & capacity matrix](#always-free-20-gb-storage--capacity-matrix).
+  Avoid unnecessary vector indexes on Always Free because the 20 GB quota
+  fills fast. A global IVF index adds `298.1 MB` at 15,500 rows, a bounded
+  `IVF LOCAL` (`NEIGHBOR PARTITIONS 4`) adds `265.1 MB`, and a default
+  `IVF LOCAL` index expands past `2 GB` even at 1,550 rows and exceeds
+  `6 GB` (`ORA-51908`/`ORA-01536`) at 15,500 rows. The audit log
   (`HINDSIGHT_API_AUDIT_LOG_ENABLED`) stores full request bodies and grows
   fastest, so enable it only while you need it.
 - **Vector memory.** The vector pool is managed by the service: `vector_memory_size`
   reads `0` and cannot be set, and the pool grows when an HNSW index is created.
 - **DDL latency.** Index creation and drops take seconds to minutes on a 1-ECPU
   instance (they wait for checkpoints); plan index changes outside peak hours.
+
+### Always Free (20 GB) storage & capacity matrix
+
+Measured live on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP,
+`USER_SEGMENTS` + `USER_LOBS`, 8 materialized `LIST (bank_id) AUTOMATIC` bank
+partitions after inserting and deleting 1 row per bank; usable budget assumes
+`18,432 MB` out of `20,480 MB`, reserving `2 GB` for system overhead, other
+Hindsight tables, and audit/temp headroom):
+
+| Configuration (`memory_units`, 8 banks) | LOB cols | 8-bank total | MB / materialized bank | Est. empty banks in 20 GB (`18 GB` usable) | Notes |
+|---|---:|---:|---:|---:|---|
+| Baseline (`o1a2b3c4d5e6` + `e2f4a6c8b0d1`) | 10 | `709.0 MB` | `88.625 MB` | `~207` | 8 MB table + 10 × 8.0625 MB LOB/LOB-index per bank (`~77.6 MB` avg across 8 partitions when `p_default` is deferred). |
+| Baseline + `STORAGE (INITIAL 64K NEXT 64K)` + `SECUREFILE (ENABLE STORAGE IN ROW)` | 10 | `709.0 MB` | `88.625 MB` | `~207` | No reduction on materialized ATP partitions: service locks `_partition_large_extents=TRUE`, overriding `INITIAL 64K` to `8,192 KB` even for `NULL` or inline values. |
+| `SEGMENT CREATION DEFERRED` (0 rows ever inserted) | 10 | `0.0 MB` | `0.0 MB` | — | Uninserted partitions occupy `0 MB`; first `INSERT` materializes all partition segments at `8 MB` each. |
+| **After `c4d5e6f7a8b9` (drop unused `search_vector`)** | **9** | **`644.5 MB`** | **`80.5625 MB`** | **`~228`** | **Shipped default.** Metadata-only drop; saves `8.0625 MB`/bank (`-9.1%`) with zero semantic change or length cap. |
+| Optional future: also convert `observation_scopes`, `attachment_ids`, `tags`, `text_signals` to `VARCHAR2(4000)` | 5 | `386.5 MB` | `48.3125 MB` | `~381` | Saves `40.3125 MB`/bank (`-45.5%`), but imposes a hard `4,000`-byte cap (`VARCHAR2(32767)` allocates an internal `8 MB` LOB on ATP) and requires table rewrite on existing data. |
+| Reference: non-partitioned table (no bank pruning) | 10 | `3.25 MB` | `0.0 MB` incremental | Bounded by data only | Loses `LIST (bank_id)` partition pruning for `FETCH EXACT` scans. |
+
+#### Audit of the 10 LOB columns on `memory_units`
+
+| Column | Type | Needed as LOB? | Rationale |
+|---|---|---|---|
+| `text` | `CLOB` | **Yes** | Unbounded memory body; indexed by Oracle Text `CTXSYS.CONTEXT`. |
+| `embedding` | `VECTOR(N, FLOAT32)` | **Yes** | Native vector column (stored internally as a SecureFile LOB; 1536d `FLOAT32` = `6,144 B` > inline threshold). |
+| `context` | `CLOB` | **Yes** | Arbitrary contextual text; can exceed `4,000` bytes. |
+| `metadata` | `CLOB` (JSON) | **Yes** | Arbitrary caller metadata JSON; can exceed `4,000` bytes. |
+| `source_memory_ids` | `CLOB` (JSON) | **Yes** | Consolidated observations with >100 source UUIDs exceed `4,000` bytes. |
+| `search_vector` | `CLOB` | **No (dropped)** | PostgreSQL-only full-text column; never read or written on Oracle. Dropped in `c4d5e6f7a8b9`. |
+| `observation_scopes` | `CLOB` (JSON) | Bounded (`VARCHAR2(4000)` candidate) | Scope mode string or nested tag list; usually `< 200 B`, kept `CLOB` to avoid existing-table rewrite. |
+| `attachment_ids` | `CLOB` (JSON) | Bounded (`VARCHAR2(4000)` candidate) | JSON array of attachment hashes; usually tiny, kept `CLOB` to avoid existing-table rewrite. |
+| `tags` | `CLOB` (JSON) | Unbounded in API | Usually `< 500 B`, but callers can pass large tag lists; kept `CLOB` to avoid `ORA-12899`. |
+| `text_signals` | `CLOB` | Unbounded in API | Space-separated entity names written at retain time (not indexed by Oracle Text); kept `CLOB` to avoid `ORA-12899`. |
+
+Note that each bank's preallocated `8 MB` `embedding` LOB extent already holds
+roughly `1,300` × `1536d` `FLOAT32` vectors (`6 KB` each) before allocating a
+second extent. When adding an optional `IVF LOCAL (NEIGHBOR PARTITIONS 4)`
+index on Always Free, budget an extra `~88–112 MB` per populated bank partition
+(reducing the 20 GB ceiling from `~228` banks to `~90–100` banks).
 
 ## Vector search
 
@@ -355,18 +403,23 @@ turning on `approx`.
 
 ### Vector index benchmarks
 
-Measured on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP) with
-`15,500` × `1536d` vectors across three banks (`12,000`, `3,000`, and `500`
-rows) for top-20 queries (`TARGET ACCURACY 95` where approximate search
-applies):
+Measured live on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP,
+isolated schema `HS26_PROTO_LAB`) with `15,500` × `1536d` `FLOAT32` vectors
+across three banks (`12,000`, `3,000`, and `500` rows; base table `153.0 MB`)
+for top-20 queries (`TARGET ACCURACY 95` where approximate search applies):
 
-| Strategy | Recall (top-20) | Latency (p50, p95) | Index storage | Verdict |
-|---|---|---|---|---|
-| `EXACT` partitioned (`LIST (bank_id) AUTOMATIC`, no index) | `100%` | `8.9 to 9.9 ms`, `36 to 38 ms` | `0 MB` | Recommended default up to tens of thousands of rows per bank. |
-| `IVF Global` (post-filtered by `bank_id`) | `89.3%` overall (`67.8%` on 500 rows, `29.8%` on 50 rows) | `13.2 ms`, `17.1 ms` | `296.9 MB` | Avoid. Global centroids degrade recall on small banks. |
-| `IVF LOCAL` (default parameters) | Not benchmarked at 15.5k | Not benchmarked | `> 6 GB` (`2,027.5 MB` across 83 subpartitions at 1,550 rows) | Impractical on Always Free 20 GB storage. |
-| `IVF LOCAL` (`NEIGHBOR PARTITIONS 4`) | `100%` | `11.7 ms`, `45.0 ms` | `273.1 MB` | Optional for very large banks, not the default. |
-| `DBMS_VECTOR_DATABASE` (`VecDB`) | `97.1%` overall (`91.2%` on small bank) | `33.8 ms` p50 (3.6x slower than `EXACT`) | `527.3 MB` duplicated | **NO-GO** (see below). |
+| Strategy | Recall@20 (overall / 500-row bank) | Latency p50 / p95 | Per-bank p50 (`12k` / `3k` / `500`) | Index storage | Build time | Verdict |
+|---|---|---|---:|---:|---:|---|
+| **`EXACT` partitioned (`LIST (bank_id) AUTOMATIC`, no index)** | **`100.0%` / `100.0%`** | **`8.74 ms` / `37.09 ms`** | `33.00 / 8.74 / 2.37 ms` | **`0.0 MB`** | **`0.0 s`** | **Recommended default** up to tens of thousands of rows per bank. |
+| `IVF Global` (baseline `o1a2b3c4d5e6`, post-filtered by `bank_id`) | `90.11%` / `70.33%` | `12.70 ms` / `17.88 ms` | `12.59 / 12.66 / 12.88 ms` | `298.06 MB` | `31.50 s` | Avoid on Always Free. Global centroids degrade recall on small banks. |
+| `IVF LOCAL` (default parameters) | Not benchmarked at 15.5k | Not benchmarked | — | `> 6 GB` (`ORA-51908`/`ORA-01536`; `2,027.5 MB` at 1,550 rows) | — | **Never use.** Exhausts Always Free 20 GB storage. |
+| `IVF LOCAL` (`NEIGHBOR PARTITIONS 4`) | `100.0%` / `100.0%` | `11.65 ms` / `47.41 ms` | `41.18 / 11.65 / 3.56 ms` | `265.06 MB` | `10.21 s` | Optional for very large banks (`< 500 MB` at 15.5k vectors), slower than `EXACT` at <= 12k rows/bank. |
+| `IVF LOCAL` (`NEIGHBOR PARTITIONS 8`) | `100.0%` / `100.0%` | `12.97 ms` / `43.00 ms` | `37.71 / 12.97 / 4.79 ms` | `321.25 MB` | `9.93 s` | Optional for very large banks (`< 500 MB` at 15.5k vectors); extra subpartitions increase per-bank storage. |
+| `DBMS_VECTOR_DATABASE` (`VecDB`) | `97.1%` / `91.2%` | `33.8 ms` / `39.3 ms` | — | `527.3 MB` duplicated | — | **NO-GO** (see below). |
+
+When embedding-dimension reconciliation rebuilds a `LOCAL` IVF index on an
+empty table, Hindsight explicitly binds `PARAMETERS (TYPE IVF, NEIGHBOR PARTITIONS 4) LOCAL`
+and never emits an unbounded default `IVF LOCAL` statement.
 
 `DBMS_VECTOR_DATABASE` (`VecDB`) is a **NO-GO** for Hindsight on Oracle 26ai for
 four reasons:

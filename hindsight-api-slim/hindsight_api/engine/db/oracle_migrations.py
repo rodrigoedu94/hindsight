@@ -23,6 +23,13 @@ _ORACLE_VECTOR_INFO_RE = re.compile(r"VECTOR\(\s*(\*|\d+)", re.IGNORECASE)
 #: Target accuracy of a rebuilt vector index — the value the Oracle baseline index uses.
 _ORACLE_VECTOR_INDEX_TARGET_ACCURACY = 95
 
+#: Bounded NEIGHBOR PARTITIONS count used whenever a LOCAL IVF index is rebuilt.
+#: Unbounded default `IVF LOCAL` on LIST-partitioned tables allocates ~24 MB per
+#: centroid subpartition on Autonomous Database 26ai (> 2 GB at 1.5k rows,
+#: > 6 GB / ORA-51908 at 15.5k rows), whereas `NEIGHBOR PARTITIONS 4` stays at
+#: 265 MB across 15.5k 1536d vectors / 3 banks with 100% top-20 recall (LIN-493).
+_ORACLE_VECTOR_INDEX_LOCAL_IVF_NEIGHBOR_PARTITIONS = 4
+
 #: ``USER_INDEXES.INDEX_SUBTYPE`` of a vector index -> its ORGANIZATION clause.
 _ORACLE_VECTOR_INDEX_ORGANIZATIONS = {
     "NEIGHBOR_PARTITIONS_IVF": "NEIGHBOR PARTITIONS",
@@ -289,6 +296,45 @@ def _oracle_vector_index_params(cursor: Any, table_name: str, index_name: str) -
     return _OracleVectorIndexParams("COSINE", _ORACLE_VECTOR_INDEX_TARGET_ACCURACY)
 
 
+def _collect_oracle_vector_indexes(cursor: Any, table_name: str) -> tuple[list[str], list[str]]:
+    """Read EMBEDDING vector indexes on ``table_name`` and build their rebuild DDL.
+
+    Never emits an unbounded default ``IVF LOCAL`` index: local ``NEIGHBOR PARTITIONS``
+    indexes explicitly bind ``NEIGHBOR PARTITIONS`` so Autonomous Database 26ai does
+    not explode storage across default subpartitions.
+    """
+    cursor.execute(
+        "SELECT i.index_name, i.index_subtype, i.partitioned FROM all_indexes i "
+        "WHERE i.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND i.table_name = :table_name "
+        "AND i.index_type = 'VECTOR' "
+        "AND EXISTS ("
+        "SELECT 1 FROM all_ind_columns ic "
+        "WHERE ic.index_owner = i.owner AND ic.index_name = i.index_name "
+        "AND ic.table_name = i.table_name AND ic.column_name = 'EMBEDDING'"
+        ")",
+        {"table_name": table_name},
+    )
+    index_names: list[str] = []
+    index_ddl: list[str] = []
+    for name, subtype, partitioned in cursor.fetchall():
+        organization = _ORACLE_VECTOR_INDEX_ORGANIZATIONS.get(subtype)
+        if organization is None:
+            raise RuntimeError(f"Cannot rebuild vector index {name} of unknown subtype {subtype!r} on {table_name}")
+        params = _oracle_vector_index_params(cursor, table_name, name)
+        local_suffix = ""
+        if partitioned == "YES" and organization == "NEIGHBOR PARTITIONS":
+            local_suffix = f" PARAMETERS (TYPE IVF, NEIGHBOR PARTITIONS {_ORACLE_VECTOR_INDEX_LOCAL_IVF_NEIGHBOR_PARTITIONS}) LOCAL"
+        elif partitioned == "YES":
+            local_suffix = " LOCAL"
+        ddl = (
+            f'CREATE VECTOR INDEX "{name}" ON {table_name} (embedding) ORGANIZATION {organization} '
+            f"DISTANCE {params.distance} WITH TARGET ACCURACY {params.accuracy}{local_suffix}"
+        )
+        index_names.append(name)
+        index_ddl.append(ddl)
+    return index_names, index_ddl
+
+
 def _ensure_oracle_table_embedding_dimension(cursor: Any, table_name: str, required_dimension: int) -> None:
     """Reconcile one Oracle table's ``embedding`` column with the model's dimension.
 
@@ -380,30 +426,7 @@ def _ensure_oracle_table_embedding_dimension(cursor: Any, table_name: str, requi
     # without the VECTOR clauses (ORA-02327 on replay), so the clauses are rebuilt from the
     # catalog instead; tuning parameters beyond distance/accuracy reset to defaults, which is
     # harmless on the empty table this runs on.
-    cursor.execute(
-        "SELECT i.index_name, i.index_subtype, i.partitioned FROM all_indexes i "
-        "WHERE i.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND i.table_name = :table_name "
-        "AND i.index_type = 'VECTOR' "
-        "AND EXISTS ("
-        "SELECT 1 FROM all_ind_columns ic "
-        "WHERE ic.index_owner = i.owner AND ic.index_name = i.index_name "
-        "AND ic.table_name = i.table_name AND ic.column_name = 'EMBEDDING'"
-        ")",
-        {"table_name": table_name},
-    )
-    index_names: list[str] = []
-    index_ddl: list[str] = []
-    for name, subtype, partitioned in cursor.fetchall():
-        organization = _ORACLE_VECTOR_INDEX_ORGANIZATIONS.get(subtype)
-        if organization is None:
-            raise RuntimeError(f"Cannot rebuild vector index {name} of unknown subtype {subtype!r} on {table_name}")
-        params = _oracle_vector_index_params(cursor, table_name, name)
-        index_names.append(name)
-        index_ddl.append(
-            f'CREATE VECTOR INDEX "{name}" ON {table_name} (embedding) ORGANIZATION {organization} '
-            f"DISTANCE {params.distance} WITH TARGET ACCURACY {params.accuracy}"
-            + (" LOCAL" if partitioned == "YES" else "")
-        )
+    index_names, index_ddl = _collect_oracle_vector_indexes(cursor, table_name)
     # The column comment rides the rename onto embedding_legacy and dies with it, and the
     # pending marker would overwrite it first — capture it for the restore at the end either way.
     prior_comment = _oracle_column_comment(cursor, table_name, "embedding")
