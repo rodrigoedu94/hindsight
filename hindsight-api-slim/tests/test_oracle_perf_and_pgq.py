@@ -336,7 +336,7 @@ class TestOracleOpsAndPropertyGraph:
             assert arms[name] == list(MEMORY_UNIT_COLUMNS), f"Unexpected projection on {name}: {arms.get(name)}"
         assert "GRAPH_TABLE (" in cte
         assert "hindsight_memory_graph" in cte
-        assert "dst.updated_at > $4" in cte
+        assert "dst.updated_at > CAST($4 AS TIMESTAMP WITH TIME ZONE)" in cte
         if max_hops == 2:
             assert "l1.weight * l2.weight * 0.7" in cte
         else:
