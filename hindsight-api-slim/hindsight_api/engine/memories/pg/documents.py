@@ -261,6 +261,21 @@ def _append_fallback_source(obs_list: list[str], raw_src: Any) -> None:
         obs_list.append(src_str)
 
 
+def _apply_explicit_obs_sources(
+    obs_key: str,
+    raw_explicit: Any,
+    sources_by_obs: dict[str, list[str]],
+    has_explicit_order: set[str],
+) -> None:
+    if obs_key in has_explicit_order or raw_explicit is None:
+        return
+    parsed = _parse_obs_source_memory_ids(raw_explicit)
+    if parsed is None:
+        return
+    sources_by_obs[obs_key] = parsed
+    has_explicit_order.add(obs_key)
+
+
 def _record_obs_source_row(
     r: Mapping[str, Any],
     sources_by_obs: dict[str, list[str]],
@@ -268,10 +283,8 @@ def _record_obs_source_row(
     facts_by_id: dict[str, StoredMemory],
 ) -> None:
     obs_key = str(r["obs_id"])
-    if obs_key not in sources_by_obs:
-        parsed = _parse_obs_source_memory_ids(r.get("obs_source_memory_ids"))
-        sources_by_obs[obs_key] = parsed or []
-        has_explicit_order.update((obs_key,) if parsed is not None else ())
+    sources_by_obs.setdefault(obs_key, [])
+    _apply_explicit_obs_sources(obs_key, r.get("obs_source_memory_ids"), sources_by_obs, has_explicit_order)
     raw_src = r.get("source_id") if r.get("source_id") is not None else r.get("id")
     if obs_key not in has_explicit_order:
         _append_fallback_source(sources_by_obs[obs_key], raw_src)
@@ -289,16 +302,26 @@ async def recall_observation_source_facts(
     Starts from ``memory_units obs`` with ``LEFT JOIN observation_sources`` and
     ``LEFT JOIN memory_units mu`` so:
     1. Every observation's ``source_memory_ids`` order and dangling source IDs
-       (deleted or cross-bank targets) are preserved identically to the 2-step path.
+       (deleted or cross-bank targets) are preserved identically to the 2-step path,
+       while projecting the ``source_memory_ids`` CLOB only on the first row per
+       observation (avoiding quadratic CLOB transfer across N sources).
     2. Ties within an observation fall back to deterministic ``os.source_id ASC``
        ordering when ``source_memory_ids`` is absent.
     """
     if not observation_ids:
         return {}, {}
+    bank_param: Any = bank_id
+    if getattr(conn, "backend_type", None) == "oracle":
+        from ...db.oracle import OracleLiteralStr
+
+        bank_param = OracleLiteralStr(bank_id)
     rows = await conn.fetch(
         f"""
         SELECT obs.id AS obs_id,
-               obs.source_memory_ids AS obs_source_memory_ids,
+               CASE
+                   WHEN ROW_NUMBER() OVER (PARTITION BY obs.id ORDER BY os.source_id ASC) = 1
+                   THEN obs.source_memory_ids
+               END AS obs_source_memory_ids,
                os.source_id AS source_id,
                mu.id, mu.text, mu.fact_type, mu.context, mu.occurred_start,
                mu.occurred_end, mu.mentioned_at, mu.document_id, mu.chunk_id,
@@ -313,7 +336,7 @@ async def recall_observation_source_facts(
         ORDER BY array_position($1::uuid[], obs.id), os.source_id ASC
         """,
         observation_ids,
-        bank_id,
+        bank_param,
     )
     sources_by_obs: dict[str, list[str]] = {}
     has_explicit_order: set[str] = set()

@@ -368,6 +368,8 @@ class TestOracleWave2RetrievalOptimizations:
         assert await ops.has_text_sdata_index(probe_conn, "IDX_MU_CONTENT_TEXT", ORACLE_MU_SDATA_MARKER) is True
         assert probe_conn.fetchval.await_count == 1
         probe_sql = probe_conn.fetchval.await_args.args[0]
+        assert "owner = COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER)" in probe_sql
+        assert "UPPER(COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER))" not in probe_sql
         assert "status = 'VALID'" in probe_sql
         assert "domidx_status = 'VALID'" in probe_sql
         assert "domidx_opstatus = 'VALID'" in probe_sql
@@ -593,7 +595,8 @@ class TestOracleWave2RetrievalOptimizations:
         assert "idx_kb_pvec_bank_role ON kb_passage_vectors (bank_id, role, document_id, idx)" in joined
         assert "SUBSTRB(bank_id, 1, 200) bank_key" in joined
         assert "FILTER BY fact_type" in joined
-        assert "STANDARD_HASH(UPPER(v_owner), 'SHA256')" in joined
+        assert "STANDARD_HASH(v_owner, 'SHA256')" in joined
+        assert "STANDARD_HASH(UPPER(v_owner)" not in joined
         assert (
             "status = 'VALID'" in joined
             and "domidx_status = 'VALID'" in joined

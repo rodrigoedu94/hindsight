@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from hindsight_api.engine.db.ops_oracle import OracleOps
+from hindsight_api.engine.db.oracle import OracleLiteralStr, _convert_arg, _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.base import SemanticBm25Result
 from hindsight_api.engine.memories.ora import recall as ora_recall
 from hindsight_api.engine.memories.pg import documents as pg_documents
@@ -31,7 +32,12 @@ from hindsight_api.engine.source_facts import select_source_facts_within_budget
 from hindsight_api.engine.sql.oracle import append_sdata_bank_filter
 from hindsight_api.knowledge.store import SearchFilters
 from hindsight_api.knowledge.store_oracle import OracleKnowledgeStore
-from tests.test_oracle_wave2_retrieval_perf import _DummyBackend, _make_mu_row, _ParallelKbConn
+from tests.test_oracle_wave2_retrieval_perf import (
+    _DummyBackend,
+    _load_migration_module,
+    _make_mu_row,
+    _ParallelKbConn,
+)
 
 
 def _source_fact_row(
@@ -92,6 +98,20 @@ async def test_kb_parallel_search_pool_size_one_with_acquire_retry_no_deadlock(
 ) -> None:
     sem = asyncio.Semaphore(1)
     acquire_calls = 0
+    retried_task: asyncio.Task[Any] | None = None
+    kw_entered_df = asyncio.Event()
+    bank_retry_blocked = asyncio.Event()
+    bank_waited_behind_kw = False
+
+    class _BarrierKbConn(_ParallelKbConn):
+        async def fetch(self, sql: str, *args: Any) -> list[Any]:
+            if "AS df" in sql:
+                # Hold the lone pool connection until bank_task's retry is actually
+                # queued on sem.acquire(), so holding the connection across
+                # `await bank_task` would deterministically deadlock.
+                kw_entered_df.set()
+                await asyncio.wait_for(bank_retry_blocked.wait(), timeout=1.0)
+            return await super().fetch(sql, *args)
 
     class _SingleConnRetryPool:
         backend_type = "oracle"
@@ -99,26 +119,38 @@ async def test_kb_parallel_search_pool_size_one_with_acquire_retry_no_deadlock(
 
         def __init__(self) -> None:
             self.ops = OracleOps()
-            self.conn = _ParallelKbConn(bank_exists=True, slow_vector=False, cancelled_flag=[])
+            self.conn = _BarrierKbConn(bank_exists=True, slow_vector=False, cancelled_flag=[])
 
-        async def acquire(self) -> _ParallelKbConn:
-            nonlocal acquire_calls
+        async def acquire(self) -> _BarrierKbConn:
+            nonlocal acquire_calls, retried_task, bank_waited_behind_kw
             acquire_calls += 1
             if acquire_calls == 1:
+                retried_task = asyncio.current_task()
                 raise asyncio.TimeoutError("simulated pool timeout")
+            if asyncio.current_task() is retried_task:
+                await asyncio.wait_for(kw_entered_df.wait(), timeout=1.0)
+                bank_waited_behind_kw = True
+                bank_retry_blocked.set()
             await sem.acquire()
-            await asyncio.sleep(0.005)
             return self.conn
 
-        async def release(self, _c: _ParallelKbConn) -> None:
+        async def release(self, _c: _BarrierKbConn) -> None:
             sem.release()
 
-    monkeypatch.setattr("hindsight_api.engine.db_utils.asyncio.sleep", AsyncMock())
+        def get_size(self) -> int:
+            return 1
+
+        def get_idle_size(self) -> int:
+            return 0 if sem.locked() else 1
+
+    # Keep real asyncio.sleep backoff (bounded to 0.05s, never mocked away).
+    monkeypatch.setattr("hindsight_api.engine.db_utils._backoff_delay", lambda *_args: 0.05)
     store = OracleKnowledgeStore(AsyncMock(return_value=_SingleConnRetryPool()))
     result = await asyncio.wait_for(
         store.search("kb-alpha", [1.0, 0.0], top_k=5, query_text="oracle vector", filters=SearchFilters()),
         timeout=2.0,
     )
+    assert bank_waited_behind_kw is True
     assert [h.document.document_id for h in result.hits] == ["doc-1", "doc-2"]
     assert "keyword" in result.hits[0].explain.found_by
 
@@ -211,10 +243,13 @@ async def test_source_facts_preserve_dangling_ids_and_deterministic_one_token_ti
     src1, src2, dangling = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
     explicit_order = [str(src2), str(dangling), str(src1)]
     conn = MagicMock()
+    conn.backend_type = "postgresql"
+    # Simulate ROW_NUMBER() = 1 projection: obs_source_memory_ids is populated ONLY on
+    # the first row of obs1 and NULL on subsequent rows for obs1.
     conn.fetch = AsyncMock(
         return_value=[
             _source_fact_row(obs1, src1, obs_source_ids=explicit_order, text="one"),
-            _source_fact_row(obs1, src2, obs_source_ids=explicit_order, text="two"),
+            _source_fact_row(obs1, src2, obs_source_ids=None, text="two"),
             _source_fact_row(obs2, dangling, obs_source_ids=None, text=None),
         ]
     )
@@ -222,10 +257,13 @@ async def test_source_facts_preserve_dangling_ids_and_deterministic_one_token_ti
         conn=conn, fq_table=lambda t: t, bank_id="bank-alpha", observation_ids=[obs1, obs2]
     )
     sql = conn.fetch.await_args.args[0]
+    assert "ROW_NUMBER() OVER (PARTITION BY obs.id ORDER BY os.source_id ASC) = 1" in sql
     assert "ORDER BY array_position($1::uuid[], obs.id), os.source_id ASC" in sql
+    assert type(conn.fetch.await_args.args[2]) is str
     assert sources_by_obs[str(obs1)] == explicit_order
     assert sources_by_obs[str(obs2)] == [str(dangling)]
     assert str(dangling) not in facts_by_id
+    assert set(facts_by_id) == {str(src1), str(src2)}
 
     sel = select_source_facts_within_budget(
         source_ids_ordered=sources_by_obs[str(obs1)],
@@ -237,6 +275,51 @@ async def test_source_facts_preserve_dangling_ids_and_deterministic_one_token_ti
     )
     assert sel.ids == [str(src2)]
     assert sel.truncated is True
+
+
+@pytest.mark.asyncio
+async def test_source_facts_wraps_uuid_bank_id_as_oracle_literal_str() -> None:
+    obs1, src1 = uuid.uuid4(), uuid.uuid4()
+    uuid_bank_id = str(uuid.uuid4())
+    conn = MagicMock()
+    conn.backend_type = "oracle"
+    conn.fetch = AsyncMock(return_value=[_source_fact_row(obs1, src1, obs_source_ids=[str(src1)], text="one")])
+
+    await pg_documents.recall_observation_source_facts(
+        conn=conn, fq_table=lambda t: t, bank_id=uuid_bank_id, observation_ids=[obs1]
+    )
+    sql, _obs_ids, bound_bank = conn.fetch.await_args.args
+    assert isinstance(bound_bank, OracleLiteralStr)
+    assert bound_bank == uuid_bank_id
+    converted = _convert_arg(bound_bank)
+    assert type(converted) is str and converted == uuid_bank_id
+    rewritten = _rewrite_pg_to_oracle(sql)
+    assert "ROW_NUMBER() OVER (PARTITION BY obs.id ORDER BY os.source_id ASC) = 1" in rewritten.query
+    assert "mu.bank_id = :2" in rewritten.query
+
+
+@pytest.mark.asyncio
+async def test_schema_case_sensitivity_in_migration_hash_and_ops_sdata_probe() -> None:
+    mod = _load_migration_module()
+    upper_tag = mod._schema_pref_tag("TENANT")
+    lower_tag = mod._schema_pref_tag("tenant")
+    assert upper_tag != lower_tag
+    assert len(upper_tag) == 12 and len(lower_tag) == 12
+
+    up_sql = mod._oracle_upgrade_text_sdata_index_plsql(mod._MU_TEXT_SPEC)
+    down_sql = mod._oracle_downgrade_text_sdata_index_plsql(mod._MU_TEXT_SPEC)
+    assert "STANDARD_HASH(v_owner, 'SHA256')" in up_sql
+    assert "STANDARD_HASH(v_owner, 'SHA256')" in down_sql
+    assert "STANDARD_HASH(UPPER(v_owner)" not in up_sql
+    assert "STANDARD_HASH(UPPER(v_owner)" not in down_sql
+
+    ops = OracleOps()
+    conn = MagicMock()
+    conn.fetchval = AsyncMock(return_value=1)
+    assert await ops.has_text_sdata_index(conn, "IDX_MU_CONTENT_TEXT", "HS_MU_BANK_SG") is True
+    probe_sql = conn.fetchval.await_args.args[0]
+    assert "owner = COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER)" in probe_sql
+    assert "UPPER(COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER))" not in probe_sql
 
 
 @pytest.mark.asyncio

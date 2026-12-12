@@ -23,6 +23,7 @@ Oracle AI Database 26ai Wave-2 retrieval optimizations (PostgreSQL no-op):
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -138,6 +139,11 @@ END;
 """
 
 
+def _schema_pref_tag(schema_name: str) -> str:
+    """Return the exact case-sensitive 12-hex suffix matching Oracle's ``STANDARD_HASH(v_owner, 'SHA256')``."""
+    return hashlib.sha256(schema_name.encode("utf-8")).hexdigest()[:12]
+
+
 def _oracle_upgrade_text_sdata_index_plsql(spec: _TextIndexSpec) -> str:
     tbl_upper = spec.table_name.upper()
     idx_upper = spec.index_name.upper()
@@ -162,7 +168,7 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(UPPER(v_owner), 'SHA256'))), 1, 12)
+    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(v_owner, 'SHA256'))), 1, 12)
     INTO v_tag
     FROM DUAL;
 
@@ -236,7 +242,7 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(UPPER(v_owner), 'SHA256'))), 1, 12)
+    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(v_owner, 'SHA256'))), 1, 12)
     INTO v_tag
     FROM DUAL;
 

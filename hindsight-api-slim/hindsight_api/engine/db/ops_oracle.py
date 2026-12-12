@@ -810,10 +810,7 @@ class OracleOps(DataAccessOps):
                 SELECT 1
                 FROM all_indexes
                 WHERE index_name = $1
-                  AND owner IN (
-                      COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER),
-                      UPPER(COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER))
-                  )
+                  AND owner = COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER)
                   AND status = 'VALID'
                   AND domidx_status = 'VALID'
                   AND domidx_opstatus = 'VALID'
