@@ -814,6 +814,9 @@ class OracleOps(DataAccessOps):
                       COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER),
                       UPPER(COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER))
                   )
+                  AND status = 'VALID'
+                  AND domidx_status = 'VALID'
+                  AND domidx_opstatus = 'VALID'
                   AND UPPER(parameters) LIKE $2
                 FETCH FIRST 1 ROW ONLY
                 """,

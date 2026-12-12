@@ -22,6 +22,7 @@ and a second implementation cannot change it by accident.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence

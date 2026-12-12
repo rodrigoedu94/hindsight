@@ -14,10 +14,11 @@ Oracle AI Database 26ai Wave-2 retrieval optimizations (PostgreSQL no-op):
    ``memory_units(id, fact_type, updated_at)``, and
    ``kb_passage_vectors(bank_id, role, document_id, idx)``.
 3. Rebuilds ``idx_mu_content_text`` with ``FILTER BY fact_type`` and a
-   ``MULTI_COLUMN_DATASTORE`` ``SDATA`` section ``bank_key`` over
-   ``SUBSTRB(bank_id, 1, 200)`` (avoiding the 249-byte Oracle Text SDATA limit
-   for 255-byte bank IDs) and rebuilds ``idx_kb_passages_text`` with the same
-   ``SDATA`` ``bank_key`` section for multi-tenant domain-index pushdown.
+   per-schema-isolated ``MULTI_COLUMN_DATASTORE`` ``SDATA`` section ``bank_key``
+   over ``SUBSTRB(bank_id, 1, 200)`` (avoiding both the 249-byte Oracle Text
+   SDATA limit for 255-byte bank IDs and cross-schema preference collisions when
+   one migration login serves multiple ``CURRENT_SCHEMA`` tenants), and rebuilds
+   ``idx_kb_passages_text`` with the same ``SDATA`` ``bank_key`` section.
 """
 
 from __future__ import annotations
@@ -34,10 +35,13 @@ down_revision: str | Sequence[str] | None = "d8e9f0a1b2c3"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_MU_DATASTORE = "hs_mu_bank_ds"
-_MU_SECTION_GROUP = "hs_mu_bank_sg"
-_KB_DATASTORE = "hs_kb_bank_ds"
-_KB_SECTION_GROUP = "hs_kb_bank_sg"
+# Preference / section-group prefixes are <= 13 chars so ``<prefix>_<12-hex>``
+# stays <= 26 chars (strictly within Oracle Text's 30-byte identifier cap) while
+# keeping the ``HS_MU_BANK_SG`` / ``HS_KB_BANK_SG`` marker detectable in ALL_INDEXES.
+_MU_DATASTORE_PREFIX = "hs_mu_bank_ds"
+_MU_SECTION_GROUP_PREFIX = "hs_mu_bank_sg"
+_KB_DATASTORE_PREFIX = "hs_kb_bank_ds"
+_KB_SECTION_GROUP_PREFIX = "hs_kb_bank_sg"
 
 _COVERING_NEW_INDEXES: tuple[tuple[str, str], ...] = (
     ("idx_ue_entity_unit", "CREATE INDEX idx_ue_entity_unit ON unit_entities (entity_id, unit_id DESC)"),
@@ -55,24 +59,24 @@ _KB_PVEC_INDEX_DDL = "CREATE INDEX idx_kb_pvec_bank_role ON kb_passage_vectors (
 class _TextIndexSpec(NamedTuple):
     table_name: str
     index_name: str
-    datastore_name: str
-    section_group_name: str
+    datastore_prefix: str
+    section_group_prefix: str
     filter_by_clause: str = ""
 
 
 _MU_TEXT_SPEC = _TextIndexSpec(
     table_name="memory_units",
     index_name="idx_mu_content_text",
-    datastore_name=_MU_DATASTORE,
-    section_group_name=_MU_SECTION_GROUP,
+    datastore_prefix=_MU_DATASTORE_PREFIX,
+    section_group_prefix=_MU_SECTION_GROUP_PREFIX,
     filter_by_clause="FILTER BY fact_type",
 )
 
 _KB_TEXT_SPEC = _TextIndexSpec(
     table_name="kb_passages",
     index_name="idx_kb_passages_text",
-    datastore_name=_KB_DATASTORE,
-    section_group_name=_KB_SECTION_GROUP,
+    datastore_prefix=_KB_DATASTORE_PREFIX,
+    section_group_prefix=_KB_SECTION_GROUP_PREFIX,
 )
 
 
@@ -137,18 +141,16 @@ END;
 def _oracle_upgrade_text_sdata_index_plsql(spec: _TextIndexSpec) -> str:
     tbl_upper = spec.table_name.upper()
     idx_upper = spec.index_name.upper()
-    marker_upper = spec.section_group_name.upper()
     filter_sql = f" {spec.filter_by_clause}" if spec.filter_by_clause else ""
-    create_sql = (
-        f"CREATE INDEX {spec.index_name} ON {spec.table_name}(text) "
-        f"INDEXTYPE IS CTXSYS.CONTEXT{filter_sql} "
-        f"PARAMETERS (''DATASTORE {spec.datastore_name} SECTION GROUP {spec.section_group_name} SYNC (ON COMMIT)'')"
-    )
     return f"""
 DECLARE
-    v_owner      VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
-    v_tbl_exists NUMBER := 0;
-    v_upgraded   NUMBER := 0;
+    v_owner          VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
+    v_pref_owner     VARCHAR2(128) := USER;
+    v_tag            VARCHAR2(12);
+    v_ds             VARCHAR2(30);
+    v_sg             VARCHAR2(30);
+    v_tbl_exists     NUMBER := 0;
+    v_valid_upgraded NUMBER := 0;
 BEGIN
     SELECT COUNT(*)
     INTO v_tbl_exists
@@ -160,33 +162,48 @@ BEGIN
         RETURN;
     END IF;
 
+    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(UPPER(v_owner), 'SHA256'))), 1, 12)
+    INTO v_tag
+    FROM DUAL;
+
+    v_ds := '{spec.datastore_prefix}_' || v_tag;
+    v_sg := '{spec.section_group_prefix}_' || v_tag;
+
     SELECT COUNT(*)
-    INTO v_upgraded
+    INTO v_valid_upgraded
     FROM all_indexes
     WHERE owner = v_owner
       AND index_name = '{idx_upper}'
-      AND UPPER(parameters) LIKE '%{marker_upper}%';
+      AND status = 'VALID'
+      AND domidx_status = 'VALID'
+      AND domidx_opstatus = 'VALID'
+      AND UPPER(parameters) LIKE '%' || UPPER(v_sg) || '%';
 
-    IF v_upgraded > 0 THEN
+    IF v_valid_upgraded > 0 THEN
         RETURN;
     END IF;
 
     BEGIN
-        EXECUTE IMMEDIATE 'DROP INDEX {spec.index_name}';
+        EXECUTE IMMEDIATE 'DROP INDEX {spec.index_name} FORCE';
     EXCEPTION
         WHEN OTHERS THEN
             IF SQLCODE != -1418 THEN RAISE; END IF;
     END;
 
-    BEGIN CTX_DDL.DROP_PREFERENCE('{spec.datastore_name}'); EXCEPTION WHEN OTHERS THEN NULL; END;
-    BEGIN CTX_DDL.DROP_SECTION_GROUP('{spec.section_group_name}'); EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN CTX_DDL.DROP_PREFERENCE(v_ds); EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN CTX_DDL.DROP_SECTION_GROUP(v_sg); EXCEPTION WHEN OTHERS THEN NULL; END;
 
-    CTX_DDL.CREATE_PREFERENCE('{spec.datastore_name}', 'MULTI_COLUMN_DATASTORE');
-    CTX_DDL.SET_ATTRIBUTE('{spec.datastore_name}', 'COLUMNS', 'text, SUBSTRB(bank_id, 1, 200) bank_key');
-    CTX_DDL.CREATE_SECTION_GROUP('{spec.section_group_name}', 'BASIC_SECTION_GROUP');
-    CTX_DDL.ADD_SDATA_SECTION('{spec.section_group_name}', 'bank_key', 'bank_key', 'VARCHAR2');
+    CTX_DDL.CREATE_PREFERENCE(v_ds, 'MULTI_COLUMN_DATASTORE');
+    CTX_DDL.SET_ATTRIBUTE(v_ds, 'COLUMNS', 'text, SUBSTRB(bank_id, 1, 200) bank_key');
+    CTX_DDL.CREATE_SECTION_GROUP(v_sg, 'BASIC_SECTION_GROUP');
+    CTX_DDL.ADD_SDATA_SECTION(v_sg, 'bank_key', 'bank_key', 'VARCHAR2');
 
-    EXECUTE IMMEDIATE '{create_sql}';
+    EXECUTE IMMEDIATE
+        'CREATE INDEX {spec.index_name} ON {spec.table_name}(text) '
+        || 'INDEXTYPE IS CTXSYS.CONTEXT{filter_sql} '
+        || 'PARAMETERS (''DATASTORE ' || v_pref_owner || '.' || v_ds
+        || ' SECTION GROUP ' || v_pref_owner || '.' || v_sg
+        || ' SYNC (ON COMMIT)'')';
 END;
 """
 
@@ -194,7 +211,7 @@ END;
 def _oracle_downgrade_text_sdata_index_plsql(spec: _TextIndexSpec) -> str:
     tbl_upper = spec.table_name.upper()
     idx_upper = spec.index_name.upper()
-    marker_upper = spec.section_group_name.upper()
+    sg_prefix_upper = spec.section_group_prefix.upper()
     restore_sql = (
         f"CREATE INDEX {spec.index_name} ON {spec.table_name}(text) "
         f"INDEXTYPE IS CTXSYS.CONTEXT "
@@ -202,9 +219,12 @@ def _oracle_downgrade_text_sdata_index_plsql(spec: _TextIndexSpec) -> str:
     )
     return f"""
 DECLARE
-    v_owner      VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
-    v_tbl_exists NUMBER := 0;
-    v_upgraded   NUMBER := 0;
+    v_owner          VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');
+    v_tag            VARCHAR2(12);
+    v_ds             VARCHAR2(30);
+    v_sg             VARCHAR2(30);
+    v_tbl_exists     NUMBER := 0;
+    v_valid_baseline NUMBER := 0;
 BEGIN
     SELECT COUNT(*)
     INTO v_tbl_exists
@@ -216,24 +236,40 @@ BEGIN
         RETURN;
     END IF;
 
+    SELECT SUBSTR(LOWER(RAWTOHEX(STANDARD_HASH(UPPER(v_owner), 'SHA256'))), 1, 12)
+    INTO v_tag
+    FROM DUAL;
+
+    v_ds := '{spec.datastore_prefix}_' || v_tag;
+    v_sg := '{spec.section_group_prefix}_' || v_tag;
+
     SELECT COUNT(*)
-    INTO v_upgraded
+    INTO v_valid_baseline
     FROM all_indexes
     WHERE owner = v_owner
       AND index_name = '{idx_upper}'
-      AND UPPER(parameters) LIKE '%{marker_upper}%';
+      AND status = 'VALID'
+      AND domidx_status = 'VALID'
+      AND domidx_opstatus = 'VALID'
+      AND UPPER(COALESCE(parameters, '')) NOT LIKE '%{sg_prefix_upper}%';
 
-    IF v_upgraded > 0 THEN
-        BEGIN
-            EXECUTE IMMEDIATE 'DROP INDEX {spec.index_name}';
-        EXCEPTION
-            WHEN OTHERS THEN
-                IF SQLCODE != -1418 THEN RAISE; END IF;
-        END;
-        BEGIN CTX_DDL.DROP_PREFERENCE('{spec.datastore_name}'); EXCEPTION WHEN OTHERS THEN NULL; END;
-        BEGIN CTX_DDL.DROP_SECTION_GROUP('{spec.section_group_name}'); EXCEPTION WHEN OTHERS THEN NULL; END;
-        EXECUTE IMMEDIATE '{restore_sql}';
+    IF v_valid_baseline > 0 THEN
+        BEGIN CTX_DDL.DROP_PREFERENCE(v_ds); EXCEPTION WHEN OTHERS THEN NULL; END;
+        BEGIN CTX_DDL.DROP_SECTION_GROUP(v_sg); EXCEPTION WHEN OTHERS THEN NULL; END;
+        RETURN;
     END IF;
+
+    BEGIN
+        EXECUTE IMMEDIATE 'DROP INDEX {spec.index_name} FORCE';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE != -1418 THEN RAISE; END IF;
+    END;
+
+    BEGIN CTX_DDL.DROP_PREFERENCE(v_ds); EXCEPTION WHEN OTHERS THEN NULL; END;
+    BEGIN CTX_DDL.DROP_SECTION_GROUP(v_sg); EXCEPTION WHEN OTHERS THEN NULL; END;
+
+    EXECUTE IMMEDIATE '{restore_sql}';
 END;
 """
 

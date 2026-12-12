@@ -9,8 +9,8 @@ import uuid
 
 import pytest
 
-from hindsight_api.engine.db.oracle import OracleConnection, _rewrite_pg_to_oracle
 from hindsight_api.engine.db.ops_oracle import OracleOps
+from hindsight_api.engine.db.oracle import OracleConnection, _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.pg.banks import bank_page_rows, list_bank_rows
 from hindsight_api.engine.sql.oracle import OracleDialect
 from hindsight_api.engine.sql.postgresql import PostgreSQLDialect
@@ -102,7 +102,7 @@ def test_oracle_bm25_arm_pins_the_text_index() -> None:
         limit_param=":3",
         text_param=":4",
     )
-    assert "/*+ INDEX(m idx_mu_content_text) */" in arm
+    assert "/*+ FIRST_ROWS(50) DOMAIN_INDEX_SORT INDEX(m idx_mu_content_text) */" in arm
     assert "FROM memory_units m" in arm
 
 

@@ -425,6 +425,47 @@ async def _fetch_kb_keyword_rows(
         return []
 
 
+async def _check_kb_bank_and_total(pool: Any, ctx: _KbSearchContext) -> float:
+    async with acquire_with_retry(pool) as c:
+        if ctx.keywords_enabled:
+            row = await c.fetchrow(
+                f"SELECT (SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge') "
+                f"AS found_bank, "
+                f"COALESCE((SELECT SUM(passage_count) FROM {ctx.docs_table} WHERE bank_id = $1), 0) AS total_n "
+                f"FROM DUAL",
+                _lit(ctx.bank_id),
+            )
+            if not row or not row["found_bank"]:
+                raise KnowledgeBankNotFound(ctx.bank_id)
+            return float(row["total_n"] or 0.0)
+        found = await c.fetchval(
+            f"SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge'",
+            _lit(ctx.bank_id),
+        )
+        if not found:
+            raise KnowledgeBankNotFound(ctx.bank_id)
+        return 0.0
+
+
+async def _run_kb_stage1_kw_arm(
+    pool: Any, ctx: _KbSearchContext, bank_task: asyncio.Task[float]
+) -> tuple[list[Any], dict[str, float]]:
+    async with acquire_with_retry(pool) as c:
+        use_sdata = await _kb_has_sdata_index(c, pool)
+        df_map = await _fetch_kb_df_map(c, ctx, use_sdata)
+    if not df_map:
+        return [], {}
+    # Release the connection before awaiting bank_task so a 1-connection
+    # pool cannot deadlock if bank_task is still waiting/retrying acquire().
+    total_n = await bank_task
+    terms_idf = _compute_kb_terms_idf(df_map, total_n)
+    if not terms_idf:
+        return [], {}
+    async with acquire_with_retry(pool) as c:
+        kw_rows = await _fetch_kb_keyword_rows(c, ctx, terms_idf, use_sdata)
+    return kw_rows, terms_idf
+
+
 def _split_kb_role_scores(
     vrows: Sequence[Any],
 ) -> tuple[dict[tuple[str, int], dict[str, list[float]]], dict[tuple[str, int], float]]:
@@ -1014,50 +1055,15 @@ class OracleKnowledgeStore(KnowledgeStore):
         self, pool: Any, ctx: _KbSearchContext
     ) -> tuple[list[Any], list[Any], list[Any], dict[str, float]]:
         vec_params = [ctx.qvec, *ctx.filter_params]
-        arm1_sql = _build_kb_arm1_sql(ctx)
-        arm2_sql = _build_kb_arm2_sql(ctx)
-
-        async def _check_bank_and_total() -> float:
-            async with acquire_with_retry(pool) as c:
-                if ctx.keywords_enabled:
-                    row = await c.fetchrow(
-                        f"SELECT (SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge') "
-                        f"AS found_bank, "
-                        f"COALESCE((SELECT SUM(passage_count) FROM {ctx.docs_table} WHERE bank_id = $1), 0) AS total_n "
-                        f"FROM DUAL",
-                        _lit(ctx.bank_id),
-                    )
-                    if not row or not row["found_bank"]:
-                        raise KnowledgeBankNotFound(ctx.bank_id)
-                    return float(row["total_n"] or 0.0)
-                found = await c.fetchval(
-                    f"SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge'",
-                    _lit(ctx.bank_id),
-                )
-                if not found:
-                    raise KnowledgeBankNotFound(ctx.bank_id)
-                return 0.0
 
         async def _run_vec_arm(sql: str) -> list[Any]:
             async with acquire_with_retry(pool) as c:
                 return list(await c.fetch(sql, *vec_params))
 
-        bank_task = asyncio.create_task(_check_bank_and_total())
-        arm1_task = asyncio.create_task(_run_vec_arm(arm1_sql))
-        arm2_task = asyncio.create_task(_run_vec_arm(arm2_sql))
-
-        async def _run_kw_arm() -> tuple[list[Any], dict[str, float]]:
-            async with acquire_with_retry(pool) as c:
-                use_sdata = await _kb_has_sdata_index(c, pool)
-                df_map = await _fetch_kb_df_map(c, ctx, use_sdata)
-                if not df_map:
-                    return [], {}
-                total_n = await bank_task
-                terms_idf = _compute_kb_terms_idf(df_map, total_n)
-                kw_rows = await _fetch_kb_keyword_rows(c, ctx, terms_idf, use_sdata)
-                return kw_rows, terms_idf
-
-        kw_task = asyncio.create_task(_run_kw_arm()) if ctx.keywords_enabled else None
+        bank_task = asyncio.create_task(_check_kb_bank_and_total(pool, ctx))
+        arm1_task = asyncio.create_task(_run_vec_arm(_build_kb_arm1_sql(ctx)))
+        arm2_task = asyncio.create_task(_run_vec_arm(_build_kb_arm2_sql(ctx)))
+        kw_task = asyncio.create_task(_run_kb_stage1_kw_arm(pool, ctx, bank_task)) if ctx.keywords_enabled else None
         tasks = [t for t in (bank_task, arm1_task, arm2_task, kw_task) if t is not None]
         try:
             await _await_all_or_cancel(tasks)

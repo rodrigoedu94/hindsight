@@ -21,6 +21,9 @@ def append_sdata_bank_filter(query_expr: str, bank_id: str) -> str:
     """Wrap an Oracle Text query with an ``SDATA(bank_key = '...')`` pushdown when safe."""
     if not query_expr or not bank_id:
         return query_expr
+    if bank_id != bank_id.strip():
+        # Oracle Text SDATA trims leading/trailing whitespace; fall back to SQL WHERE bank_id.
+        return query_expr
     if len(bank_id.encode("utf-8")) > ORACLE_SDATA_BANK_KEY_MAX_BYTES:
         return query_expr
     if any(ord(ch) < 32 for ch in bank_id):

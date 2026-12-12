@@ -340,6 +340,10 @@ class TestOracleWave2RetrievalOptimizations:
         assert append_sdata_bank_filter("{oracle}", long_bank) == "{oracle}"
         assert append_sdata_bank_filter("{oracle}", "é" * 101) == "{oracle}"
         assert append_sdata_bank_filter("{oracle}", "bad\nbank") == "{oracle}"
+        assert append_sdata_bank_filter("{oracle}", " acme") == "{oracle}"
+        assert append_sdata_bank_filter("{oracle}", "acme ") == "{oracle}"
+        assert append_sdata_bank_filter("{oracle}", "  acme  ") == "{oracle}"
+        assert append_sdata_bank_filter("{oracle}", "my bank") == "({oracle}) AND SDATA(bank_key = 'my bank')"
         assert append_sdata_bank_filter("", "bank-alpha") == ""
 
         arms = OracleDialect().build_semantic_arms(
@@ -363,6 +367,10 @@ class TestOracleWave2RetrievalOptimizations:
         assert await ops.has_text_sdata_index(probe_conn, "IDX_MU_CONTENT_TEXT", ORACLE_MU_SDATA_MARKER) is True
         assert await ops.has_text_sdata_index(probe_conn, "IDX_MU_CONTENT_TEXT", ORACLE_MU_SDATA_MARKER) is True
         assert probe_conn.fetchval.await_count == 1
+        probe_sql = probe_conn.fetchval.await_args.args[0]
+        assert "status = 'VALID'" in probe_sql
+        assert "domidx_status = 'VALID'" in probe_sql
+        assert "domidx_opstatus = 'VALID'" in probe_sql
 
         captured_params: list[tuple[Any, ...]] = []
 
@@ -486,15 +494,16 @@ class TestOracleWave2RetrievalOptimizations:
 
     @pytest.mark.asyncio
     async def test_fused_source_facts_single_query(self) -> None:
-        obs1, obs2 = uuid.uuid4(), uuid.uuid4()
-        src1, src2 = uuid.uuid4(), uuid.uuid4()
+        obs1, src1 = uuid.uuid4(), uuid.uuid4()
         conn = MagicMock()
         conn.fetch = AsyncMock(
             return_value=[
                 {
                     "obs_id": obs1,
+                    "obs_source_memory_ids": [str(src1)],
+                    "source_id": src1,
                     "id": src1,
-                    "text": "source one",
+                    "text": "one",
                     "fact_type": "world",
                     "context": "c1",
                     "occurred_start": None,
@@ -504,30 +513,18 @@ class TestOracleWave2RetrievalOptimizations:
                     "chunk_id": "ch1",
                     "tags": ["t1"],
                     "metadata": {},
-                },
-                {
-                    "obs_id": obs2,
-                    "id": src2,
-                    "text": "source two",
-                    "fact_type": "experience",
-                    "context": "c2",
-                    "occurred_start": None,
-                    "occurred_end": None,
-                    "mentioned_at": None,
-                    "document_id": "d2",
-                    "chunk_id": "ch2",
-                    "tags": None,
-                    "metadata": {},
-                },
+                }
             ]
         )
         sources_by_obs, facts_by_id = await pg_documents.recall_observation_source_facts(
-            conn=conn, fq_table=lambda t: t, bank_id="bank-alpha", observation_ids=[obs1, obs2]
+            conn=conn, fq_table=lambda t: t, bank_id="bank-alpha", observation_ids=[obs1]
         )
         conn.fetch.assert_awaited_once()
-        assert "FROM observation_sources os" in conn.fetch.await_args.args[0]
-        assert sources_by_obs == {str(obs1): [str(src1)], str(obs2): [str(src2)]}
-        assert facts_by_id[str(src1)].text == "source one"
+        sql = conn.fetch.await_args.args[0]
+        assert "LEFT JOIN observation_sources os" in sql
+        assert "LEFT JOIN memory_units mu" in sql
+        assert sources_by_obs == {str(obs1): [str(src1)]}
+        assert set(facts_by_id) == {str(src1)}
 
     @pytest.mark.asyncio
     async def test_parallel_hydration_concurrency(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -596,6 +593,13 @@ class TestOracleWave2RetrievalOptimizations:
         assert "idx_kb_pvec_bank_role ON kb_passage_vectors (bank_id, role, document_id, idx)" in joined
         assert "SUBSTRB(bank_id, 1, 200) bank_key" in joined
         assert "FILTER BY fact_type" in joined
+        assert "STANDARD_HASH(UPPER(v_owner), 'SHA256')" in joined
+        assert (
+            "status = 'VALID'" in joined
+            and "domidx_status = 'VALID'" in joined
+            and "domidx_opstatus = 'VALID'" in joined
+        )
+        assert "DROP INDEX idx_mu_content_text FORCE" in joined
         assert "HS_MU_BANK_SG" in joined.upper() and "HS_KB_BANK_SG" in joined.upper()
 
         executed.clear()
@@ -603,6 +607,9 @@ class TestOracleWave2RetrievalOptimizations:
         down_joined = "\n".join(executed)
         assert "DROP INDEX idx_ue_entity_unit" in down_joined
         assert "DROP INDEX idx_kb_pvec_bank_role" in down_joined
-        assert "CTX_DDL.DROP_PREFERENCE('hs_mu_bank_ds')" in down_joined
-        assert "CTX_DDL.DROP_SECTION_GROUP('hs_kb_bank_sg')" in down_joined
+        assert "v_valid_baseline" in down_joined
+        assert "domidx_status = 'VALID'" in down_joined and "domidx_opstatus = 'VALID'" in down_joined
+        assert "DROP INDEX idx_mu_content_text FORCE" in down_joined
+        assert "CTX_DDL.DROP_PREFERENCE(v_ds)" in down_joined
+        assert "CTX_DDL.DROP_SECTION_GROUP(v_sg)" in down_joined
         assert "idx_ml_from_type_weight ON memory_links (from_unit_id, link_type, weight DESC)" in down_joined

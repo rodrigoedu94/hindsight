@@ -358,7 +358,7 @@ async def _hydrate_source_facts(
         return _empty_source_facts(start)
 
     loaded = await _load_source_facts(deps, request, observation_srs, observation_ids)
-    if not loaded.ordered or not loaded.rows_by_id:
+    if not loaded.ordered:
         return _empty_source_facts(start, loaded.by_obs)
 
     facts_dict, truncated = _select_source_facts_dict(deps, request, loaded)

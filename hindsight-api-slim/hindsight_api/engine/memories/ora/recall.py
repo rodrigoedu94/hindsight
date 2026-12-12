@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable, Coroutine
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -620,16 +620,22 @@ def _resolve_parallel_thresholds(
     return tokens, sem_min, bm25_min, graph_seed_threshold, semantic_fetch
 
 
+def _dedupe_request_fact_types(req: OracleParallelRecallRequest) -> OracleParallelRecallRequest:
+    unique = list(dict.fromkeys(req.fact_types))
+    return req if len(unique) == len(req.fact_types) else replace(req, fact_types=unique)
+
+
 async def retrieve_recall_arms_parallel_ora(
     pool: Any,
     req: OracleParallelRecallRequest,
 ) -> OracleParallelRecallResult:
     """Run Oracle semantic, BM25, and temporal recall arms concurrently on pooled connections."""
-    tokens, sem_min, bm25_min, graph_seed_threshold, semantic_fetch = _resolve_parallel_thresholds(req)
+    norm_req = _dedupe_request_fact_types(req)
+    tokens, sem_min, bm25_min, graph_seed_threshold, semantic_fetch = _resolve_parallel_thresholds(norm_req)
 
-    sem_task = asyncio.create_task(_fetch_semantic_arm_ora(pool, req, semantic_fetch, sem_min))
-    bm25_task = asyncio.create_task(_fetch_bm25_arm_ora(pool, req, tokens, bm25_min)) if tokens else None
-    temp_task = asyncio.create_task(_fetch_temporal_arm_ora(pool, req)) if req.temporal_window is not None else None
+    sem_task = asyncio.create_task(_fetch_semantic_arm_ora(pool, norm_req, semantic_fetch, sem_min))
+    bm25_task = asyncio.create_task(_fetch_bm25_arm_ora(pool, norm_req, tokens, bm25_min)) if tokens else None
+    temp_task = asyncio.create_task(_fetch_temporal_arm_ora(pool, norm_req)) if norm_req.temporal_window else None
 
     active_tasks = [t for t in (sem_task, bm25_task, temp_task) if t is not None]
     await _await_all_or_cancel(active_tasks)
@@ -640,13 +646,22 @@ async def retrieve_recall_arms_parallel_ora(
 
     combined_rows = [*sem_rows, *bm25_rows]
     spec = _ResultAssemblySpec(
-        fact_types=req.fact_types,
-        limit=req.limit,
+        fact_types=norm_req.fact_types,
+        limit=norm_req.limit,
         semantic_fetch=semantic_fetch,
         graph_seed_threshold=graph_seed_threshold,
     )
     semantic_bm25 = _assemble_semantic_bm25_results(combined_rows, spec)
     return OracleParallelRecallResult(semantic_bm25=semantic_bm25, temporal_by_ft=temporal_by_ft)
+
+
+def _spawn_graph_tasks(
+    sem_rows: list[Any],
+    spec: _ResultAssemblySpec,
+    run_graph: Callable[[str, list[RetrievalResult] | None], Coroutine[Any, Any, list[Any]]],
+) -> dict[str, asyncio.Task[list[Any]]]:
+    sem_only = _assemble_semantic_bm25_results(sem_rows, spec)
+    return {ft: asyncio.create_task(run_graph(ft, sem_only[ft].graph_seeds)) for ft in spec.fact_types}
 
 
 async def retrieve_recall_arms_with_graph_ora(
@@ -656,36 +671,45 @@ async def retrieve_recall_arms_with_graph_ora(
 ) -> OracleFullRecallResult:
     """Run Oracle recall arms and launch graph expansion as soon as semantic seeds land.
 
-    Launching graph expansion immediately after ``sem_task`` finishes overlaps graph
-    traversal with still-running BM25 and temporal queries instead of serializing
-    graph behind the slowest non-graph arm.
+    Monitors all active tasks concurrently via ``FIRST_COMPLETED`` so an early failure
+    in BM25 or temporal cancels ``sem_task`` immediately without blocking, and
+    deduplicates ``fact_types`` before scheduling so no duplicate graph task can be
+    orphaned on cancellation.
     """
-    tokens, sem_min, bm25_min, graph_seed_threshold, semantic_fetch = _resolve_parallel_thresholds(req)
+    norm_req = _dedupe_request_fact_types(req)
+    tokens, sem_min, bm25_min, graph_seed_threshold, semantic_fetch = _resolve_parallel_thresholds(norm_req)
+    spec = _ResultAssemblySpec(
+        fact_types=norm_req.fact_types,
+        limit=norm_req.limit,
+        semantic_fetch=semantic_fetch,
+        graph_seed_threshold=graph_seed_threshold,
+    )
 
-    sem_task = asyncio.create_task(_fetch_semantic_arm_ora(pool, req, semantic_fetch, sem_min))
-    bm25_task = asyncio.create_task(_fetch_bm25_arm_ora(pool, req, tokens, bm25_min)) if tokens else None
-    temp_task = asyncio.create_task(_fetch_temporal_arm_ora(pool, req)) if req.temporal_window is not None else None
+    sem_task = asyncio.create_task(_fetch_semantic_arm_ora(pool, norm_req, semantic_fetch, sem_min))
+    bm25_task = asyncio.create_task(_fetch_bm25_arm_ora(pool, norm_req, tokens, bm25_min)) if tokens else None
+    temp_task = asyncio.create_task(_fetch_temporal_arm_ora(pool, norm_req)) if norm_req.temporal_window else None
 
-    other_tasks = [t for t in (bm25_task, temp_task) if t is not None]
+    all_tasks: list[asyncio.Task[Any]] = [t for t in (sem_task, bm25_task, temp_task) if t is not None]
+    pending: set[asyncio.Task[Any]] = set(all_tasks)
     graph_tasks: dict[str, asyncio.Task[list[Any]]] = {}
+    sem_rows: list[Any] = []
     try:
-        sem_rows = await sem_task
-        spec = _ResultAssemblySpec(
-            fact_types=req.fact_types,
-            limit=req.limit,
-            semantic_fetch=semantic_fetch,
-            graph_seed_threshold=graph_seed_threshold,
-        )
-        sem_only = _assemble_semantic_bm25_results(sem_rows, spec)
-        graph_tasks = {ft: asyncio.create_task(run_graph(ft, sem_only[ft].graph_seeds)) for ft in req.fact_types}
-        await _await_all_or_cancel([*other_tasks, *graph_tasks.values()])
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                result = task.result()
+                if task is sem_task:
+                    sem_rows = result
+                    graph_tasks = _spawn_graph_tasks(sem_rows, spec, run_graph)
+                    all_tasks.extend(graph_tasks.values())
+                    pending.update(graph_tasks.values())
     except BaseException:
-        await _cancel_and_await([sem_task, *other_tasks, *graph_tasks.values()])
+        await _cancel_and_await(all_tasks)
         raise
 
     bm25_rows = bm25_task.result() if bm25_task is not None else []
     temporal_by_ft = temp_task.result() if temp_task is not None else {}
-    graph_by_ft = {ft: graph_tasks[ft].result() for ft in req.fact_types}
+    graph_by_ft = {ft: graph_tasks[ft].result() for ft in norm_req.fact_types}
 
     semantic_bm25 = _assemble_semantic_bm25_results([*sem_rows, *bm25_rows], spec)
     return OracleFullRecallResult(
