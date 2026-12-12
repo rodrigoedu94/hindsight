@@ -31,10 +31,12 @@ from typing import Any, NamedTuple
 
 from ...schema_context import get_current_schema
 from ._oracle_helpers import (
+    OracleScalarVarchar,
     apply_call_timeout,
     close_cursor_safely,
     coerce_uuid_value,
     execute_ignoring_dup,
+    expand_tag_array_predicates,
     fetch_rows_within_deadline,
     finalize_session_conn,
     is_conn_cancelled,
@@ -264,7 +266,10 @@ def _needs_clob_bind(val: Any) -> bool:
 
     The thin driver otherwise binds a long string as LONG, which Oracle refuses for
     anything but a LONG column (ORA-01461) -- notably a VECTOR embedding literal.
+    Scalar tags wrapped in ``OracleScalarVarchar`` (e.g. ``"[team]"``) stay VARCHAR2.
     """
+    if isinstance(val, OracleScalarVarchar):
+        return False
     if not isinstance(val, str) or not val:
         return False
     return val[0] in ("{", "[") or (len(val) > 1000 and len(val.encode()) > 4000)
@@ -277,6 +282,8 @@ def _needs_clob_lob(val: Any) -> bool:
     sends the string as LONG and ``MERGE ... USING (SELECT :N AS col FROM DUAL)``
     fails with ORA-01461 (a long ``documents.original_text``).
     """
+    if isinstance(val, OracleScalarVarchar):
+        return False
     return isinstance(val, str) and len(val) > 8191 and len(val.encode()) > 32767
 
 
@@ -605,13 +612,13 @@ def _rewrite_interval(m: re.Match) -> str:
 
 def _rewrite_empty_eq(m: re.Match) -> str:
     col = m.group(1)
-    return f"(DBMS_LOB.GETLENGTH({col}) IS NULL OR DBMS_LOB.GETLENGTH({col}) <= 2)"
+    return f"({col} IS NULL OR JSON_VALUE({col}, '$.size()' RETURNING NUMBER) = 0)"
 
 
 def _rewrite_array_overlap(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) jt "
+        f"EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) jt "
         f"WHERE JSON_EXISTS({col}, '$[*]?(@ == $v)' PASSING jt.val AS \"v\"))"
     )
 
@@ -619,8 +626,8 @@ def _rewrite_array_overlap(m: re.Match) -> str:
 def _rewrite_array_contained_by(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) c "
-        f"WHERE NOT EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) p "
+        f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) c "
+        f"WHERE NOT EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) p "
         f"WHERE p.val = c.val))"
     )
 
@@ -628,7 +635,7 @@ def _rewrite_array_contained_by(m: re.Match) -> str:
 def _rewrite_array_contains(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"(SELECT COUNT(*) FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) jt "
+        f"(SELECT COUNT(*) FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) jt "
         f"WHERE JSON_EXISTS({col}, '$[*]?(@ == $v)' PASSING jt.val AS \"v\")) = "
         f"JSON_VALUE({param}, '$.size()' RETURNING NUMBER)"
     )
@@ -740,8 +747,8 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
         query = _LIMIT_RE.sub(rf"{fetch_first} \1 ROWS ONLY", query)
         query = _STANDALONE_OFFSET_RE.sub(r"OFFSET \1 ROWS", query)
 
-    # PG non-empty / empty array checks
-    query = _NON_EMPTY_ARR_RE.sub(r"NOT (DBMS_LOB.GETLENGTH(\1) IS NULL OR DBMS_LOB.GETLENGTH(\1) <= 2)", query)
+    # PG non-empty / empty array checks (works on both native JSON and legacy CLOB)
+    query = _NON_EMPTY_ARR_RE.sub(r"NVL(JSON_VALUE(\1, '$.size()' RETURNING NUMBER), 0) > 0", query)
     query = _EMPTY_ARR_OR_RE.sub(_rewrite_empty_eq, query)
     query = _EMPTY_ARR_AND_RE.sub(_rewrite_empty_eq, query)
     query = _EMPTY_ARR_WHERE_RE.sub(_rewrite_empty_eq, query)
@@ -1127,48 +1134,39 @@ class OracleConnection(DatabaseConnection):
             return
         OracleConnection._convert_vector_params(OracleConnection._vector_bind_keys(query), params)
 
-    @staticmethod
-    def _apply_clob_input_sizes(cursor: Any, query: str, params: dict[str, Any] | None) -> None:
-        """Tell oracledb to bind typed input sizes for ambiguous parameters.
+    _TS_NAMES = frozenset({"systimestamp", "occurred_start", "occurred_end", "mentioned_at", "last_seen", "event_date"})
 
-        Must be called AFTER _expand_any_lists so we only register sizes for
-        params that still exist in the final query.  Handles two cases:
+    @classmethod
+    def _coalesce_timestamp_type(cls, oracledb: Any, query: str, key: str) -> Any:
+        coalesce_match = re.search(rf"COALESCE\s*\(:{key}\s*,\s*(\w+)\)", query, re.IGNORECASE)
+        if coalesce_match is None:
+            return None
+        fallback = coalesce_match.group(1).lower()
+        if fallback in cls._TS_NAMES or fallback.endswith("_at"):
+            return oracledb.DB_TYPE_TIMESTAMP_TZ
+        return None
 
-        1. JSON strings: Oracle's thin driver defaults short strings like '[]'
-           to VARCHAR2 which fails with ORA-00932 when the column is CLOB.
-        2. NULL datetime params: When a None param appears in COALESCE with
-           SYSTIMESTAMP, Oracle defaults it to VARCHAR2 causing a type mismatch.
-           We detect COALESCE(:N, SYSTIMESTAMP) patterns and hint the param as
-           TIMESTAMP WITH TIME ZONE.
-        """
+    @classmethod
+    def _param_input_size(cls, oracledb: Any, query: str, key: str, val: Any) -> Any:
+        if isinstance(val, OracleScalarVarchar) and f":{key}" in query:
+            return oracledb.DB_TYPE_VARCHAR
+        if _needs_clob_bind(val) and f":{key}" in query:
+            return oracledb.DB_TYPE_CLOB
+        if val is None:
+            return cls._coalesce_timestamp_type(oracledb, query, key)
+        return None
+
+    @classmethod
+    def _apply_clob_input_sizes(cls, cursor: Any, query: str, params: dict[str, Any] | None) -> None:
+        """Tell oracledb to bind typed input sizes for ambiguous parameters."""
         if not params:
             return
         oracledb = _import_oracledb()
-        sizes: dict[str, Any] = {}
-        for key, val in params.items():
-            if _needs_clob_bind(val) and f":{key}" in query:
-                sizes[key] = oracledb.DB_TYPE_CLOB
-            # None params in COALESCE/GREATEST/LEAST with timestamp columns need
-            # explicit timestamp type to avoid ORA-00932 (VARCHAR2 NULL vs
-            # TIMESTAMP WITH TIME ZONE mismatch). Match patterns like:
-            #   COALESCE(:N, SYSTIMESTAMP)
-            #   COALESCE(:N, occurred_end)  -- timestamp column
-            #   GREATEST(col, COALESCE(:N, col))
-            elif val is None:
-                coalesce_match = re.search(rf"COALESCE\s*\(:{key}\s*,\s*(\w+)\)", query, re.IGNORECASE)
-                if coalesce_match:
-                    fallback = coalesce_match.group(1).lower()
-                    # Heuristic: column names ending in _at, or known timestamp cols
-                    _TS_NAMES = {
-                        "systimestamp",
-                        "occurred_start",
-                        "occurred_end",
-                        "mentioned_at",
-                        "last_seen",
-                        "event_date",
-                    }
-                    if fallback in _TS_NAMES or fallback.endswith("_at"):
-                        sizes[key] = oracledb.DB_TYPE_TIMESTAMP_TZ
+        sizes = {
+            key: db_type
+            for key, val in params.items()
+            if (db_type := cls._param_input_size(oracledb, query, key, val)) is not None
+        }
         if sizes:
             cursor.setinputsizes(**sizes)
 
@@ -1420,6 +1418,7 @@ class OracleConnection(DatabaseConnection):
         """Bind positional parameters, expand ANY lists, convert vectors, and stage temporary LOBs."""
         params = self._make_bind_params(cursor, args, ret_cols)
         query, params = self._expand_any_lists(query, params)
+        query, params = expand_tag_array_predicates(query, params)
         # Vectors first: an embedding literal past 32 767 bytes must become a VECTOR,
         # not a temporary CLOB.
         self._bind_vectors_natively(query, params)

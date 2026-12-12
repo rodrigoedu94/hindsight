@@ -60,8 +60,11 @@ def test_drop_search_vector_migration_oracle_upgrade_and_downgrade() -> None:
     assert "SQLCODE != -1430" in downgrade_sql[0]
 
 
-def test_alembic_dag_single_head_points_to_lin493_migration() -> None:
+def test_alembic_dag_single_head_includes_lin493_migration() -> None:
     cfg = Config()
     cfg.set_main_option("script_location", str(_MIGRATION_PATH.parent.parent))
-    heads = ScriptDirectory.from_config(cfg).get_heads()
-    assert heads == ["c4d5e6f7a8b9"]
+    script = ScriptDirectory.from_config(cfg)
+    heads = script.get_heads()
+    assert len(heads) == 1
+    revisions = {rev.revision for rev in script.walk_revisions("base", heads[0])}
+    assert "c4d5e6f7a8b9" in revisions

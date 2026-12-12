@@ -13,9 +13,13 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+from ._oracle_tag_predicates import OracleScalarVarchar, expand_tag_array_predicates
+
 logger = logging.getLogger(__name__)
 
 ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
+
+__all__ = ["OracleScalarVarchar", "expand_tag_array_predicates"]
 
 
 def is_oracle_timeout(exc: BaseException) -> bool:

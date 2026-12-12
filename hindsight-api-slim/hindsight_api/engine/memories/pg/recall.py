@@ -374,6 +374,50 @@ def _select_with_temporal_coverage(
     return selected
 
 
+async def _fetch_temporal_pool_rows(conn: Any, spec: Any, params: list[Any]) -> list[Any]:
+    """Fetch temporal entry-point candidate rows using Oracle single-pass or PG UNION ALL arms."""
+    is_oracle = getattr(conn, "backend_type", "postgresql") == "oracle"
+    if is_oracle:
+        from ...db.oracle import OracleLiteralStr
+
+        params[1] = OracleLiteralStr(params[1])
+        use_single_pass = (
+            len(spec.fact_types) >= 2 and getattr(get_config(), "oracle_vector_search", "exact") != "approx"
+        )
+        if use_single_pass:
+            from ..ora.recall import build_oracle_temporal_pool_sql
+
+            return await conn.fetch(build_oracle_temporal_pool_sql(spec), *params)
+
+    arms = [
+        f"""(
+        SELECT {spec.pool_cols}, 1 - (embedding <=> $1::vector) AS similarity
+        FROM {spec.table}
+        WHERE bank_id = $2
+          AND fact_type = '{ft}'
+          AND embedding IS NOT NULL
+          AND (
+              (occurred_start IS NOT NULL AND occurred_end IS NOT NULL
+               AND occurred_start <= $4 AND occurred_end >= $3)
+              OR
+              (mentioned_at IS NOT NULL AND mentioned_at BETWEEN $3 AND $4)
+              OR
+              (occurred_start IS NOT NULL AND occurred_start BETWEEN $3 AND $4)
+              OR
+              (occurred_end IS NOT NULL AND occurred_end BETWEEN $3 AND $4)
+          )
+          AND (1 - (embedding <=> $1::vector)) >= $5
+          {spec.tags_clause}
+          {spec.groups_clause}
+          {spec.updated_range_clause}
+        ORDER BY embedding <=> $1::vector
+        LIMIT {spec.pool_size}
+        )"""
+        for ft in spec.fact_types
+    ]
+    return await conn.fetch("\nUNION ALL\n".join(arms), *params)
+
+
 async def retrieve_temporal_combined_sql(
     conn,
     query_emb_str: str,
@@ -476,34 +520,18 @@ async def retrieve_temporal_combined_sql(
         "id, text, context, event_date, occurred_start, occurred_end, mentioned_at, "
         "fact_type, proof_count, document_id, chunk_id, tags, metadata"
     )
-    table = fq_table("memory_units")
-    arms = [
-        f"""(
-        SELECT {pool_cols}, 1 - (embedding <=> $1::vector) AS similarity
-        FROM {table}
-        WHERE bank_id = $2
-          AND fact_type = '{ft}'
-          AND embedding IS NOT NULL
-          AND (
-              (occurred_start IS NOT NULL AND occurred_end IS NOT NULL
-               AND occurred_start <= $4 AND occurred_end >= $3)
-              OR
-              (mentioned_at IS NOT NULL AND mentioned_at BETWEEN $3 AND $4)
-              OR
-              (occurred_start IS NOT NULL AND occurred_start BETWEEN $3 AND $4)
-              OR
-              (occurred_end IS NOT NULL AND occurred_end BETWEEN $3 AND $4)
-          )
-          AND (1 - (embedding <=> $1::vector)) >= $5
-          {tags_clause}
-          {groups_clause}
-          {updated_range_clause}
-        ORDER BY embedding <=> $1::vector
-        LIMIT {_TEMPORAL_POOL_SIZE}
-        )"""
-        for ft in fact_types
-    ]
-    pool_rows = await conn.fetch("\nUNION ALL\n".join(arms), *params)
+    from ..ora.recall import OracleTemporalPoolSpec
+
+    pool_spec = OracleTemporalPoolSpec(
+        table=fq_table("memory_units"),
+        pool_cols=pool_cols,
+        fact_types=fact_types,
+        pool_size=_TEMPORAL_POOL_SIZE,
+        tags_clause=tags_clause,
+        groups_clause=groups_clause,
+        updated_range_clause=updated_range_clause,
+    )
+    pool_rows = await _fetch_temporal_pool_rows(conn, pool_spec, params)
 
     if not pool_rows:
         return {ft: [] for ft in fact_types}

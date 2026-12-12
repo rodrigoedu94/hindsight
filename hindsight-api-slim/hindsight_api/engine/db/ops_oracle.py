@@ -1072,7 +1072,7 @@ class OracleOps(DataAccessOps):
             tag_source=(
                 f"{mu_table} mu CROSS APPLY JSON_TABLE(mu.tags, '$[*]' COLUMNS (tag VARCHAR2(256) PATH '$')) jt"
             ),
-            non_empty_check="AND mu.tags IS NOT NULL AND DBMS_LOB.GETLENGTH(mu.tags) > 2",
+            non_empty_check="AND NVL(JSON_VALUE(mu.tags, '$.size()' RETURNING NUMBER), 0) > 0",
             tag_col="jt.tag",
             bank_prefix="mu.",
         )

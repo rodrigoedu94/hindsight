@@ -33,10 +33,11 @@ async def observation_scope_counts(
 ) -> dict[str, Any]:
     """Return a sorted, paged histogram of observation tag scopes.
 
-    Oracle stores ``tags`` as a JSON CLOB, which cannot be grouped directly.
-    Compact values are hash-aggregated through a bounded VARCHAR2 projection.
-    Longer values are fetched individually so no truncated key can merge distinct
-    scopes; this keeps the common path compact while preserving exactness.
+    Oracle stores ``tags`` as native ``JSON`` (or legacy JSON ``CLOB``), which
+    cannot be grouped directly. ``JSON_SERIALIZE(... RETURNING CLOB)`` normalizes
+    both storage types; compact values are hash-aggregated through a bounded
+    VARCHAR2 projection while longer values are fetched individually so no
+    truncated key can merge distinct scopes.
     """
     if limit < 0 or offset < 0:
         raise ValueError("limit and offset must be non-negative")
@@ -47,7 +48,7 @@ async def observation_scope_counts(
     rows = await conn.fetch(
         f"""
         WITH filtered AS (
-            SELECT tags
+            SELECT JSON_SERIALIZE(tags RETURNING CLOB) AS tags
             FROM {table}
             WHERE bank_id = $1 AND fact_type = 'observation' {groups.sql}
         ),
