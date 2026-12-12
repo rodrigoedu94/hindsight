@@ -450,11 +450,11 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     arch_cols = await _archive_columns(conn, fq_table)
 
     # Lock the target memory row first before touching postings/links/archive so
-    # invalidation serializes deterministically with consolidation and graph maintenance (#7388).
-    # Use FOR NO KEY UPDATE on PostgreSQL so relinker FOR KEY SHARE checks are not blocked
-    # (Oracle translates this to a single-row PK FOR UPDATE).
+    # invalidation serializes deterministically with consolidation, graph maintenance,
+    # and relinker KEY SHARE checks (#7388) — FOR NO KEY UPDATE would allow a relinker
+    # to take KEY SHARE and deadlock against the subsequent link/unit delete.
     locked = await conn.fetchval(
-        f"SELECT id FROM {mu} WHERE id = $1 AND bank_id = $2 FOR NO KEY UPDATE",
+        f"SELECT id FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
         str(unit_id),
         bank_id,
     )

@@ -160,7 +160,8 @@ async def test_invalidate_memory_locks_unit_for_update_and_orders_unit_entities(
 
     assert ok is True
     assert calls[0][0] == "fetchval"
-    assert "FOR NO KEY UPDATE" in calls[0][1]
+    assert "FOR UPDATE" in calls[0][1]
+    assert "FOR NO KEY UPDATE" not in calls[0][1]
     assert "memory_units" in calls[0][1]
     assert calls[1][0] == "fetch"
     assert "ORDER BY entity_id" in calls[1][1]
