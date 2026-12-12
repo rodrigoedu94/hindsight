@@ -74,6 +74,11 @@ from ..config import ConfigLike, get_config
 from ..models import RequestContext
 from ..schema_context import _current_schema
 from .db_utils import acquire_with_retry
+from .memories.ora.maintenance_discovery import (
+    discover_oracle_mm_refresh_rows,
+    failed_refresh_recovery_due,
+    utc_dt,
+)
 from .retain.attachment_store import ATTACHMENT_SWEEP_GRACE
 from .schema import _is_oracle, fq_routine, fq_table, fq_table_explicit
 
@@ -163,13 +168,6 @@ class MaintenanceLoop:
         """Start the loop if any maintenance job is enabled. Idempotent."""
         if self._task and not self._task.done():
             return
-        # PostgreSQL-only: the retention sweeps target PG-only tables (audit_log,
-        # llm_requests) and the reconcile relies on PG-only PL/pgSQL routines
-        # installed by the maintenance-routines migration. Oracle support is
-        # intentionally absent (mirrors that PG-only migration).
-        if _is_oracle():
-            logger.debug("Maintenance loop not started: PostgreSQL-only")
-            return
         if not self._any_job_enabled():
             logger.debug("Maintenance loop not started: no jobs enabled")
             return
@@ -213,6 +211,12 @@ class MaintenanceLoop:
     @staticmethod
     def _any_job_enabled() -> bool:
         cfg = get_config()
+        mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
+        # On Oracle, PG-only retention/reconcile/sweep routines are absent, but
+        # scheduled mental-model refresh (cron + failed-refresh cooldown recovery)
+        # runs directly against Oracle tables.
+        if _is_oracle():
+            return mm_refresh_on
         reconcile_on = cfg.consolidation_reconcile_interval_seconds > 0
         # Not gated on audit_log_enabled: that is per-bank overridable, so rows
         # can exist even when the deployment default is off. Retention is driven
@@ -220,7 +224,6 @@ class MaintenanceLoop:
         sweep_on = cfg.retention_sweep_interval_seconds > 0
         audit_on = sweep_on and cfg.audit_log_retention_days > 0
         llm_on = sweep_on and cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
-        mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
         op_cleanup_on = cfg.operation_cleanup_interval_seconds > 0 and cfg.operation_retention_days > 0
         attachment_sweep_on = cfg.attachment_sweep_interval_seconds > 0
         return reconcile_on or audit_on or llm_on or mm_refresh_on or op_cleanup_on or attachment_sweep_on
@@ -269,8 +272,16 @@ class MaintenanceLoop:
         self._last_run[job] = now
         return True
 
+    async def _tick_oracle(self, cfg: ConfigLike) -> None:
+        mm_interval = cfg.mental_model_refresh_tick_seconds
+        if mm_interval > 0 and self._is_due("mm_refresh", mm_interval):
+            await self._run_timed("scheduled mental model refresh", self._run_scheduled_mm_refresh())
+
     async def _tick(self) -> None:
         cfg = get_config()
+        if _is_oracle():
+            await self._tick_oracle(cfg)
+            return
         retention_interval = cfg.retention_sweep_interval_seconds
         if retention_interval > 0 and self._is_due("retention", retention_interval):
             await self._run_timed("retention", self._run_retention(cfg))
@@ -640,17 +651,84 @@ class MaintenanceLoop:
 
     # ── scheduled mental model refresh ───────────────────────────────────────
 
+    async def _discover_mm_refresh_candidates(self) -> tuple[list[Any], dict[str, Any] | None]:
+        """Discover scheduled mental-model rows on Oracle or PostgreSQL."""
+        engine = self._engine
+        if not _is_oracle():
+            try:
+                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                    rows = await conn.fetch(f"SELECT * FROM {fq_routine('mental_models_with_cron')}()")
+            except Exception as e:
+                logger.warning(f"Scheduled mental model refresh discovery failed: {e}")
+                return [], None
+            return list(rows), None
+        try:
+            tenants = await engine._tenant_extension.list_tenants()
+        except Exception as e:
+            logger.warning(f"Scheduled mental model refresh tenant discovery failed: {e}")
+            return [], None
+        tenant_by_schema = {t.schema: t for t in tenants}
+        schemas = list(dict.fromkeys([get_config().database_schema, *tenant_by_schema]))
+        rows = await discover_oracle_mm_refresh_rows(engine._backend, schemas, self._stop)
+        return rows, tenant_by_schema
+
+    @staticmethod
+    def _collect_due_mm_refreshes(rows: list[Any], now: datetime, cooldown_seconds: int) -> list[_DueScheduledRefresh]:
+        from croniter import croniter
+
+        # A cron's last fire depends only on the expression, and rows share a handful of
+        # them. Parsing one costs ~0.2 ms of event-loop CPU, so doing it per row stalled
+        # the loop for seconds on a few thousand models (#6667). None = invalid cron.
+        prev_fires: dict[str, datetime | None] = {}
+
+        def _prev_fire(cron: str, row: Any) -> datetime | None:
+            if cron not in prev_fires:
+                try:
+                    prev_fires[cron] = croniter(cron, now).get_prev(datetime)
+                except (ValueError, KeyError) as e:
+                    prev_fires[cron] = None
+                    logger.warning(
+                        f"Scheduled mental model refresh: skipping invalid cron {cron!r} (first seen on "
+                        f"{row['schema_name']}/{row['mental_model_id']}): {e}"
+                    )
+            return prev_fires[cron]
+
+        def _fired_since(cron: str | None, last: datetime | None, row: Any) -> bool:
+            if not cron:
+                return False
+            prev_fire = _prev_fire(cron, row)
+            if prev_fire is None:
+                return False
+            last_utc = utc_dt(last)
+            return last_utc is None or prev_fire > last_utc
+
+        due: list[_DueScheduledRefresh] = []
+        for row in rows:
+            last_full = utc_dt(row.get("last_full_refreshed_at"))
+            last_refreshed = utc_dt(row["last_refreshed_at"])
+            refreshed_since_full = last_full is None or last_refreshed is None or last_refreshed > last_full
+            full_due = _fired_since(row.get("full_refresh_cron"), last_full, row) and refreshed_since_full
+            if (
+                full_due
+                or _fired_since(row["refresh_cron"], last_refreshed, row)
+                or failed_refresh_recovery_due(row, now, cooldown_seconds)
+            ):
+                due.append(_DueScheduledRefresh(row=row, full=full_due))
+        return due
+
     async def _run_scheduled_mm_refresh(self) -> None:
         """Refresh mental models whose ``trigger.refresh_cron`` or ``full_refresh_cron`` is due.
 
         Discovery (the set of cron-scheduled models, minus any with an in-flight
         refresh) is one cross-tenant round-trip via
-        ``mental_models_with_cron()``. Cron *due-ness* is evaluated here in
-        Python — a scheduled fire has elapsed when the most recent cron boundary at
-        or before now is later than ``last_refreshed_at`` — because cron arithmetic
-        isn't expressible in plain SQL. Each due model is refreshed only when it is
-        actually stale, so a schedule that fires while nothing changed costs a
-        cheap staleness query, not an LLM call.
+        ``mental_models_with_cron()`` on PostgreSQL, or a direct per-schema scan
+        on Oracle (which also recovers failed automatic refreshes after cooldown).
+        Cron *due-ness* is evaluated here in Python — a scheduled fire has elapsed
+        when the most recent cron boundary at or before now is later than
+        ``last_refreshed_at`` — because cron arithmetic isn't expressible in plain
+        SQL. Each due model is refreshed only when it is actually stale, so a
+        schedule that fires while nothing changed costs a cheap staleness query,
+        not an LLM call.
 
         ``full_refresh_cron`` is the same check against its own clock,
         ``last_full_refreshed_at`` (``last_refreshed_at`` moves on every delta, so a
@@ -661,64 +739,26 @@ class MaintenanceLoop:
         due the full refresh is the one submitted; it covers the other.
         """
         engine = self._engine
-        try:
-            async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                # SELECT *, and the full-refresh columns read with .get() below: a
-                # deployment that owns this routine (alembic/_owned.py) may still return
-                # the shape before d4f7a2c9e1b5, and its refresh_cron schedules must keep
-                # working — it just gets no full_refresh_cron until it adds the columns.
-                rows = await conn.fetch(f"SELECT * FROM {fq_routine('mental_models_with_cron')}()")
-        except Exception as e:
-            logger.warning(f"Scheduled mental model refresh discovery failed: {e}")
-            return
+        rows, tenant_by_schema = await self._discover_mm_refresh_candidates()
         if not rows:
             return
 
-        from croniter import croniter
-
         now = datetime.now(timezone.utc)
-        # A cron's last fire depends only on the expression, and rows share a handful of
-        # them. Parsing one costs ~0.2 ms of event-loop CPU, so doing it per row stalled
-        # the loop for seconds on a few thousand models (#6667). None = invalid cron.
-        prev_fires: dict[str, datetime | None] = {}
-
-        def fired_since(cron: str | None, last: datetime | None, row: Any) -> bool:
-            if not cron:
-                return False
-            if cron not in prev_fires:
-                try:
-                    prev_fires[cron] = croniter(cron, now).get_prev(datetime)
-                except (ValueError, KeyError) as e:
-                    prev_fires[cron] = None
-                    logger.warning(
-                        f"Scheduled mental model refresh: skipping invalid cron {cron!r} (first seen on "
-                        f"{row['schema_name']}/{row['mental_model_id']}): {e}"
-                    )
-            prev_fire = prev_fires[cron]
-            if prev_fire is None:
-                return False
-            return last is None or prev_fire > last
-
-        due: list[_DueScheduledRefresh] = []
-        for row in rows:
-            last_full = row.get("last_full_refreshed_at")
-            full_due = fired_since(row.get("full_refresh_cron"), last_full, row) and (
-                last_full is None or row["last_refreshed_at"] is None or row["last_refreshed_at"] > last_full
-            )
-            if full_due or fired_since(row["refresh_cron"], row["last_refreshed_at"], row):
-                due.append(_DueScheduledRefresh(row=row, full=full_due))
+        cooldown_seconds = get_config().mental_model_failed_refresh_cooldown_seconds
+        due = self._collect_due_mm_refreshes(rows, now, cooldown_seconds)
         if not due:
             return
 
         # Only enqueue into schemas the worker actually polls (tenant discovery),
         # otherwise the op would never be claimed. The tenant_id (when provided)
         # lets config resolution honor tenant-level overrides.
-        try:
-            tenants = await engine._tenant_extension.list_tenants()
-        except Exception as e:
-            logger.warning(f"Scheduled mental model refresh tenant discovery failed: {e}")
-            return
-        tenant_by_schema = {t.schema: t for t in tenants}
+        if tenant_by_schema is None:
+            try:
+                tenants = await engine._tenant_extension.list_tenants()
+            except Exception as e:
+                logger.warning(f"Scheduled mental model refresh tenant discovery failed: {e}")
+                return
+            tenant_by_schema = {t.schema: t for t in tenants}
         default_schema = get_config().database_schema
 
         submitted = 0

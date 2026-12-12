@@ -333,7 +333,7 @@ async def _dedup_adjudicate(
         if not embs:
             return _DedupOutcome(best_id=None, merged_text="", should_merge=False)
         anchor_emb_str = str(embs[0])
-    tags_match = "all_strict" if tags else "any"
+    tags_match = "exact"
     # Dedup reads only the dense arm over observations — no keyword, no graph, no temporal window.
     # The keyword arm would rank every matching observation just to be thrown away, which on
     # large banks costs seconds per probe.
@@ -386,6 +386,7 @@ async def _apply_dedup_create_fold(
     outcome: _DedupOutcome,
     create_source_ids: list[uuid.UUID],
     source_bounds: _TemporalBounds,
+    expected_tags: list[str] | None = None,
 ) -> str | None:
     """Fold a CREATE the adjudicator called a duplicate into its existing twin.
 
@@ -413,6 +414,9 @@ async def _apply_dedup_create_fold(
     # Fold the new source facts into the twin and persist the merged text, gated on the twin's
     # probe-time text so a concurrent survivor rewrite during the connection-free LLM window
     # can't be clobbered.
+    fold_kwargs: dict[str, Any] = {}
+    if expected_tags is not None:
+        fold_kwargs["expected_tags"] = expected_tags
     folded = await get_memories().fold_sources_into_observation(
         conn=conn,
         fq_table=fq_table,
@@ -423,6 +427,7 @@ async def _apply_dedup_create_fold(
         source_memory_ids=live_source_ids,
         bounds=source_bounds,
         embeddings=memory_engine.embeddings,
+        **fold_kwargs,
     )
     if not folded:
         # The twin vanished (or was rewritten) during the connection-free LLM window.
@@ -445,6 +450,7 @@ async def _apply_dedup_update_fold(
     outcome: _DedupOutcome,
     updated_id: str,
     updated_text: str,
+    expected_tags: list[str] | None = None,
 ) -> bool:
     """Fold a just-rewritten observation into the twin the adjudicator matched it to.
 
@@ -464,6 +470,9 @@ async def _apply_dedup_update_fold(
 
     # Lock order is sources-before-observation, the same as the create fold and the normal
     # write paths (_apply_create_observation / _apply_update_action); the store keeps it.
+    fold_kwargs: dict[str, Any] = {}
+    if expected_tags is not None:
+        fold_kwargs["expected_tags"] = expected_tags
     folded = await get_memories().fold_observation_into_twin(
         conn=conn,
         fq_table=fq_table,
@@ -474,6 +483,7 @@ async def _apply_dedup_update_fold(
         twin_text=outcome.best_text,
         merged_text=outcome.merged_text,
         embeddings=memory_engine.embeddings,
+        **fold_kwargs,
     )
     if not folded:
         # Nothing live to fold, or the twin / updated row vanished during the LLM window —
@@ -3289,7 +3299,11 @@ async def _process_memory_batch(
                     touched: list[str | None] = [d.observation_id for d in prepared_deletes]
                     touched += [d.merged_into for d in prepared_deletes]
                     touched += [u.update.observation_id for u in prepared_updates]
-                    touched += [p.dedup.best_id for p in [*prepared_updates, *prepared_creates] if p.dedup]
+                    touched += [
+                        p.dedup.best_id
+                        for p in [*prepared_updates, *prepared_creates]
+                        if p.dedup and p.dedup.should_merge
+                    ]
                     await get_memories().lock_consolidation_write_set(
                         conn=conn,
                         fq_table=fq_table,
@@ -3360,6 +3374,7 @@ async def _process_memory_batch(
                             prepared.dedup,
                             prepared.update.observation_id,
                             prepared.update.text,
+                            expected_tags=list(prepared.source_fact_tags or []),
                         ):
                             for m in prepared.source_mems:
                                 per_memory_merged.add(str(m["id"]))
@@ -3373,6 +3388,7 @@ async def _process_memory_batch(
                                 prepared_create.dedup,
                                 prepared_create.source_memory_ids,
                                 _TemporalBounds.of(prepared_create.agg),
+                                expected_tags=list(prepared_create.source_fact_tags or []),
                             )
                             if merged_into is not None:
                                 logger.info(

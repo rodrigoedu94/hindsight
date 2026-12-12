@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 
 from ...config import DEFAULT_RECENCY_ALPHA
-from ..cross_encoder import RerankTimeoutError, _served_provider
+from ..cross_encoder import RerankTimeoutError, _served_member, _served_provider
 from ..decision_model import DecisionEngineFor, decision_engine
 from ..prompt_utils import truncate_context_for_prompt
 from .decision_reranker import PROVIDER_NAME as DECISION_MODEL_RERANKER
@@ -337,7 +337,8 @@ def _valid_temperature(value: Any) -> float | None:
 
 
 def _oracle_member_temperature(cross_encoder: Any) -> float | None:
-    for member in getattr(cross_encoder, "members", ()) or ():
+    members = getattr(cross_encoder, "_members", None) or getattr(cross_encoder, "members", None) or ()
+    for member in members:
         if getattr(member, "provider_name", None) != "oracle":
             continue
         member_temp = _valid_temperature(getattr(member, "sigmoid_temperature", None))
@@ -346,8 +347,16 @@ def _oracle_member_temperature(cross_encoder: Any) -> float | None:
     return None
 
 
-def _resolve_sigmoid_temperature(served_provider: str | None, cross_encoder: Any) -> float:
+def _resolve_sigmoid_temperature(
+    served_provider: str | None,
+    cross_encoder: Any,
+    *,
+    served_member: Any = None,
+) -> float:
     """Resolve logit temperature scaling for the serving cross-encoder."""
+    served_temp = _valid_temperature(getattr(served_member, "sigmoid_temperature", None))
+    if served_temp is not None:
+        return served_temp
     explicit = _valid_temperature(getattr(cross_encoder, "sigmoid_temperature", None))
     if explicit is not None:
         return explicit
@@ -370,6 +379,7 @@ def _normalize_cross_encoder_scores(
     *,
     served_provider: str | None,
     cross_encoder: Any,
+    served_member: Any = None,
 ) -> list[float]:
     """Normalize raw cross-encoder outputs to [0, 1].
 
@@ -382,7 +392,7 @@ def _normalize_cross_encoder_scores(
         return []
     if served_provider != "oracle" and _scores_in_unit_interval(scores):
         return list(scores)
-    temperature = _resolve_sigmoid_temperature(served_provider, cross_encoder)
+    temperature = _resolve_sigmoid_temperature(served_provider, cross_encoder, served_member=served_member)
     return [_sigmoid_scaled(float(score), temperature) for score in scores]
 
 
@@ -577,6 +587,7 @@ class CrossEncoderReranker:
         # scored ones rather than the recall never returning.
         unscored: set[int] = set()
         token = _served_provider.set(None)
+        member_token = _served_member.set(None)
         shared_context_token = rerank_shared_context.set(shared_context)
         options_token = rerank_options.set(
             DecisionRerankOptions(
@@ -596,21 +607,23 @@ class CrossEncoderReranker:
                 unscored = {i for i, score in enumerate(exc.scores) if score is None}
                 scores = [0.0 if score is None else score for score in exc.scores]
             served_provider = _served_provider.get()
+            served_member = _served_member.get()
         finally:
             rerank_shared_context.reset(shared_context_token)
             rerank_options.reset(options_token)
             if embeddings is not None and not embeddings.done():
                 embeddings.cancel()
+            _served_member.reset(member_token)
             _served_provider.reset(token)
         if served_provider is None:
             # Single-member encoders do not record one. Their provider_name is
             # fixed for the instance, so it is not the shared failover cursor.
             served_provider = getattr(self.cross_encoder, "provider_name", None)
-
         normalized_scores = _normalize_cross_encoder_scores(
             scores,
             served_provider=served_provider,
             cross_encoder=self.cross_encoder,
+            served_member=served_member or self.cross_encoder,
         )
 
         # Create ScoredResult objects with cross-encoder scores

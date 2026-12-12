@@ -328,6 +328,7 @@ def _mm_refresh_paused_clause(
     cutoff = ref_now - timedelta(seconds=cooldown)
     return f"{_MM_REFRESH_PAUSED_SQL} AND last_refresh_failed_at > ${param_index}", [cutoff]
 
+
 #: Marks a queued ``refresh_mental_model`` operation as *automatically* triggered — by
 #: consolidation or by the cron scan — and therefore subject to the minimum-interval
 #: floor. Explicit refreshes omit it and always run at once.
@@ -10911,7 +10912,7 @@ class MemoryEngine(MemoryEngineInterface):
         from .memories.ora.slim_recall import enter_oracle_slim_recall, exit_oracle_slim_recall
 
         tracer_otel = get_tracer()
-        slim_recall_token = enter_oracle_slim_recall(backend)
+        slim_recall_token = None if request.enable_trace else enter_oracle_slim_recall(backend)
 
         try:
             # Step 1: Generate query embedding (for semantic search)
@@ -11509,6 +11510,7 @@ class MemoryEngine(MemoryEngineInterface):
                 await _get_memories_for_hydrate().hydrate_results(
                     bank_id=request.bank_id, results=[mc.retrieval for mc in merged_candidates]
                 )
+                merged_candidates = [mc for mc in merged_candidates if getattr(mc.retrieval, "hydrated", True)]
                 tracer.add_phase_metric(
                     "hydrate_results",
                     time.perf_counter() - _hydrate_start,

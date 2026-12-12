@@ -17,7 +17,12 @@ from ...db.ops import memory_unit_columns
 from ...db.oracle import OracleLiteralStr
 from ...db_utils import acquire_with_retry
 from ...schema import fq_store_table as fq_table
-from ...search.tags import TagGroup, TagsMatch
+from ...search.tags import (
+    TagGroup,
+    TagsMatch,
+    build_tag_groups_where_clause,
+    build_tags_where_clause_simple,
+)
 from ...search.types import RetrievalResult
 
 SLIM_RECALL_COLS = "id, fact_type"
@@ -79,11 +84,12 @@ class OracleSlimRecallContext:
 
     pool: Any
     include_tags: bool = False
+    tags: list[str] | None = None
+    tag_groups: list[TagGroup] | None = None
+    tags_match: TagsMatch = "any"
 
 
-_ORACLE_SLIM_RECALL_CTX: ContextVar[OracleSlimRecallContext | None] = ContextVar(
-    "oracle_slim_recall_ctx", default=None
-)
+_ORACLE_SLIM_RECALL_CTX: ContextVar[OracleSlimRecallContext | None] = ContextVar("oracle_slim_recall_ctx", default=None)
 _DEFAULT_PGQ_PROJECTION = PgqProjection()
 
 
@@ -107,11 +113,14 @@ def configure_oracle_slim_recall(
     tag_groups: list[TagGroup] | None,
     tags_match: TagsMatch,
 ) -> bool:
-    """Return True when slim Oracle recall applies, updating tag projection needs."""
+    """Return True when slim Oracle recall applies, updating tag projection and hydration scope."""
     slim_ctx = _ORACLE_SLIM_RECALL_CTX.get()
     if slim_ctx is None or getattr(pool, "backend_type", None) != "oracle":
         return False
     slim_ctx.include_tags = bool(tags or tag_groups or tags_match == "exact")
+    slim_ctx.tags = list(tags) if tags else None
+    slim_ctx.tag_groups = list(tag_groups) if tag_groups else None
+    slim_ctx.tags_match = tags_match
     return True
 
 
@@ -178,24 +187,48 @@ def _apply_hydrated_rows(unhydrated: list[RetrievalResult], rows: list[Any]) -> 
         row = rows_by_id.get(result.id)
         if row is not None:
             _apply_hydrated_row(result, row)
-        else:
-            result.hydrated = True
+
+
+def _build_hydrate_scope_sql(
+    tags: list[str] | None,
+    tags_match: TagsMatch,
+    tag_groups: list[TagGroup] | None,
+) -> tuple[str, list[Any]]:
+    tags_clause = build_tags_where_clause_simple(tags, 3, match=tags_match)
+    groups_offset = 3 + (1 if tags else 0)
+    built_groups = build_tag_groups_where_clause(tag_groups, groups_offset)
+    params: list[Any] = []
+    if tags:
+        params.append(list(tags))
+    params.extend(built_groups.params)
+    clauses = " ".join(part for part in (tags_clause, built_groups.sql) if part)
+    return clauses, params
 
 
 async def hydrate_results_ora(
-    pool: Any,
+    slim_ctx: OracleSlimRecallContext,
     *,
     bank_id: str,
     results: list[RetrievalResult],
 ) -> None:
-    """Hydrate unhydrated Oracle slim ``RetrievalResult`` rows in place with a single SQL round-trip."""
+    """Hydrate unhydrated Oracle slim ``RetrievalResult`` rows in place, re-enforcing tag scope.
+
+    Rows deleted or retagged outside the active scope between the slim arm scan and hydration
+    are excluded from SQL and pruned from ``results`` rather than retained with empty text.
+    """
     unhydrated = [r for r in results if not getattr(r, "hydrated", True)]
     if not unhydrated:
         return
     uuids = _parse_hydrate_uuids(list(dict.fromkeys(r.id for r in unhydrated)))
     if not uuids:
+        results[:] = [r for r in results if getattr(r, "hydrated", True)]
         return
-    sql = f"SELECT {_HYDRATE_COLS} FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2::uuid[])"
-    async with acquire_with_retry(pool) as conn:
-        rows = await conn.fetch(sql, OracleLiteralStr(bank_id), uuids)
+    scope_sql, scope_params = _build_hydrate_scope_sql(slim_ctx.tags, slim_ctx.tags_match, slim_ctx.tag_groups)
+    sql = (
+        f"SELECT {_HYDRATE_COLS} FROM {fq_table('memory_units')} "
+        f"WHERE bank_id = $1 AND id = ANY($2::uuid[]) {scope_sql}"
+    )
+    async with acquire_with_retry(slim_ctx.pool) as conn:
+        rows = await conn.fetch(sql, OracleLiteralStr(bank_id), uuids, *scope_params)
     _apply_hydrated_rows(unhydrated, list(rows))
+    results[:] = [r for r in results if getattr(r, "hydrated", True)]

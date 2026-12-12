@@ -55,6 +55,54 @@ def _merge_source_uuids(existing: Any, additions: list[uuid.UUID]) -> _MergedSou
     return _MergedSources(merged=merged, new_only=new_only)
 
 
+def _tag_set(value: Any) -> set[str]:
+    """Normalize an Oracle JSON CLOB or decoded tag list into a set of strings."""
+    if value is None:
+        return set()
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (json.JSONDecodeError, TypeError):
+            return set()
+    if not isinstance(value, (list, tuple, set)):
+        return set()
+    return {str(item) for item in value if item is not None}
+
+
+def _row_tags_or_unset(row: Any) -> tuple[bool, set[str]]:
+    try:
+        return True, _tag_set(row["tags"])
+    except (AttributeError, KeyError, TypeError):
+        return False, set()
+
+
+def _tags_match_locked_pair(
+    obs_locked: Any,
+    twin_locked: Any,
+    expected_tags: list[str] | None,
+) -> bool:
+    has_obs_tags, obs_tags = _row_tags_or_unset(obs_locked)
+    has_twin_tags, twin_tags = _row_tags_or_unset(twin_locked)
+    if expected_tags is None:
+        return not (has_obs_tags and has_twin_tags) or obs_tags == twin_tags
+    if not has_obs_tags or not has_twin_tags:
+        return False
+    expected_set = set(expected_tags)
+    return obs_tags == expected_set and twin_tags == expected_set
+
+
+def _locked_pair_matches(
+    obs_locked: Any,
+    twin_locked: Any,
+    observation_text: str,
+    twin_text: str,
+    expected_tags: list[str] | None,
+) -> bool:
+    if obs_locked["text"] != observation_text or twin_locked["text"] != twin_text:
+        return False
+    return _tags_match_locked_pair(obs_locked, twin_locked, expected_tags)
+
+
 def _utc_dt(value: datetime | None) -> datetime | None:
     """Attach explicit UTC tzinfo to naive datetimes returned by Oracle."""
     if value is None:
@@ -91,23 +139,26 @@ async def fold_sources_into_observation(
     merged_text: str,
     source_memory_ids: list[uuid.UUID],
     bounds: _TemporalBounds,
+    expected_tags: list[str] | None = None,
 ) -> bool:
     """Oracle-safe fold of ``source_memory_ids``, ``merged_text`` and ``bounds`` into an observation.
 
-    Locks the target row ``FOR UPDATE`` and checks ``expected_text`` in Python rather than in
-    SQL ``WHERE text = :bind`` (which raises ORA-00932 on CLOB columns), merges
-    ``source_memory_ids`` in Python instead of PG ``unnest``/``array_agg``, widens dates via
-    Oracle-safe ``COALESCE(LEAST/GREATEST(...))``, and appends new postings to
+    Locks the target row ``FOR UPDATE`` and checks ``expected_text`` (and ``expected_tags`` when
+    supplied) in Python rather than in SQL ``WHERE text = :bind`` (which raises ORA-00932 on CLOB
+    columns), merges ``source_memory_ids`` in Python instead of PG ``unnest``/``array_agg``, widens
+    dates via Oracle-safe ``COALESCE(LEAST/GREATEST(...))``, and appends new postings to
     ``observation_sources``.
     """
     mu = fq_table("memory_units")
     obs_uuid = uuid.UUID(observation_id)
     row = await conn.fetchrow(
-        f"SELECT text, source_memory_ids FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
+        f"SELECT text, source_memory_ids, tags FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
         obs_uuid,
         bank_id,
     )
     if row is None or row["text"] != expected_text:
+        return False
+    if expected_tags is not None and _tag_set(row["tags"]) != set(expected_tags):
         return False
 
     sources_diff = _merge_source_uuids(row["source_memory_ids"], source_memory_ids)
@@ -156,6 +207,7 @@ async def fold_observation_into_twin(
     twin_id: str,
     twin_text: str,
     merged_text: str,
+    expected_tags: list[str] | None = None,
 ) -> bool:
     """Oracle-safe fold of an observation's live sources and dates into its twin.
 
@@ -191,7 +243,7 @@ async def fold_observation_into_twin(
 
     await lock_rows_in_id_order(conn, mu, sorted({str(obs_uuid), str(twin_uuid)}))
     locked_rows = await conn.fetch(
-        f"SELECT id, text, source_memory_ids, event_date, occurred_start, occurred_end, mentioned_at "
+        f"SELECT id, text, source_memory_ids, tags, event_date, occurred_start, occurred_end, mentioned_at "
         f"FROM {mu} WHERE bank_id = $1 AND id IN ($2, $3) ORDER BY id",
         bank_id,
         obs_uuid,
@@ -200,12 +252,9 @@ async def fold_observation_into_twin(
     rows_by_id = {str(r["id"]): r for r in locked_rows}
     obs_locked = rows_by_id.get(str(obs_uuid))
     twin_locked = rows_by_id.get(str(twin_uuid))
-    if (
-        obs_locked is None
-        or twin_locked is None
-        or obs_locked["text"] != observation_text
-        or twin_locked["text"] != twin_text
-    ):
+    if obs_locked is None or twin_locked is None:
+        return False
+    if not _locked_pair_matches(obs_locked, twin_locked, observation_text, twin_text, expected_tags):
         return False
 
     live_u_sources = [mid for mid in _uuid_list(obs_locked["source_memory_ids"]) if str(mid) in live]

@@ -247,7 +247,7 @@ class PostgresMemories(MemoriesExtension):
         slim_ctx = get_oracle_slim_recall_context()
         if slim_ctx is None or not results:
             return
-        await hydrate_results_ora(slim_ctx.pool, bank_id=bank_id, results=results)
+        await hydrate_results_ora(slim_ctx, bank_id=bank_id, results=results)
 
     async def recall_unified(
         self,
@@ -1778,6 +1778,7 @@ class PostgresMemories(MemoriesExtension):
         source_memory_ids: list[uuid.UUID],
         bounds: _TemporalBounds,
         embeddings: Embeddings,  # noqa: ARG002 — the fold keeps the stored embedding.
+        expected_tags: list[str] | None = None,
     ) -> bool:
         if is_oracle_conn(conn):
             from .ora import consolidation as oracle_consolidation
@@ -1791,6 +1792,7 @@ class PostgresMemories(MemoriesExtension):
                 merged_text=merged_text,
                 source_memory_ids=source_memory_ids,
                 bounds=bounds,
+                expected_tags=expected_tags,
             )
         return await pg_consolidation.fold_sources_into_observation(
             conn=conn,
@@ -1800,6 +1802,7 @@ class PostgresMemories(MemoriesExtension):
             merged_text=merged_text,
             source_memory_ids=source_memory_ids,
             bounds=bounds,
+            expected_tags=expected_tags,
         )
 
     async def fold_observation_into_twin(
@@ -1814,6 +1817,7 @@ class PostgresMemories(MemoriesExtension):
         twin_text: str,
         merged_text: str,
         embeddings: Embeddings,  # noqa: ARG002 — the fold keeps the twin's stored embedding.
+        expected_tags: list[str] | None = None,
     ) -> bool:
         if is_oracle_conn(conn):
             from .ora import consolidation as oracle_consolidation
@@ -1827,6 +1831,7 @@ class PostgresMemories(MemoriesExtension):
                 twin_id=twin_id,
                 twin_text=twin_text,
                 merged_text=merged_text,
+                expected_tags=expected_tags,
             )
         return await pg_consolidation.fold_observation_into_twin(
             conn=conn,
@@ -1837,6 +1842,7 @@ class PostgresMemories(MemoriesExtension):
             twin_id=twin_id,
             twin_text=twin_text,
             merged_text=merged_text,
+            expected_tags=expected_tags,
         )
 
     async def delete_observation(self, *, conn, fq_table, bank_id: str, observation_id: str) -> None:

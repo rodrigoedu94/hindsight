@@ -4342,6 +4342,10 @@ class MemoriesExtension(Extension, ABC):
         )
         return True
 
+    @staticmethod
+    def _tags_match_expected(current_tags: list[str] | None, expected_tags: list[str] | None) -> bool:
+        return expected_tags is None or set(current_tags or []) == set(expected_tags)
+
     async def fold_sources_into_observation(
         self,
         *,
@@ -4354,6 +4358,7 @@ class MemoriesExtension(Extension, ABC):
         source_memory_ids: list[uuid.UUID],
         bounds: _TemporalBounds,
         embeddings: Embeddings,
+        expected_tags: list[str] | None = None,
     ) -> bool:
         """Dedup merge: fold ``source_memory_ids``, ``merged_text`` and ``bounds`` (a consolidator
         ``_TemporalBounds``) into an existing observation. False when the fold did not happen.
@@ -4371,6 +4376,8 @@ class MemoriesExtension(Extension, ABC):
         if cur is None:
             # Nothing to fold into; the caller still skips its CREATE, as it always has here.
             return True
+        if not self._tags_match_expected(cur.tags, expected_tags):
+            return False
         merged_sources = list(dict.fromkeys([*(cur.source_memory_ids or []), *(str(s) for s in source_memory_ids)]))
         merged_bounds = _TemporalBounds.of(cur).merged_with(bounds)
         vectors = await embedding_utils.generate_embeddings_batch(embeddings, [merged_text])
@@ -4407,6 +4414,7 @@ class MemoriesExtension(Extension, ABC):
         twin_text: str,
         merged_text: str,
         embeddings: Embeddings,
+        expected_tags: list[str] | None = None,
     ) -> bool:
         """Dedup merge after an UPDATE: fold an observation's live sources and dates into its twin
         with ``merged_text``. True when folded; the caller then deletes the observation.
@@ -4425,7 +4433,9 @@ class MemoriesExtension(Extension, ABC):
         live_sources = [mid for mid in updated_sources if str(mid) in live]
         if not live_sources:
             return False
-        await self.fold_sources_into_observation(
+        if not self._tags_match_expected(updated_obs[0].tags, expected_tags):
+            return False
+        folded = await self.fold_sources_into_observation(
             conn=conn,
             fq_table=fq_table,
             bank_id=bank_id,
@@ -4435,8 +4445,9 @@ class MemoriesExtension(Extension, ABC):
             source_memory_ids=live_sources,
             bounds=_TemporalBounds.of(updated_obs[0]),
             embeddings=embeddings,
+            expected_tags=expected_tags,
         )
-        return True
+        return folded
 
     async def delete_observation(self, *, conn, fq_table, bank_id: str, observation_id: str) -> None:
         """Delete one superseded or contradicted observation, on the caller's transaction."""
