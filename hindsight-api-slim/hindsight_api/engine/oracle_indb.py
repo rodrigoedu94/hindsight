@@ -65,9 +65,12 @@ def validate_oracle_model_name(name: str) -> str:
 
 def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> None:
     active = conn.current_schema
-    if active is not None and active != target_schema:
-        _flush_statement_cache(conn)
     if drcp_enabled or active != target_schema:
+        # Under DRCP a reattached server session may have parsed cached cursors
+        # under another tenant's schema even when the client handle reports the
+        # same target_schema, so flush on every DRCP schema assignment.
+        if drcp_enabled or active is not None:
+            _flush_statement_cache(conn)
         conn.current_schema = target_schema
 
 

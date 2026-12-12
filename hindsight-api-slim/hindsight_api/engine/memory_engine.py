@@ -13995,14 +13995,39 @@ class MemoryEngine(MemoryEngineInterface):
             )
 
         # -- Phase 2: short write transaction -- all visible mutations atomic --
+        # Retried whole on transient deadlock (PG 40P01 / Oracle ORA-00060) against
+        # concurrent consolidation or graph maintenance (#7388).
         phase2_committed = False
         edit_applied = False
         # What the curation actually did, for the post-operation hook: the committed
         # action and the text it re-embedded (None when nothing was re-embedded).
         curation_action: MemoryCurationAction | None = None
         reembedded_text: str | None = None
-        try:
-            with track_observation_changes() as edit_changes:
+        live2 = None
+        archived2 = None
+        edit_changes: Any = None
+        pending_stats_snapshot = (
+            self.entity_resolver.snapshot_pending_stats()
+            if hasattr(self.entity_resolver, "snapshot_pending_stats")
+            else None
+        )
+        missing_row = False
+
+        async def _run_phase2_tx() -> None:
+            nonlocal phase2_committed, edit_applied, curation_action, reembedded_text
+            nonlocal live2, archived2, need_consolidation, need_graph, edit_changes, missing_row
+            phase2_committed = False
+            edit_applied = False
+            curation_action = None
+            reembedded_text = None
+            live2 = None
+            archived2 = None
+            need_consolidation = False
+            need_graph = False
+            missing_row = False
+            if pending_stats_snapshot is not None:
+                self.entity_resolver.restore_pending_stats(pending_stats_snapshot)
+            with track_observation_changes() as attempt_changes:
                 async with acquire_with_retry(backend) as conn:
                     async with conn.transaction():
                         # Re-read under the write transaction: moving the embed out widened the read→write
@@ -14020,7 +14045,8 @@ class MemoryEngine(MemoryEngineInterface):
                             )
                         )
                         if live2 is None and archived2 is None:
-                            return None
+                            missing_row = True
+                            return
 
                         # --- Apply edit (live rows only) ---
                         if edit_plan is not None and live2:
@@ -14190,7 +14216,13 @@ class MemoryEngine(MemoryEngineInterface):
                             need_consolidation = True
                             need_graph = True
 
+                    edit_changes = attempt_changes
                     phase2_committed = True
+
+        try:
+            await retry_with_backoff(_run_phase2_tx)
+            if missing_row:
+                return None
         finally:
             # What Phase 1 resolution queued and Phase 2 did not flush (the edit did not apply)
             # describes postings that were never written; drop it rather than leak it.
@@ -14221,7 +14253,7 @@ class MemoryEngine(MemoryEngineInterface):
                     document_id=curated.document_id,
                     kind=_CURATION_EVENT_KINDS[curation_action],
                     fact_id=memory_id,
-                    observations_removed=ObservationIdSample.of(edit_changes.removed),
+                    observations_removed=ObservationIdSample.of(edit_changes.removed if edit_changes else ()),
                 )
             ]
             if curation_action in _CURATION_EVENT_KINDS and curated and curated.document_id

@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class OracleVectorSearchOptions:
+    """Validated vector search settings for OracleKnowledgeStore."""
+
+    mode: str
+    target_accuracy: int
 
 
 def _read_config_value(config: Any, *keys: str) -> Any:
@@ -17,7 +26,7 @@ def _read_config_value(config: Any, *keys: str) -> Any:
 
 
 def _parse_vector_mode(config: Any) -> str:
-    raw = _read_config_value(config, "vector_mode")
+    raw = _read_config_value(config, "vector_mode", "oracle_vector_search")
     mode = str(raw).strip().lower() if raw is not None else ""
     mode = mode or "exact"
     if mode not in ("exact", "approx"):
@@ -26,7 +35,12 @@ def _parse_vector_mode(config: Any) -> str:
 
 
 def _parse_target_accuracy(config: Any) -> int:
-    raw = _read_config_value(config, "vector_target_accuracy", "target_accuracy")
+    raw = _read_config_value(
+        config,
+        "vector_target_accuracy",
+        "oracle_vector_target_accuracy",
+        "target_accuracy",
+    )
     if raw is None:
         return 95
     if isinstance(raw, str) and not raw.strip():
@@ -37,9 +51,12 @@ def _parse_target_accuracy(config: Any) -> int:
     return accuracy
 
 
-def resolve_vector_search_options(config: Any) -> tuple[str, int]:
-    """Validate and return ``(vector_mode, target_accuracy)`` for OracleKnowledgeStore."""
-    return _parse_vector_mode(config), _parse_target_accuracy(config)
+def resolve_vector_search_options(config: Any) -> OracleVectorSearchOptions:
+    """Validate and return named vector search options for OracleKnowledgeStore."""
+    return OracleVectorSearchOptions(
+        mode=_parse_vector_mode(config),
+        target_accuracy=_parse_target_accuracy(config),
+    )
 
 
 def format_vector_fetch_clause(vector_mode: str, target_accuracy: int, pool_size: int) -> str:
@@ -47,3 +64,46 @@ def format_vector_fetch_clause(vector_mode: str, target_accuracy: int, pool_size
     if vector_mode == "approx":
         return f"FETCH APPROX FIRST {pool_size} ROWS ONLY WITH TARGET ACCURACY {target_accuracy}"
     return f"FETCH EXACT FIRST {pool_size} ROWS ONLY"
+
+
+@dataclass(frozen=True, slots=True)
+class ExtraVectorsQuerySpec:
+    """SQL fragments for the Arm 2 extra-role-vectors search query."""
+
+    vectors_table: str
+    join_docs: str
+    p_where: str
+    extra_roles_sql: str
+
+
+def build_extra_vectors_search_sql(
+    spec: ExtraVectorsQuerySpec,
+    options: OracleVectorSearchOptions,
+    pool_size: int,
+) -> str:
+    """Build the Arm 2 extra-role-vectors SQL, preserving exact grouping before top-k."""
+    if options.mode == "approx":
+        fetch_clause = format_vector_fetch_clause(options.mode, options.target_accuracy, pool_size)
+        return (
+            f"SELECT v.document_id, v.idx, MAX(v.arm_score) AS arm_score "
+            f"FROM ("
+            f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
+            f"FROM {spec.vectors_table} x "
+            f"{spec.join_docs}"
+            f"WHERE x.bank_id = $2{spec.p_where} AND {spec.extra_roles_sql} "
+            f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
+            f"{fetch_clause}"
+            f") v "
+            f"GROUP BY v.document_id, v.idx "
+            f"ORDER BY MAX(v.arm_score) DESC, v.document_id ASC, v.idx ASC "
+            f"FETCH FIRST {pool_size} ROWS ONLY"
+        )
+    return (
+        f"SELECT x.document_id, x.idx, MAX(1 - VECTOR_DISTANCE(x.embedding, $1, COSINE)) AS arm_score "
+        f"FROM {spec.vectors_table} x "
+        f"{spec.join_docs}"
+        f"WHERE x.bank_id = $2{spec.p_where} AND {spec.extra_roles_sql} "
+        f"GROUP BY x.document_id, x.idx "
+        f"ORDER BY MAX(1 - VECTOR_DISTANCE(x.embedding, $1, COSINE)) DESC, x.document_id ASC, x.idx ASC "
+        f"FETCH FIRST {pool_size} ROWS ONLY"
+    )

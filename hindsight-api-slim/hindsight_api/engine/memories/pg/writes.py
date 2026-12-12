@@ -435,10 +435,24 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     ue = fq_table("unit_entities")
     arch_cols = await _archive_columns(conn, fq_table)
 
-    # Snapshot the entity ids before the delete cascade takes `unit_entities`, so
-    # revert can restore the postings the move is about to drop.
+    # Lock the target memory row first before touching postings/links/archive so
+    # invalidation serializes deterministically with consolidation and graph maintenance (#7388).
+    locked = await conn.fetchval(
+        f"SELECT id FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
+        str(unit_id),
+        bank_id,
+    )
+    if locked is None:
+        return False
+
+    # Snapshot the entity ids in deterministic order before the delete cascade takes
+    # `unit_entities`, so revert can restore the postings the move is about to drop.
     entity_ids = [
-        r["entity_id"] for r in await conn.fetch(f"SELECT entity_id FROM {ue} WHERE unit_id = $1", str(unit_id))
+        r["entity_id"]
+        for r in await conn.fetch(
+            f"SELECT entity_id FROM {ue} WHERE unit_id = $1 ORDER BY entity_id",
+            str(unit_id),
+        )
     ]
     # Causal edges are retain-time extraction output the FK cascade would destroy for good —
     # unlike temporal/semantic links they can't be recomputed, so snapshot their descriptors onto

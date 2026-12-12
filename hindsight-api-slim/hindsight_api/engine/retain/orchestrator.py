@@ -606,6 +606,9 @@ async def _record_retain_document_outcome(pool: Any, bank_id: str, document_id: 
         get_metrics_collector().record_retain_document(bank_id=bank_id, memory_unit_count=total)
     except Exception:
         logger.debug("Failed to record retain document outcome metric", exc_info=True)
+    from ..db._oracle_helpers import schedule_oracle_post_load_stats
+
+    schedule_oracle_post_load_stats(pool, units_created)
 
 
 async def _record_retain_event(
