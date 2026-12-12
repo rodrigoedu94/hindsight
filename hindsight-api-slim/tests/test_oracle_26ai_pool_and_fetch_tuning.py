@@ -257,9 +257,9 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
         with patch.dict(
             os.environ,
             {
-                "HINDSIGHT_API_ORACLE_CONFIG_DIR": "/env/wallet",
-                "HINDSIGHT_API_ORACLE_WALLET_LOCATION": "/env/wallet",
-                "HINDSIGHT_API_ORACLE_WALLET_PASSWORD": "envpw",
+                "HINDSIGHT_API_ORACLE_CONFIG_DIR": " /env/wallet ",
+                "HINDSIGHT_API_ORACLE_WALLET_LOCATION": " /env/wallet ",
+                "HINDSIGHT_API_ORACLE_WALLET_PASSWORD": " env pw ",
             },
             clear=False,
         ):
@@ -271,9 +271,59 @@ class Oracle26aiPoolAndFetchTuningTests(unittest.TestCase):
                     "dsn": "atp26ai_tp",
                     "config_dir": "/env/wallet",
                     "wallet_location": "/env/wallet",
-                    "wallet_password": "envpw",
+                    "wallet_password": " env pw ",
                 },
             )
+
+    def test_drcp_flushes_statement_cache_on_every_schema_assignment(self) -> None:
+        class _NativeConn:
+            def __init__(self) -> None:
+                self.current_schema = "TENANT_A"
+                self.stmtcachesize = 50
+                self.stmtcache_history: list[int] = []
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                super().__setattr__(name, value)
+                if name == "stmtcachesize" and hasattr(self, "stmtcache_history"):
+                    self.stmtcache_history.append(value)
+
+        class _AlterSessionConn:
+            def __init__(self) -> None:
+                self._hindsight_current_schema = "TENANT_A"
+                self.stmtcachesize = 50
+                self.stmtcache_history: list[int] = []
+                self.executed: list[str] = []
+
+            def __setattr__(self, name: str, value: Any) -> None:
+                super().__setattr__(name, value)
+                if name == "stmtcachesize" and hasattr(self, "stmtcache_history"):
+                    self.stmtcache_history.append(value)
+
+            def cursor(self) -> Any:
+                parent = self
+
+                class _Cur:
+                    async def execute(self, sql: str) -> None:
+                        parent.executed.append(sql)
+
+                    def close(self) -> None:
+                        pass
+
+                return _Cur()
+
+        backend = OracleBackend()
+        backend._default_schema = "DEFAULT_SCHEMA"
+        backend._drcp_enabled = True
+
+        native_conn = _NativeConn()
+        alter_conn = _AlterSessionConn()
+        with patch("hindsight_api.engine.db.oracle.get_current_schema", return_value="TENANT_A"):
+            asyncio.run(backend._set_session_schema(native_conn))
+            asyncio.run(backend._set_session_schema(alter_conn))
+
+        self.assertEqual(native_conn.stmtcache_history, [0, 50])
+        self.assertEqual(alter_conn.stmtcache_history, [0, 50])
+        self.assertEqual(alter_conn.executed, ['ALTER SESSION SET CURRENT_SCHEMA = "TENANT_A"'])
 
 
 if __name__ == "__main__":

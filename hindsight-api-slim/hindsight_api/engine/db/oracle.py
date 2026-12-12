@@ -797,7 +797,7 @@ _ORACLE_WALLET_PARAMS = (
 def _with_wallet_params(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
     for key, env_name in _ORACLE_WALLET_PARAMS:
         raw = query_params.get(key, [""])[0] or os.environ.get(env_name, "")
-        val = raw.strip()
+        val = raw if key == "wallet_password" else raw.strip()
         if val:
             params[key] = val
     return params
@@ -1687,11 +1687,10 @@ class OracleBackend(DatabaseBackend):
 
     def _apply_native_current_schema(self, conn: Any, target_schema: str) -> None:
         active_schema = conn.current_schema or self._default_schema
-        if active_schema != target_schema:
+        if active_schema != target_schema or self._drcp_enabled:
+            # Flush on every DRCP schema assignment as well: the client-side value
+            # proves nothing about a reattached server session's cached cursors.
             _flush_statement_cache(conn)
-            conn.current_schema = target_schema
-        elif self._drcp_enabled:
-            # The client-side value proves nothing about a reattached server session.
             conn.current_schema = target_schema
 
     async def _set_session_schema(self, conn: Any) -> None:
@@ -1725,7 +1724,7 @@ class OracleBackend(DatabaseBackend):
             target_schema = await self._query_default_schema(cursor) if is_default else schema
             assert target_schema is not None
             prev_schema = getattr(conn, "_hindsight_current_schema", self._default_schema)
-            if prev_schema != target_schema:
+            if self._drcp_enabled or prev_schema != target_schema:
                 _flush_statement_cache(conn)
             safe_schema = target_schema.replace('"', '""')
             await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
