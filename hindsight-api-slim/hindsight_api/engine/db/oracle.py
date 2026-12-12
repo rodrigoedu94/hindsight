@@ -1789,6 +1789,8 @@ class OracleConnection(DatabaseConnection):
 class OracleBackend(DatabaseBackend):
     """DatabaseBackend implementation wrapping an oracledb async connection pool."""
 
+    supports_parallel_queries: bool = True
+
     # -- Capability overrides (Oracle differs from the PG defaults) ------
     @property
     def backend_type(self) -> str:

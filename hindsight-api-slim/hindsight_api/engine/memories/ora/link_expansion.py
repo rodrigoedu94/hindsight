@@ -178,6 +178,7 @@ class OracleLinkExpansionRetriever(LinkExpansionRetriever):
                     window,
                     max_causal_hops=getattr(config, "oracle_pgq_max_hops", 2),
                     os_table=fq_table("observation_sources"),
+                    ue_table=fq_table("unit_entities"),
                     timeout=config.link_expansion_timeout,
                 )
             except Exception as pgq_err:

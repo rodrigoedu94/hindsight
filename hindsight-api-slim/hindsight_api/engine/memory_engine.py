@@ -841,13 +841,10 @@ from .search.tags import (
     filter_results_by_tags,
     strict_tag_group,
     strict_tags_match,
-    tag_filter_active,
     tags_satisfy_groups,
     tags_writable,
 )
 from .search.types import ScoredResult
-from .source_facts import select_source_facts_within_budget
-from .source_scope import visible_document_ids
 from .stored_dates import bank_timezone, is_placeholder_date
 from .task_backend import TaskBackend
 from .time_filter import DOCUMENT_TIME_FIELDS, validate_time_window
@@ -2072,18 +2069,6 @@ class StatsSummaryData:
     end_date: str
     hours: list[MemoryTimeseriesBucketData]
     aggregates: StatsSummaryAggregates
-
-
-@dataclass(frozen=True)
-class _ChunkSlot:
-    """One rank position in a recall's chunk order: a fact's own chunk, or an observation.
-
-    An observation has no chunk of its own; its source chunks are expanded at its slot so they
-    land at the observation's rank rather than appended at the end.
-    """
-
-    id: str  # the chunk id, or the observation id when ``is_observation``
-    is_observation: bool
 
 
 def _iso_or_passthrough(value: date | str | None) -> str | None:
@@ -11609,136 +11594,12 @@ class MemoryEngine(MemoryEngineInterface):
 
             # Step 5: Truncate to thinking_budget * 2 for token filtering
             rerank_limit = request.thinking_budget * 2
-            top_scored = scored_results[:rerank_limit]
+            pre_budget_top_scored = scored_results[:rerank_limit]
+            top_scored = pre_budget_top_scored
             log_buffer.append(f"  [5] Truncated to top {len(top_scored)} results")
 
-            # Step 5.5: Fetch chunks from top-scored results (before token filtering)
-            # Chunks are fetched independently of max_tokens filtering
-            chunks_dict = None
-            total_chunk_tokens = 0
-            chunk_fetch_start = time.perf_counter()
-            if request.include_chunks and top_scored:
-                from .response_models import ChunkInfo
-
-                # Collect chunk_ids in order of fact relevance (preserving order from top_scored).
-                # Observations have no direct chunk_id — use a placeholder so their source
-                # chunks end up at the observation's rank position, not appended at the end.
-                ordered_items: list[_ChunkSlot] = []
-                seen_chunk_ids: set[str] = set()
-                observation_ids_ordered: list[uuid.UUID] = []
-                # The sources each observation already carries on its result, if the backend
-                # resolved them inline; ``None`` for one that did not, which is what decides
-                # below whether the observations have to be re-fetched to find them.
-                carried_sources: dict[str, list[str] | None] = {}
-                for sr in top_scored:
-                    chunk_id = sr.retrieval.chunk_id
-                    if chunk_id and chunk_id not in seen_chunk_ids:
-                        ordered_items.append(_ChunkSlot(id=chunk_id, is_observation=False))
-                        seen_chunk_ids.add(chunk_id)
-                    elif not chunk_id and sr.retrieval.fact_type == "observation":
-                        ordered_items.append(_ChunkSlot(id=sr.id, is_observation=True))
-                        observation_ids_ordered.append(uuid.UUID(sr.id))
-                        carried_sources[sr.id] = sr.retrieval.source_memory_ids
-
-                # Resolve source chunk_ids for all observations in a single query,
-                # ordered by observation rank so per-observation results stay grouped correctly.
-                obs_chunk_ids: dict[str, list[str]] = {}
-                from .memories import get_memories
-
-                _chunk_store = get_memories()
-                if observation_ids_ordered:
-                    _obs_chunks = await _chunk_store.recall_observation_chunk_ids(
-                        backend=backend,
-                        ops=self._backend.ops,
-                        fq_table=fq_table,
-                        bank_id=request.bank_id,
-                        observation_ids=observation_ids_ordered,
-                        carried_sources=carried_sources,
-                    )
-                    # Sources the store had to read to answer go back on the results, so the
-                    # source-facts step below does not read them a second time.
-                    _sources_read = _obs_chunks.sources_by_observation
-                    if _sources_read is not None:
-                        for sr in top_scored:
-                            if sr.retrieval.fact_type == "observation" and sr.id in _sources_read:
-                                sr.retrieval.source_memory_ids = _sources_read[sr.id]
-                    for obs_id, cids in _obs_chunks.chunk_ids_by_observation.items():
-                        for cid in cids:
-                            if cid not in seen_chunk_ids:
-                                obs_chunk_ids.setdefault(obs_id, []).append(cid)
-                                seen_chunk_ids.add(cid)
-
-                # Flatten ordered_items into chunk_ids_ordered, expanding obs placeholders
-                chunk_ids_ordered = []
-                for slot in ordered_items:
-                    if slot.is_observation:
-                        chunk_ids_ordered.extend(obs_chunk_ids.get(slot.id, []))
-                    else:
-                        chunk_ids_ordered.append(slot.id)
-
-                if chunk_ids_ordered:
-                    chunks_dict = {}
-
-                    # Fetch all candidate chunks in a single read. Token-budget accounting
-                    # happens in Python after the fetch — one round-trip is always faster
-                    # than multiple batched round-trips when the candidate set is large.
-                    chunks_lookup = await _chunk_store.recall_chunks(
-                        backend=backend, fq_table=fq_table, bank_id=request.bank_id, chunk_ids=chunk_ids_ordered
-                    )
-                    if chunks_lookup and tag_filter_active(request.tags, request.tags_match, request.tag_groups):
-                        # Source text follows its DOCUMENT's tags, not the fact's (#5030): a fact
-                        # shared through a tag like ``kind:rule`` must not carry the rest of a
-                        # document the reader's filter excludes. A chunk with no document fails
-                        # closed — ``None`` is never among the visible ids.
-                        async with self._store_read_conn(request.bank_id) as conn:
-                            _visible_docs = await visible_document_ids(
-                                conn,
-                                fq_table,
-                                request.bank_id,
-                                (row["document_id"] for row in chunks_lookup.values()),
-                                tags=request.tags,
-                                tags_match=request.tags_match,
-                                tag_groups=request.tag_groups,
-                            )
-                        chunks_lookup = {
-                            cid: row for cid, row in chunks_lookup.items() if row["document_id"] in _visible_docs
-                        }
-
-                    # Process chunks in relevance order, respecting token budget
-                    for chunk_id in chunk_ids_ordered:
-                        if chunk_id not in chunks_lookup:
-                            continue
-
-                        row = chunks_lookup[chunk_id]
-                        chunk_text = cast(str, row["chunk_text"])
-                        chunk_tokens = count_tokens(chunk_text)
-
-                        if total_chunk_tokens + chunk_tokens > request.max_chunk_tokens:
-                            remaining_tokens = request.max_chunk_tokens - total_chunk_tokens
-                            if remaining_tokens > 0:
-                                # Only now are the ids needed — the fits-in-budget path above never builds them.
-                                truncated_text = truncate_to_tokens(chunk_text, remaining_tokens).text
-                                chunks_dict[chunk_id] = ChunkInfo(
-                                    chunk_text=truncated_text, chunk_index=row["chunk_index"], truncated=True
-                                )
-                                total_chunk_tokens = request.max_chunk_tokens
-                            break
-                        else:
-                            chunks_dict[chunk_id] = ChunkInfo(
-                                chunk_text=chunk_text, chunk_index=row["chunk_index"], truncated=False
-                            )
-                            total_chunk_tokens += chunk_tokens
-
-            # Chunk fetch involves up to two SQL round-trips plus per-chunk token
-            # counting; record it only when chunks were actually requested (issue #2361).
-            if request.include_chunks:
-                tracer.add_phase_metric(
-                    "chunk_fetch",
-                    time.perf_counter() - chunk_fetch_start,
-                    {"chunks_returned": len(chunks_dict or {}), "chunk_tokens": total_chunk_tokens},
-                )
-
-            # Step 6: Token budget filtering
+            # Step 6: Token budget filtering (pure CPU — run before hydration so
+            # chunks, source facts, and entities can execute in parallel below).
             step_start = time.perf_counter()
 
             selection = select_facts_within_budget(
@@ -11818,137 +11679,57 @@ class MemoryEngine(MemoryEngineInterface):
                 {"results_serialized": len(top_results_dicts)},
             )
 
-            # Fetch source facts for observation-type results (mirrors chunks pattern)
-            source_fact_start = time.perf_counter()
-            source_fact_ids_by_obs: dict[str, list[str]] = {}  # obs_id -> [source_id, ...]
-            source_facts_dict: dict[str, MemoryFact] | None = None
-            source_facts_truncated = False
-            if request.include_source_facts:
-                observation_srs = [sr for sr in top_scored if sr.retrieval.fact_type == "observation"]
-                observation_ids = [uuid.UUID(sr.id) for sr in observation_srs]
-                if observation_ids:
-                    from .memories import get_memories
+            # Step 6.5: Hydrate chunks, source facts, and entities concurrently when >= 2 are requested.
+            from .recall_hydration import RecallHydrationDeps, hydrate_recall_enrichments
 
-                    store = get_memories()
+            hydration = await hydrate_recall_enrichments(
+                RecallHydrationDeps(
+                    backend=backend,
+                    ops=self._backend.ops,
+                    store_read_conn=self._store_read_conn,
+                    count_tokens=count_tokens,
+                    truncate_to_tokens=truncate_to_tokens,
+                    entity_map_from_results=_entity_map_from_results,
+                ),
+                request,
+                pre_budget_top_scored,
+                top_scored,
+            )
+            chunks_dict = hydration.chunks_dict
+            total_chunk_tokens = hydration.total_chunk_tokens
+            source_fact_ids_by_obs = hydration.source_fact_ids_by_obs
+            source_facts_dict = hydration.source_facts_dict
+            source_facts_truncated = hydration.source_facts_truncated
+            fact_entity_map = hydration.fact_entity_map
 
-                    async with acquire_with_retry(backend) as sf_conn:
-                        # Resolve each observation's sources, in observation-rank order: the token
-                        # budget below is filled in this order, so an unordered read would let a
-                        # low-ranked observation spend the budget the top-ranked one needs (#3221).
-                        if all(sr.retrieval.source_memory_ids is not None for sr in observation_srs):
-                            # Third place in this one recall that wants an observation's sources,
-                            # after the prefer-observations dedup and the chunk walk. A backend that
-                            # carried them on the result has already been read for these very
-                            # observations, so none of the three re-reads them; a backend that did
-                            # not asks the store below.
-                            obs_sources: Mapping[str, Any] = {
-                                sr.id: sr.retrieval.source_memory_ids for sr in observation_srs
-                            }
-                        else:
-                            obs_sources = await store.recall_observation_sources(
-                                conn=sf_conn,
-                                fq_table=fq_table,
-                                bank_id=request.bank_id,
-                                observation_ids=observation_ids,
-                            )
-
-                        # Collect unique source IDs in order of first appearance
-                        seen_source_ids: set[str] = set()
-                        source_ids_ordered: list[str] = []
-                        for obs_id, obs_source_ids in obs_sources.items():
-                            sids = [str(s) for s in (obs_source_ids or [])]
-                            source_fact_ids_by_obs[str(obs_id)] = sids
-                            for sid in sids:
-                                if sid not in seen_source_ids:
-                                    source_ids_ordered.append(sid)
-                                    seen_source_ids.add(sid)
-
-                        # Fetch source fact content up to token budget — only the display fields.
-                        if source_ids_ordered:
-                            source_row_by_id = await store.recall_source_facts(
-                                conn=sf_conn, fq_table=fq_table, bank_id=request.bank_id, unit_ids=source_ids_ordered
-                            )
-
-                            def _make_source_fact(sid: str, r: "StoredMemory") -> MemoryFact:
-                                return MemoryFact(
-                                    id=sid,
-                                    text=r.text,
-                                    fact_type=r.fact_type,
-                                    context=r.context,
-                                    occurred_start=r.occurred_start.isoformat() if r.occurred_start else None,
-                                    occurred_end=r.occurred_end.isoformat() if r.occurred_end else None,
-                                    mentioned_at=r.mentioned_at.isoformat() if r.mentioned_at else None,
-                                    document_id=r.document_id,
-                                    metadata=r.metadata,
-                                    chunk_id=str(r.chunk_id) if r.chunk_id else None,
-                                    tags=r.tags or None,
-                                )
-
-                            selection = select_source_facts_within_budget(
-                                source_ids_ordered=source_ids_ordered,
-                                source_fact_ids_by_obs=source_fact_ids_by_obs,
-                                text_by_id={sid: r.text for sid, r in source_row_by_id.items()},
-                                max_total_tokens=request.max_source_facts_tokens,
-                                max_tokens_per_observation=request.max_source_facts_tokens_per_observation,
-                                count_tokens=count_tokens,
-                            )
-                            source_facts_truncated = selection.truncated
-                            source_facts_dict = {
-                                sid: _make_source_fact(sid, source_row_by_id[sid]) for sid in selection.ids
-                            }
-
-            # Source-fact enrichment is two SQL passes + token counting; record it
-            # only when requested (issue #2361).
-            if request.include_source_facts:
+            overlapped_enrichment = hydration.parallel_wall_seconds is not None
+            if overlapped_enrichment:
+                assert hydration.parallel_wall_seconds is not None
                 tracer.add_phase_metric(
-                    "source_fact_fetch",
-                    time.perf_counter() - source_fact_start,
-                    {"source_facts_returned": len(source_facts_dict or {})},
+                    "enrichment_parallel",
+                    hydration.parallel_wall_seconds,
+                    {
+                        "chunks_returned": len(chunks_dict or {}),
+                        "source_facts_returned": len(source_facts_dict or {}),
+                    },
                 )
+            if request.include_chunks:
+                chunk_details: dict[str, Any] = {
+                    "chunks_returned": len(chunks_dict or {}),
+                    "chunk_tokens": total_chunk_tokens,
+                }
+                if overlapped_enrichment:
+                    chunk_details["diagnostic"] = True
+                tracer.add_phase_metric("chunk_fetch", hydration.chunk_fetch_seconds, chunk_details)
+            if request.include_source_facts:
+                sf_details: dict[str, Any] = {"source_facts_returned": len(source_facts_dict or {})}
+                if overlapped_enrichment:
+                    sf_details["diagnostic"] = True
+                tracer.add_phase_metric("source_fact_fetch", hydration.source_fact_fetch_seconds, sf_details)
 
-            # entity fetch + MemoryFact construction + entity-state build, timed together.
+            # MemoryFact construction + entity-state build (plus serial entity fetch time if not overlapped).
             entity_build_start = time.perf_counter()
-
-            # Get entities for each fact if include_entities is requested.
-            # The store resolves both a memory's direct entity postings and an
-            # observation's inherited-from-sources entities in one call.
-            fact_entity_map = {}  # unit_id -> list of {entity_id, canonical_name}
-            if request.include_entities and top_scored:
-                unit_ids = [sr.id for sr in top_scored]
-                if unit_ids:
-                    from .memories import get_memories
-
-                    # A backend that resolves the unit->entity posting inline carries
-                    # each result's entity ids on the RetrievalResult (a list, possibly
-                    # empty); Postgres leaves them None and resolves them here. When every
-                    # result carries its ids we avoid re-fetching the memories: build the
-                    # map from the results themselves and resolve names in one Postgres
-                    # lookup — and when no result carries any entity (chunks mode) skip all
-                    # work, acquiring no connection at all.
-                    if all(sr.retrieval.entity_ids is not None for sr in top_scored):
-                        # Normalise ids to str once, here at the boundary: a store may
-                        # hand back UUIDs, and everything downstream (the union, the
-                        # membership test, the map keys) then speaks one type.
-                        ids_by_unit = {sr.id: [str(e) for e in (sr.retrieval.entity_ids or [])] for sr in top_scored}
-                        union = {e for ids in ids_by_unit.values() for e in ids}
-                        names: dict[str, str] = {}
-                        # Acquire a connection only when there is actually a name to
-                        # resolve — when no result carries any entity (chunks mode) we
-                        # touch Postgres not at all.
-                        if union:
-                            async with acquire_with_retry(backend) as entity_conn:
-                                names = await get_memories().resolve_entity_names(
-                                    conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, entity_ids=list(union)
-                                )
-                        fact_entity_map = _entity_map_from_results(ids_by_unit, names)
-                    else:
-                        async with acquire_with_retry(backend) as entity_conn:
-                            # The memory carries its own entity ids; the store resolves
-                            # them to names (observations inherit their sources') against
-                            # its own entity registry.
-                            fact_entity_map = await get_memories().entity_map_for_units(
-                                conn=entity_conn, fq_table=fq_table, bank_id=request.bank_id, unit_ids=unit_ids
-                            )
+            serial_entity_fetch_seconds = 0.0 if overlapped_enrichment else hydration.entity_fetch_seconds
 
             # Convert results to MemoryFact objects
             # Build per-result scores (final/reranker/semantic/text) keyed by id.
@@ -12024,7 +11805,7 @@ class MemoryEngine(MemoryEngineInterface):
 
             tracer.add_phase_metric(
                 "entity_build",
-                time.perf_counter() - entity_build_start,
+                (time.perf_counter() - entity_build_start) + serial_entity_fetch_seconds,
                 {"entities_returned": len(entities_dict or {})},
             )
 

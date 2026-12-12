@@ -303,8 +303,10 @@ async def test_oracle_store_search_batches_candidates_and_rescore_with_json_tabl
             primary_rows,
             [],
             passage_rows,
-            [{"document_id": "doc-000", "idx": 0, "role": "window", "sim": 0.85}],
-            [{"document_id": "doc-000", "idx": 0, "best": 0.99}],
+            [
+                {"document_id": "doc-000", "idx": 0, "role": "window", "sim": 0.85},
+                {"document_id": "doc-000", "idx": 0, "role": "sentence", "sim": 0.99},
+            ],
         ]
     )
 
@@ -313,6 +315,8 @@ async def test_oracle_store_search_batches_candidates_and_rescore_with_json_tabl
     assert result.hits[0].document.document_id == "doc-000"
     assert result.hits[0].explain.roles["sentence"] == pytest.approx(0.99)
     assert result.hits[0].explain.roles["window"] == pytest.approx(0.85)
+    # Stage 3 sentence rescore is folded into Stage 2 extra vectors fetch (no separate GROUP BY query).
+    assert not _executed_matching(conn, "GROUP BY v.document_id, v.idx")
 
     passage_fetches = _executed_matching(conn, "kb_passages p JOIN ", "kb_documents d")
     assert len(passage_fetches) == 1
@@ -322,6 +326,7 @@ async def test_oracle_store_search_batches_candidates_and_rescore_with_json_tabl
 
     extra_fetches = _executed_matching(conn, "kb_passage_vectors v JOIN JSON_TABLE($3", "v.role,")
     assert len(extra_fetches) == 1
+    assert "'sentence'" in extra_fetches[0][0]
 
     rescore_fetches = _executed_matching(conn, "kb_passage_vectors v JOIN JSON_TABLE($3", "GROUP BY")
-    assert len(rescore_fetches) == 1
+    assert len(rescore_fetches) == 0

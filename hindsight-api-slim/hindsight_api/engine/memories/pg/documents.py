@@ -225,6 +225,127 @@ async def recall_source_facts(
     }
 
 
+def _parse_obs_source_memory_ids(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        try:
+            decoded = json.loads(raw)
+        except ValueError:
+            return None
+        return [str(v) for v in decoded] if isinstance(decoded, list) else None
+    return [str(v) for v in raw]
+
+
+def _stored_source_fact_from_row(src_key: str, r: Mapping[str, Any]) -> StoredMemory:
+    return StoredMemory(
+        unit_id=src_key,
+        text=r["text"],
+        fact_type=r["fact_type"],
+        context=r["context"],
+        occurred_start=r["occurred_start"],
+        occurred_end=r["occurred_end"],
+        mentioned_at=r["mentioned_at"],
+        document_id=r["document_id"],
+        chunk_id=r["chunk_id"],
+        tags=list(r["tags"] or []),
+        metadata=r["metadata"],
+    )
+
+
+def _append_fallback_source(obs_list: list[str], raw_src: Any) -> None:
+    if raw_src is None:
+        return
+    src_str = str(raw_src)
+    if src_str not in obs_list:
+        obs_list.append(src_str)
+
+
+def _apply_explicit_obs_sources(
+    obs_key: str,
+    raw_explicit: Any,
+    sources_by_obs: dict[str, list[str]],
+    has_explicit_order: set[str],
+) -> None:
+    if obs_key in has_explicit_order or raw_explicit is None:
+        return
+    parsed = _parse_obs_source_memory_ids(raw_explicit)
+    if parsed is None:
+        return
+    sources_by_obs[obs_key] = parsed
+    has_explicit_order.add(obs_key)
+
+
+def _record_obs_source_row(
+    r: Mapping[str, Any],
+    sources_by_obs: dict[str, list[str]],
+    has_explicit_order: set[str],
+    facts_by_id: dict[str, StoredMemory],
+) -> None:
+    obs_key = str(r["obs_id"])
+    sources_by_obs.setdefault(obs_key, [])
+    _apply_explicit_obs_sources(obs_key, r.get("obs_source_memory_ids"), sources_by_obs, has_explicit_order)
+    raw_src = r.get("source_id") if r.get("source_id") is not None else r.get("id")
+    if obs_key not in has_explicit_order:
+        _append_fallback_source(sources_by_obs[obs_key], raw_src)
+    hydrated_id = r.get("id")
+    if hydrated_id is not None:
+        hydrated_key = str(hydrated_id)
+        facts_by_id.setdefault(hydrated_key, _stored_source_fact_from_row(hydrated_key, r))
+
+
+async def recall_observation_source_facts(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, observation_ids: list[uuid.UUID]
+) -> tuple[dict[str, list[str]], dict[str, StoredMemory]]:
+    """Resolve observation source IDs and display columns in a single LEFT JOIN query.
+
+    Starts from ``memory_units obs`` with ``LEFT JOIN observation_sources`` and
+    ``LEFT JOIN memory_units mu`` so:
+    1. Every observation's ``source_memory_ids`` order and dangling source IDs
+       (deleted or cross-bank targets) are preserved identically to the 2-step path,
+       while projecting the ``source_memory_ids`` CLOB only on the first row per
+       observation (avoiding quadratic CLOB transfer across N sources).
+    2. Ties within an observation fall back to deterministic ``os.source_id ASC``
+       ordering when ``source_memory_ids`` is absent.
+    """
+    if not observation_ids:
+        return {}, {}
+    bank_param: Any = bank_id
+    if getattr(conn, "backend_type", None) == "oracle":
+        from ...db.oracle import OracleLiteralStr
+
+        bank_param = OracleLiteralStr(bank_id)
+    rows = await conn.fetch(
+        f"""
+        SELECT obs.id AS obs_id,
+               CASE
+                   WHEN ROW_NUMBER() OVER (PARTITION BY obs.id ORDER BY os.source_id ASC) = 1
+                   THEN obs.source_memory_ids
+               END AS obs_source_memory_ids,
+               os.source_id AS source_id,
+               mu.id, mu.text, mu.fact_type, mu.context, mu.occurred_start,
+               mu.occurred_end, mu.mentioned_at, mu.document_id, mu.chunk_id,
+               mu.tags, mu.metadata
+        FROM {fq_table("memory_units")} obs
+        LEFT JOIN {fq_table("observation_sources")} os
+          ON os.observation_id = obs.id
+        LEFT JOIN {fq_table("memory_units")} mu
+          ON mu.id = os.source_id AND mu.bank_id = $2
+        WHERE obs.id = ANY($1::uuid[])
+          AND obs.fact_type = 'observation'
+        ORDER BY array_position($1::uuid[], obs.id), os.source_id ASC
+        """,
+        observation_ids,
+        bank_param,
+    )
+    sources_by_obs: dict[str, list[str]] = {}
+    has_explicit_order: set[str] = set()
+    facts_by_id: dict[str, StoredMemory] = {}
+    for r in rows:
+        _record_obs_source_row(r, sources_by_obs, has_explicit_order, facts_by_id)
+    return sources_by_obs, facts_by_id
+
+
 # ------------------------------------------------------------------ documents
 
 

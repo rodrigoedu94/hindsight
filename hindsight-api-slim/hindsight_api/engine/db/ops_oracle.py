@@ -57,6 +57,7 @@ class OracleOps(DataAccessOps):
     def __init__(self) -> None:
         super().__init__()
         self._pgq_available_schemas: dict[tuple[str | None, str], bool] = {}
+        self._text_sdata_schemas: dict[tuple[str | None, str, str], bool] = {}
 
     async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[DatabaseResultRow]:
         # Same anti-join as PostgreSQL (see PostgreSQLOps for why it is an
@@ -772,14 +773,65 @@ class OracleOps(DataAccessOps):
                 WHERE eur.rn <= {per_entity_limit}
                 GROUP BY eur.unit_id
             ),
-            entity_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       es.score, 'entity' AS source
+            entity_top AS (
+                SELECT es.unit_id, es.score
                 FROM entity_scores es
-                JOIN {mu_table} mu ON mu.id = es.unit_id
                 ORDER BY es.score DESC
                 FETCH FIRST $3 ROWS ONLY
+            ),
+            entity_expanded AS (
+                SELECT /*+ LEADING(et) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       et.score, 'entity' AS source
+                FROM entity_top et
+                JOIN {mu_table} mu ON mu.id = et.unit_id
+                ORDER BY et.score DESC
             )"""
+
+    async def has_text_sdata_index(
+        self,
+        conn: DatabaseConnection,
+        index_name: str,
+        section_group_marker: str,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        """Return whether an Oracle Text index exposes the expected ``SDATA`` section group."""
+        schema = get_current_schema()
+        idx_upper = index_name.upper()
+        marker_upper = section_group_marker.upper()
+        cache_key = (schema, idx_upper, marker_upper)
+        cached = self._text_sdata_schemas.get(cache_key)
+        if cached is not None:
+            return cached
+        effective_timeout = get_config().link_expansion_timeout if timeout is None else timeout
+        try:
+            row = await conn.fetchval(
+                """
+                SELECT 1
+                FROM all_indexes
+                WHERE index_name = $1
+                  AND owner = COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER)
+                  AND status = 'VALID'
+                  AND domidx_status = 'VALID'
+                  AND domidx_opstatus = 'VALID'
+                  AND UPPER(parameters) LIKE $2
+                FETCH FIRST 1 ROW ONLY
+                """,
+                OracleLiteralStr(idx_upper),
+                OracleLiteralStr(f"%{marker_upper}%"),
+                timeout=effective_timeout,
+            )
+            available = bool(row)
+            self._text_sdata_schemas[cache_key] = available
+            return available
+        except Exception as exc:
+            msg = str(exc)
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+                code in msg for code in (*_ORACLE_TIMEOUT_CODES, *_PGQ_UNAVAILABLE_CODES)
+            ):
+                _PGQ_LOGGER.debug("Oracle Text SDATA check skipped/failed for %s: %s", idx_upper, exc)
+                return False
+            raise
 
     async def has_property_graph(
         self,
@@ -891,73 +943,51 @@ class OracleOps(DataAccessOps):
                 ) sem_raw
                 GROUP BY id
             ),
-            semantic_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       ss.score, 'semantic' AS source
+            sem_top AS (
+                SELECT ss.id, ss.score
                 FROM sem_scores ss
-                JOIN {mu_table} mu ON mu.id = ss.id
                 ORDER BY ss.score DESC
                 FETCH FIRST $3 ROWS ONLY
             ),
-            causal_ranked AS (
-                SELECT
-                    {memory_unit_columns("mu", indent=20)},
-                    ml.weight AS score,
-                    'causal' AS source,
-                    ROW_NUMBER() OVER (PARTITION BY mu.id ORDER BY ml.weight DESC) AS rn_
+            semantic_expanded AS (
+                SELECT /*+ LEADING(st) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       st.score, 'semantic' AS source
+                FROM sem_top st
+                JOIN {mu_table} mu ON mu.id = st.id
+                ORDER BY st.score DESC
+            ),
+            causal_scores AS (
+                SELECT mu.id, MAX(ml.weight) AS score
                 FROM {ml_table} ml
                 JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
                   AND ml.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                   AND mu.fact_type = $2
                   {window.clause("mu")}
+                GROUP BY mu.id
+            ),
+            causal_top AS (
+                SELECT cs.id, cs.score
+                FROM causal_scores cs
+                ORDER BY cs.score DESC
+                FETCH FIRST $3 ROWS ONLY
             ),
             causal_expanded AS (
-                SELECT {memory_unit_columns(indent=23)},
-                       score, source
-                FROM causal_ranked WHERE rn_ = 1
-                ORDER BY score DESC
-                FETCH FIRST $3 ROWS ONLY
+                SELECT /*+ LEADING(ct) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       ct.score, 'causal' AS source
+                FROM causal_top ct
+                JOIN {mu_table} mu ON mu.id = ct.id
+                ORDER BY ct.score DESC
             )"""
 
-    async def expand_observations(
+    def _build_observation_expansion_ctes(
         self,
-        conn: DatabaseConnection,
-        mu_table: str,
-        ue_table: str,
-        ml_table: str,
-        seed_ids: list,
-        budget: int,
+        tables: tuple[str, str, str, str],
         per_entity_limit: int,
         window: UpdatedWindow,
-    ) -> LinkExpansionRows:
-        import logging
-
-        logger = logging.getLogger(__name__)
-
-        # Entity expansion via observation_sources junction table.
-        # Previously used JSON_TABLE to explode source_memory_ids CLOB. The junction
-        # table approach uses standard SQL joins, identical to the PG backend.
-        #
-        # Entity/source traversal and semantic/causal expansion run as ONE query
-        # (#3857): the observation entity arm is fused into the semantic/causal CTE
-        # query behind an 'entity' source discriminator, like the non-observation
-        # combined expansion, so a normal call performs one fetch instead of two.
-        # Every predicate, score expression, ordering, limit, and the window bind
-        # positions are preserved, and the caller splits the unioned rows by `source`.
-        #
-        # Like PostgreSQL (#3085, #3510), entity expansion ranks per-entity unit
-        # fan-out with ROW_NUMBER() rather than CROSS JOIN LATERAL and aggregates
-        # shared-source scores set-wise over observation_sources (hitting
-        # IDX_OBS_SOURCES_SOURCE_ID) before joining memory_units by PK. The old
-        # LATERAL + correlated EXISTS/COUNT(*) plan triggered nested loops across
-        # observations and timed out at >10s (>3.7M logical reads on ADB 26ai);
-        # this plan completes in ~0.25s (~6.5k logical reads) with identical output.
-        from ..schema import fq_table
-
-        obs_sources_table = fq_table("observation_sources")
-        all_rows = await conn.fetch(
-            f"""
+    ) -> str:
+        mu_table, ue_table, ml_table, obs_sources_table = tables
+        return f"""
             WITH seed_sources AS (
                 SELECT DISTINCT os.source_id
                 FROM {obs_sources_table} os
@@ -992,17 +1022,23 @@ class OracleOps(DataAccessOps):
                 WHERE os.observation_id != ALL($1::uuid[])
                 GROUP BY os.observation_id
             ),
-            observation_entity_expanded AS (
-                SELECT
-                    {memory_unit_columns("mu", indent=20)},
-                    s.score,
-                    'entity' AS source
+            obs_top AS (
+                SELECT s.observation_id, s.score
                 FROM obs_scores s
                 JOIN {mu_table} mu ON mu.id = s.observation_id
                 WHERE mu.fact_type = 'observation'
                   {window.clause("mu")}
                 ORDER BY s.score DESC
                 FETCH FIRST $2 ROWS ONLY
+            ),
+            observation_entity_expanded AS (
+                SELECT /*+ LEADING(ot) USE_NL(mu) */
+                    {memory_unit_columns("mu", indent=20)},
+                    ot.score,
+                    'entity' AS source
+                FROM obs_top ot
+                JOIN {mu_table} mu ON mu.id = ot.observation_id
+                ORDER BY ot.score DESC
             ),
             sem_scores AS (
                 SELECT id, MAX(weight) AS score
@@ -1023,46 +1059,72 @@ class OracleOps(DataAccessOps):
                 ) sem_raw
                 GROUP BY id
             ),
-            semantic_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       ss.score, 'semantic' AS source
+            sem_top AS (
+                SELECT ss.id, ss.score
                 FROM sem_scores ss
-                JOIN {mu_table} mu ON mu.id = ss.id
                 ORDER BY ss.score DESC
                 FETCH FIRST $2 ROWS ONLY
             ),
-            causal_ranked AS (
-                SELECT
-                    {memory_unit_columns("mu", indent=20)},
-                    ml.weight AS score,
-                    'causal' AS source,
-                    ROW_NUMBER() OVER (PARTITION BY mu.id ORDER BY ml.weight DESC) AS rn_
+            semantic_expanded AS (
+                SELECT /*+ LEADING(st) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       st.score, 'semantic' AS source
+                FROM sem_top st
+                JOIN {mu_table} mu ON mu.id = st.id
+                ORDER BY st.score DESC
+            ),
+            causal_scores AS (
+                SELECT mu.id, MAX(ml.weight) AS score
                 FROM {ml_table} ml
                 JOIN {mu_table} mu ON ml.to_unit_id = mu.id
                 WHERE ml.from_unit_id = ANY($1::uuid[])
                   AND ml.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                   AND mu.fact_type = 'observation'
                   {window.clause("mu")}
+                GROUP BY mu.id
+            ),
+            causal_top AS (
+                SELECT cs.id, cs.score
+                FROM causal_scores cs
+                ORDER BY cs.score DESC
+                FETCH FIRST $2 ROWS ONLY
             ),
             causal_expanded AS (
-                SELECT {memory_unit_columns(indent=23)},
-                       score, source
-                FROM causal_ranked WHERE rn_ = 1
-                ORDER BY score DESC
-                FETCH FIRST $2 ROWS ONLY
+                SELECT /*+ LEADING(ct) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       ct.score, 'causal' AS source
+                FROM causal_top ct
+                JOIN {mu_table} mu ON mu.id = ct.id
+                ORDER BY ct.score DESC
             )
             SELECT * FROM observation_entity_expanded
             UNION ALL
             SELECT * FROM semantic_expanded
             UNION ALL
             SELECT * FROM causal_expanded
-            """,
-            seed_ids,
-            budget,
-            *window.params,
+            """
+
+    async def expand_observations(
+        self,
+        conn: DatabaseConnection,
+        mu_table: str,
+        ue_table: str,
+        ml_table: str,
+        seed_ids: list,
+        budget: int,
+        per_entity_limit: int,
+        window: UpdatedWindow,
+    ) -> LinkExpansionRows:
+        from ..schema import fq_table
+
+        sql = self._build_observation_expansion_ctes(
+            (mu_table, ue_table, ml_table, fq_table("observation_sources")),
+            per_entity_limit,
+            window,
         )
+        all_rows = await conn.fetch(sql, seed_ids, budget, *window.params)
         entity_rows = [r for r in all_rows if r["source"] == "entity"]
-        logger.debug(f"[LinkExpansion] observation graph (Oracle): found {len(entity_rows)} connected observations")
+        _PGQ_LOGGER.debug(
+            "[LinkExpansion] observation graph (Oracle): found %s connected observations", len(entity_rows)
+        )
         semantic_rows = [r for r in all_rows if r["source"] == "semantic"]
         causal_rows = [r for r in all_rows if r["source"] == "causal"]
         return LinkExpansionRows(entity=entity_rows, semantic=semantic_rows, causal=causal_rows)

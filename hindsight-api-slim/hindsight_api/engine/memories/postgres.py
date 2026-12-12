@@ -22,6 +22,7 @@ and a second implementation cannot change it by accident.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -173,6 +174,70 @@ class PostgresMemories(MemoriesExtension):
                 )
         return semantic_bm25, temporal_by_ft
 
+    async def _recall_unified_oracle(
+        self,
+        pool: Any,
+        req: Any,
+        retriever: Any,
+    ) -> "dict[str, RecallArms]":
+        from .ora.recall import retrieve_recall_arms_with_graph_ora
+
+        async def _run_graph_with_seeds(ft: str, seeds: list | None) -> list:
+            retrieved = await retriever.retrieve(
+                pool=pool,
+                query_embedding_str=req.query_embedding,
+                bank_id=req.bank_id,
+                fact_type=ft,
+                budget=req.limit,
+                query_text=req.query_text,
+                tags=req.tags,
+                tags_match=req.tags_match,
+                tag_groups=req.tag_groups,
+                created_after=req.created_after,
+                created_before=req.created_before,
+                preselected_semantic_seeds=seeds,
+            )
+            return retrieved.results
+
+        ora_full = await retrieve_recall_arms_with_graph_ora(pool, req, _run_graph_with_seeds)
+        return {
+            ft: RecallArms(
+                semantic=ora_full.semantic_bm25[ft].semantic,
+                bm25=ora_full.semantic_bm25[ft].bm25,
+                graph=ora_full.graph_by_ft.get(ft, []),
+                temporal=ora_full.temporal_by_ft.get(ft, []),
+            )
+            for ft in req.fact_types
+        }
+
+    async def _run_graph_arms_for_seeds(
+        self,
+        pool: Any,
+        req: Any,
+        retriever: Any,
+        semantic_bm25: dict[str, Any],
+    ) -> dict[str, list]:
+        graph_lists = await asyncio.gather(
+            *[
+                retriever.retrieve(
+                    pool=pool,
+                    query_embedding_str=req.query_embedding,
+                    bank_id=req.bank_id,
+                    fact_type=ft,
+                    budget=req.limit,
+                    query_text=req.query_text,
+                    tags=req.tags,
+                    tags_match=req.tags_match,
+                    tag_groups=req.tag_groups,
+                    created_after=req.created_after,
+                    created_before=req.created_before,
+                    preselected_semantic_seeds=semantic_bm25[ft].graph_seeds,
+                )
+                for ft in req.fact_types
+            ]
+        )
+        return {ft: retrieved.results for ft, retrieved in zip(req.fact_types, graph_lists)}
+
     async def recall_unified(
         self,
         *,
@@ -194,16 +259,7 @@ class PostgresMemories(MemoriesExtension):
         enable_text_search: bool = True,
         enable_graph: bool = True,
     ) -> "dict[str, RecallArms]":
-        """Run every recall arm for Postgres by orchestrating the split per-arm SQL internally.
-
-        The per-arm split is Postgres's own business, kept off the interface: this reproduces the
-        exact orchestration recall used before it was unified — one dense+BM25 UNION query and the
-        temporal query share a single connection on PostgreSQL (or run concurrently on pooled
-        connections on Oracle), then the graph retriever runs per fact_type on the pool in
-        parallel, seeded by the same dense results.
-        """
-        import asyncio
-
+        """Run every recall arm for Postgres by orchestrating the split per-arm SQL internally."""
         from ..search.retrieval import get_default_graph_retriever
         from .ora.recall import OracleParallelRecallRequest
 
@@ -234,35 +290,15 @@ class PostgresMemories(MemoriesExtension):
             graph_seed_min_similarity=graph_seed_min_similarity,
             enable_text_search=enable_text_search,
         )
+        if enable_graph and getattr(pool, "backend_type", None) == "oracle":
+            return await self._recall_unified_oracle(pool, req, retriever)
+
         semantic_bm25, temporal_by_ft = await self._recall_non_graph_arms(pool, req)
-
-        # Graph per fact_type in parallel, on the pool, after the dense connection is released —
-        # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
-        graph_by_ft: dict[str, list] = {ft: [] for ft in fact_types}
-        if enable_graph:
-            assert retriever is not None  # only resolved when the arm is on
-
-            async def _run_graph(ft: str) -> list:
-                retrieved = await retriever.retrieve(
-                    pool=pool,
-                    query_embedding_str=query_embedding,
-                    bank_id=bank_id,
-                    fact_type=ft,
-                    budget=limit,
-                    query_text=query_text,
-                    tags=tags,
-                    tags_match=tags_match,
-                    tag_groups=tag_groups,
-                    created_after=created_after,
-                    created_before=created_before,
-                    preselected_semantic_seeds=semantic_bm25[ft].graph_seeds,
-                )
-                # Timings are diagnostics for the perf harness; this path drops them.
-                return retrieved.results
-
-            # gather preserves input order, so zip back onto fact_types positionally.
-            graph_lists = await asyncio.gather(*[_run_graph(ft) for ft in fact_types])
-            graph_by_ft = dict(zip(fact_types, graph_lists))
+        graph_by_ft = (
+            await self._run_graph_arms_for_seeds(pool, req, retriever, semantic_bm25)
+            if enable_graph
+            else {ft: [] for ft in fact_types}
+        )
 
         return {
             ft: RecallArms(
@@ -1055,6 +1091,13 @@ class PostgresMemories(MemoriesExtension):
     ) -> dict[str, StoredMemory]:
         return await documents.recall_source_facts(
             conn=conn, fq_table=fq_store_table, bank_id=bank_id, unit_ids=unit_ids
+        )
+
+    async def recall_observation_source_facts(
+        self, *, conn, fq_table, bank_id: str, observation_ids: list[uuid.UUID]
+    ) -> tuple[dict[str, list[str]], dict[str, StoredMemory]]:
+        return await documents.recall_observation_source_facts(
+            conn=conn, fq_table=fq_store_table, bank_id=bank_id, observation_ids=observation_ids
         )
 
     async def get_document_with_counts(

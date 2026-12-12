@@ -8,6 +8,41 @@ other non-portable patterns.
 from ...config import get_config
 from .base import SQLDialect, bm25_score_gate
 
+# Oracle Text SDATA sections cap string values at 249 bytes (DRG-12258).
+# The index builds ``SUBSTRB(bank_id, 1, 200) bank_key``; queries only push
+# SDATA when the UTF-8 byte length is <= 200 so multi-byte or >200B bank IDs
+# never risk truncation mismatch and fall back cleanly to SQL ``WHERE bank_id``.
+ORACLE_SDATA_BANK_KEY_MAX_BYTES = 200
+ORACLE_MU_SDATA_MARKER = "HS_MU_BANK_SG"
+ORACLE_KB_SDATA_MARKER = "HS_KB_BANK_SG"
+
+
+def append_sdata_bank_filter(query_expr: str, bank_id: str) -> str:
+    """Wrap an Oracle Text query with an ``SDATA(bank_key = '...')`` pushdown when safe."""
+    if not query_expr or not bank_id:
+        return query_expr
+    if bank_id != bank_id.strip():
+        # Oracle Text SDATA trims leading/trailing whitespace; fall back to SQL WHERE bank_id.
+        return query_expr
+    if len(bank_id.encode("utf-8")) > ORACLE_SDATA_BANK_KEY_MAX_BYTES:
+        return query_expr
+    if any(ord(ch) < 32 for ch in bank_id):
+        return query_expr
+    escaped_bank = bank_id.replace("'", "''")
+    return f"({query_expr}) AND SDATA(bank_key = '{escaped_bank}')"
+
+
+def _qualify_columns(cols: str, alias: str) -> str:
+    """Prefix bare column names in a comma-separated projection with ``<alias>.``."""
+    qualified: list[str] = []
+    for col in cols.split(","):
+        stripped = col.strip()
+        if not stripped:
+            continue
+        is_expr = any(ch in stripped for ch in ".( ")
+        qualified.append(stripped if is_expr else f"{alias}.{stripped}")
+    return ", ".join(qualified)
+
 
 class OracleDialect(SQLDialect):
     """SQL dialect for Oracle 23ai (python-oracledb)."""
@@ -262,11 +297,15 @@ class OracleDialect(SQLDialect):
             )
         ft_list = ", ".join(f"'{ft}'" for ft in fact_types)
         distance = f"VECTOR_DISTANCE(embedding, {embedding_param}, COSINE)"
-        # Ordered by rank inside each type like the per-type arms: the caller keeps the
-        # first rows it reads per fact type, so they must come nearest first.
+        m_cols = _qualify_columns(cols, "m")
+        # Late-materialize CLOB columns (text, context, metadata) only for the winning
+        # top ``fetch_limit`` rows per fact type via PK nested-loop lookup: ranking only
+        # (id, similarity) avoids carrying CLOBs through the WINDOW SORT buffer (-18.8% p50).
         return [
-            f"SELECT * FROM (SELECT {cols}, similarity, NULL AS bm25_score, 'semantic' AS source"
-            f" FROM (SELECT {cols},"
+            f"SELECT * FROM (SELECT /*+ LEADING(r) USE_NL(m) */ {m_cols},"
+            f" r.similarity, NULL AS bm25_score, 'semantic' AS source"
+            f" FROM (SELECT id, similarity, rn_"
+            f" FROM (SELECT id,"
             f"        1 - {distance} AS similarity,"
             f"        ROW_NUMBER() OVER (PARTITION BY fact_type ORDER BY {distance}) AS rn_"
             f" FROM {table}"
@@ -277,7 +316,8 @@ class OracleDialect(SQLDialect):
             f"   {tags_clause}"
             f"   {groups_clause}"
             f"   {extra_where})"
-            f" WHERE rn_ <= {fetch_limit}"
+            f" WHERE rn_ <= {fetch_limit}) r"
+            f" JOIN {table} m ON m.id = r.id"
             f" ORDER BY fact_type, rn_) t_sem"
         ]
 
@@ -303,11 +343,14 @@ class OracleDialect(SQLDialect):
     ) -> str:
         # Oracle Text: CONTAINS() / SCORE() with the CTXSYS.CONTEXT index.
         # Each arm gets a unique SCORE label (10 + arm_index) to avoid
-        # conflicts within the UNION ALL. The INDEX hint keeps Oracle on the
-        # text index when several arms run together, not a full partition scan.
+        # conflicts within the UNION ALL. FIRST_ROWS + DOMAIN_INDEX_SORT lets
+        # Oracle Text stop scanning posting lists early once Top-K rows are
+        # found via the FILTER BY fact_type / SDATA bank_key index (-66% p50).
         label = 10 + arm_index
+        first_rows = int(limit_param) if limit_param.isdigit() else 50
         return (
-            f"SELECT * FROM (SELECT /*+ INDEX(m idx_mu_content_text) */ {cols},"
+            f"SELECT * FROM (SELECT /*+ FIRST_ROWS({first_rows}) DOMAIN_INDEX_SORT"
+            f" INDEX(m idx_mu_content_text) */ {cols},"
             f"        NULL AS similarity,"
             f"        SCORE({label}) AS bm25_score,"
             f"        'bm25' AS source"

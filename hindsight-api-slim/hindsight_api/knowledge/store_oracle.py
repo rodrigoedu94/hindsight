@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import array
+import asyncio
 import json
 import logging
 import math
 import re
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, cast
 
 from ..engine.db.oracle import OracleLiteralStr
 from ..engine.db_utils import acquire_with_retry
+from ..engine.memories.ora.recall import _await_all_or_cancel, _cancel_and_await
 from ..engine.schema import fq_table
 from ..engine.search.tags import TagGroup, TagGroupAnd, TagGroupLeaf, TagGroupNot, TagGroupOr, TagsMatch
+from ..engine.sql.oracle import ORACLE_KB_SDATA_MARKER, append_sdata_bank_filter
 from ..schema_context import get_current_schema
 from ._oracle_vector_config import (
     ExtraVectorsQuerySpec,
@@ -205,6 +209,281 @@ def _oracle_in_clause(col: str, values: Sequence[str], params: list[Any], *, lit
             placeholders.append(f"${len(params)}")
         groups.append(f"{col} IN ({', '.join(placeholders)})")
     return "(" + " OR ".join(groups) + ")" if groups else "1=0"
+
+
+@dataclass(frozen=True, slots=True)
+class _KbSearchContext:
+    """Immutable SQL fragments and parameters shared across KB search stages."""
+
+    bank_id: str
+    qvec: array.array
+    pool_size: int
+    top_k: int
+    text_weight: float
+    query_text: str | None
+    keyword_weight: float
+    around: int
+    docs_table: str
+    passages_table: str
+    vectors_table: str
+    banks_table: str
+    filter_params: tuple[Any, ...]
+    where: str
+    p_where: str
+    join_docs: str
+    raw_terms: tuple[str, ...]
+    keywords_enabled: bool
+    vector_mode: str
+    vector_target_accuracy: int
+
+
+def _build_kb_search_context(
+    bank_id: str,
+    vector: list[float],
+    *,
+    top_k: int,
+    filters: SearchFilters,
+    text_weight: float,
+    query_text: str | None,
+    keyword_weight: float,
+    around: int,
+    vector_mode: str,
+    vector_target_accuracy: int,
+) -> _KbSearchContext:
+    docs_table = fq_table("kb_documents")
+    passages_table = fq_table("kb_passages")
+    vectors_table = fq_table("kb_passage_vectors")
+    banks_table = fq_table("banks")
+    pool_size = max(100, min(top_k * 10, CANDIDATE_POOL_CAP), top_k)
+
+    filter_params: list[Any] = [_lit(bank_id)]
+    where = ""
+    if filters.document_ids:
+        where += " AND " + _oracle_in_clause("x.document_id", filters.document_ids, filter_params, literal_str=True)
+    if filters.media_types:
+        where += " AND " + _oracle_in_clause("d.media_type", filters.media_types, filter_params)
+    if filters.tags or filters.tags_match == "exact":
+        where += " " + _oracle_tags_predicate(filters.tags or [], filter_params, "d.", filters.tags_match)
+    if filters.tag_groups:
+        for grp in filters.tag_groups:
+            where += " AND " + _oracle_tag_group_expr(grp, filter_params, "d.")
+
+    needs_doc_join = bool(filters.media_types or filters.tags or filters.tags_match == "exact" or filters.tag_groups)
+    join_docs = (
+        f"JOIN {docs_table} d ON d.bank_id = x.bank_id AND d.document_id = x.document_id " if needs_doc_join else ""
+    )
+    p_where = re.sub(r"\$(\d+)", lambda m: f"${int(m.group(1)) + 1}", where)
+    keywords_enabled = bool(query_text) and keyword_weight > 0
+    raw_terms = (
+        tuple(list(dict.fromkeys(w.lower() for w in _WORD_RE.findall(query_text)))[:_MAX_KEYWORD_TERMS])
+        if keywords_enabled and query_text
+        else ()
+    )
+    return _KbSearchContext(
+        bank_id=bank_id,
+        qvec=_vec(vector),
+        pool_size=pool_size,
+        top_k=top_k,
+        text_weight=text_weight,
+        query_text=query_text,
+        keyword_weight=keyword_weight,
+        around=around,
+        docs_table=docs_table,
+        passages_table=passages_table,
+        vectors_table=vectors_table,
+        banks_table=banks_table,
+        filter_params=tuple(filter_params),
+        where=where,
+        p_where=p_where,
+        join_docs=join_docs,
+        raw_terms=raw_terms,
+        keywords_enabled=bool(raw_terms),
+        vector_mode=vector_mode,
+        vector_target_accuracy=vector_target_accuracy,
+    )
+
+
+def _all_vector_roles_filter() -> str:
+    extra_filter = CANDIDATE_ROLES_SQL.replace("role", "v.role")
+    rescore_roles = ", ".join(f"'{r}'" for r in RESCORE_ONLY_ROLES)
+    return f"({extra_filter} OR v.role IN ({rescore_roles}))"
+
+
+def _apply_kb_sdata_if_enabled(expr: str, bank_id: str, use_sdata: bool) -> str:
+    return append_sdata_bank_filter(expr, bank_id) if use_sdata else expr
+
+
+def _build_kb_arm1_sql(ctx: _KbSearchContext) -> str:
+    vector_fetch_clause = format_vector_fetch_clause(ctx.vector_mode, ctx.vector_target_accuracy, ctx.pool_size)
+    return (
+        f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
+        f"FROM {ctx.passages_table} x "
+        f"{ctx.join_docs}"
+        f"WHERE x.bank_id = $2{ctx.p_where} "
+        f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
+        f"{vector_fetch_clause}"
+    )
+
+
+def _build_kb_arm2_sql(ctx: _KbSearchContext) -> str:
+    extra_roles_sql = CANDIDATE_ROLES_SQL.replace("role", "x.role")
+    return build_extra_vectors_search_sql(
+        ExtraVectorsQuerySpec(
+            vectors_table=ctx.vectors_table,
+            join_docs=ctx.join_docs,
+            p_where=ctx.p_where,
+            extra_roles_sql=extra_roles_sql,
+        ),
+        OracleVectorSearchOptions(mode=ctx.vector_mode, target_accuracy=ctx.vector_target_accuracy),
+        ctx.pool_size,
+    )
+
+
+async def _kb_has_sdata_index(conn: Any, pool: Any) -> bool:
+    ops = getattr(pool, "ops", None)
+    if ops is None or not callable(getattr(ops, "has_text_sdata_index", None)):
+        return False
+    return bool(await ops.has_text_sdata_index(conn, "IDX_KB_PASSAGES_TEXT", ORACLE_KB_SDATA_MARKER))
+
+
+async def _fetch_kb_df_map(conn: Any, ctx: _KbSearchContext, use_sdata: bool) -> dict[str, float]:
+    df_map: dict[str, float] = {}
+    batched_df_ok = False
+    if len(ctx.raw_terms) > 1:
+        escaped_terms = [
+            _apply_kb_sdata_if_enabled(_escape_oracle_text_term(t), ctx.bank_id, use_sdata) for t in ctx.raw_terms
+        ]
+        union_sql = " UNION ALL ".join(
+            f"SELECT {i} AS term_idx, COUNT(*) AS df FROM {ctx.passages_table} "
+            f"WHERE bank_id = $1 AND CONTAINS(text, ${i + 2}, {i + 1}) > 0"
+            for i in range(len(escaped_terms))
+        )
+        try:
+            df_rows = await conn.fetch(union_sql, _lit(ctx.bank_id), *escaped_terms)
+            for row in df_rows:
+                idx_val = int(row["term_idx"])
+                df_val = row["df"]
+                if 0 <= idx_val < len(ctx.raw_terms) and df_val and float(df_val) > 0:
+                    df_map[ctx.raw_terms[idx_val]] = float(df_val)
+            batched_df_ok = True
+        except Exception:
+            logger.debug("Batched Oracle Text df probe failed; falling back to per-term probes", exc_info=True)
+    if not batched_df_ok:
+        for term in ctx.raw_terms:
+            escaped = _escape_oracle_text_term(term)
+            try:
+                df = await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {ctx.passages_table} WHERE bank_id = $1 AND CONTAINS(text, $2) > 0",
+                    _lit(ctx.bank_id),
+                    escaped,
+                )
+                if df and float(df) > 0:
+                    df_map[term] = float(df)
+            except Exception:
+                logger.debug("Oracle Text term df probe skipped for %r", term, exc_info=True)
+    return df_map
+
+
+def _compute_kb_terms_idf(df_map: dict[str, float], total_n: float) -> dict[str, float]:
+    if not df_map:
+        return {}
+    raw_idf = {t: math.log(1.0 + max(total_n - df, 0.0) / (df + 0.5) + 0.5 / (df + 0.5)) for t, df in df_map.items()}
+    max_idf = max(raw_idf.values())
+    return {t: val for t, val in raw_idf.items() if val >= KEYWORD_IDF_SHARE * max_idf}
+
+
+async def _fetch_kb_keyword_rows(
+    conn: Any, ctx: _KbSearchContext, terms_idf: dict[str, float], use_sdata: bool
+) -> list[Any]:
+    if not terms_idf:
+        return []
+    # ACCUM, not OR: OR scores a passage by its best single term, so one that matches
+    # every query term ties one that matches only the strongest. ACCUM adds the terms'
+    # scores, so the candidate pool (ORDER BY SCORE) favors passages matching more terms.
+    plain_expr = " ACCUM ".join(_escape_oracle_text_term(t) for t in terms_idf)
+    effective_expr = _apply_kb_sdata_if_enabled(plain_expr, ctx.bank_id, use_sdata)
+    kw_pos = len(ctx.filter_params) + 1
+    kw_sql = (
+        f"SELECT /*+ FIRST_ROWS({ctx.pool_size}) DOMAIN_INDEX_SORT INDEX(x idx_kb_passages_text) */ "
+        f"x.document_id, x.idx, SCORE(1) AS arm_score "
+        f"FROM {ctx.passages_table} x "
+        f"{ctx.join_docs}"
+        f"WHERE x.bank_id = $1{ctx.where} AND CONTAINS(x.text, ${kw_pos}, 1) > 0 "
+        f"ORDER BY SCORE(1) DESC, x.document_id ASC, x.idx ASC "
+        f"FETCH FIRST {ctx.pool_size} ROWS ONLY"
+    )
+    try:
+        return list(await conn.fetch(kw_sql, *ctx.filter_params, effective_expr))
+    except Exception:
+        if effective_expr != plain_expr:
+            try:
+                return list(await conn.fetch(kw_sql, *ctx.filter_params, plain_expr))
+            except Exception:
+                logger.debug("Oracle Text keyword arm failed for query %r", plain_expr, exc_info=True)
+                return []
+        logger.debug("Oracle Text keyword arm failed for query %r", plain_expr, exc_info=True)
+        return []
+
+
+async def _check_kb_bank_and_total(pool: Any, ctx: _KbSearchContext) -> float:
+    async with acquire_with_retry(pool) as c:
+        if ctx.keywords_enabled:
+            row = await c.fetchrow(
+                f"SELECT (SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge') "
+                f"AS found_bank, "
+                f"COALESCE((SELECT SUM(passage_count) FROM {ctx.docs_table} WHERE bank_id = $1), 0) AS total_n "
+                f"FROM DUAL",
+                _lit(ctx.bank_id),
+            )
+            if not row or not row["found_bank"]:
+                raise KnowledgeBankNotFound(ctx.bank_id)
+            return float(row["total_n"] or 0.0)
+        found = await c.fetchval(
+            f"SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge'",
+            _lit(ctx.bank_id),
+        )
+        if not found:
+            raise KnowledgeBankNotFound(ctx.bank_id)
+        return 0.0
+
+
+async def _run_kb_stage1_kw_arm(
+    pool: Any, ctx: _KbSearchContext, bank_task: asyncio.Task[float]
+) -> tuple[list[Any], dict[str, float]]:
+    async with acquire_with_retry(pool) as c:
+        use_sdata = await _kb_has_sdata_index(c, pool)
+        df_map = await _fetch_kb_df_map(c, ctx, use_sdata)
+    if not df_map:
+        return [], {}
+    # Release the connection before awaiting bank_task so a 1-connection
+    # pool cannot deadlock if bank_task is still waiting/retrying acquire().
+    total_n = await bank_task
+    terms_idf = _compute_kb_terms_idf(df_map, total_n)
+    if not terms_idf:
+        return [], {}
+    async with acquire_with_retry(pool) as c:
+        kw_rows = await _fetch_kb_keyword_rows(c, ctx, terms_idf, use_sdata)
+    return kw_rows, terms_idf
+
+
+def _split_kb_role_scores(
+    vrows: Sequence[Any],
+) -> tuple[dict[tuple[str, int], dict[str, list[float]]], dict[tuple[str, int], float]]:
+    """Split all-role vector rows into candidate role scores and best rescore-only (sentence) scores."""
+    rescore_set = set(RESCORE_ONLY_ROLES)
+    role_scores: dict[tuple[str, int], dict[str, list[float]]] = {}
+    sentence_best: dict[tuple[str, int], float] = {}
+    for vr in vrows:
+        key = (vr["document_id"], int(vr["idx"]))
+        role = vr["role"]
+        sim = float(vr["sim"] or 0.0)
+        if role in rescore_set:
+            prev = sentence_best.get(key)
+            if prev is None or sim > prev:
+                sentence_best[key] = sim
+        else:
+            role_scores.setdefault(key, {}).setdefault(role, []).append(sim)
+    return role_scores, sentence_best
 
 
 class OracleKnowledgeStore(KnowledgeStore):
@@ -772,6 +1051,40 @@ class OracleKnowledgeStore(KnowledgeStore):
                 total_deleted += len(chunk)
             return total_deleted
 
+    async def _run_stage1_parallel(
+        self, pool: Any, ctx: _KbSearchContext
+    ) -> tuple[list[Any], list[Any], list[Any], dict[str, float]]:
+        vec_params = [ctx.qvec, *ctx.filter_params]
+
+        async def _run_vec_arm(sql: str) -> list[Any]:
+            async with acquire_with_retry(pool) as c:
+                return list(await c.fetch(sql, *vec_params))
+
+        bank_task = asyncio.create_task(_check_kb_bank_and_total(pool, ctx))
+        arm1_task = asyncio.create_task(_run_vec_arm(_build_kb_arm1_sql(ctx)))
+        arm2_task = asyncio.create_task(_run_vec_arm(_build_kb_arm2_sql(ctx)))
+        kw_task = asyncio.create_task(_run_kb_stage1_kw_arm(pool, ctx, bank_task)) if ctx.keywords_enabled else None
+        tasks = [t for t in (bank_task, arm1_task, arm2_task, kw_task) if t is not None]
+        try:
+            await _await_all_or_cancel(tasks)
+        except BaseException:
+            await _cancel_and_await(tasks)
+            raise
+        kw_rows, terms_idf = kw_task.result() if kw_task is not None else ([], {})
+        return arm1_task.result(), arm2_task.result(), kw_rows, terms_idf
+
+    async def _run_stage2_parallel(
+        self, pool: Any, ctx: _KbSearchContext, candidate_payload: str, hyd_sql: str, extra_sql: str
+    ) -> tuple[list[Any], list[Any]]:
+        async def _fetch(sql: str) -> list[Any]:
+            async with acquire_with_retry(pool) as c:
+                return list(await c.fetch(sql, ctx.qvec, _lit(ctx.bank_id), candidate_payload))
+
+        hyd_task = asyncio.create_task(_fetch(hyd_sql))
+        extra_task = asyncio.create_task(_fetch(extra_sql))
+        await _await_all_or_cancel([hyd_task, extra_task])
+        return hyd_task.result(), extra_task.result()
+
     async def search(
         self,
         bank_id: str,
@@ -785,281 +1098,165 @@ class OracleKnowledgeStore(KnowledgeStore):
         around: int = 0,
         trace: StoreSearchTrace | None = None,
     ) -> StoreSearchResult:
-        docs_table = fq_table("kb_documents")
-        passages_table = fq_table("kb_passages")
-        vectors_table = fq_table("kb_passage_vectors")
-        banks_table = fq_table("banks")
-        qvec = _vec(vector)
-        pool_size = max(100, min(top_k * 10, CANDIDATE_POOL_CAP), top_k)
+        ctx = _build_kb_search_context(
+            bank_id,
+            vector,
+            top_k=top_k,
+            filters=filters,
+            text_weight=text_weight,
+            query_text=query_text,
+            keyword_weight=keyword_weight,
+            around=around,
+            vector_mode=self._vector_mode,
+            vector_target_accuracy=self._vector_target_accuracy,
+        )
+        pool = await self._pool()
+        use_parallel = bool(getattr(pool, "supports_parallel_queries", False))
 
-        async with acquire_with_retry(await self._pool()) as conn:
-            found_bank = await conn.fetchval(
-                f"SELECT 1 FROM {banks_table} WHERE bank_id = $1 AND kind = 'knowledge'",
-                _lit(bank_id),
-            )
-            if not found_bank:
-                raise KnowledgeBankNotFound(bank_id)
+        keys_join = (
+            "JOIN JSON_TABLE($3, '$[*]' COLUMNS ("
+            "document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx'"
+            ")) k ON k.document_id = {alias}.document_id AND k.idx = {alias}.idx"
+        )
+        doc_cols = ", ".join(f"d.{col.strip()}" for col in _DOC_COLUMNS.split(",") if col.strip() != "document_id")
+        passage_cols = ", ".join(f"p.{col.strip()}" for col in _PASSAGE_COLUMNS.split(","))
+        hyd_sql = (
+            f"SELECT /*+ LEADING(k) USE_NL(p d) */ {passage_cols}, {doc_cols}, p.document_id, "
+            f"1 - VECTOR_DISTANCE(p.embedding, $1, COSINE) AS score "
+            f"FROM {ctx.passages_table} p "
+            f"JOIN {ctx.docs_table} d ON d.bank_id = p.bank_id AND d.document_id = p.document_id "
+            f"{keys_join.format(alias='p')} "
+            f"WHERE p.bank_id = $2"
+        )
+        # Fetch candidate + rescore-only (sentence) roles in one Stage 2 pass, eliminating
+        # Stage 3's separate DB round-trip while applying sentence scores only to top_indices.
+        extra_roles_sql = (
+            f"SELECT /*+ LEADING(k) USE_NL(v) */ v.document_id, v.idx, v.role, "
+            f"1 - VECTOR_DISTANCE(v.embedding, $1, COSINE) AS sim "
+            f"FROM {ctx.vectors_table} v "
+            f"{keys_join.format(alias='v')} "
+            f"WHERE v.bank_id = $2 AND {_all_vector_roles_filter()}"
+        )
 
-            filter_params: list[Any] = [_lit(bank_id)]
-            where = ""
-            if filters.document_ids:
-                where += " AND " + _oracle_in_clause(
-                    "x.document_id", filters.document_ids, filter_params, literal_str=True
+        if use_parallel:
+            primary_rows, extra_rows, keyword_rows, terms_idf = await self._run_stage1_parallel(pool, ctx)
+        else:
+            async with acquire_with_retry(pool) as conn:
+                found_bank = await conn.fetchval(
+                    f"SELECT 1 FROM {ctx.banks_table} WHERE bank_id = $1 AND kind = 'knowledge'",
+                    _lit(bank_id),
                 )
-            if filters.media_types:
-                where += " AND " + _oracle_in_clause("d.media_type", filters.media_types, filter_params)
-            if filters.tags or filters.tags_match == "exact":
-                where += " " + _oracle_tags_predicate(filters.tags or [], filter_params, "d.", filters.tags_match)
-            if filters.tag_groups:
-                for grp in filters.tag_groups:
-                    where += " AND " + _oracle_tag_group_expr(grp, filter_params, "d.")
-
-            # Join kb_documents only when a document-level filter is active (#6747).
-            needs_doc_join = bool(
-                filters.media_types or filters.tags or filters.tags_match == "exact" or filters.tag_groups
-            )
-            join_docs = (
-                f"JOIN {docs_table} d ON d.bank_id = x.bank_id AND d.document_id = x.document_id "
-                if needs_doc_join
-                else ""
-            )
-
-            # Arm 1: primary passage embeddings (respects configured vector_mode).
-            vec_params = [qvec, *filter_params]
-            p_where = re.sub(r"\$(\d+)", lambda m: f"${int(m.group(1)) + 1}", where)
-            vector_fetch_clause = format_vector_fetch_clause(self._vector_mode, self._vector_target_accuracy, pool_size)
-            primary_rows = await conn.fetch(
-                f"SELECT x.document_id, x.idx, 1 - VECTOR_DISTANCE(x.embedding, $1, COSINE) AS arm_score "
-                f"FROM {passages_table} x "
-                f"{join_docs}"
-                f"WHERE x.bank_id = $2{p_where} "
-                f"ORDER BY VECTOR_DISTANCE(x.embedding, $1, COSINE), x.document_id ASC, x.idx ASC "
-                f"{vector_fetch_clause}",
-                *vec_params,
-            )
-
-            # Arm 2: extra role vectors (bands, page_text, units, windows).
-            extra_roles_sql = CANDIDATE_ROLES_SQL.replace("role", "x.role")
-            extra_sql = build_extra_vectors_search_sql(
-                ExtraVectorsQuerySpec(
-                    vectors_table=vectors_table,
-                    join_docs=join_docs,
-                    p_where=p_where,
-                    extra_roles_sql=extra_roles_sql,
-                ),
-                OracleVectorSearchOptions(mode=self._vector_mode, target_accuracy=self._vector_target_accuracy),
-                pool_size,
-            )
-            extra_rows = await conn.fetch(extra_sql, *vec_params)
-
-            # Arm 3: Oracle Text keyword search with BM25 IDF filtering.
-            terms_idf: dict[str, float] = {}
-            keyword_rows: list[Any] = []
-            keywords_enabled = bool(query_text) and keyword_weight > 0
-            if keywords_enabled and query_text:
-                raw_terms = list(dict.fromkeys(w.lower() for w in _WORD_RE.findall(query_text)))[:_MAX_KEYWORD_TERMS]
-                if raw_terms:
+                if not found_bank:
+                    raise KnowledgeBankNotFound(bank_id)
+                vec_params = [ctx.qvec, *ctx.filter_params]
+                primary_rows = list(await conn.fetch(_build_kb_arm1_sql(ctx), *vec_params))
+                extra_rows = list(await conn.fetch(_build_kb_arm2_sql(ctx), *vec_params))
+                terms_idf = {}
+                keyword_rows = []
+                if ctx.keywords_enabled:
                     total_n = float(
                         await conn.fetchval(
-                            f"SELECT COALESCE(SUM(passage_count), 0) FROM {docs_table} WHERE bank_id = $1",
+                            f"SELECT COALESCE(SUM(passage_count), 0) FROM {ctx.docs_table} WHERE bank_id = $1",
                             _lit(bank_id),
                         )
                         or 0.0
                     )
-                    df_map: dict[str, float] = {}
-                    batched_df_ok = False
-                    if len(raw_terms) > 1:
-                        escaped_terms = [_escape_oracle_text_term(t) for t in raw_terms]
-                        union_sql = " UNION ALL ".join(
-                            f"SELECT {i} AS term_idx, COUNT(*) AS df FROM {passages_table} "
-                            f"WHERE bank_id = $1 AND CONTAINS(text, ${i + 2}, {i + 1}) > 0"
-                            for i in range(len(escaped_terms))
-                        )
-                        try:
-                            df_rows = await conn.fetch(union_sql, _lit(bank_id), *escaped_terms)
-                            for row in df_rows:
-                                idx_val = int(row["term_idx"])
-                                df_val = row["df"]
-                                if 0 <= idx_val < len(raw_terms) and df_val and float(df_val) > 0:
-                                    df_map[raw_terms[idx_val]] = float(df_val)
-                            batched_df_ok = True
-                        except Exception:
-                            logger.debug(
-                                "Batched Oracle Text df probe failed; falling back to per-term probes", exc_info=True
-                            )
-                    if not batched_df_ok:
-                        for term in raw_terms:
-                            escaped = _escape_oracle_text_term(term)
-                            try:
-                                df = await conn.fetchval(
-                                    f"SELECT COUNT(*) FROM {passages_table} WHERE bank_id = $1 AND CONTAINS(text, $2) > 0",
-                                    _lit(bank_id),
-                                    escaped,
-                                )
-                                if df and float(df) > 0:
-                                    df_map[term] = float(df)
-                            except Exception:
-                                logger.debug("Oracle Text term df probe skipped for %r", term, exc_info=True)
-                    if df_map:
-                        raw_idf = {
-                            t: math.log(1.0 + max(total_n - df, 0.0) / (df + 0.5) + 0.5 / (df + 0.5))
-                            for t, df in df_map.items()
-                        }
-                        max_idf = max(raw_idf.values())
-                        terms_idf = {t: val for t, val in raw_idf.items() if val >= KEYWORD_IDF_SHARE * max_idf}
-                    if terms_idf:
-                        # ACCUM, not OR: OR scores a passage by its best single term, so one that matches
-                        # every query term ties one that matches only the strongest. ACCUM adds the terms'
-                        # scores, so the candidate pool (ORDER BY SCORE) favors passages matching more terms.
-                        or_expr = " ACCUM ".join(_escape_oracle_text_term(t) for t in terms_idf)
-                        kw_params = [*filter_params, or_expr]
-                        kw_pos = len(kw_params)
-                        try:
-                            keyword_rows = await conn.fetch(
-                                f"SELECT x.document_id, x.idx, SCORE(1) AS arm_score "
-                                f"FROM {passages_table} x "
-                                f"{join_docs}"
-                                f"WHERE x.bank_id = $1{where} AND CONTAINS(x.text, ${kw_pos}, 1) > 0 "
-                                f"ORDER BY SCORE(1) DESC, x.document_id ASC, x.idx ASC "
-                                f"FETCH FIRST {pool_size} ROWS ONLY",
-                                *kw_params,
-                            )
-                        except Exception:
-                            logger.debug("Oracle Text keyword arm failed for query %r", or_expr, exc_info=True)
+                    use_sdata = await _kb_has_sdata_index(conn, pool)
+                    df_map = await _fetch_kb_df_map(conn, ctx, use_sdata)
+                    terms_idf = _compute_kb_terms_idf(df_map, total_n)
+                    keyword_rows = await _fetch_kb_keyword_rows(conn, ctx, terms_idf, use_sdata)
 
-            found_by: dict[tuple[str, int], list[tuple[str, float]]] = {}
-            for arm_name, arm_rows in (
-                ("vector", primary_rows),
-                ("extra_vectors", extra_rows),
-                ("keyword", keyword_rows),
-            ):
-                for r in arm_rows:
-                    key = (r["document_id"], int(r["idx"]))
-                    found_by.setdefault(key, []).append((arm_name, float(r["arm_score"] or 0.0)))
+        found_by: dict[tuple[str, int], list[tuple[str, float]]] = {}
+        for arm_name, arm_rows in (
+            ("vector", primary_rows),
+            ("extra_vectors", extra_rows),
+            ("keyword", keyword_rows),
+        ):
+            for r in arm_rows:
+                key = (r["document_id"], int(r["idx"]))
+                found_by.setdefault(key, []).append((arm_name, float(r["arm_score"] or 0.0)))
 
-            if trace is not None:
-                trace.keyword_terms = terms_idf
-                trace.candidates = len(found_by)
-                trace.keyword_weight = keyword_weight
-                for (doc_id, idx), arm_list in found_by.items():
-                    for arm_name, score in arm_list:
-                        trace.arms.setdefault(cast(ArmName, arm_name), []).append(ArmHit(doc_id, idx, score))
-                for arm_hits in trace.arms.values():
-                    arm_hits.sort(key=lambda a: a.score, reverse=True)
+        if trace is not None:
+            trace.keyword_terms = terms_idf
+            trace.candidates = len(found_by)
+            trace.keyword_weight = keyword_weight
+            for (doc_id, idx), arm_list in found_by.items():
+                for arm_name, score in arm_list:
+                    trace.arms.setdefault(cast(ArmName, arm_name), []).append(ArmHit(doc_id, idx, score))
+            for arm_hits in trace.arms.values():
+                arm_hits.sort(key=lambda a: a.score, reverse=True)
 
-            if not found_by:
-                return StoreSearchResult([])
+        if not found_by:
+            return StoreSearchResult([])
 
-            candidate_keys = list(found_by.keys())
-            candidate_payload = json.dumps([{"document_id": doc_id, "idx": idx} for doc_id, idx in candidate_keys])
-            keys_join = (
-                "JOIN JSON_TABLE($3, '$[*]' COLUMNS ("
-                "document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx'"
-                ")) k ON k.document_id = {alias}.document_id AND k.idx = {alias}.idx"
+        candidate_payload = json.dumps([{"document_id": doc_id, "idx": idx} for doc_id, idx in found_by])
+        if use_parallel:
+            rows, vrows = await self._run_stage2_parallel(pool, ctx, candidate_payload, hyd_sql, extra_roles_sql)
+        else:
+            async with acquire_with_retry(pool) as conn:
+                rows = list(await conn.fetch(hyd_sql, ctx.qvec, _lit(bank_id), candidate_payload))
+                vrows = (
+                    list(await conn.fetch(extra_roles_sql, ctx.qvec, _lit(bank_id), candidate_payload)) if rows else []
+                )
+
+        if not rows:
+            return StoreSearchResult([])
+        # Break equal-score ties deterministically by (document_id, idx) (#6697).
+        rows.sort(key=lambda r: (r["document_id"], int(r["idx"])))
+
+        role_scores, sentence_best = _split_kb_role_scores(vrows)
+        roles = [role_scores.get((r["document_id"], int(r["idx"])), {}) for r in rows]
+        first = [page_score(float(r["score"] or 0.0), ro, text_weight) for r, ro in zip(rows, roles, strict=True)]
+
+        # Stage 3 (in-memory): apply pre-fetched sentence role scores only to top paged candidates.
+        top_indices = sorted(range(len(rows)), key=lambda i: first[i], reverse=True)[: max(top_k, RESCORE_POOL)]
+        for i in top_indices:
+            if rows[i]["page"] is None:
+                continue
+            sentence = sentence_best.get((rows[i]["document_id"], int(rows[i]["idx"])))
+            if sentence is not None:
+                roles[i]["sentence"] = [sentence]
+                first[i] = page_score(float(rows[i]["score"] or 0.0), roles[i], text_weight)
+
+        dense = with_document_prior([r["document_id"] for r in rows], first)
+        keyword_scores: list[float] = []
+        for r in rows:
+            if not terms_idf or not r["text"]:
+                keyword_scores.append(0.0)
+            else:
+                doc_words = {w.lower() for w in _WORD_RE.findall(r["text"])}
+                keyword_scores.append(sum(idf for term, idf in terms_idf.items() if term in doc_words))
+
+        has_text = [bool((r["text"] or "").strip()) for r in rows]
+        scores = fuse_keyword(dense, keyword_scores, keyword_weight, has_text)
+        hits = [
+            SearchHit(
+                passage=_passage(r),
+                document=_oracle_document(r),
+                score=scores[i],
+                explain=ScoreExplain(
+                    found_by=sorted({arm for arm, _ in found_by[(r["document_id"], int(r["idx"]))]}),
+                    similarity=float(r["score"] or 0.0),
+                    roles={role: max(values) for role, values in roles[i].items() if values},
+                    passage_score=first[i],
+                    with_document=dense[i],
+                    keyword=keyword_scores[i],
+                ),
             )
-            doc_cols = ", ".join(f"d.{col.strip()}" for col in _DOC_COLUMNS.split(",") if col.strip() != "document_id")
-            passage_cols = ", ".join(f"p.{col.strip()}" for col in _PASSAGE_COLUMNS.split(","))
-            rows = list(
-                await conn.fetch(
-                    f"SELECT {passage_cols}, {doc_cols}, p.document_id, "
-                    f"1 - VECTOR_DISTANCE(p.embedding, $1, COSINE) AS score "
-                    f"FROM {passages_table} p "
-                    f"JOIN {docs_table} d ON d.bank_id = p.bank_id AND d.document_id = p.document_id "
-                    f"{keys_join.format(alias='p')} "
-                    f"WHERE p.bank_id = $2",
-                    qvec,
-                    _lit(bank_id),
-                    candidate_payload,
-                )
-            )
-
-            if not rows:
-                return StoreSearchResult([])
-            # Break equal-score ties deterministically by (document_id, idx) (#6697).
-            rows.sort(key=lambda r: (r["document_id"], int(r["idx"])))
-
-            # Fetch extra non-sentence vector role scores for candidates.
-            role_scores: dict[tuple[str, int], dict[str, list[float]]] = {}
-            extra_filter = CANDIDATE_ROLES_SQL.replace("role", "v.role")
-            vrows = await conn.fetch(
-                f"SELECT v.document_id, v.idx, v.role, 1 - VECTOR_DISTANCE(v.embedding, $1, COSINE) AS sim "
-                f"FROM {vectors_table} v "
-                f"{keys_join.format(alias='v')} "
-                f"WHERE v.bank_id = $2 AND {extra_filter}",
-                qvec,
-                _lit(bank_id),
-                candidate_payload,
-            )
-            for vr in vrows:
-                key = (vr["document_id"], int(vr["idx"]))
-                role_scores.setdefault(key, {}).setdefault(vr["role"], []).append(float(vr["sim"] or 0.0))
-
-            roles = [role_scores.get((r["document_id"], int(r["idx"])), {}) for r in rows]
-            first = [page_score(float(r["score"] or 0.0), ro, text_weight) for r, ro in zip(rows, roles, strict=True)]
-
-            # Stage 3: rescore top pages with sentence vectors.
-            top_indices = sorted(range(len(rows)), key=lambda i: first[i], reverse=True)[: max(top_k, RESCORE_POOL)]
-            top_indices = [i for i in top_indices if rows[i]["page"] is not None]
-            if top_indices:
-                rescore_roles = ", ".join(f"'{r}'" for r in RESCORE_ONLY_ROLES)
-                rescore_payload = json.dumps(
-                    [{"document_id": rows[i]["document_id"], "idx": int(rows[i]["idx"])} for i in top_indices]
-                )
-                srows = await conn.fetch(
-                    f"SELECT v.document_id, v.idx, MAX(1 - VECTOR_DISTANCE(v.embedding, $1, COSINE)) AS best "
-                    f"FROM {vectors_table} v "
-                    f"{keys_join.format(alias='v')} "
-                    f"WHERE v.bank_id = $2 AND v.role IN ({rescore_roles}) "
-                    "GROUP BY v.document_id, v.idx",
-                    qvec,
-                    _lit(bank_id),
-                    rescore_payload,
-                )
-                best = {(sr["document_id"], int(sr["idx"])): float(sr["best"] or 0.0) for sr in srows}
-                for i in top_indices:
-                    sentence = best.get((rows[i]["document_id"], int(rows[i]["idx"])))
-                    if sentence is not None:
-                        roles[i]["sentence"] = [sentence]
-                        first[i] = page_score(float(rows[i]["score"] or 0.0), roles[i], text_weight)
-
-            dense = with_document_prior([r["document_id"] for r in rows], first)
-            keyword_scores: list[float] = []
-            for r in rows:
-                if not terms_idf or not r["text"]:
-                    keyword_scores.append(0.0)
-                else:
-                    doc_words = {w.lower() for w in _WORD_RE.findall(r["text"])}
-                    keyword_scores.append(sum(idf for term, idf in terms_idf.items() if term in doc_words))
-
-            has_text = [bool((r["text"] or "").strip()) for r in rows]
-            scores = fuse_keyword(dense, keyword_scores, keyword_weight, has_text)
-            hits = [
-                SearchHit(
-                    passage=_passage(r),
-                    document=_oracle_document(r),
-                    score=scores[i],
-                    explain=ScoreExplain(
-                        found_by=sorted({arm for arm, _ in found_by[(r["document_id"], int(r["idx"]))]}),
-                        similarity=float(r["score"] or 0.0),
-                        roles={role: max(values) for role, values in roles[i].items() if values},
-                        passage_score=first[i],
-                        with_document=dense[i],
-                        keyword=keyword_scores[i],
-                    ),
-                )
-                for i, r in enumerate(rows)
-            ]
-            hits.sort(key=lambda h: h.score, reverse=True)
-            if trace is not None:
-                trace.scored = hits
-            hits = hits[:top_k]
-            spans = [
-                (h.document.document_id, max(0, h.passage.index - around), h.passage.index + around)
-                for h in hits
-                if h.passage.modality == "text"
-            ]
-            nearby: dict[tuple[str, int], KnowledgePassage] = {}
-            if around > 0 and spans:
+            for i, r in enumerate(rows)
+        ]
+        hits.sort(key=lambda h: h.score, reverse=True)
+        if trace is not None:
+            trace.scored = hits
+        hits = hits[:top_k]
+        spans = [
+            (h.document.document_id, max(0, h.passage.index - around), h.passage.index + around)
+            for h in hits
+            if h.passage.modality == "text"
+        ]
+        nearby: dict[tuple[str, int], KnowledgePassage] = {}
+        if around > 0 and spans:
+            async with acquire_with_retry(pool) as conn:
                 for r in await self._fetch_ranges(conn, bank_id, _merged_ranges(spans)):
                     nearby[(r["range_document_id"], r["idx"])] = _passage(r)
         return StoreSearchResult(hits, nearby)
