@@ -618,7 +618,7 @@ def _rewrite_empty_eq(m: re.Match) -> str:
 def _rewrite_array_overlap(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) jt "
+        f"EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) jt "
         f"WHERE JSON_EXISTS({col}, '$[*]?(@ == $v)' PASSING jt.val AS \"v\"))"
     )
 
@@ -626,8 +626,8 @@ def _rewrite_array_overlap(m: re.Match) -> str:
 def _rewrite_array_contained_by(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) c "
-        f"WHERE NOT EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) p "
+        f"NOT EXISTS (SELECT 1 FROM JSON_TABLE({col}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) c "
+        f"WHERE NOT EXISTS (SELECT 1 FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) p "
         f"WHERE p.val = c.val))"
     )
 
@@ -635,7 +635,7 @@ def _rewrite_array_contained_by(m: re.Match) -> str:
 def _rewrite_array_contains(m: re.Match) -> str:
     col, param = m.group(1), m.group(2)
     return (
-        f"(SELECT COUNT(*) FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(256) PATH '$')) jt "
+        f"(SELECT COUNT(*) FROM JSON_TABLE({param}, '$[*]' COLUMNS (val VARCHAR2(4000) PATH '$')) jt "
         f"WHERE JSON_EXISTS({col}, '$[*]?(@ == $v)' PASSING jt.val AS \"v\")) = "
         f"JSON_VALUE({param}, '$.size()' RETURNING NUMBER)"
     )

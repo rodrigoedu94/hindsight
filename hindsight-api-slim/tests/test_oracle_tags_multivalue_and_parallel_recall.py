@@ -11,7 +11,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import oracledb
 import pytest
 
 from hindsight_api.engine.db._oracle_helpers import OracleScalarVarchar, expand_tag_array_predicates
@@ -200,6 +199,7 @@ def test_expand_tag_array_predicates_handles_empty_and_large_lists_and_empty_eq(
     big_tags = "[" + ", ".join(f'"t{i}"' for i in range(65)) + "]"
     q_big, p_big = expand_tag_array_predicates(overlap_sql, {"1": big_tags})
     assert "JSON_TABLE" in q_big
+    assert "VARCHAR2(4000)" in q_big
     assert p_big == {"1": big_tags}
 
     empty_eq_sql = _translate_pg_sql("SELECT id FROM memory_units WHERE tags = '{}'::varchar[]")
@@ -218,6 +218,7 @@ def test_expand_tag_array_predicates_handles_empty_and_large_lists_and_empty_eq(
 @pytest.mark.asyncio
 async def test_oracle_prepare_statement_integrates_multivalue_tag_expansion() -> None:
     """OracleConnection._prepare_statement applies tag expansion and drops unused JSON array binds."""
+    oracledb = pytest.importorskip("oracledb")
     conn = OracleConnection(MagicMock())
     cursor = MagicMock()
     translated = _translate_pg_sql("SELECT id FROM documents WHERE bank_id = $1 AND tags && $2::varchar[]")
@@ -239,10 +240,9 @@ async def test_oracle_prepare_statement_integrates_multivalue_tag_expansion() ->
 
 
 @pytest.mark.asyncio
-async def test_oracle_prepare_statement_binds_bracket_and_brace_tags_as_varchar_and_falls_back_over_4000_bytes() -> (
-    None
-):
-    """Tags starting with '[' or '{' bind as VARCHAR2 (never CLOB); >4000-byte tags stay in JSON_TABLE."""
+async def test_oracle_prepare_statement_binds_bracket_and_brace_tags_as_varchar_and_handles_long_tags() -> None:
+    """Tags starting with '[' or '{' bind as VARCHAR2; 300B and 4001B tags preserve matches without truncation."""
+    oracledb = pytest.importorskip("oracledb")
     conn = OracleConnection(MagicMock())
     cursor = MagicMock()
     overlap_sql = _translate_pg_sql("SELECT id FROM memory_units WHERE bank_id = $1 AND tags && $2::varchar[]")
@@ -272,18 +272,41 @@ async def test_oracle_prepare_statement_binds_bracket_and_brace_tags_as_varchar_
     assert params_all["tag0_0"] == "{owner}"
     cursor_all.setinputsizes.assert_called_once_with(tag0_0=oracledb.DB_TYPE_VARCHAR)
 
-    # >4000-byte tag value falls back cleanly to JSON_TABLE with the JSON array CLOB bind.
-    oversized_tag = "t" * 4001
-    cursor_big = MagicMock()
-    sql_big, params_big = await conn._prepare_statement(
-        cursor_big,
+    # Mixed 300B (<=4000B) + 4001B (>4000B) tags: 300B stays scalar VARCHAR2, 4001B uses CLOB DBMS_LOB.COMPARE.
+    tag_300 = "m" * 300
+    tag_4001 = "t" * 4001
+    cursor_mixed = MagicMock()
+    sql_mixed, params_mixed = await conn._prepare_statement(
+        cursor_mixed,
         overlap_sql,
-        ("bank-1", [oversized_tag]),
+        ("bank-1", ["[team]", tag_300, tag_4001]),
         None,
     )
-    assert "JSON_TABLE(" in sql_big
-    assert "tag0_0" not in params_big
-    cursor_big.setinputsizes.assert_called_once_with(**{"2": oracledb.DB_TYPE_CLOB})
+    assert "JSON_EXISTS(tags, '$[*]?(@.string() in ($t0, $t1))'" in sql_mixed
+    assert "COLUMNS (val CLOB PATH '$')" in sql_mixed
+    assert "DBMS_LOB.COMPARE(jto.val, TO_CLOB(:tag0_2)) = 0" in sql_mixed
+    assert isinstance(params_mixed["tag0_0"], OracleScalarVarchar)
+    assert isinstance(params_mixed["tag0_1"], OracleScalarVarchar)
+    assert not isinstance(params_mixed["tag0_2"], OracleScalarVarchar)
+    cursor_mixed.setinputsizes.assert_called_once_with(
+        tag0_0=oracledb.DB_TYPE_VARCHAR,
+        tag0_1=oracledb.DB_TYPE_VARCHAR,
+        tag0_2=oracledb.DB_TYPE_CLOB,
+    )
+
+    cursor_mixed_all = MagicMock()
+    sql_mixed_all, _params_mixed_all = await conn._prepare_statement(
+        cursor_mixed_all,
+        contains_sql,
+        ("bank-1", [tag_300, tag_4001]),
+        None,
+    )
+    assert "JSON_EXISTS(tags, '$[*]?(@.string() == $t0)' PASSING :tag0_0 AS \"t0\")" in sql_mixed_all
+    assert "DBMS_LOB.COMPARE(jto.val, TO_CLOB(:tag0_1)) = 0" in sql_mixed_all
+    cursor_mixed_all.setinputsizes.assert_called_once_with(
+        tag0_0=oracledb.DB_TYPE_VARCHAR,
+        tag0_1=oracledb.DB_TYPE_CLOB,
+    )
 
 
 @pytest.mark.asyncio
