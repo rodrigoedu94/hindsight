@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -21,6 +22,7 @@ from .._oracle_config import (
     DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
     DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
     DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
+    DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
 )
 from ._oracle_indb_perf import (
     OraclePoolSpec,
@@ -429,7 +431,10 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         timeout: float = 60.0,
         query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
         prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
+        sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
     ) -> None:
+        if not math.isfinite(sigmoid_temperature) or sigmoid_temperature <= 0.0:
+            raise ValueError(f"sigmoid_temperature must be finite and > 0, got {sigmoid_temperature!r}")
         self.model_name = validate_oracle_model_name(model_name)
         self.batch_size = max(1, batch_size)
         self.max_concurrent = max(1, max_concurrent)
@@ -437,6 +442,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self.timeout = timeout
         self.query_focus_window = query_focus_window
         self.prewarm_sessions = max(0, prewarm_sessions)
+        self.sigmoid_temperature = float(sigmoid_temperature)
         self._database_url = database_url
         self._schema = schema
         self._client: OracleInDbClient | None = (
@@ -708,6 +714,7 @@ def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCross
         timeout=oracle_cfg.timeout,
         query_focus_window=oracle_cfg.query_focus_window,
         prewarm_sessions=oracle_cfg.prewarm_sessions,
+        sigmoid_temperature=oracle_cfg.sigmoid_temperature,
     )
 
 

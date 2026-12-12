@@ -233,14 +233,11 @@ single observation that preserves EVERY detail from both. If they differ in ANY 
 def _dedup_active(config: Any) -> bool:
     """Whether create/update semantic dedup runs for this consolidation.
 
-    Enabled when the resolved threshold is < 1.0, EXCEPT on Oracle: the merge path uses
-    Postgres-only SQL (``unnest``/``array_agg``, ``UPDATE ... FROM``), so on Oracle dedup is
-    skipped — it behaves exactly as it did before this feature, regardless of the configured
-    threshold. This is why the feature can ship enabled-by-default without breaking Oracle.
+    Enabled whenever the resolved threshold is < 1.0 on PostgreSQL and Oracle:
+    PostgreSQL folds through ``pg/consolidation.py`` and Oracle folds through the
+    CLOB/PL-SQL-safe helpers in ``ora/consolidation.py``.
     """
-    if config is None or config.consolidation_dedup_threshold >= 1.0:
-        return False
-    return get_config().database_backend != "oracle"
+    return config is not None and config.consolidation_dedup_threshold < 1.0
 
 
 @dataclass(frozen=True)
@@ -253,12 +250,10 @@ class _TemporalBounds:
     ignored. That is exactly the ``_aggregate_source_fields`` rule, and the Python mirror of the
     ``LEAST``/``GREATEST`` the SQL paths apply.
 
-    The SQL spelling differs by reach, deliberately. The dedup folds only ever run on PostgreSQL
-    (``_dedup_active`` disables dedup on Oracle) and use the plain
-    ``LEAST(col, COALESCE(x, col))``, which is enough there because PostgreSQL ignores NULL
-    arguments. ``_apply_update_action`` also runs on Oracle, where LEAST/GREATEST return NULL
-    if any argument is NULL, so it wraps the whole expression in one more COALESCE — see the
-    comment there.
+    The SQL spelling differs by backend: ``pg/consolidation.py`` uses PostgreSQL's
+    ``LEAST(col, COALESCE(x, col))`` (which ignores NULL arguments), while
+    ``ora/consolidation.py`` and ``_apply_update_action`` wrap ``LEAST``/``GREATEST`` in an
+    outer ``COALESCE`` because Oracle returns NULL if any argument is NULL.
     """
 
     event_date: "datetime | None" = None
@@ -3975,6 +3970,7 @@ async def _find_related_observations(
             _connection_budget=1,
             _quiet=True,  # Suppress logging
             _query_embedding=query_embedding,
+            _enable_graph_retrieval=False if get_config().database_backend == "oracle" else None,
         )
     finally:
         if recall_span:

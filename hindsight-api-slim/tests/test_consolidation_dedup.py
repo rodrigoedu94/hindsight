@@ -562,8 +562,8 @@ async def test_dedup_update_no_twin_above_threshold() -> None:
 
 # ── dedup activation gate (_dedup_active) ─────────────────────────────────────
 #
-# Enabled by default (threshold < 1.0), but skipped on Oracle because the merge path is
-# Postgres-only — so the feature can ship on-by-default without breaking Oracle.
+# Enabled by default when threshold < 1.0 on both PostgreSQL and Oracle
+# (Oracle routes create/update folds through ora/consolidation.py).
 
 
 def _gate_cfg(threshold: float):
@@ -587,10 +587,10 @@ def test_dedup_active_disabled_when_threshold_is_one() -> None:
         assert _dedup_active(_gate_cfg(1.0)) is False
 
 
-def test_dedup_active_skipped_on_oracle() -> None:
-    # PG-only merge path → dedup is skipped on Oracle even with a sub-1.0 threshold.
+def test_dedup_active_enabled_on_oracle() -> None:
     with _patch_backend("oracle"):
-        assert _dedup_active(_gate_cfg(0.97)) is False
+        assert _dedup_active(_gate_cfg(0.97)) is True
+        assert _dedup_active(_gate_cfg(1.0)) is False
 
 
 def test_dedup_active_none_config() -> None:

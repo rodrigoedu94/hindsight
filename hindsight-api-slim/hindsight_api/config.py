@@ -37,6 +37,7 @@ from ._oracle_config import (
     DEFAULT_RERANKER_ORACLE_MODEL as DEFAULT_RERANKER_ORACLE_MODEL,
     DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS as DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
     DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW as DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
+    DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE as DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
     DEFAULT_RERANKER_ORACLE_TIMEOUT as DEFAULT_RERANKER_ORACLE_TIMEOUT,
     ENV_EMBEDDINGS_ORACLE_BATCH_SIZE as ENV_EMBEDDINGS_ORACLE_BATCH_SIZE,
     ENV_EMBEDDINGS_ORACLE_DATABASE_URL as ENV_EMBEDDINGS_ORACLE_DATABASE_URL,
@@ -57,6 +58,7 @@ from ._oracle_config import (
     ENV_RERANKER_ORACLE_MODEL as ENV_RERANKER_ORACLE_MODEL,
     ENV_RERANKER_ORACLE_PREWARM_SESSIONS as ENV_RERANKER_ORACLE_PREWARM_SESSIONS,
     ENV_RERANKER_ORACLE_QUERY_FOCUS_WINDOW as ENV_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
+    ENV_RERANKER_ORACLE_SIGMOID_TEMPERATURE as ENV_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
     ENV_RERANKER_ORACLE_TIMEOUT as ENV_RERANKER_ORACLE_TIMEOUT,
     VALID_ORACLE_VECTOR_SEARCH as VALID_ORACLE_VECTOR_SEARCH,
     OracleRerankerConfig as OracleRerankerConfig,
@@ -1144,6 +1146,7 @@ ENV_OBSERVATION_HISTORY_MAX_ENTRIES = "HINDSIGHT_API_OBSERVATION_HISTORY_MAX_ENT
 ENV_ENABLE_MENTAL_MODEL_HISTORY = "HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY"
 ENV_MENTAL_MODEL_HISTORY_MAX_ENTRIES = "HINDSIGHT_API_MENTAL_MODEL_HISTORY_MAX_ENTRIES"
 ENV_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS = "HINDSIGHT_API_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS"
+ENV_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS = "HINDSIGHT_API_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS"
 ENV_PAGE_DEFAULT_TRIGGER = "HINDSIGHT_API_PAGE_DEFAULT_TRIGGER"
 # Deprecated name of ENV_PAGE_DEFAULT_TRIGGER, still read as a fallback. Remove in 2.x.
 ENV_PAGE_DEFAULT_TRIGGER_DEPRECATED = "HINDSIGHT_API_KNOWLEDGE_PAGE_DEFAULT_TRIGGER"
@@ -2277,6 +2280,11 @@ DEFAULT_ENABLE_MENTAL_MODEL_HISTORY = True  # Mental model history tracking enab
 # (API/MCP/control plane) ignore it entirely. Per-model
 # `trigger.min_refresh_interval_seconds` overrides this.
 DEFAULT_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS = 0
+# Cooldown after a failed mental-model refresh before automatic triggers retry it.
+# Default 6 hours (21600s) prevents infinite retry storms while recovering automatically
+# from transient provider/schema failures without permanent lockout. Set < 0 for
+# perpetual lockout until an explicit refresh, or 0 to disable pause-on-failure.
+DEFAULT_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS = 21600
 # Trigger fields layered over the engine's built-in page default
 # (MemoryEngine.PAGE_DEFAULT_TRIGGER) when a page is created; a request's
 # own trigger still wins. JSON object, e.g. {"refresh_cron": "0 * * * *"}.
@@ -4616,6 +4624,7 @@ class HindsightConfig:
     kb_audio_window_seconds: int = DEFAULT_KB_AUDIO_WINDOW_SECONDS
     kb_video_window_seconds: int = DEFAULT_KB_VIDEO_WINDOW_SECONDS
     kb_media_overlap_seconds: int = DEFAULT_KB_MEDIA_OVERLAP_SECONDS
+    mental_model_failed_refresh_cooldown_seconds: int = DEFAULT_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS
     kb_pdf_page_pixels: int = DEFAULT_KB_PDF_PAGE_PIXELS
     kb_pdf_text_weight: float = DEFAULT_KB_PDF_TEXT_WEIGHT
     kb_pdf_bands: bool = DEFAULT_KB_PDF_BANDS
@@ -6357,6 +6366,10 @@ class HindsightConfig:
                     os.getenv(ENV_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS, "").strip()
                     or DEFAULT_MENTAL_MODEL_MIN_REFRESH_INTERVAL_SECONDS
                 ),
+            ),
+            mental_model_failed_refresh_cooldown_seconds=int(
+                os.getenv(ENV_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS, "").strip()
+                or DEFAULT_MENTAL_MODEL_FAILED_REFRESH_COOLDOWN_SECONDS
             ),
             page_default_trigger=json.loads(
                 (os.getenv(ENV_PAGE_DEFAULT_TRIGGER) or os.getenv(ENV_PAGE_DEFAULT_TRIGGER_DEPRECATED) or "").strip()

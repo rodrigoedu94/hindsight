@@ -296,11 +296,37 @@ def _page_snippet(content: str | None) -> str:
 _MM_HISTORY_KIND_FAILURE = "refresh_failed"
 
 # A mental model whose last refresh failed after its last success: the automatic
-# triggers skip it (#4532). One predicate, shared by the scheduler's check and the
-# bank stats count, so the two can never disagree about what "paused" means.
+# triggers skip it (#4532) while within the configured failed-refresh cooldown window
+# (default 6h), after which automatic triggers retry so transient failures do not lock
+# the model out permanently. One predicate builder, shared by the scheduler's check and
+# the bank stats count, so the two can never disagree about what "paused" means.
 _MM_REFRESH_PAUSED_SQL = (
     "last_refresh_failed_at IS NOT NULL AND (last_refreshed_at IS NULL OR last_refresh_failed_at > last_refreshed_at)"
 )
+
+
+def _mm_refresh_paused_clause(
+    param_index: int,
+    *,
+    now: datetime | None = None,
+    cooldown_seconds: int | None = None,
+) -> tuple[str, list[Any]]:
+    """Build SQL predicate and trailing params for mental-model failed-refresh pause.
+
+    ``cooldown_seconds > 0`` pauses automatic triggers only until the cooldown elapses;
+    ``cooldown_seconds < 0`` keeps perpetual lockout until an explicit refresh;
+    ``cooldown_seconds == 0`` disables failed-refresh pause.
+    """
+    cooldown = (
+        get_config().mental_model_failed_refresh_cooldown_seconds if cooldown_seconds is None else cooldown_seconds
+    )
+    if cooldown == 0:
+        return "1 = 0", []
+    if cooldown < 0:
+        return _MM_REFRESH_PAUSED_SQL, []
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    cutoff = ref_now - timedelta(seconds=cooldown)
+    return f"{_MM_REFRESH_PAUSED_SQL} AND last_refresh_failed_at > ${param_index}", [cutoff]
 
 #: Marks a queued ``refresh_mental_model`` operation as *automatically* triggered — by
 #: consolidation or by the cron scan — and therefore subject to the minimum-interval
@@ -10306,6 +10332,9 @@ class MemoryEngine(MemoryEngineInterface):
         # all of them instead of one each (#5647). It must be the query-side vector of this
         # exact text: a stored document vector differs on asymmetric models.
         _query_embedding: list[float] | None = None,
+        # Optional internal override for graph retrieval (e.g. consolidation observation lookup
+        # skips expensive 2-hop Oracle PGQ expansion when only close observation matches matter).
+        _enable_graph_retrieval: bool | None = None,
         reranking: RecallReranking = "cross_encoder",
         # Also search the knowledge banks this bank links (config `knowledge_banks`) and return
         # their passages as `documents`. Only reflect's recall tool turns it on, and not while it
@@ -10530,7 +10559,11 @@ class MemoryEngine(MemoryEngineInterface):
         # content cannot use, trading recall breadth for latency.
         enable_text_search = bool(budget_config_dict.get("enable_text_search", True))
         enable_temporal_retrieval = bool(budget_config_dict.get("enable_temporal_retrieval", True))
-        enable_graph_retrieval = bool(budget_config_dict.get("enable_graph_retrieval", True))
+        enable_graph_retrieval = (
+            bool(budget_config_dict.get("enable_graph_retrieval", True))
+            if _enable_graph_retrieval is None
+            else _enable_graph_retrieval
+        )
         reranking = _resolve_reranking(budget_config_dict, reranking)
         if prefer_observations is None:
             prefer_observations = bool(budget_config_dict.get("recall_prefer_observations", False))
@@ -10875,8 +10908,10 @@ class MemoryEngine(MemoryEngineInterface):
 
         # Import tracing utilities
         from ..tracing import get_tracer
+        from .memories.ora.slim_recall import enter_oracle_slim_recall, exit_oracle_slim_recall
 
         tracer_otel = get_tracer()
+        slim_recall_token = enter_oracle_slim_recall(backend)
 
         try:
             # Step 1: Generate query embedding (for semantic search)
@@ -12060,6 +12095,8 @@ class MemoryEngine(MemoryEngineInterface):
             if not request.quiet:
                 logger.error("\n" + "\n".join(log_buffer), exc_info=True)
             raise RuntimeError(f"Failed to search memories ({type(e).__name__}): {error_text}") from e
+        finally:
+            exit_oracle_slim_recall(slim_recall_token)
 
     async def get_document(
         self,
@@ -18094,11 +18131,17 @@ class MemoryEngine(MemoryEngineInterface):
             # candidate predicate, so a permanently failed fact is counted only as failed.
             consolidation_row = await store.consolidation_freshness(conn=conn, fq_table=fq_table, bank_id=bank_id)
 
-            # Models the automatic triggers are skipping until someone refreshes them by
-            # hand — a page that silently stops updating, so an operator's probe must see it.
-            paused_mental_models = await conn.fetchval(
-                f"SELECT COUNT(*) FROM {fq_table('mental_models')} WHERE bank_id = $1 AND {_MM_REFRESH_PAUSED_SQL}",
-                bank_id,
+            # Models the automatic triggers are currently pausing after a failed refresh
+            # (within the configured cooldown window) — so an operator's probe sees them.
+            paused_sql, paused_params = _mm_refresh_paused_clause(2)
+            paused_mental_models = (
+                0
+                if paused_sql == "1 = 0"
+                else await conn.fetchval(
+                    f"SELECT COUNT(*) FROM {fq_table('mental_models')} WHERE bank_id = $1 AND {paused_sql}",
+                    bank_id,
+                    *paused_params,
+                )
             )
 
             ops_by_status = {row["status"]: row["count"] for row in ops_stats}
@@ -25960,24 +26003,27 @@ class MemoryEngine(MemoryEngineInterface):
             )
 
     async def _automatic_refresh_paused(self, bank_id: str, mental_model_id: str) -> bool:
-        """True when the model's last refresh failed, so automatic triggers must skip it.
+        """True when the model's last refresh failed recently, so automatic triggers must wait.
 
-        A failed refresh already had its worker retries. Re-queuing it on the next
-        scheduler tick or consolidation round sends the same prompt to the same model
-        and fails the same way, forever, on the caller's LLM bill (#4532). It stays
-        paused until a refresh succeeds, which only an explicit one can do now: that
-        moves ``last_refreshed_at`` past ``last_refresh_failed_at``.
+        A failed refresh already had its worker retries. Re-queuing it immediately on the next
+        scheduler tick or consolidation round sends the same prompt to the same model and fails
+        the same way on the caller's LLM bill (#4532). It stays paused until either an explicit
+        refresh succeeds or ``mental_model_failed_refresh_cooldown_seconds`` elapses (default 6h),
+        preventing permanent lockout after transient provider outages.
 
         A temporary provider failure (rate limit, 5xx, quota reset) never sets
         ``last_refresh_failed_at``, so it does not pause anything (#5394).
         """
+        paused_sql, paused_params = _mm_refresh_paused_clause(3)
+        if paused_sql == "1 = 0":
+            return False
         backend = await self._get_backend()
         async with acquire_with_retry(backend) as conn:
             paused = await conn.fetchval(
-                f"SELECT 1 FROM {fq_table('mental_models')} "
-                f"WHERE bank_id = $1 AND id = $2 AND {_MM_REFRESH_PAUSED_SQL}",
+                f"SELECT 1 FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2 AND {paused_sql}",
                 bank_id,
                 mental_model_id,
+                *paused_params,
             )
         return paused is not None
 
