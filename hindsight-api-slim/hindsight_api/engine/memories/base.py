@@ -35,6 +35,7 @@ import that writes one), so they are the seams, not leaks.
 
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import uuid
@@ -43,6 +44,8 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequenc
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
+
+from pydantic import BaseModel, Field
 
 from ...config import DEFAULT_RECENCY_ALPHA
 from ...extensions.base import Extension
@@ -239,6 +242,15 @@ class StatsSummaryAggregates:
     entities: list[NameCount] | None = None
     strongest_observation: SummaryMemory | None = None
     first_memory: SummaryMemory | None = None
+
+
+@dataclass(frozen=True)
+class RetainLinkCounts:
+    """How many links of each kind a retain wrote for its new memories."""
+
+    temporal: int = 0
+    semantic: int = 0
+    causal: int = 0
 
 
 # ------------------------------------------------------------------ document and chunk types
@@ -443,6 +455,37 @@ class ScanPage:
 
     memories: list[StoredMemory] = field(default_factory=list)
     next_page_token: str = ""
+
+
+class DocumentCursor(BaseModel):
+    """Where a document-list walk resumes: the ``cursor`` a page hands back as ``next_cursor``.
+
+    Opaque to clients, and stateless: everything the next page needs rides inside it, so any API
+    instance can serve it. ``total`` is the first page's count, carried along so later pages do not
+    re-count the whole bank on every request — a walk of N documents used to count N rows once per
+    page (#7184). Like a scan cursor it is a position, not a snapshot: documents written mid-walk
+    can shift later pages, and ``total`` stays as of the first page.
+
+    ``after`` is the last row's sort key, for a store that seeks past it (Postgres). A store that
+    can only page by position resumes at ``served``, the rows handed out so far — which also keeps
+    a ``q`` search inside its match cap.
+    """
+
+    served: int = Field(ge=0)
+    total: int = Field(ge=0)
+    total_is_estimate: bool = False
+    after: list[str] | None = None
+
+    def encode(self) -> str:
+        return base64.urlsafe_b64encode(self.model_dump_json(exclude_none=True).encode()).decode()
+
+    @classmethod
+    def decode(cls, token: str) -> "DocumentCursor":
+        """Parse a client-supplied cursor; anything that is not one we issued is a ``ValueError``."""
+        try:
+            return cls.model_validate_json(base64.urlsafe_b64decode(token.encode()))
+        except ValueError as e:  # binascii.Error and pydantic's ValidationError are both ValueErrors
+            raise ValueError("Invalid cursor: pass back the next_cursor of the previous page") from e
 
 
 @dataclass
@@ -2651,6 +2694,22 @@ class MemoriesExtension(Extension, ABC):
         Carries ``"attachment_ids"`` on the same terms as :meth:`list_memory_units`.
         """
 
+    async def get_memory_units(
+        self, *, conn, ops, fq_table, bank_id: str, unit_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Several memories rendered as :meth:`get_memory_unit` renders one, keyed by id. An id
+        with no memory is left out.
+
+        This default reads them one at a time. A store whose reads are round trips should override
+        it to read the whole set at once.
+        """
+        found: dict[str, dict[str, Any]] = {}
+        for unit_id in unit_ids:
+            unit = await self.get_memory_unit(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_id=unit_id)
+            if unit is not None:
+                found[unit_id] = unit
+        return found
+
     # ------------------------------------------------------------------ curation archive
     #
     # Invalidation is *structural*, not a flag: a memory the curator rejects is
@@ -3442,12 +3501,17 @@ class MemoriesExtension(Extension, ABC):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
-        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate}``.
+        """A page of the bank's documents — ``{items, total, limit, offset, total_is_estimate, next_cursor}``.
 
-        Default: :meth:`list_documents` on the store's own registry. Postgres pages the
-        `documents` table on a connection it acquires from ``backend``."""
-        return await self.list_documents(
+        ``cursor`` resumes a walk: the page starts where the previous one ended and carries its
+        ``total`` rather than counting again. ``next_cursor`` is set when the page came back full.
+
+        Default: :meth:`list_documents` on the store's own registry, which pages by position, so the
+        cursor resumes at its ``served`` count. Postgres pages the `documents` table on a connection
+        it acquires from ``backend`` and seeks past the cursor's last row instead."""
+        page = await self.list_documents(
             bank_id=bank_id,
             search_query=search_query,
             **_tag_filter_kwargs(tags, tags_match, tag_groups),
@@ -3455,8 +3519,21 @@ class MemoriesExtension(Extension, ABC):
             start_date=start_date,
             end_date=end_date,
             limit=limit,
-            offset=offset,
+            offset=cursor.served if cursor else offset,
         )
+        if cursor:
+            page["total"] = cursor.total
+            page["total_is_estimate"] = cursor.total_is_estimate
+        served = (cursor.served if cursor else offset) + len(page["items"])
+        full = limit > 0 and len(page["items"]) == limit
+        page["next_cursor"] = (
+            DocumentCursor(
+                served=served, total=page["total"], total_is_estimate=page.get("total_is_estimate", False)
+            ).encode()
+            if full
+            else None
+        )
+        return page
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
         """One chunk by id, or ``None``: ``chunk_id, document_id, bank_id, chunk_index, chunk_text,
@@ -4057,14 +4134,10 @@ class MemoriesExtension(Extension, ABC):
         log_buffer: list[str] | None = None,
     ) -> list[tuple]:
         """Semantic neighbours among the bank's existing memories, as link tuples, for
-        :meth:`create_semantic_links` / :meth:`insert_links`. None here: the store derives its own."""
+        :meth:`create_retain_links` / :meth:`insert_links`. None here: the store derives its own."""
         return []
 
-    async def create_temporal_links(self, *, conn, ops, bank_id: str, unit_ids: list[str]) -> int:
-        """Link each new memory to the memories close to it in time; how many links were written."""
-        return 0
-
-    async def create_semantic_links(
+    async def create_retain_links(
         self,
         *,
         conn,
@@ -4072,18 +4145,15 @@ class MemoriesExtension(Extension, ABC):
         bank_id: str,
         unit_ids: list[str],
         embeddings: Sequence[EmbeddingLike],
-        threshold: float,
-        pre_computed_ann_links: list[tuple] | None = None,
-    ) -> int:
-        """Link each new memory to similar ones — within the batch, plus the precomputed ANN
-        neighbours; how many links were written."""
-        return 0
-
-    async def create_causal_links(
-        self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
-    ) -> int:
-        """Write the new memories' ``caused_by`` edges; how many links were written."""
-        return 0
+        semantic_threshold: float | None,
+        pre_computed_ann_links: list[tuple] | None,
+        causal_relations_per_fact: list[list[CausalRelation]],
+    ) -> RetainLinkCounts:
+        """Link the new memories: to those close in time, to similar ones (within the batch, plus
+        the precomputed ANN neighbours; skipped when ``semantic_threshold`` is None, which leaves
+        them to the final ANN pass) and along their
+        ``caused_by`` edges. How many of each were written."""
+        return RetainLinkCounts()
 
     async def restore_legacy_causal_links(
         self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
@@ -4592,6 +4662,36 @@ class MemoriesExtension(Extension, ABC):
         unit-level lookup return ``None`` so pending documents remain recoverable.
         """
         return None
+
+    async def transfer_documents_existing(
+        self, *, backend, fq_table, bank_id: str, document_ids: list[str]
+    ) -> set[str]:
+        """Which of ``document_ids`` the bank already holds — the import's conflict check for a batch.
+
+        This default asks :meth:`transfer_document_exists` once per id, in order. A store whose reads
+        are round trips should override it to ask for the whole batch at once.
+        """
+        found: set[str] = set()
+        for document_id in document_ids:
+            if await self.transfer_document_exists(
+                backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document_id
+            ):
+                found.add(document_id)
+        return found
+
+    async def restore_documents_created_at(
+        self, *, conn, fq_table, bank_id: str, created_at_by_document: dict[str, datetime]
+    ) -> None:
+        """Stamp a batch of imported documents with the creation times their archive carries.
+
+        This default calls :meth:`restore_document_created_at` once per document (and so raises its
+        ``NotImplementedError`` for a store that keeps no creation time). A store whose writes are
+        round trips should override it to rewrite the batch in one write.
+        """
+        for document_id, created_at in created_at_by_document.items():
+            await self.restore_document_created_at(
+                conn=conn, fq_table=fq_table, bank_id=bank_id, document_id=document_id, created_at=created_at
+            )
 
     async def restore_document_created_at(
         self, *, conn, fq_table, bank_id: str, document_id: str, created_at: datetime

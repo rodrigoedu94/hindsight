@@ -11,6 +11,7 @@ import json
 import logging
 import time
 import uuid
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
@@ -32,7 +33,7 @@ from ...metrics import get_metrics_collector
 from ...worker.stage import set_stage
 from ..bank_life import assert_job_bank_alive_on_pool
 from ..chunk_ids import build_chunk_id
-from ..db_utils import acquire_with_retry, retry_with_backoff
+from ..db_utils import acquire_with_retry, is_deadlock, retry_with_backoff
 from ..document_history import (
     DocumentEvent,
     DocumentEventKind,
@@ -48,7 +49,7 @@ if TYPE_CHECKING:
     from ...config import HindsightConfig
     from ...extensions.operation_validator import OperationValidatorExtension
     from ...models import RequestContext
-    from ..memories.base import EntityResolverHandle
+    from ..memories.base import EntityResolverHandle, ExistingChunk, MemoriesExtension
     from .attachment_store import RetainAttachmentLoader
 
 
@@ -946,41 +947,26 @@ async def _insert_facts_and_links(
             f"  Insert unit_entities: {len(unit_entity_pairs)} pairs in {time.perf_counter() - step_start:.3f}s"
         )
 
-        # Create temporal links
+        # Temporal, semantic and causal links, in one insert so the memories they point at
+        # are locked in one ascending pass (#7217). Semantic links can be deferred to the
+        # final ANN pass. Entity links are NOT inserted here: they are deferred to Phase 3
+        # (post-transaction, best-effort) since retrieval uses the unit_entities self-join
+        # instead; they only serve UI visualization.
         step_start = time.perf_counter()
-        temporal_link_count = await link_creation.create_temporal_links_batch(conn, bank_id, unit_ids, ops=ops)
-        log_buffer.append(f"  Temporal links: {temporal_link_count} links in {time.perf_counter() - step_start:.3f}s")
-
-        # Create semantic links (within-batch + pre-computed ANN from Phase 1)
-        if skip_semantic_links:
-            log_buffer.append("  Semantic links: skipped (deferred to final ANN pass)")
-            semantic_link_count = 0
-        else:
-            step_start = time.perf_counter()
-            embeddings_for_links = [fact.embedding for fact in processed_facts]
-            semantic_link_count = await link_creation.create_semantic_links_batch(
-                conn,
-                bank_id,
-                unit_ids,
-                embeddings_for_links,
-                threshold=config.semantic_link_min_similarity,
-                pre_computed_ann_links=semantic_ann_links,
-                ops=ops,
-            )
-            log_buffer.append(
-                f"  Semantic links: {semantic_link_count} links in {time.perf_counter() - step_start:.3f}s"
-            )
-
-        # NOTE: Entity links are NOT inserted here. They are deferred to
-        # Phase 3 (post-transaction, best-effort) since retrieval uses the
-        # unit_entities self-join instead. Entity links only serve UI visualization.
-
-        # Create causal links
-        step_start = time.perf_counter()
-        causal_link_count = await link_creation.create_causal_links_batch(
-            conn, bank_id, unit_ids, processed_facts, ops=ops
+        link_counts = await link_creation.create_links_batch(
+            conn,
+            bank_id,
+            unit_ids,
+            processed_facts,
+            semantic_threshold=None if skip_semantic_links else config.semantic_link_min_similarity,
+            pre_computed_ann_links=semantic_ann_links,
+            ops=ops,
         )
-        log_buffer.append(f"  Causal links: {causal_link_count} links in {time.perf_counter() - step_start:.3f}s")
+        semantic_note = " (semantic deferred to final ANN pass)" if skip_semantic_links else ""
+        log_buffer.append(
+            f"  Links: {link_counts.temporal} temporal, {link_counts.semantic} semantic, "
+            f"{link_counts.causal} causal{semantic_note} in {time.perf_counter() - step_start:.3f}s"
+        )
 
     # Map results back to original content items. Use processed_facts (not
     # extracted_facts) because unit_ids has 1:1 alignment with processed_facts —
@@ -2001,6 +1987,9 @@ async def retain_batch(
     # The same hash is what serializes appends on a store that owns its documents: there is no row
     # to lock, so the store's write is a compare-and-set on it (``_append_expectation``).
     append_base_hash: str | None = None
+    # The stored body and the appended text, when this append became ONE item. Delta keeps the
+    # stored chunks as they are and re-cuts only the last one with the new text (#7212).
+    append_split: _AppendSplit | None = None
     is_append = update_mode == "append" and bool(effective_doc_id) and is_first_batch
 
     if is_append:
@@ -2068,6 +2057,8 @@ async def retain_batch(
                 if merged_filenames:
                     merged_item["attachment_filenames"] = merged_filenames
                 contents_dicts = [merged_item]
+                if existing_text and full_document_body is None:
+                    append_split = _AppendSplit(stored_body=existing_text, tail=join_document_parts(_parts[1:]))
             if existing_text or _merged_text is not None:
                 # Rebuild contents list to match
                 contents = _build_contents(contents_dicts, document_tags, bank_timezone(config))
@@ -2190,6 +2181,7 @@ async def retain_batch(
                 delta_full_body=_delta_full_body,
                 document_body_hash=document_body_hash,
                 append_base_hash=append_base_hash,
+                append_split=append_split,
                 attachment_loader=attachment_loader,
                 fact_filter=fact_filter,
                 vlm_config=vlm_config,
@@ -3051,6 +3043,17 @@ async def _streaming_retain_batch(
     # attribution, so texts from different banks must not share a request.
     coalescing_embedder = CoalescingEmbedder(embeddings_model)
 
+    # Each chunk's place in its own content item, for the prompt's "Chunk: i/n" line (#7305).
+    # A slice of an oversized document (`full_document_body` set) continues the document's numbering
+    # from `chunk_index_offset`, but its total is unknown: the slices are cut one at a time.
+    is_slice = full_document_body is not None
+    content_chunk_count: Counter[int] = Counter(chunk_to_content)
+    seen_per_content: Counter[int] = Counter()
+    chunk_position: list[int] = []
+    for content_idx in chunk_to_content:
+        chunk_position.append(seen_per_content[content_idx] + (chunk_index_offset if is_slice else 0))
+        seen_per_content[content_idx] += 1
+
     # ---- LLM Producer ----
     # Fires all chunk extractions as concurrent tasks (bounded by the LLM
     # semaphore inside fact_extraction to 32 concurrent).  As each completes
@@ -3075,6 +3078,8 @@ async def _streaming_retain_batch(
                 observation_scopes=source.observation_scopes,
                 context_before=before,
                 context_after=after,
+                document_chunk_index=chunk_position[global_idx],
+                document_chunk_count=None if is_slice else content_chunk_count[chunk_to_content[global_idx]],
             )
             # Attribute this chunk's extraction LLM call to its document, so the
             # trace row carries document_id (a document accrues one such trace
@@ -3420,10 +3425,14 @@ async def _streaming_retain_batch(
             f"processing {len(batch_extracted)} facts from {len(batch)} chunks"
         )
 
+        log_len_before_write = len(log_buffer)
+
         async def _run_mini_batch_db_work() -> None:
             # Allow clearing combined_content after the doc-tracking call so
             # subsequent batches don't carry the per-document text in memory.
             nonlocal combined_content
+            # Runs again after a deadlock: drop what the rolled-back attempt logged.
+            del log_buffer[log_len_before_write:]
             entity_resolver.discard_pending_stats()
             mb_start = time.perf_counter()
 
@@ -3619,11 +3628,6 @@ async def _streaming_retain_batch(
                             )
                             log_buffer.append(f"[streaming] Document {effective_doc_id} tracked (full content)")
                             document_cleared = True
-                        doc_tracking_done[0] = True
-                        # Memory: combined_content is no longer needed after
-                        # this first-batch tracking call. Release it so the
-                        # remaining consumer batches don't pin the string.
-                        combined_content = ""
                     else:
                         # --- Later batches: verify we still own the document ---
                         # If another request took over (cascade-deleted our doc and
@@ -3726,6 +3730,13 @@ async def _streaming_retain_batch(
 
                 logger.info(f"[streaming] Phase 2 (write transaction): {time.perf_counter() - p2_start:.3f}s")
 
+                # Only once the transaction committed: a deadlock rolls the tracking back,
+                # and the write runs again needing the full text.
+                if not doc_tracking_done[0]:
+                    doc_tracking_done[0] = True
+                    # Memory: the remaining consumer batches don't need the document text.
+                    combined_content = ""
+
                 # The write TXN above committed the transactional-outbox row in the
                 # same transaction as this batch's facts. Record it so the post-loop
                 # fallback doesn't queue a duplicate delivery.
@@ -3758,11 +3769,17 @@ async def _streaming_retain_batch(
                 for content_ids in batch_result_ids:
                     all_unit_ids.extend(content_ids)
 
+        # A deadlock victim's transaction rolled back, nothing else: write again with the
+        # facts already extracted. Failing the task instead makes the worker's retry pay for
+        # the LLM extraction again (#7218). This write was retried on every transient error
+        # until 5aa3de601 dropped it, expecting sorted inserts to prevent deadlocks; lock-order
+        # cycles still happen (#7216, #7217). Timeouts stay with the task-level retry: retrying
+        # them in place right away added I/O to an already struggling database.
         if db_semaphore is not None:
             async with db_semaphore:
-                await _run_mini_batch_db_work()
+                await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
         else:
-            await _run_mini_batch_db_work()
+            await retry_with_backoff(_run_mini_batch_db_work, retry_if=is_deadlock)
 
         # Memory: after DB write, clear the batch-local lists that hold extracted
         # facts and embedding vectors. These can be large (384 floats per fact ×
@@ -4103,6 +4120,7 @@ async def _try_delta_retain(
     delta_full_body: str | None = None,
     document_body_hash: str | None = None,
     append_base_hash: str | None = None,
+    append_split: "_AppendSplit | None" = None,
     attachment_loader: "RetainAttachmentLoader | None" = None,
     fact_filter: "RetainFactFilter | None" = None,
     vlm_config: "LLMConfig | None" = None,
@@ -4217,14 +4235,43 @@ async def _try_delta_retain(
     # like with like. It is None for an append, whose complete body is the already-prepended
     # `contents` — see the gate in `retain_batch`.
     step_start = time.perf_counter()
-    _diff_contents = [RetainContent(content=delta_full_body)] if delta_full_body is not None else contents
-    new_chunks_with_contents = _chunk_contents_for_delta(_diff_contents, config)
-    log_buffer.append(
-        f"[delta] Chunked new content: {len(new_chunks_with_contents)} chunks in {time.perf_counter() - step_start:.3f}s"
+    #
+    # An append whose stored chunks can be read keeps them as they are and re-cuts only the last
+    # one together with the new text (#7212). Re-cutting the whole body instead let any change to
+    # the chunker move every stored boundary, and the next append re-extracted most of the document.
+    frozen = (
+        await _frozen_append_chunks(
+            _delta_store, pool, bank_id, effective_doc_id, existing_chunks, append_split, config
+        )
+        if append_split is not None
+        else None
     )
+    if frozen is not None:
+        new_chunks_with_contents = frozen.texts
+    else:
+        _diff_contents = [RetainContent(content=delta_full_body)] if delta_full_body is not None else contents
+        new_chunks_with_contents = _chunk_contents_for_delta(_diff_contents, config)
+    # The re-cut last chunk holds text that was stored before this append. With no date on the item
+    # its facts would be dated now; give its pieces the date that chunk was first retained (#7212).
+    # ponytail: a piece mixing old and new text takes the OLD date, and the next append reads that
+    # date back, so every turn appended while the last chunk fills is dated when that chunk was
+    # first retained; date per turn if the gap matters.
+    recut_dates: dict[int, datetime] = {}
+    if frozen is not None and contents and contents[0].event_date_defaulted and contents[0].event_date is not None:
+        first_retained = await _first_retained_date(pool, bank_id, existing_chunks[-1].chunk_id)
+        if first_retained is not None:
+            first_retained = first_retained.astimezone(contents[0].event_date.tzinfo)
+            recut_dates = {idx: first_retained for idx in frozen.old_text_indices}
 
     existing_by_index = {c.chunk_index: c for c in existing_chunks}
-    new_hashes = {idx: chunk_storage.compute_chunk_hash(text) for idx, text in new_chunks_with_contents.items()}
+    new_hashes = (
+        frozen.hashes
+        if frozen is not None
+        else {idx: chunk_storage.compute_chunk_hash(text) for idx, text in new_chunks_with_contents.items()}
+    )
+    log_buffer.append(
+        f"[delta] Chunked new content: {len(new_hashes)} chunks in {time.perf_counter() - step_start:.3f}s"
+    )
 
     diff = _classify_chunk_diff(existing_by_index, new_hashes)
     unchanged_indices = diff.unchanged
@@ -4238,7 +4285,9 @@ async def _try_delta_retain(
         f"{len(removed_indices)} removed"
     )
 
-    if not unchanged_indices:
+    # A frozen append with no unchanged chunk is a one-chunk document: its plan is still exactly
+    # "re-cut the last chunk with the new text", so it stays on delta and keeps that chunk's date.
+    if not unchanged_indices and frozen is None:
         # `delta_full_body`, not `full_document_body`: this branch is the OVERSIZED REPLACEMENT
         # safety valve, and an append must not reach it. An append's `full_document_body` now
         # carries the complete body (stored base + tail), so it satisfies "strictly appends" by
@@ -4308,7 +4357,9 @@ async def _try_delta_retain(
         )
 
     # Build content items for only the changed/new chunks
-    delta_contents, delta_chunk_map = _build_delta_contents(contents, new_chunks_with_contents, chunks_to_process)
+    delta_contents, delta_chunk_map = _build_delta_contents(
+        contents, new_chunks_with_contents, chunks_to_process, recut_dates
+    )
 
     # Only bail out to the metadata-only path when there is genuinely nothing to WRITE — not
     # merely nothing to EXTRACT. A re-retain that only DELETES content (drop the last section of
@@ -4425,7 +4476,9 @@ async def _try_delta_retain(
         is_final = group_no == len(groups) - 1
         group_set = set(group)
         if len(groups) > 1:
-            delta_contents, delta_chunk_map = _build_delta_contents(contents, new_chunks_with_contents, group)
+            delta_contents, delta_chunk_map = _build_delta_contents(
+                contents, new_chunks_with_contents, group, recut_dates
+            )
             log_buffer.append(f"[delta] Batch {group_no + 1}/{len(groups)}: {len(group)} chunks")
         # Extract facts and generate embeddings (shared pipeline). Attribute these
         # extraction calls to the document so the delta re-retain's trace also binds
@@ -4746,11 +4799,13 @@ async def _try_delta_retain(
 
             return True
 
+        # Deadlock victim: write again with the facts already extracted, as the streaming
+        # path does — see the comment there for why only deadlocks (#7218).
         if db_semaphore is not None:
             async with db_semaphore:
-                delta_committed = await _run_delta_db_work()
+                delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
         else:
-            delta_committed = await _run_delta_db_work()
+            delta_committed = await retry_with_backoff(_run_delta_db_work, retry_if=is_deadlock)
         if not delta_committed:
             # The document moved while this delta was extracting. This batch wrote
             # nothing (earlier batches did, and stay); the streaming path redoes the
@@ -4955,6 +5010,164 @@ def _build_contents(
     return contents
 
 
+@dataclass
+class _AppendSplit:
+    """An append's two halves: the body stored before it and the text it adds."""
+
+    stored_body: str
+    tail: str
+
+
+def _alnum(text: str) -> str:
+    return "".join(ch for ch in text if ch.isalnum())
+
+
+def _json_tail_of(chunk: Any, body: Any) -> bool:
+    """Whether the parsed ``chunk`` is the end of the parsed ``body``: a cut keeps the other fields of
+    an entry it splits and cuts its largest field, so a string may be a suffix, a list ends with the
+    last item (itself possibly cut), a mapping carries each of its fields as an end of the body's."""
+    if isinstance(chunk, str) and isinstance(body, str):
+        return bool(chunk) and body.endswith(chunk)
+    if isinstance(chunk, list) and isinstance(body, list):
+        return bool(chunk) and bool(body) and _json_tail_of(chunk[-1], body[-1])
+    if isinstance(chunk, dict) and isinstance(body, dict):
+        return all(k in body and (v == body[k] or _json_tail_of(v, body[k])) for k, v in chunk.items())
+    return chunk == body
+
+
+def _json_entries(text: str) -> list[Any] | None:
+    """The entries of a JSON array, a lone JSON object or JSONL text; None when ``text`` is none."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        try:
+            parsed = [json.loads(line) for line in text.splitlines() if line.strip()]
+        except ValueError:
+            return None
+    if isinstance(parsed, dict):
+        return [parsed]
+    return parsed if isinstance(parsed, list) and parsed else None
+
+
+def _entries_end(chunk_entries: list[Any], body_entries: list[Any]) -> bool:
+    """Whether ``chunk_entries`` are the last entries of ``body_entries``, entry by entry. The first
+    and the last may be the end of an entry the cut split; every one between must be whole."""
+    if len(body_entries) < len(chunk_entries):
+        return False
+    tail = body_entries[len(body_entries) - len(chunk_entries) :]
+    first_ok = chunk_entries[0] == tail[0] or _json_tail_of(chunk_entries[0], tail[0])
+    last_ok = chunk_entries[-1] == tail[-1] or _json_tail_of(chunk_entries[-1], tail[-1])
+    return first_ok and last_ok and chunk_entries[1:-1] == tail[1:-1]
+
+
+def _chunk_ends_body(body: str, chunk: str, previous: str | None = None) -> bool:
+    """Whether the stored ``chunk`` ends where the stored ``body`` ends. A partly written document
+    fails this: its last stored chunk sits mid-body, and the chunks after it still need extracting.
+
+    Structured text is compared parsed, so how either side was serialized (escapes, spacing) does not
+    matter, and entry by entry against the body's last entries, so a conversation that repeats a turn
+    ("continue") does not pass a middle chunk for the end. When the chunk starts with a whole entry,
+    such a turn can fill a chunk alone, so the ``previous`` chunk must also end the body just before
+    it. Anything else, including a piece an older chunker cut out of a JSON string, is compared by
+    the letters and digits it ends with."""
+    chunk_entries = _json_entries(chunk)
+    if chunk_entries is not None:
+        body_entries = _json_entries(body)
+        if body_entries is None or not _entries_end(chunk_entries, body_entries):
+            return False
+        starts_whole = chunk_entries[0] == body_entries[len(body_entries) - len(chunk_entries)]
+        previous_entries = _json_entries(previous) if previous is not None else None
+        if starts_whole and previous_entries is not None:
+            return _entries_end(previous_entries, body_entries[: len(body_entries) - len(chunk_entries)])
+        return True
+    chunk_tail = _alnum(chunk[-4000:])[-200:]
+    unescaped_body = join_document_parts([body])
+    return bool(chunk_tail) and any(_alnum(b[-4000:]).endswith(chunk_tail) for b in (body, unescaped_body))
+
+
+@dataclass
+class _FrozenAppend:
+    """An append's chunks with the stored ones kept as they are (#7212)."""
+
+    #: chunk index -> content hash, for every chunk of the document after this append
+    hashes: dict[int, str]
+    #: chunk index -> text, for the chunks this append extracts and their neighbours. Every chunk
+    #: when the store owns its documents: it rewrites the whole chunk list.
+    texts: dict[int, str]
+    #: indices of the re-cut pieces that hold text stored before this append
+    old_text_indices: list[int]
+
+
+async def _frozen_append_chunks(
+    store: "MemoriesExtension",
+    pool: Any,
+    bank_id: str,
+    document_id: str,
+    existing_chunks: list["ExistingChunk"],
+    append: _AppendSplit,
+    config: "HindsightConfig",
+) -> _FrozenAppend | None:
+    """Keep the stored chunks; re-cut only the last one with the new text. None to re-cut the whole body.
+
+    Only the last chunk is re-cut, so the chunker in use today decides nothing about the text before
+    it: a chunker change reaches new text and the one chunk the new text joins, and that chunk is
+    marked changed, so its facts are replaced by design.
+
+    Postgres reads only the last two chunks (the re-cut one and its neighbour, shown to extraction as
+    context); the earlier ones are kept by their stored hashes. A store that owns its documents keeps
+    every chunk text on the one record and rewrites the whole list, so it reads them all.
+    """
+    count = len(existing_chunks)
+    if [c.chunk_index for c in existing_chunks] != list(range(count)):
+        return None
+    first = 0 if store.store_owned_for(bank_id) else max(count - 2, 0)
+    page = await store.list_document_chunks(
+        backend=pool, fq_table=fq_table, bank_id=bank_id, document_id=document_id, limit=count - first, offset=first
+    )
+    texts = {item["chunk_index"]: item.get("chunk_text") or "" for item in (page or {}).get("items") or []}
+    last = count - 1
+    # The chunks read must be what their stored hashes say, and the last must end the stored body.
+    if sorted(texts) != list(range(first, count)) or any(
+        not texts[i] or chunk_storage.compute_chunk_hash(texts[i]) != existing_chunks[i].content_hash for i in texts
+    ):
+        return None
+    if not _chunk_ends_body(append.stored_body, texts[last], texts.get(last - 1)):
+        return None
+
+    recut = list(
+        _chunk_contents_for_delta(
+            [RetainContent(content=join_document_parts([texts[last], append.tail]))], config
+        ).values()
+    )
+    old_pieces = min(len(_chunk_contents_for_delta([RetainContent(content=texts[last])], config)), len(recut))
+    hashes = {c.chunk_index: c.content_hash or "" for c in existing_chunks[:last]}
+    del texts[last]
+    for offset, piece in enumerate(recut):
+        texts[last + offset] = piece
+        hashes[last + offset] = chunk_storage.compute_chunk_hash(piece)
+    return _FrozenAppend(hashes=hashes, texts=texts, old_text_indices=list(range(last, last + old_pieces)))
+
+
+async def _first_retained_date(pool: Any, bank_id: str, chunk_id: str) -> datetime | None:
+    """The earliest ``mentioned_at`` of the facts one stored chunk produced."""
+    from ..memories import get_memories
+
+    store = get_memories()
+
+    async def _read(conn: Any) -> datetime | None:
+        ids = await store.memory_ids_for_chunks(conn=conn, fq_table=fq_table, bank_id=bank_id, chunk_ids=[chunk_id])
+        memories = await store.get_memories(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=ids) if ids else []
+        dates = [
+            m.mentioned_at for m in memories if m.mentioned_at is not None and m.fact_type in ("world", "experience")
+        ]
+        return min(dates, default=None)
+
+    if store.store_owned_for(bank_id):
+        return await _read(None)
+    async with acquire_with_retry(pool) as conn:
+        return await _read(conn)
+
+
 def _chunk_contents_for_delta(contents: list[RetainContent], config) -> dict[int, str]:
     """
     Chunk contents the same way the streaming path does, returning a map of
@@ -4988,6 +5201,7 @@ def _build_delta_contents(
     original_contents: list[RetainContent],
     new_chunks_with_contents: dict[int, str],
     chunks_to_process: list[int],
+    event_dates: dict[int, datetime] | None = None,
 ) -> tuple[list[RetainContent], dict[int, int]]:
     """
     Build RetainContent items containing only the chunks that need processing.
@@ -5010,7 +5224,7 @@ def _build_delta_contents(
         delta_content = RetainContent(
             content=chunk_text,
             context=template_content.context,
-            event_date=template_content.event_date,
+            event_date=(event_dates or {}).get(original_chunk_idx, template_content.event_date),
             metadata=template_content.metadata,
             entities=template_content.entities,
             resolve_entities=template_content.resolve_entities,
@@ -5019,6 +5233,10 @@ def _build_delta_contents(
             # Unchanged neighbours too: an appended reply must see the turn it answers (#6645).
             context_before=new_chunks_with_contents.get(original_chunk_idx - 1, ""),
             context_after=new_chunks_with_contents.get(original_chunk_idx + 1, ""),
+            document_chunk_index=original_chunk_idx,
+            # The highest index, not the map's size: a frozen append reads only the document's last
+            # stored chunks, so the map can hold fewer entries than the document has chunks.
+            document_chunk_count=max(new_chunks_with_contents) + 1,
         )
         delta_contents.append(delta_content)
         delta_chunk_map[len(delta_contents) - 1] = original_chunk_idx

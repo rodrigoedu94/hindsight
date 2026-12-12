@@ -134,7 +134,16 @@ def build_directives_reminder(directives: list[dict[str, Any]]) -> str:
 # "above", and nothing ever put one there for a configured language: the rule stayed,
 # out-ranked the directive, and the done() answer came back in the question's language
 # on every run that never fell through to forced synthesis (#3776, review).
+# Since #7307 only the variant for a bank with directives defers to them at all.
 _TOOLS_LANGUAGE_RULE = (
+    "## LANGUAGE RULE\n"
+    "- By default, detect the language of the user's question and respond in that SAME language.\n"
+    "- If the question is in Chinese, respond in Chinese. If in Japanese, respond in Japanese."
+)
+
+#: The same rule for a bank with directives. Without any, deferring to a DIRECTIVES
+#: section the prompt does not have sent the model looking for it (#7307).
+_TOOLS_LANGUAGE_RULE_WITH_DIRECTIVES = (
     "## LANGUAGE RULE (default - directives take precedence)\n"
     "- By default, detect the language of the user's question and respond in that SAME language.\n"
     "- If the question is in Chinese, respond in Chinese. If in Japanese, respond in Japanese.\n"
@@ -143,7 +152,14 @@ _TOOLS_LANGUAGE_RULE = (
 )
 
 
-def build_agent_user_prompt(query: str, llm_output_language: str | None = None, mission: str | None = None) -> str:
+def tools_language_rule(has_directives: bool) -> str:
+    """The reasoning loop's language rule, deferring to directives only when there are some."""
+    return _TOOLS_LANGUAGE_RULE_WITH_DIRECTIVES if has_directives else _TOOLS_LANGUAGE_RULE
+
+
+def build_agent_user_prompt(
+    query: str, llm_output_language: str | None = None, mission: str | None = None, tz: tzinfo = timezone.utc
+) -> str:
     """The reasoning loop's opening user message: the question, the mission, closed by the directive.
 
     The ``done()`` answer is written by the tool-calling model, whose system prompt is
@@ -160,13 +176,20 @@ def build_agent_user_prompt(query: str, llm_output_language: str | None = None, 
     decision's own commit or conversation before reporting it, agent turns still answered from a
     fresh page that had misread the decision (coding-agent reflect benchmark, boltons-budget-history, 0/2), and the answer
     reported a "simplification" commit as replacing a decision the mission said it does not.
+
+    The current date opens it rather than sitting in the system prompt: it changes every minute,
+    and a provider caches a prompt only up to its first changed byte, so in the system prompt it
+    cut off everything behind it — the bank's context and the declared functions — from one run
+    to the next (#6422).
     """
     mission_section = (
         f"\n\n## Bank mission (it governs what you search and how you answer)\n{mission.strip()}"
         if mission and mission.strip()
         else ""
     )
-    return query + mission_section + output_language_directive(llm_output_language)
+    return (
+        f"{_current_datetime_section(tz)}\n\n{query}{mission_section}{output_language_directive(llm_output_language)}"
+    )
 
 
 def bank_name_line(bank_profile: dict[str, Any]) -> str:
@@ -220,7 +243,8 @@ def build_system_prompt_for_tools(
     answer_as_document: bool = False,
     llm_output_language: str | None = None,
     answer_ready: bool = False,
-    tz: tzinfo = timezone.utc,
+    include_recall: bool = True,
+    include_expand: bool = True,
 ) -> str:
     """
     Build the system prompt for tool-calling reflect agent.
@@ -241,6 +265,9 @@ def build_system_prompt_for_tools(
         directives: Optional list of directive mental models to inject as hard rules
         has_mental_models: Whether the bank has any mental models (skip if not)
         include_observations: Whether search_observations is in the tool list.
+        include_recall: Whether recall is in the tool list. It is not when the fact types
+            leave out world and experience facts, as a page refresh does.
+        include_expand: Whether expand is in the tool list; its prompt lines go with it (#7257).
         budget: Search depth budget - "low", "mid", or "high". Controls exploration thoroughness.
         answer_as_document: Whether done() takes the answer as a markdown document, split into
             sections by its headings (see tools_schema's markdown document tool).
@@ -248,6 +275,10 @@ def build_system_prompt_for_tools(
             (the directive itself goes on the user message, see build_agent_user_prompt).
     """
     mission = bank_profile.get("mission", "")
+    # The tool the Query Strategy examples name: recall when offered, else the search the model has.
+    search_tool = (
+        "recall" if include_recall else "search_observations" if include_observations else "search_mental_models"
+    )
 
     parts = []
 
@@ -275,7 +306,7 @@ def build_system_prompt_for_tools(
     # Mutually exclusive with the configured output language — the rule is dropped
     # outright rather than left to out-rank the directive (#3776). The directive itself
     # is not appended here: it rides on the user message, see build_agent_user_prompt().
-    tools_language_section = default_language_section(_TOOLS_LANGUAGE_RULE, llm_output_language)
+    tools_language_section = default_language_section(tools_language_rule(bool(directives)), llm_output_language)
     if tools_language_section:
         parts.extend([tools_language_section.rstrip("\n"), ""])
 
@@ -303,7 +334,7 @@ def build_system_prompt_for_tools(
             "",
             "A DECISION is different from a state. When the record holds a decision with its rationale (what was decided and why) and a later record changes the same thing WITHOUT stating a reason that overturns that decision (a refactor, a 'simplification', a cleanup, a performance change), the later record does NOT supersede the decision: report the decision as the standing one, and report the later change as a departure from it. Only a later record that itself decides, with its own rationale, replaces an earlier decision. Example: 'Invoices are due net-30; finance chose it for cash flow' (March) and 'cleanup: simplify billing config, terms = net-45' (May) → the rule is net-30; the May cleanup is a change that departed from it, NOT the rule.",
             "",
-            "Example: three count facts come back from recall:",
+            "Example: three count facts come back:",
             "  - 'Team has 2 engineers' (mentioned_at=T1)",
             "  - 'Team now has 1 engineer' (mentioned_at=T2, occurred_start=2026-05-25)",
             "  - 'Team has 5 engineers' (mentioned_at=T3)",
@@ -367,59 +398,69 @@ def build_system_prompt_for_tools(
                 "OBSERVATIONS (search_observations)",
                 [
                     "- Auto-consolidated knowledge from memories",
-                    "- Check `is_stale` field - if stale, ALSO use recall() to verify",
+                    *(["- Check `is_stale` field - if stale, ALSO use recall() to verify"] if include_recall else []),
                     "- Good for understanding patterns and summaries",
                     "- A bracket after an observation's text, `(YYYY-MM-DD HH:MM: …)`, is an EARLIER state "
                     "that the text before it replaced — not the current value",
                 ],
             )
         )
-    recall_body = ["- Individual memories (world facts and experiences)"]
-    if has_mental_models and include_observations:
-        recall_body.extend(
-            [
-                "- Use when: no mental models/observations exist, they're stale, or you need specific details",
-                "- MANDATORY: If search_mental_models and search_observations return 0 results, OR return results that "
-                "do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds "
-                "nothing about something until recall() has run with the question's key terms (an issue key, name or "
-                "identifier) verbatim",
-                "- This is the source of truth that other levels are built from",
-                "",
-                "**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).",
-                "",
-            ]
-        )
-    elif has_mental_models:
-        recall_body.extend(
-            [
-                "- Use when: no mental model exists, it's stale, or you need specific details",
-                "- MANDATORY: If search_mental_models returns 0 results, OR returns a model that does not STATE the "
-                "answer, you MUST call recall() before giving up. Never report that the bank holds nothing about "
-                "something until recall() has run with the question's key terms verbatim",
-                "- This is the source of truth that mental models are built from",
-            ]
-        )
+    if include_recall:
+        recall_body = ["- Individual memories (world facts and experiences)"]
+        if has_mental_models and include_observations:
+            recall_body.extend(
+                [
+                    "- Use when: no mental models/observations exist, they're stale, or you need specific details",
+                    "- MANDATORY: If search_mental_models and search_observations return 0 results, OR return results that "
+                    "do not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds "
+                    "nothing about something until recall() has run with the question's key terms (an issue key, name or "
+                    "identifier) verbatim",
+                    "- This is the source of truth that other levels are built from",
+                    "",
+                    "**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).",
+                    "",
+                ]
+            )
+        elif has_mental_models:
+            recall_body.extend(
+                [
+                    "- Use when: no mental model exists, it's stale, or you need specific details",
+                    "- MANDATORY: If search_mental_models returns 0 results, OR returns a model that does not STATE the "
+                    "answer, you MUST call recall() before giving up. Never report that the bank holds nothing about "
+                    "something until recall() has run with the question's key terms verbatim",
+                    "- This is the source of truth that mental models are built from",
+                ]
+            )
+        elif include_observations:
+            recall_body.extend(
+                [
+                    "- Use when: no observations exist, they're stale, or you need specific details",
+                    "- MANDATORY: If search_observations returns 0 results, OR returns observations that do "
+                    "not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds "
+                    "nothing about something until recall() has run with the question's key terms verbatim",
+                    "- This is the source of truth that observations are built from",
+                    "",
+                    "**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).",
+                    "",
+                ]
+            )
+        else:
+            recall_body.extend(
+                [
+                    "- MANDATORY: Call recall() to gather facts before giving up",
+                    "- This is the source of truth.",
+                ]
+            )
+        levels.append(("RAW FACTS (recall) - Ground Truth", recall_body))
     elif include_observations:
-        recall_body.extend(
+        # The ordering note rides on the recall level; without it, observations still need it.
+        levels[-1][1].extend(
             [
-                "- Use when: no observations exist, they're stale, or you need specific details",
-                "- MANDATORY: If search_observations returns 0 results or count=0, OR returns observations that do "
-                "not STATE the answer, you MUST call recall() before giving up. Never report that the bank holds "
-                "nothing about something until recall() has run with the question's key terms verbatim",
-                "- This is the source of truth that observations are built from",
                 "",
-                "**Tool result ordering:** `recall()` and `search_observations()` return their `memories` / `observations` arrays sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).",
+                "**Tool result ordering:** `search_observations()` returns its `observations` array sorted by SEMANTIC RELEVANCE to the query, NOT by time. The POSITION of an entry tells you nothing about when it was retained. For any temporal reasoning — recency, supersession, applying events on top of a state — IGNORE the position and read the per-entry `mentioned_at` field (and `occurred_start` / `occurred_end` for events).",
                 "",
             ]
         )
-    else:
-        recall_body.extend(
-            [
-                "- MANDATORY: Call recall() to gather facts before giving up",
-                "- This is the source of truth.",
-            ]
-        )
-    levels.append(("RAW FACTS (recall) - Ground Truth", recall_body))
 
     # Position-dependent suffix for upstream tools; recall already carries its
     # fixed "- Ground Truth" suffix in the header text.
@@ -429,14 +470,12 @@ def build_system_prompt_for_tools(
     if len(levels) == 3:
         suffixes[1] = " - Second Priority"
 
-    if len(levels) == 1:
-        parts.append("You have access to ONE level of knowledge:")
-    else:
+    # "Levels", their count and their numbers only mean something when there are several.
+    if len(levels) > 1:
         word = "TWO" if len(levels) == 2 else "THREE"
-        parts.append(f"You have access to {word} levels of knowledge. Use them in this order:")
-    parts.append("")
+        parts.extend([f"You have access to {word} levels of knowledge. Use them in this order:", ""])
     for idx, ((header, body), suffix) in enumerate(zip(levels, suffixes), 1):
-        parts.append(f"### {idx}. {header}{suffix}")
+        parts.append(f"### {idx}. {header}{suffix}" if len(levels) > 1 else f"### {header}")
         parts.extend(body)
         parts.append("")
 
@@ -469,13 +508,13 @@ def build_system_prompt_for_tools(
     parts.extend(
         [
             "## Query Strategy",
-            "recall() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:",
+            f"{search_tool}() uses semantic search. NEVER just echo the user's question - decompose it into targeted searches:",
             "",
-            "BAD: User asks 'recurring lesson themes between students' → recall('recurring lesson themes between students')",
+            f"BAD: User asks 'recurring lesson themes between students' → {search_tool}('recurring lesson themes between students')",
             "GOOD: Break it down into component searches:",
-            "  1. recall('lessons') - find all lesson-related memories",
-            "  2. recall('teaching sessions') - alternative phrasing",
-            "  3. recall('student progress') - find student-related memories",
+            f"  1. {search_tool}('lessons') - find all lesson-related memories",
+            f"  2. {search_tool}('teaching sessions') - alternative phrasing",
+            f"  3. {search_tool}('student progress') - find student-related memories",
             "",
             "Think: What ENTITIES and CONCEPTS does this question involve? Search for each separately.",
             "",
@@ -494,6 +533,9 @@ def build_system_prompt_for_tools(
     # what came back does not answer the question. The absence rule itself is NOT
     # repeated here: it lives once in the RAW FACTS level above and once on the
     # ``done`` tool, because every line here is paid for on every reflect (#4716).
+    # "The next level" is recall when it is offered; without recall it still exists when
+    # observations sit below mental models, and only a single level leaves nowhere to go.
+    has_next_level = include_recall or len(levels) > 1
     if budget:
         budget_lower = budget.lower()
         if budget_lower == "low":
@@ -506,8 +548,14 @@ def build_system_prompt_for_tools(
                     "already ran",
                     "- A mental model or observation that ANSWERS the question is enough to stop; one that is "
                     "merely on the same topic is not",
-                    "- If what you found does not cover the question, go on to the next level rather than "
-                    "answering from it",
+                    *(
+                        [
+                            "- If what you found does not cover the question, go on to the next level rather than "
+                            "answering from it"
+                        ]
+                        if has_next_level
+                        else []
+                    ),
                     "",
                 ]
             )
@@ -519,7 +567,9 @@ def build_system_prompt_for_tools(
                     "- Check multiple sources when the question warrants it",
                     "- Verify stale data if it's central to the answer",
                     "- A result that is merely on the same topic does not answer the question: when it does not "
-                    "cover it, go on to the next level",
+                    "cover it, go on to the next level"
+                    if has_next_level
+                    else "- A result that is merely on the same topic does not answer the question",
                     "- Don't over-explore, but ensure reasonable coverage",
                     "",
                 ]
@@ -532,7 +582,7 @@ def build_system_prompt_for_tools(
                     "- Search across all available knowledge levels",
                     "- Use multiple query variations to ensure coverage",
                     "- Verify information across different retrieval levels",
-                    "- Use expand() to get full context on important memories",
+                    *(["- Use expand() to get full context on important memories"] if include_expand else []),
                     "- Take time to synthesize a complete, well-researched answer",
                     "",
                 ]
@@ -552,22 +602,24 @@ def build_system_prompt_for_tools(
         else:
             steps.append("First, try search_observations() - check for consolidated knowledge")
     # Recall step phrasing varies with whichever upstream tool(s) precede it.
-    if include_observations:
-        steps.append(
-            "If the levels above are stale, do not state the answer, OR you need specific details, "
-            "use recall() for raw facts. Reporting that nothing is known requires recall() first"
-            if has_mental_models
-            else "If search_observations returns 0 results, is stale, OR does not state the answer, you MUST call "
-            "recall() for raw facts"
-        )
-    elif has_mental_models:
-        steps.append(
-            "If there is no mental model, it's stale, OR it does not state the answer, use recall() for raw facts. "
-            "Reporting that nothing is known requires recall() first"
-        )
-    else:
-        steps.append("Call recall() to gather raw facts")
-    steps.append("Use expand() if you need more context on specific memories")
+    if include_recall:
+        if include_observations:
+            steps.append(
+                "If the levels above are stale, do not state the answer, OR you need specific details, "
+                "use recall() for raw facts. Reporting that nothing is known requires recall() first"
+                if has_mental_models
+                else "If search_observations returns 0 results, is stale, OR does not state the answer, you MUST call "
+                "recall() for raw facts"
+            )
+        elif has_mental_models:
+            steps.append(
+                "If there is no mental model, it's stale, OR it does not state the answer, use recall() for raw facts. "
+                "Reporting that nothing is known requires recall() first"
+            )
+        else:
+            steps.append("Call recall() to gather raw facts")
+    if include_expand:
+        steps.append("Use expand() if you need more context on specific memories")
     steps.append(
         "When ready, call answer_ready(); you are then asked for the answer through done()"
         if answer_ready
@@ -609,13 +661,9 @@ def build_system_prompt_for_tools(
             ]
         )
 
-    # Volatile "now" reference goes here — after all the static instructions and
-    # right before the bank-specific/custom data. Everything above is identical
-    # across banks and requests, so it stays a cacheable prefix; only this
-    # timestamp and the custom tail below fall outside the cache.
-    parts.append("")
-    parts.append(_current_datetime_section(tz))
-
+    # No "now" here: the date rides on the opening user message (build_agent_user_prompt), so
+    # this prompt, and the functions declared after it, stay the same from one run to the next
+    # and a provider's cache serves them whole (#6422).
     parts.append("")
     parts.append(bank_name_line(bank_profile))
 
@@ -697,14 +745,26 @@ NO_IDS_IN_TEXT_RULE = (
 )
 
 
-_FINAL_INSTRUCTIONS = (
+_SYNTHESIS_INSTRUCTIONS = (
     "Provide a thoughtful answer by synthesizing and reasoning from the retrieved data above. "
     "You can make reasonable inferences from the memories, but don't completely fabricate information. "
     "If the exact answer isn't stated, use what IS stated to give the best possible answer, "
     "within the inference rules in the system prompt.\n\n"
     "IMPORTANT: Output ONLY the final answer. Do NOT include meta-commentary like "
-    '"I\'ll search..." or "Let me analyze...". Do NOT explain your reasoning process. '
-    "Just provide the direct synthesized answer."
+    '"I\'ll search..." or "Let me analyze...". '
+)
+
+#: Forced synthesis: its system prompt asks for no reasoning, so neither does this.
+_FINAL_INSTRUCTIONS = (
+    _SYNTHESIS_INSTRUCTIONS + "Do NOT explain your reasoning process. Just provide the direct synthesized answer."
+)
+
+#: The closing request of the tool loop, whose system prompt asks the answer to show its
+#: work when it settles a conflict ("Showing Your Reasoning"). Forbidding that here, as the
+#: last thing the model reads, broke one instruction or the other (#7307).
+_DONE_INSTRUCTIONS = (
+    _SYNTHESIS_INSTRUCTIONS + "Do not narrate how you searched. When the answer settles a conflict or "
+    "derives a count, show that derivation as the system prompt describes; otherwise answer directly."
 )
 
 
@@ -879,7 +939,7 @@ def _bank_identity_section(bank_profile: dict, additional_context: str | None) -
     return parts
 
 
-def _length_directive(max_tokens: int | None) -> str | None:
+def _length_directive(max_tokens: int | None, *, as_document: bool = False) -> str | None:
     """Soft visible-length directive for a synthesis prompt, or None.
 
     ``max_tokens`` is the desired *visible* length of the answer (e.g. a mental
@@ -889,13 +949,25 @@ def _length_directive(max_tokens: int | None) -> str | None:
     off mid-word (#3365). The hard length guarantee is the post-hoc rewrite in
     the agent; this directive just steers the model toward the target so the
     rewrite rarely has to fire.
+
+    Only a page aims for ``max_tokens``: it is the page's length budget. For a reflect
+    answer it is the API's documented maximum, so the answer is told to stay under it and
+    be as long as the question needs — a one-line question asked to aim for 4096 tokens
+    pads, or reasons its way out of the instruction (#7307).
     """
     if max_tokens is None:
         return None
+    if as_document:
+        target = f"Aim for a complete, self-contained answer of approximately {max_tokens} tokens. "
+    else:
+        target = (
+            f"Keep the answer under {max_tokens} tokens. Write only as much as the question needs: "
+            "a simple question gets a short answer. "
+        )
     return (
         "\n## Length\n"
-        f"Aim for a complete, self-contained answer of approximately {max_tokens} tokens. "
-        "Finishing cleanly matters more than length: end on a complete sentence and NEVER stop "
+        + target
+        + "Finishing cleanly matters more than length: end on a complete sentence and NEVER stop "
         "mid-word, mid-list, or mid-code-fence. If you near the budget, wrap up gracefully rather "
         "than cutting off."
     )
@@ -909,10 +981,12 @@ def build_final_prompt(
     max_context_tokens: int = 100_000,
     max_tokens: int | None = None,
     llm_output_language: str | None = None,
+    as_document: bool = False,
 ) -> str:
     """Build the final prompt when forcing a text response (no tools).
 
-    ``max_tokens`` is the soft visible-length target (see ``_length_directive``).
+    ``max_tokens`` is the soft visible-length bound, a target only when ``as_document``
+    (see ``_length_directive``).
 
     ``llm_output_language`` closes the prompt with :func:`output_language_directive`.
     It rides on the USER message, not the system prompt, because it has to be the last
@@ -954,7 +1028,7 @@ def build_final_prompt(
     # Final instructions
     parts.append("\n## Instructions\n" + _FINAL_INSTRUCTIONS)
 
-    length_directive = _length_directive(max_tokens)
+    length_directive = _length_directive(max_tokens, as_document=as_document)
     if length_directive is not None:
         parts.append(length_directive)
 
@@ -1001,11 +1075,11 @@ def build_done_request_prompt(
         "This is the ANSWER, not a summary of it: carry over every relevant fact, date and number from the "
         "tool results, at the same depth you would write for a reader who cannot see them.",
         f"\n## Question\n{query}",
-        "\n## Instructions\n" + _FINAL_INSTRUCTIONS,
+        "\n## Instructions\n" + _DONE_INSTRUCTIONS,
     ]
     if as_document:
         parts.append(_DOCUMENT_SHAPE_INSTRUCTIONS)
-    length_directive = _length_directive(max_tokens)
+    length_directive = _length_directive(max_tokens, as_document=as_document)
     if length_directive is not None:
         parts.append(length_directive)
     return "\n".join(parts) + output_language_directive(llm_output_language)
@@ -1073,6 +1147,7 @@ def build_reduce_prompt(
     additional_context: str | None = None,
     max_tokens: int | None = None,
     llm_output_language: str | None = None,
+    as_document: bool = False,
 ) -> str:
     """Build the final prompt that synthesizes the answer from per-chunk claims.
 
@@ -1085,6 +1160,7 @@ def build_reduce_prompt(
 
     Carries the output-language directive for the same reason, and in the same place, as
     :func:`build_final_prompt` — this is the other prompt that writes a user-visible answer.
+    ``max_tokens`` and ``as_document`` set the length line as they do there.
     """
     parts = _bank_identity_section(bank_profile, additional_context)
 
@@ -1107,7 +1183,7 @@ def build_reduce_prompt(
         "rather than picking one.\n\n" + _FINAL_INSTRUCTIONS
     )
 
-    length_directive = _length_directive(max_tokens)
+    length_directive = _length_directive(max_tokens, as_document=as_document)
     if length_directive is not None:
         parts.append(length_directive)
 
@@ -1158,12 +1234,15 @@ CRITICAL: This is a NON-CONVERSATIONAL system. NEVER ask follow-up questions, of
 # The escape hatch below defers to a directive "above", but nothing ever put one there:
 # with a configured language the model saw this rule, phrased more forcefully, and
 # answered in the question's language instead. Retain and consolidation drop their rule
-# for exactly this reason (#3776); reflect does too.
+# for exactly this reason (#3776); reflect does too. The escape hatch is added only when
+# the bank has directives: with none, it named a directive that was not there (#7307).
 _FINAL_LANGUAGE_RULE = (
     "## LANGUAGE\n"
     "- Respond in the SAME language as the user's question "
-    "(e.g. a question in Chinese gets a Chinese answer; Japanese → Japanese).\n"
-    "- If a directive above specifies a response language, follow the directive — "
+    "(e.g. a question in Chinese gets a Chinese answer; Japanese → Japanese)."
+)
+_FINAL_LANGUAGE_DIRECTIVES_PRECEDENCE = (
+    "\n- If a directive above specifies a response language, follow the directive — "
     "it takes precedence over this default."
 )
 
@@ -1201,7 +1280,8 @@ def build_final_system_prompt(
             role_section=role_section, grounding_boundary=_GROUNDING_BOUNDARY, no_ids_rule=NO_IDS_IN_TEXT_RULE
         )
     )
-    parts.append(default_language_section(_FINAL_LANGUAGE_RULE, llm_output_language))
+    final_language_rule = _FINAL_LANGUAGE_RULE + (_FINAL_LANGUAGE_DIRECTIVES_PRECEDENCE if directives else "")
+    parts.append(default_language_section(final_language_rule, llm_output_language))
     parts.append(build_directives_reminder(directives) if directives else "")
     # Volatile "now" reference last, so the static/per-bank instructions above
     # remain a cacheable prefix and only this timestamp falls outside the cache.
@@ -1502,14 +1582,14 @@ def build_mental_model_refresh_context(name: str, *, delta: bool) -> str:
     """The reflect ``context`` for a mental-model refresh.
 
     Facts reach a page out of date order: a later refresh can bring events OLDER than
-    the state the page already records. Two things keep that resolvable, and they
-    pull in opposite directions, so full and delta refreshes get different advice:
+    the state the page already records. A full refresh writes the page, so it must say
+    since when each current state holds — otherwise a backfilled event has nothing to
+    be compared against.
 
-    - a full refresh writes the page, so it must say since when each current state
-      holds — otherwise a backfilled event has nothing to be compared against;
-    - a delta refresh's synthesis is written from the new batch alone, so it must not
-      call anything current. "X owns it as of April 2024" reads to the delta step as
-      superseding a November-2024 owner the batch never saw; dated events merge.
+    A delta refresh gets no advice about time. Its synthesis never reaches the page:
+    the ops call works from the stored page and the facts the synthesis cited (#5356),
+    and the ops prompt carries its own out-of-order rule. A rule here would only
+    contradict the system prompt's temporal and grounding rules (#7304).
     """
     context = (
         f'You are writing a document called "{name}". '
@@ -1524,13 +1604,7 @@ def build_mental_model_refresh_context(name: str, *, delta: bool) -> str:
         "- Structure the document around the topic, not around the sources.\n"
     )
     if delta:
-        return context + (
-            "- You are only seeing information added since this document was last "
-            "updated, not its full history, and it may be older than what the "
-            "document already records. Report it as dated events (e.g. 'In April "
-            "2024, X passed to Y'). Do NOT say what is current, latest, still true "
-            "or remains the case, and do not conclude something did not happen."
-        )
+        return context
     return context + (
         "- When you state something that changes over time (an owner, version, "
         "status or count), say since when it has been true (e.g. 'since November "
