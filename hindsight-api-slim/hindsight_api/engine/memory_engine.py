@@ -7284,6 +7284,38 @@ class MemoryEngine(MemoryEngineInterface):
             pass
         return stats
 
+    async def _close_model_providers(self) -> None:
+        """Close optional provider resources (such as Oracle in-DB ONNX pools) on this loop."""
+        from .oracle_indb import close_pools_for_loop
+
+        reranker = getattr(self, "_cross_encoder_reranker", None)
+        fallback = getattr(reranker, "fallback", None)
+        targets = (
+            getattr(self, "embeddings", None),
+            getattr(self, "cross_encoder", None),
+            getattr(reranker, "cross_encoder", None),
+            getattr(fallback, "cross_encoder", None),
+        )
+        seen: set[int] = set()
+        for target in targets:
+            if target is None or id(target) in seen:
+                continue
+            seen.add(id(target))
+            aclose_fn = getattr(target, "aclose", None)
+            if not callable(aclose_fn):
+                continue
+            try:
+                result = aclose_fn()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as e:
+                logger.warning(f"Error closing model provider {type(target).__name__}: {e}")
+
+        try:
+            await close_pools_for_loop(asyncio.get_running_loop())
+        except Exception as e:
+            logger.warning(f"Error closing Oracle in-DB ONNX pools: {e}")
+
     async def close(self):
         """Close the connection pool and shutdown background workers."""
         logger.info("close() started")
@@ -7334,10 +7366,12 @@ class MemoryEngine(MemoryEngineInterface):
             self._webhook_client = None
 
         # Embedding, reranker and LLM provider clients have no close hook of their
-        # own; close the aiohttp sessions they opened on this loop.
+        # own; close the aiohttp sessions they opened on this loop, plus any
+        # provider-owned resources (e.g. Oracle in-DB ONNX pools).
         from .aiohttp_session import close_loop_sessions
 
         await close_loop_sessions()
+        await self._close_model_providers()
 
         if self._read_backend is not None and self._read_backend is not self._backend:
             await self._read_backend.shutdown()

@@ -337,8 +337,7 @@ class OracleInDbClient:
                 conn = await asyncio.wait_for(pool.acquire(), timeout=acquire_timeout)
                 acquired.append((conn, apply_call_timeout(conn, timeout)))
         except BaseException:
-            for conn, prev_timeout in acquired:
-                await self._release(pool, conn, prev_timeout)
+            await self._release_prewarm_conns(pool, acquired, set())
             raise
         return acquired
 
@@ -366,8 +365,12 @@ class OracleInDbClient:
         discarded: set[int],
     ) -> None:
         for idx, (conn, prev_timeout) in enumerate(acquired):
-            if idx not in discarded:
+            if idx in discarded:
+                continue
+            try:
                 await self._release(pool, conn, prev_timeout)
+            except Exception as exc:
+                logger.warning("OracleInDbClient: failed to release prewarmed connection %d: %s", idx, exc)
 
     @staticmethod
     def _raise_first_probe_error(results: list[BaseException | None]) -> None:

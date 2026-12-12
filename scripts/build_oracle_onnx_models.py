@@ -260,9 +260,9 @@ def _rerank_pair_subgraphs(max_seq_len: int) -> tuple[Any, Any]:
     import onnx
 
     content_budget = max(2, max_seq_len - _SPECIAL_TOKENS_PER_PAIR)
-    # Cap query tokens to half of the content budget so even 400+ token queries
-    # always preserve document tokens and the trailing <eos> token.
-    max_query_tokens = max(1, content_budget // 2)
+    # Guarantee each side at least half of the content budget when both overflow,
+    # while letting a long query use unused document budget when query + doc <= B.
+    half_budget = max(1, content_budget // 2)
 
     sub_pair = onnx.parser.parse_graph(
         f"""
@@ -272,13 +272,16 @@ pair_row (int64[La] ra, int64[La] ma, int64[Lb] rb, int64[Lb] mb)
     c0 = Constant <value = int64[1] {{0}}> ()
     c1 = Constant <value = int64[1] {{1}}> ()
     c2 = Constant <value = int64[1] {{2}}> ()
-    cmax_q = Constant <value = int64[1] {{{max_query_tokens}}}> ()
+    chalf = Constant <value = int64[1] {{{half_budget}}}> ()
     cbudget = Constant <value = int64[1] {{{content_budget}}}> ()
     len_a_full = ReduceSum <keepdims = 1> (ma, c0)
     len_b_full = ReduceSum <keepdims = 1> (mb, c0)
     va_full = Slice (ra, c1, len_a_full, c0)
     vb_full = Slice (rb, c1, len_b_full, c0)
-    va = Slice (va_full, c0, cmax_q, c0)
+    len_d = Shape (vb_full)
+    rem_for_q = Sub (cbudget, len_d)
+    q_budget = Max (chalf, rem_for_q)
+    va = Slice (va_full, c0, q_budget, c0)
     len_a_kept = Shape (va)
     doc_budget = Sub (cbudget, len_a_kept)
     vb = Slice (vb_full, c0, doc_budget, c0)
@@ -539,8 +542,10 @@ def _check_rerank_reference(
         _open_ort_session(reference_path).run(["output"], {"input_a": queries, "input_b": docs})[0],
         "Reference reranker",
     ).reshape(-1)
-    if (float(ref_scores[0]) > float(ref_scores[1])) != (float(scores[0]) > float(scores[1])):
+    if (float(ref_scores[0]) - float(ref_scores[1])) * (float(scores[0]) - float(scores[1])) <= 0:
         raise RuntimeError("Reranker pairwise ordering disagrees with reference model")
+    if (float(ref_scores[2]) - float(ref_scores[3])) * (float(scores[2]) - float(scores[3])) <= 0:
+        raise RuntimeError("Reranker long-query pairwise ordering disagrees with reference model")
     return round(float(max(abs(ref_scores - scores))), 4)
 
 
@@ -676,10 +681,10 @@ def load_into_oracle(onnx_path: Path, upload: OracleUploadSpec) -> None:
                 _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
                 raise
 
-            _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
             _drop_oracle_model_quietly(cur, validated, oracledb.DatabaseError)
             _load_oracle_model_blob(cur, validated, blob_bytes, upload.kind)
             _smoke_probe_oracle_model(cur, validated, upload.kind, upload.expected_dim)
+            _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
         finally:
             cur.close()
     finally:

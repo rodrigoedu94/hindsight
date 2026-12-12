@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import array
 import asyncio
+import sys
 import threading
 import types
 from typing import Any
@@ -216,6 +217,47 @@ async def test_prewarm_waits_for_slow_probe_before_releasing_connection() -> Non
 
 
 @pytest.mark.asyncio
+async def test_prewarm_release_failure_still_attempts_all_acquired_connections() -> None:
+    """First pool.release failure must not leak remaining prewarmed connections."""
+    cur1 = Mock(execute=AsyncMock(), fetchone=AsyncMock(return_value=(1.0,)), close=Mock())
+    cur2 = Mock(execute=AsyncMock(), fetchone=AsyncMock(return_value=(1.0,)), close=Mock())
+    c1 = Mock(
+        spec=["call_timeout", "close", "cursor"], call_timeout=11, close=AsyncMock(), cursor=Mock(return_value=cur1)
+    )
+    c2 = Mock(
+        spec=["call_timeout", "close", "cursor"], call_timeout=22, close=AsyncMock(), cursor=Mock(return_value=cur2)
+    )
+    it = iter([c1, c2])
+    released_conns: list[Mock] = []
+
+    async def flaky_release(conn: Mock) -> None:
+        released_conns.append(conn)
+        if conn is c1:
+            raise RuntimeError("transient release error")
+
+    pool = Mock(
+        max=2,
+        acquire=AsyncMock(side_effect=lambda: next(it)),
+        release=AsyncMock(side_effect=flaky_release),
+        drop=AsyncMock(),
+    )
+    client = OracleInDbClient(
+        "oracle://u:p@localhost:1521/FREEPDB1",
+        max_concurrent=2,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_REL_FAIL", min_sessions=2),
+    )
+
+    with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
+        warmed = await client.prewarm_sessions(2, "SELECT 1 FROM DUAL", {}, timeout=2.0)
+
+    assert warmed == 2
+    assert pool.release.await_count == 2
+    assert released_conns == [c1, c2]
+    assert c1.call_timeout == 11
+    assert c2.call_timeout == 22
+
+
+@pytest.mark.asyncio
 async def test_explicit_pool_shutdown_per_loop_and_provider_aclose() -> None:
     """Finding #3: aclose() and close_pools_for_loop() close pools and clear registry entries."""
     loop = asyncio.get_running_loop()
@@ -250,6 +292,49 @@ async def test_explicit_pool_shutdown_per_loop_and_provider_aclose() -> None:
         assert loop not in oracle_indb._loop_pools
         assert loop not in oracle_indb._pool_init_locks
         assert loop not in oracle_indb._pool_prewarm_locks
+
+
+@pytest.mark.asyncio
+async def test_memory_engine_close_closes_oracle_onnx_pools_without_oracledb() -> None:
+    """MemoryEngine.close() must close both Oracle ONNX pools without requiring oracledb imported."""
+    from hindsight_api.engine.memory_engine import MemoryEngine
+
+    loop = asyncio.get_running_loop()
+    await close_pools_for_loop(loop)
+
+    created: list[_BoundedMockPool] = []
+
+    def fake_create_pool_async(**kwargs: Any) -> _BoundedMockPool:
+        pool = _BoundedMockPool(max_size=int(kwargs["max"]))
+        created.append(pool)
+        return pool
+
+    fake_oracledb = Mock(create_pool_async=fake_create_pool_async)
+    dsn = "oracle://u:p@localhost:1521/FREEPDB1"
+    emb = OracleInDbEmbeddings(database_url=dsn, model_name="HS_EMBED_1")
+    ce = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_1")
+
+    with patch("hindsight_api.engine.oracle_indb._import_oracledb", return_value=fake_oracledb):
+        assert emb._client is not None and ce._client is not None
+        await emb._client._get_pool()
+        await ce._client._get_pool()
+
+    assert len(created) == 2
+    assert len(oracle_indb._loop_pools[loop]) == 2
+
+    engine = MemoryEngine(
+        db_url="postgresql://localhost/hindsight_test",
+        memory_llm_provider="none",
+        embeddings=emb,
+        cross_encoder=ce,
+        skip_llm_verification=True,
+    )
+    with patch.dict(sys.modules, {"oracledb": None}):
+        await engine.close()
+
+    assert created[0].closed is True
+    assert created[1].closed is True
+    assert loop not in oracle_indb._loop_pools
 
 
 @pytest.mark.asyncio
@@ -408,6 +493,31 @@ def test_extract_query_focused_window_preserves_date_and_term_under_utf8_byte_bu
 
     fallback = extract_query_focused_window("unrelated", "doc1 long text", max_chars=10)
     assert fallback == "doc1 long "
+
+
+def test_extract_query_focused_window_max_chars_64_preserves_date_and_emoji_cluster() -> None:
+    """max_chars=64 reserves [Date: ...] and clusters hits using UTF-8 byte spans."""
+    date_header = "[Date: October 15, 2026 (2026-10-15)] "  # 38 chars/bytes (> 64 // 2)
+    doc = f"{date_header}{'filler ' * 12}alpha 😀😀😀 beta{' tail' * 12}"
+
+    window = extract_query_focused_window("alpha beta", doc, max_chars=64, max_bytes=80)
+    assert window.startswith(date_header)
+    assert "alpha" in window
+    assert "beta" in window
+    assert len(window) <= 64
+    assert len(window.encode("utf-8")) <= 80
+
+    # When a hit pair is separated by too many 4-byte emojis for max_bytes, UTF-8 byte
+    # clustering avoids centering between them and instead picks the tighter cluster.
+    short_date = "[Date: 2026-10-15] "  # 19 chars/bytes
+    emoji_gap = "😀" * 10  # 10 chars, 40 UTF-8 bytes
+    doc_emoji = f"{short_date}alpha {emoji_gap} beta {'filler ' * 12}alpha 😀 beta{' tail' * 8}"
+    window_bytes = extract_query_focused_window("alpha beta", doc_emoji, max_chars=64, max_bytes=64)
+    assert window_bytes.startswith(short_date)
+    assert "alpha" in window_bytes
+    assert "beta" in window_bytes
+    assert len(window_bytes) <= 64
+    assert len(window_bytes.encode("utf-8")) <= 64
 
 
 def test_partition_balanced_batches_and_dedupe_pairs() -> None:

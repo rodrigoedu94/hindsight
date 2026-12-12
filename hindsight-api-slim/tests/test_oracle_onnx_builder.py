@@ -31,8 +31,9 @@ class _FakeUploadDbError(Exception):
 
 
 class _FakeStagedCursor:
-    def __init__(self, *, fail_staging_probe: bool) -> None:
+    def __init__(self, *, fail_staging_probe: bool, fail_target_load: bool = False) -> None:
         self.fail_staging_probe = fail_staging_probe
+        self.fail_target_load = fail_target_load
         self.ops: list[tuple[str, str]] = []
         self._last_op = ""
 
@@ -41,8 +42,11 @@ class _FakeStagedCursor:
 
     def execute(self, sql: str, params: dict[str, Any]) -> None:
         if "LOAD_ONNX_MODEL" in sql:
-            self.ops.append(("LOAD", str(params["m"])))
+            model = str(params["m"])
+            self.ops.append(("LOAD", model))
             self._last_op = "LOAD"
+            if self.fail_target_load and not model.startswith("HS_RERANK_1_STG_"):
+                raise _FakeUploadDbError("ORA-40222 target load failure")
         elif "DROP_ONNX_MODEL" in sql:
             self.ops.append(("DROP", str(params["m"])))
             self._last_op = "DROP"
@@ -60,8 +64,14 @@ class _FakeStagedCursor:
         pass
 
 
-def _run_staged_upload(mod: Any, onnx_file: Path, *, fail_staging_probe: bool) -> list[tuple[str, str]]:
-    cur = _FakeStagedCursor(fail_staging_probe=fail_staging_probe)
+def _run_staged_upload(
+    mod: Any,
+    onnx_file: Path,
+    *,
+    fail_staging_probe: bool,
+    fail_target_load: bool = False,
+) -> list[tuple[str, str]]:
+    cur = _FakeStagedCursor(fail_staging_probe=fail_staging_probe, fail_target_load=fail_target_load)
     conn = Mock(cursor=Mock(return_value=cur), close=Mock())
     fake_oracledb = types.SimpleNamespace(
         DB_TYPE_BLOB="BLOB",
@@ -76,6 +86,9 @@ def _run_staged_upload(mod: Any, onnx_file: Path, *, fail_staging_probe: bool) -
     with patch.dict(sys.modules, {"oracledb": fake_oracledb}):
         if fail_staging_probe:
             with pytest.raises(RuntimeError, match="non-finite"):
+                mod.load_into_oracle(onnx_file, upload)
+        elif fail_target_load:
+            with pytest.raises(_FakeUploadDbError, match="ORA-40222"):
                 mod.load_into_oracle(onnx_file, upload)
         else:
             mod.load_into_oracle(onnx_file, upload)
@@ -130,6 +143,12 @@ def test_verify_rejects_nan_bad_dim_bad_parity_and_collapsed_long_query(tmp_path
         res = mod.verify_onnx_locally(dummy_model, "rerank")
     assert res["long_query_delta"] > 0
 
+    inverted_long = Mock(run=Mock(return_value=[np.array([4.5, -3.2, -4.1, 3.8], dtype=np.float32)]))
+    ref_rerank = Mock(run=Mock(return_value=[np.array([4.5, -3.2, 3.8, -4.1], dtype=np.float32)]))
+    with patch.object(mod, "_open_ort_session", side_effect=[inverted_long, ref_rerank]):
+        with pytest.raises(RuntimeError, match="long-query pairwise ordering disagrees"):
+            mod.verify_onnx_locally(dummy_model, "rerank", spec=mod.VerifySpec(reference_onnx_path=ref_path))
+
 
 def test_staged_upload_preserves_target_on_failure_and_promotes_on_success(tmp_path: Path) -> None:
     """Finding #6: load_into_oracle validates a staging model first and never drops target on failure."""
@@ -143,16 +162,25 @@ def test_staged_upload_preserves_target_on_failure_and_promotes_on_success(tmp_p
     assert failed_ops[2] == ("DROP", failed_ops[0][1])
     assert all(name != "HS_RERANK_1" for _, name in failed_ops)
 
+    target_load_failed_ops = _run_staged_upload(mod, onnx_file, fail_staging_probe=False, fail_target_load=True)
+    stg_rollback = target_load_failed_ops[0][1]
+    assert target_load_failed_ops == [
+        ("LOAD", stg_rollback),
+        ("PROBE", stg_rollback),
+        ("DROP", "HS_RERANK_1"),
+        ("LOAD", "HS_RERANK_1"),
+    ]
+
     ok_ops = _run_staged_upload(mod, onnx_file, fail_staging_probe=False)
     stg = ok_ops[0][1]
     assert stg.startswith("HS_RERANK_1_STG_")
     assert ok_ops == [
         ("LOAD", stg),
         ("PROBE", stg),
-        ("DROP", stg),
         ("DROP", "HS_RERANK_1"),
         ("LOAD", "HS_RERANK_1"),
         ("PROBE", "HS_RERANK_1"),
+        ("DROP", stg),
     ]
 
 
@@ -204,3 +232,41 @@ def test_rerank_pair_subgraph_preserves_document_tokens_for_long_query() -> None
     assert not np.array_equal(ids1, ids2)
     assert [5001, 5002, 5003, 5004] == ids1[-5:-1].tolist()
     assert [9001, 9002, 9003, 9004] == ids2[-5:-1].tolist()
+
+
+def test_rerank_pair_subgraph_dynamic_budget_distinguishes_260_token_query_tails() -> None:
+    """Dynamic budget keeps full ~260-token queries (civil vs penal) when query + doc <= 509."""
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    mod = _load_builder_module()
+
+    sub_pair, _ = mod._rerank_pair_subgraphs(max_seq_len=512)
+    model = onnx.helper.make_model(sub_pair, opset_imports=[onnx.helper.make_opsetid("", 17)])
+    model.ir_version = 8
+    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+
+    shared_prefix = list(range(1000, 1259))  # 259 shared tokens
+    ra_civil = np.array([204, *shared_prefix, 7777], dtype=np.int64)  # 260 query tokens
+    ra_penal = np.array([204, *shared_prefix, 8888], dtype=np.int64)  # 260 query tokens
+    ma = np.ones_like(ra_civil, dtype=np.int64)
+    rb_short_doc = np.array([204, 5001, 5002], dtype=np.int64)  # 2 doc tokens -> 260 + 2 + 3 = 265/512
+    mb_short_doc = np.ones_like(rb_short_doc, dtype=np.int64)
+
+    ids_civil, len_civil = sess.run(None, {"ra": ra_civil, "ma": ma, "rb": rb_short_doc, "mb": mb_short_doc})
+    ids_penal, len_penal = sess.run(None, {"ra": ra_penal, "ma": ma, "rb": rb_short_doc, "mb": mb_short_doc})
+
+    assert int(len_civil[0]) == len(ids_civil) == 265
+    assert int(len_penal[0]) == len(ids_penal) == 265
+    assert not np.array_equal(ids_civil, ids_penal)
+    assert int(ids_civil[260]) == 7777
+    assert int(ids_penal[260]) == 8888
+    assert ids_civil[-4:].tolist() == [1, 5001, 5002, 1]
+
+    # When both exceed B=509, query gets half (254) and document gets remaining (255) + 3 special = 512.
+    ra_overflow = np.array([204, *range(2000, 2400)], dtype=np.int64)
+    rb_overflow = np.array([204, *range(3000, 3400)], dtype=np.int64)
+    ma_over = np.ones_like(ra_overflow, dtype=np.int64)
+    mb_over = np.ones_like(rb_overflow, dtype=np.int64)
+    ids_over, len_over = sess.run(None, {"ra": ra_overflow, "ma": ma_over, "rb": rb_overflow, "mb": mb_over})
+    assert int(len_over[0]) == len(ids_over) == 512
+    assert ids_over[0] == 2 and ids_over[255] == 1 and ids_over[-1] == 1

@@ -24,7 +24,14 @@ _DATE_HEADER_RE = re.compile(r"^(\[Date:[^\]]+\]\s*)")
 _QUERY_TERM_RE = re.compile(r"\w+")
 _MIN_QUERY_TERM_LEN = 3
 _WORD_BOUNDARY_LOOKAHEAD = 30
-_CLUSTER_TAIL_MARGIN = 32
+
+
+@dataclass(frozen=True, slots=True)
+class _TermHit:
+    char_start: int
+    char_end: int
+    byte_start: int
+    byte_end: int
 
 
 class _SingleflightLeaderCancelled(Exception):
@@ -44,33 +51,72 @@ def _truncate_utf8(text: str, max_bytes: int) -> str:
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
 
 
-def _find_term_hits(body_lower: str, query_terms: set[str]) -> list[int]:
-    hits: list[int] = []
+def _find_term_spans(body: str, query_terms: set[str]) -> list[tuple[int, int]]:
+    body_lower = body.lower()
+    body_len = len(body)
+    spans: list[tuple[int, int]] = []
     for term in query_terms:
         start = 0
         while True:
             pos = body_lower.find(term, start)
             if pos == -1:
                 break
-            hits.append(pos)
+            if pos < body_len:
+                spans.append((pos, min(body_len, pos + len(term))))
             start = pos + len(term)
-    hits.sort()
+    spans.sort()
+    return spans
+
+
+def _advance_byte_offset(
+    body: str,
+    cursor: tuple[int, int],
+    span: tuple[int, int],
+) -> tuple[int, int, tuple[int, int]]:
+    prev_char, byte_pos = cursor
+    char_start, char_end = span
+    if char_start >= prev_char:
+        byte_start = byte_pos + _utf8_len(body[prev_char:char_start])
+        byte_end = byte_start + _utf8_len(body[char_start:char_end])
+        return byte_start, byte_end, (char_end, byte_end)
+    byte_start = byte_pos - _utf8_len(body[char_start:prev_char])
+    byte_end = byte_start + _utf8_len(body[char_start:char_end])
+    if char_end > prev_char:
+        return byte_start, byte_end, (char_end, byte_end)
+    return byte_start, byte_end, cursor
+
+
+def _build_term_hits(body: str, spans: list[tuple[int, int]]) -> list[_TermHit]:
+    hits: list[_TermHit] = []
+    cursor = (0, 0)
+    for char_start, char_end in spans:
+        byte_start, byte_end, cursor = _advance_byte_offset(body, cursor, (char_start, char_end))
+        hits.append(_TermHit(char_start, char_end, byte_start, byte_end))
     return hits
 
 
-def _best_cluster_midpoint(hits: list[int], budget: int) -> int:
-    span_limit = max(0, budget - _CLUSTER_TAIL_MARGIN)
+def _cluster_fits(first: _TermHit, last: _TermHit, char_budget: int, byte_budget: int | None) -> bool:
+    if last.char_end - first.char_start > char_budget:
+        return False
+    if byte_budget is not None and last.byte_end - first.byte_start > byte_budget:
+        return False
+    return True
+
+
+def _best_cluster_bounds(hits: list[_TermHit], char_budget: int, byte_budget: int | None) -> tuple[int, int]:
     best_count = 0
-    best_mid = hits[0]
+    best_bounds = (hits[0].char_start, hits[0].char_end)
     left = 0
-    for right, hit_pos in enumerate(hits):
-        while hit_pos - hits[left] > span_limit:
+    for right, hit in enumerate(hits):
+        while left < right and not _cluster_fits(hits[left], hit, char_budget, byte_budget):
             left += 1
+        if not _cluster_fits(hits[left], hit, char_budget, byte_budget):
+            continue
         count = right - left + 1
         if count > best_count:
             best_count = count
-            best_mid = (hits[left] + hit_pos) // 2
-    return best_mid
+            best_bounds = (hits[left].char_start, hit.char_end)
+    return best_bounds
 
 
 def _split_date_header(doc: str, max_chars: int, max_bytes: int | None) -> tuple[str, str]:
@@ -78,9 +124,9 @@ def _split_date_header(doc: str, max_chars: int, max_bytes: int | None) -> tuple
     if not match:
         return "", doc
     header = match.group(1)
-    if len(header) >= max_chars // 2:
+    if len(header) >= max_chars:
         return "", doc
-    if max_bytes is not None and _utf8_len(header) >= max_bytes // 2:
+    if max_bytes is not None and _utf8_len(header) >= max_bytes:
         return "", doc
     return header, doc[len(header) :]
 
@@ -89,14 +135,13 @@ def _extract_query_terms(query: str) -> set[str]:
     return {t for t in _QUERY_TERM_RE.findall(query.lower()) if len(t) >= _MIN_QUERY_TERM_LEN}
 
 
-def _snap_to_word_boundary(body: str, start: int) -> int:
+def _snap_to_word_boundary(body: str, start: int, *, max_start: int | None = None) -> int:
     if start <= 0:
         return 0
-    limit = min(len(body), start + _WORD_BOUNDARY_LOOKAHEAD)
+    max_pos = len(body) - 1 if max_start is None else min(len(body) - 1, max_start)
+    limit = min(len(body), start + _WORD_BOUNDARY_LOOKAHEAD, max_pos + 1)
     space_pos = body.find(" ", start, limit)
-    if space_pos != -1 and space_pos + 1 < len(body):
-        return space_pos + 1
-    return start
+    return space_pos + 1 if space_pos != -1 else start
 
 
 def _fit_utf8_centered(body: str, midpoint: int, char_budget: int, byte_budget: int) -> str:
@@ -134,12 +179,13 @@ def _is_empty_window_request(doc: str, max_chars: int, max_bytes: int | None) ->
     return max_bytes is not None and max_bytes <= 0
 
 
-def _select_body_window(body: str, hits: list[int], char_budget: int, byte_budget: int | None) -> str:
-    midpoint = _best_cluster_midpoint(hits, char_budget)
+def _select_body_window(body: str, hits: list[_TermHit], char_budget: int, byte_budget: int | None) -> str:
+    cluster_start, cluster_end = _best_cluster_bounds(hits, char_budget, byte_budget)
+    midpoint = (cluster_start + cluster_end) // 2
     if byte_budget is not None:
         return _fit_utf8_centered(body, midpoint, char_budget, byte_budget)
     raw_start = max(0, min(len(body) - char_budget, midpoint - char_budget // 2))
-    start = _snap_to_word_boundary(body, raw_start)
+    start = _snap_to_word_boundary(body, raw_start, max_start=cluster_start)
     return body[start : start + char_budget]
 
 
@@ -168,10 +214,11 @@ def extract_query_focused_window(
         return header + body
 
     query_terms = _extract_query_terms(query)
-    hits = _find_term_hits(body.lower(), query_terms) if query_terms else []
-    if not hits:
+    spans = _find_term_spans(body, query_terms) if query_terms else []
+    if not spans:
         return _fallback_prefix(doc, max_chars, max_bytes)
 
+    hits = _build_term_hits(body, spans)
     return header + _select_body_window(body, hits, char_budget, byte_budget)
 
 
