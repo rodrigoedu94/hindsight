@@ -265,9 +265,16 @@ class PostLoadStatsConfig:
 
 DEFAULT_POST_LOAD_STATS_CONFIG = PostLoadStatsConfig()
 
-_LAST_POST_LOAD_STATS_AT: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
-_INFLIGHT_POST_LOAD_STATS: weakref.WeakSet[Any] = weakref.WeakSet()
+_LAST_POST_LOAD_STATS_AT: weakref.WeakKeyDictionary[Any, dict[str, float]] = weakref.WeakKeyDictionary()
+_INFLIGHT_POST_LOAD_STATS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
 _BACKGROUND_POST_LOAD_STATS_TASKS: set[asyncio.Task[bool]] = set()
+_NIL_UUID_STR = "00000000-0000-0000-0000-000000000000"
+
+
+def _current_stats_schema() -> str:
+    from ..memory_engine import get_current_schema
+
+    return get_current_schema() or "public"
 
 
 async def gather_oracle_table_stats(
@@ -287,13 +294,15 @@ async def gather_oracle_table_stats(
     await conn.execute(plsql)
 
 
-def _can_start_post_load_stats(backend: Any, row_count: int, config: PostLoadStatsConfig) -> bool:
-    """Return True when post-load DBMS_STATS should run for *backend*."""
+def _can_start_post_load_stats(backend: Any, row_count: int, config: PostLoadStatsConfig, schema: str) -> bool:
+    """Return True when post-load DBMS_STATS should run for *(backend, schema)*."""
     if getattr(backend, "backend_type", None) != "oracle" or row_count < config.min_rows:
         return False
-    if backend in _INFLIGHT_POST_LOAD_STATS:
+    inflight = _INFLIGHT_POST_LOAD_STATS.get(backend)
+    if inflight is not None and schema in inflight:
         return False
-    last_run = _LAST_POST_LOAD_STATS_AT.get(backend)
+    last_by_schema = _LAST_POST_LOAD_STATS_AT.get(backend)
+    last_run = last_by_schema.get(schema) if last_by_schema is not None else None
     return last_run is None or (time.monotonic() - last_run) >= config.cooldown_s
 
 
@@ -306,16 +315,17 @@ async def maybe_gather_oracle_post_load_stats(
     """Gather Oracle optimizer stats post-commit when a bulk load meets *config.min_rows*.
 
     No-op on non-Oracle backends, small writes below *config.min_rows*, concurrent
-    in-flight gathers on the same backend, or calls within *config.cooldown_s*.
-    Runs best-effort on a fresh connection so stats collection never fails a write.
+    in-flight gathers on the same *(backend, schema)*, or calls within *config.cooldown_s*
+    of the previous attempt (including failed or timed-out attempts).
     """
-    if not _can_start_post_load_stats(backend, row_count, config):
+    schema = _current_stats_schema()
+    if not _can_start_post_load_stats(backend, row_count, config, schema):
         return False
-    _INFLIGHT_POST_LOAD_STATS.add(backend)
+    inflight = _INFLIGHT_POST_LOAD_STATS.setdefault(backend, set())
+    inflight.add(schema)
     try:
         async with backend.acquire() as conn:
             await gather_oracle_table_stats(conn, timeout=config.timeout)
-        _LAST_POST_LOAD_STATS_AT[backend] = time.monotonic()
         return True
     except Exception:
         logger.warning(
@@ -325,7 +335,9 @@ async def maybe_gather_oracle_post_load_stats(
         )
         return False
     finally:
-        _INFLIGHT_POST_LOAD_STATS.discard(backend)
+        # Record cooldown even on error/timeout so repeated retains do not pile up 30s timeouts.
+        _LAST_POST_LOAD_STATS_AT.setdefault(backend, {})[schema] = time.monotonic()
+        inflight.discard(schema)
 
 
 def schedule_oracle_post_load_stats(
@@ -335,7 +347,8 @@ def schedule_oracle_post_load_stats(
     config: PostLoadStatsConfig = DEFAULT_POST_LOAD_STATS_CONFIG,
 ) -> asyncio.Task[bool] | None:
     """Schedule post-load DBMS_STATS in the background without blocking request latency."""
-    if not _can_start_post_load_stats(backend, row_count, config):
+    schema = _current_stats_schema()
+    if not _can_start_post_load_stats(backend, row_count, config, schema):
         return None
     try:
         loop = asyncio.get_running_loop()
@@ -494,14 +507,23 @@ class LinkDeleteSpec:
     in_list_limit: int
 
 
+def _canonical_link_sort_key(row: Any) -> tuple[str, str, str, str, str]:
+    from_id = str(row["from_unit_id"])
+    to_id = str(row["to_unit_id"])
+    lo, hi = (from_id, to_id) if from_id <= to_id else (to_id, from_id)
+    entity_val = row.get("entity_id") if isinstance(row, dict) else row["entity_id"]
+    entity_key = str(entity_val) if entity_val is not None else _NIL_UUID_STR
+    return (lo, hi, str(row["link_type"]), entity_key, from_id)
+
+
 async def delete_unit_links_in_order(conn: Any, spec: LinkDeleteSpec) -> None:
-    """Delete Oracle ``memory_links`` rows in canonical pair order to prevent ORA-00060 deadlocks."""
+    """Delete Oracle ``memory_links`` rows in global canonical pair order to prevent ORA-00060."""
     keep = " AND NOT (link_type = ANY($3::text[]))" if spec.keep_link_types else ""
     sorted_unit_ids = sorted({str(uid) for uid in spec.unit_ids})
-    ordered_rows: list[tuple[str, Any, Any, Any, Any]] = []
+    collected: list[tuple[tuple[str, str, str, str, str], tuple[str, Any, Any, Any, Any]]] = []
     seen_rids: set[str] = set()
     select_sql = f"""
-        SELECT ROWIDTOCHAR(ROWID) AS rid, from_unit_id, to_unit_id, link_type
+        SELECT ROWIDTOCHAR(ROWID) AS rid, from_unit_id, to_unit_id, link_type, entity_id
         FROM {spec.table}
         WHERE bank_id = $2
           AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}
@@ -520,7 +542,10 @@ async def delete_unit_links_in_order(conn: Any, spec: LinkDeleteSpec) -> None:
             rid = str(row["rid"])
             if rid not in seen_rids:
                 seen_rids.add(rid)
-                ordered_rows.append((rid, spec.lit_bank_id, row["from_unit_id"], row["to_unit_id"], row["link_type"]))
+                delete_tuple = (rid, spec.lit_bank_id, row["from_unit_id"], row["to_unit_id"], row["link_type"])
+                collected.append((_canonical_link_sort_key(row), delete_tuple))
+    collected.sort(key=lambda item: item[0])
+    ordered_rows = [item[1] for item in collected]
     delete_sql = (
         f"DELETE FROM {spec.table} "
         "WHERE ROWID = CHARTOROWID($1) "

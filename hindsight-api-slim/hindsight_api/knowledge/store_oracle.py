@@ -212,17 +212,21 @@ class OracleKnowledgeStore(KnowledgeStore):
 
     def __init__(self, backend_provider: Any, config: Any | None = None) -> None:
         self._backend_provider = backend_provider
+        fallback_config: Any | None = None
         if config is None:
             from ..config import get_config
 
             effective_config: Any = get_config()
         elif isinstance(config, Mapping):
+            from ..config import get_config
+
             effective_config = dict(config)
+            fallback_config = get_config()
         else:
             effective_config = config
         self._config: Any = effective_config
         self._ready: dict[str, int] = {}
-        options = resolve_vector_search_options(self._config)
+        options = resolve_vector_search_options(self._config, fallback=fallback_config)
         self._vector_mode = options.mode
         self._vector_target_accuracy = options.target_accuracy
 

@@ -256,7 +256,7 @@ async def test_fold_sources_into_observation_oracle_aborts_on_text_drift_without
 
     assert ok is False
     assert conn.updates == []
-    assert conn.executemany_calls == []
+    assert [c for c in conn.executemany_calls if "observation_sources" in c.query.lower()] == []
 
 
 @pytest.mark.asyncio
@@ -360,15 +360,15 @@ async def test_fold_observation_into_twin_oracle_keeps_lock_order_and_normalizes
     assert conn.rows[twin_id].proof_count == 2
     assert conn.rows[twin_id].event_date == naive_event.replace(tzinfo=timezone.utc)
     assert conn.rows[twin_id].occurred_end == datetime(2026, 11, 18, 8, 0, tzinfo=timezone.utc)
-    assert conn.executemany_calls[0].rows == [(uuid.UUID(twin_id), src_live)]
+    posting_calls = [c for c in conn.executemany_calls if "observation_sources" in c.query.lower()]
+    assert len(posting_calls) == 1
+    assert posting_calls[0].rows == [(uuid.UUID(twin_id), src_live)]
 
-    # Sources locked before observations; both source and observation locks use ORDER BY id FOR UPDATE.
-    lock_queries = [q for q in conn.queries if "FOR " in q.upper()]
-    assert len(lock_queries) == 2
-    assert "ORDER BY ID" in lock_queries[0].upper()
-    assert "FOR UPDATE" in lock_queries[0].upper()
-    assert "ORDER BY ID" in lock_queries[1].upper()
-    assert "FOR UPDATE" in lock_queries[1].upper()
+    # Sources locked before observations; both use single-row PL/SQL FOR UPDATE in ascending id order.
+    lock_calls = [c for c in conn.executemany_calls if "FOR UPDATE" in c.query.upper()]
+    assert len(lock_calls) == 2
+    assert lock_calls[0].rows == [(str(src_live),), (str(src_dead),)]
+    assert lock_calls[1].rows == [(min(obs_id, twin_id),), (max(obs_id, twin_id),)]
 
     # Naive Oracle timestamp from obs_row was normalized to UTC before UPDATE bind.
     bound_event = conn.updates[0].event_date
@@ -418,7 +418,7 @@ async def test_fold_observation_into_twin_oracle_returns_false_if_twin_or_obs_dr
 
     assert ok is False
     assert conn.updates == []
-    assert conn.executemany_calls == []
+    assert [c for c in conn.executemany_calls if "observation_sources" in c.query.lower()] == []
 
 
 @pytest.mark.asyncio
@@ -467,7 +467,7 @@ async def test_fold_observation_into_twin_oracle_returns_false_if_obs_drifted_be
 
     assert ok is False
     assert conn.updates == []
-    assert conn.executemany_calls == []
+    assert [c for c in conn.executemany_calls if "observation_sources" in c.query.lower()] == []
     conn = AsyncMock()
     conn.backend_type = "postgresql"
     conn.fetchval = AsyncMock(return_value=uuid.UUID(int=1))

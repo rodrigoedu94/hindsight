@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from ...db._oracle_helpers import lock_rows_in_id_order
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...consolidation.consolidator import _TemporalBounds
 
@@ -177,26 +179,20 @@ async def fold_observation_into_twin(
     if not sources:
         return False
 
-    # Oracle maps FOR SHARE to exclusive FOR UPDATE; sort binds and rows by id so
-    # concurrent folds with overlapping sources never invert lock order and deadlock.
+    # Lock sources and observation rows one-by-one in ascending id order via PL/SQL (#7388).
     ordered_sources = sorted(set(sources), key=lambda uid: uid.bytes)
+    await lock_rows_in_id_order(conn, mu, [str(uid) for uid in ordered_sources])
     live_rows = await conn.fetch(
-        f"SELECT id FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2 ORDER BY id FOR UPDATE",
-        ordered_sources,
-        bank_id,
+        f"SELECT id FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2", ordered_sources, bank_id
     )
     live = {str(r["id"]) for r in live_rows}
     if not any(str(mid) in live for mid in sources):
         return False
 
+    await lock_rows_in_id_order(conn, mu, sorted({str(obs_uuid), str(twin_uuid)}))
     locked_rows = await conn.fetch(
-        f"""
-        SELECT id, text, source_memory_ids, event_date, occurred_start, occurred_end, mentioned_at
-        FROM {mu}
-        WHERE bank_id = $1 AND id IN ($2, $3)
-        ORDER BY id
-        FOR UPDATE
-        """,
+        f"SELECT id, text, source_memory_ids, event_date, occurred_start, occurred_end, mentioned_at "
+        f"FROM {mu} WHERE bank_id = $1 AND id IN ($2, $3) ORDER BY id",
         bank_id,
         obs_uuid,
         twin_uuid,

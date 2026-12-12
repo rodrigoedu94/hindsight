@@ -56,6 +56,11 @@ def _is_oracle_deadlock(exc: BaseException) -> bool:
     return False
 
 
+def is_deadlock_error(exc: BaseException) -> bool:
+    """Return True only for PostgreSQL 40P01 or Oracle ORA-00060 deadlocks."""
+    return type(exc).__name__ == "DeadlockDetectedError" or _is_oracle_deadlock(exc)
+
+
 def _is_retryable(exc: BaseException) -> bool:
     """Check if an exception is retryable (transient connection issue)."""
     if isinstance(exc, (OSError, ConnectionError, asyncio.TimeoutError)):
@@ -70,6 +75,8 @@ async def retry_with_backoff(
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_delay: float = DEFAULT_BASE_DELAY,
     max_delay: float = DEFAULT_MAX_DELAY,
+    *,
+    retry_predicate=None,
 ):
     """
     Execute an async function with exponential backoff retry.
@@ -86,12 +93,13 @@ async def retry_with_backoff(
     Raises:
         The last exception if all retries fail
     """
+    should_retry = _is_retryable if retry_predicate is None else retry_predicate
     last_exception = None
     for attempt in range(max_retries + 1):
         try:
             return await func()
         except Exception as e:
-            if not _is_retryable(e):
+            if not should_retry(e):
                 raise
             last_exception = e
             if attempt < max_retries:
