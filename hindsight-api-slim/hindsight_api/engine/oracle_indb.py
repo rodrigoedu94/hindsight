@@ -1,9 +1,10 @@
 """Shared async Oracle AI Database 26ai helper for in-database ONNX models.
 
 Both :class:`OracleInDbEmbeddings` (``VECTOR_EMBEDDING``) and
-:class:`OracleInDbCrossEncoder` (``PREDICTION``) share this pool and query
-helpers so they reuse one async connection pool per ``(event_loop, dsn)`` and
-validate SQL model identifiers identically.
+:class:`OracleInDbCrossEncoder` (``PREDICTION``) use :class:`OracleInDbClient`
+with **isolated per-model connection pools**. Oracle 26ai caches only one active
+ONNX runtime model per database session PGA, so sharing one pool across embed
+and rerank models evicts and cold-reloads both models on every recall.
 """
 
 from __future__ import annotations
@@ -14,8 +15,21 @@ import re
 import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
+from .._oracle_config import (
+    DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
+    DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
+    DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
+    DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
+)
+from ._oracle_indb_perf import (
+    QueryEmbeddingCache,
+    dedupe_pairs,
+    extract_query_focused_window,
+    partition_balanced_batches,
+)
 from .aiohttp_session import LoopLocal
 from .cross_encoder import CrossEncoderModel
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
@@ -36,6 +50,7 @@ logger = logging.getLogger(__name__)
 _ORACLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
 ORACLE_RERANK_MAX_BYTES = 4000
 ORACLE_EMBED_MAX_BYTES = 32000
+_MAX_AUTO_PREWARM_SESSIONS = 4
 _loop_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = weakref.WeakKeyDictionary()
 _pool_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
 
@@ -85,8 +100,16 @@ def _resolve_indb_statement_cache_size() -> int:
     return configured if configured > 0 else 50
 
 
+@dataclass(frozen=True, slots=True)
+class OraclePoolSpec:
+    """Pool isolation and sizing parameters for an :class:`OracleInDbClient`."""
+
+    pool_key: str | None = None
+    min_sessions: int = 1
+
+
 class OracleInDbClient:
-    """Lightweight per-loop async Oracle client for in-DB ONNX SQL calls."""
+    """Lightweight per-loop async Oracle client with per-model pool isolation for ONNX SQL calls."""
 
     def __init__(
         self,
@@ -94,34 +117,46 @@ class OracleInDbClient:
         *,
         schema: str | None = None,
         max_concurrent: int = 4,
+        pool_spec: OraclePoolSpec | None = None,
     ) -> None:
+        spec = pool_spec or OraclePoolSpec()
         self.database_url = database_url
         self.schema = schema if schema and schema.lower() != "public" else None
         self.max_concurrent = max(1, max_concurrent)
+        self.pool_key = spec.pool_key
+        self.min_sessions = max(1, spec.min_sessions)
+        self._pool_cache_key = f"{database_url}\0{spec.pool_key}" if spec.pool_key else database_url
         self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
         self._default_schema: str | None = None
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
         pools = _loop_pools.setdefault(loop, {})
-        if self.database_url in pools:
-            return pools[self.database_url]
+        if self._pool_cache_key in pools:
+            return pools[self._pool_cache_key]
 
         lock = _pool_init_locks.setdefault(loop, asyncio.Lock())
         async with lock:
-            if self.database_url in pools:
-                return pools[self.database_url]
+            if self._pool_cache_key in pools:
+                return pools[self._pool_cache_key]
             oracledb = _import_oracledb()
             kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
             stmtcachesize = _resolve_indb_statement_cache_size()
+            pool_max = max(self.min_sessions, self.max_concurrent, 2) if self.pool_key else max(4, self.max_concurrent)
+            pool_min = min(self.min_sessions, pool_max)
             pool = oracledb.create_pool_async(
                 **kwargs,
-                min=1,
-                max=max(4, self.max_concurrent),
+                min=pool_min,
+                max=pool_max,
                 stmtcachesize=stmtcachesize,
             )
-            pools[self.database_url] = pool
-            logger.info("OracleInDbClient: created async pool (max=%s)", max(4, self.max_concurrent))
+            pools[self._pool_cache_key] = pool
+            logger.info(
+                "OracleInDbClient: created async pool (key=%s, min=%d, max=%d)",
+                self.pool_key or "default",
+                pool_min,
+                pool_max,
+            )
             return pool
 
     async def _resolve_default_schema(self, conn: Any) -> str:
@@ -194,6 +229,64 @@ class OracleInDbClient:
             else:
                 cur.close()
 
+    async def _probe_prewarm_conn(
+        self,
+        pool: Any,
+        conn: Any,
+        sql: str,
+        params: dict[str, Any],
+        discarded: set[int],
+        idx: int,
+    ) -> None:
+        await self._apply_schema(conn)
+        cur = conn.cursor()
+        try:
+            await cur.execute(sql, params)
+            await cur.fetchone()
+        except asyncio.CancelledError:
+            discarded.add(idx)
+            with suppress(Exception):
+                cur.close()
+            await self._discard(pool, conn)
+            raise
+        except BaseException:
+            with suppress(Exception):
+                cur.close()
+            raise
+        cur.close()
+
+    async def prewarm_sessions(
+        self,
+        count: int,
+        sql: str,
+        params: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> int:
+        """Warm *count* distinct pooled sessions concurrently so ONNX models stay resident in PGA."""
+        target = max(0, count)
+        if target == 0:
+            return 0
+        pool = await self._get_pool()
+        acquired: list[tuple[Any, int | None]] = []
+        discarded: set[int] = set()
+        try:
+            for _ in range(target):
+                conn = await pool.acquire()
+                acquired.append((conn, apply_call_timeout(conn, timeout)))
+
+            await asyncio.gather(
+                *(
+                    self._probe_prewarm_conn(pool, conn, sql, params, discarded, idx)
+                    for idx, (conn, _) in enumerate(acquired)
+                )
+            )
+            return len(acquired)
+        finally:
+            for idx, (conn, prev_timeout) in enumerate(acquired):
+                if idx not in discarded:
+                    await self._release(pool, conn, prev_timeout)
+
     async def verify_mining_model(self, model_name: str, expected_function: str) -> None:
         """Confirm *model_name* is loaded in Oracle with *expected_function*."""
         async with self._cursor() as cur:
@@ -253,19 +346,38 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         max_concurrent: int = 4,
         max_chars: int = 4000,
         timeout: float = 60.0,
+        query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
+        prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
     ) -> None:
         self.model_name = validate_oracle_model_name(model_name)
         self.batch_size = max(1, batch_size)
         self.max_concurrent = max(1, max_concurrent)
         self.max_chars = max(1, max_chars)
         self.timeout = timeout
+        self.query_focus_window = query_focus_window
+        self.prewarm_sessions = max(0, prewarm_sessions)
         self._database_url = database_url
         self._schema = schema
         self._client: OracleInDbClient | None = (
-            OracleInDbClient(database_url, schema=schema, max_concurrent=self.max_concurrent) if database_url else None
+            OracleInDbClient(
+                database_url,
+                schema=schema,
+                max_concurrent=self.max_concurrent,
+                pool_spec=OraclePoolSpec(
+                    pool_key=f"rerank:{self.model_name}",
+                    min_sessions=self._target_prewarm_sessions(),
+                ),
+            )
+            if database_url
+            else None
         )
         self._slots: LoopLocal[asyncio.Semaphore] | None = None
         self._initialized = False
+
+    def _target_prewarm_sessions(self) -> int:
+        if self.prewarm_sessions > 0:
+            return min(self.prewarm_sessions, self.max_concurrent)
+        return min(self.max_concurrent, _MAX_AUTO_PREWARM_SESSIONS)
 
     @property
     def provider_name(self) -> str:
@@ -277,6 +389,12 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
             self._slots = LoopLocal(lambda: asyncio.Semaphore(limit))
         return self._slots.get()
 
+    async def _maybe_prewarm(self, probe_sql: str, probe_params: dict[str, Any]) -> int:
+        target = self._target_prewarm_sessions()
+        if target <= 1 or not isinstance(self._client, OracleInDbClient):
+            return 1
+        return await self._client.prewarm_sessions(target, probe_sql, probe_params, timeout=self.timeout)
+
     async def initialize(self) -> None:
         if self._initialized:
             return
@@ -286,19 +404,34 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
                 "when HINDSIGHT_API_RERANKER_PROVIDER is 'oracle'"
             )
         await self._client.verify_mining_model(self.model_name, "REGRESSION")
-        probe = await self._client.fetch_single(
-            f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
-            {"q": "hindsight startup probe", "d": "hindsight startup probe"},
-        )
+        probe_sql = f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL"
+        probe_params = {"q": "hindsight startup probe", "d": "hindsight startup probe"}
+        probe = await self._client.fetch_single(probe_sql, probe_params)
         if probe is None:
             raise RuntimeError(f"Oracle PREDICTION({self.model_name}) probe returned NULL")
+        warmed = await self._maybe_prewarm(probe_sql, probe_params)
         self._initialized = True
-        logger.info("Reranker: Oracle in-DB model %s initialized (probe=%.4f)", self.model_name, float(probe))
+        logger.info(
+            "Reranker: Oracle in-DB model %s initialized (probe=%.4f, warmed_sessions=%d)",
+            self.model_name,
+            float(probe),
+            warmed,
+        )
 
     def _clip(self, value: str) -> str:
         return truncate_utf8_bytes(value[: self.max_chars], ORACLE_RERANK_MAX_BYTES)
 
-    async def _score_batch(self, batch: list[tuple[str, str]]) -> list[float]:
+    def _clip_pair(self, query: str, doc: str) -> tuple[str, str]:
+        clipped_q = truncate_utf8_bytes(query[: self.max_chars], ORACLE_RERANK_MAX_BYTES)
+        windowed_d = (
+            extract_query_focused_window(query, doc, self.max_chars)
+            if self.query_focus_window
+            else doc[: self.max_chars]
+        )
+        clipped_d = truncate_utf8_bytes(windowed_d, ORACLE_RERANK_MAX_BYTES)
+        return clipped_q, clipped_d
+
+    async def _score_clipped_batch(self, batch: list[tuple[str, str]]) -> list[float]:
         assert self._client is not None
         # The driver timeout applies per round trip. Bound the full fetch, including pool acquisition.
         fetch_timeout = self.timeout * 2
@@ -308,18 +441,19 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
                 score = await asyncio.wait_for(
                     self._client.fetch_single(
                         f"SELECT PREDICTION({self.model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
-                        {"q": self._clip(q), "d": self._clip(d)},
+                        {"q": q, "d": d},
                         timeout=self.timeout,
                     ),
                     timeout=fetch_timeout,
                 )
                 return [float(score)]
-            items = [{"q": self._clip(q), "d": self._clip(d)} for q, d in batch]
+            items = [{"q": q, "d": d} for q, d in batch]
             scores = await asyncio.wait_for(
                 self._client.fetch_json_table_batch(
                     f"SELECT jt.idx, PREDICTION({self.model_name} USING jt.q AS DATA1, jt.d AS DATA2) "
                     "FROM JSON_TABLE(:payload, '$[*]' COLUMNS "
-                    "(idx FOR ORDINALITY, q CLOB PATH '$.q', d CLOB PATH '$.d')) jt ORDER BY jt.idx",
+                    "(idx FOR ORDINALITY, q VARCHAR2(4000) PATH '$.q', d VARCHAR2(4000) PATH '$.d')) jt "
+                    "ORDER BY jt.idx",
                     items,
                     timeout=self.timeout,
                 ),
@@ -327,14 +461,25 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
             )
             return [float(s) for s in scores]
 
+    async def _score_batch(self, batch: list[tuple[str, str]]) -> list[float]:
+        clipped = [self._clip_pair(q, d) for q, d in batch]
+        return await self._score_clipped_batch(clipped)
+
+    @staticmethod
+    def _scatter_scores(batch_results: list[list[float]], index_map: list[int]) -> list[float]:
+        unique_scores = [score for batch_scores in batch_results for score in batch_scores]
+        return [unique_scores[idx] for idx in index_map]
+
     async def _predict(self, pairs: list[tuple[str, str]]) -> list[float]:
         if not self._initialized:
             raise RuntimeError("OracleInDbCrossEncoder not initialized. Call initialize() first.")
         if not pairs:
             return []
-        batches = [pairs[i : i + self.batch_size] for i in range(0, len(pairs), self.batch_size)]
-        results = await asyncio.gather(*(self._score_batch(batch) for batch in batches))
-        return [score for batch_scores in results for score in batch_scores]
+        clipped = [self._clip_pair(q, d) for q, d in pairs]
+        unique_pairs, index_map = dedupe_pairs(clipped)
+        batches = partition_balanced_batches(unique_pairs, self.batch_size, self.max_concurrent)
+        results = list(await asyncio.gather(*(self._score_clipped_batch(batch) for batch in batches)))
+        return self._scatter_scores(results, index_map)
 
 
 class OracleInDbEmbeddings(Embeddings):
@@ -351,6 +496,8 @@ class OracleInDbEmbeddings(Embeddings):
         dimensions: int | None = None,
         query_prefix: str = "",
         passage_prefix: str = "",
+        query_cache_size: int = DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
+        query_cache_ttl: float = DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
     ) -> None:
         self.model_name = validate_oracle_model_name(model_name)
         self.batch_size = max(1, batch_size)
@@ -362,10 +509,16 @@ class OracleInDbEmbeddings(Embeddings):
         self._explicit_dimensions = dimensions
         self._dimension: int | None = dimensions
         self._client: OracleInDbClient | None = (
-            OracleInDbClient(database_url, schema=schema, max_concurrent=self.max_concurrent_requests)
+            OracleInDbClient(
+                database_url,
+                schema=schema,
+                max_concurrent=self.max_concurrent_requests,
+                pool_spec=OraclePoolSpec(pool_key=f"embed:{self.model_name}", min_sessions=1),
+            )
             if database_url
             else None
         )
+        self._query_cache = QueryEmbeddingCache(max_size=query_cache_size, ttl_seconds=query_cache_ttl)
         self._initialized = False
 
     @property
@@ -428,6 +581,15 @@ class OracleInDbEmbeddings(Embeddings):
             return []
         return await self._encode_batched(texts, self._embed_batch)
 
+    async def encode_query(self, texts: list[str]) -> list[list[float]]:
+        """Encode recall queries with bounded LRU+TTL caching and async singleflight deduplication."""
+        if not self._initialized:
+            raise RuntimeError("OracleInDbEmbeddings not initialized. Call initialize() first.")
+        if not texts:
+            return []
+        prefixed = [f"{self.query_prefix}{text}" for text in texts] if self.query_prefix else texts
+        return await self._query_cache.get_or_compute(prefixed, self.encode)
+
 
 def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCrossEncoder:
     """Build an :class:`OracleInDbCrossEncoder` from a resolved reranker member config."""
@@ -443,6 +605,8 @@ def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCross
         max_concurrent=oracle_cfg.max_concurrent,
         max_chars=oracle_cfg.max_chars,
         timeout=oracle_cfg.timeout,
+        query_focus_window=oracle_cfg.query_focus_window,
+        prewarm_sessions=oracle_cfg.prewarm_sessions,
     )
 
 
@@ -462,4 +626,8 @@ def create_oracle_embeddings(
         dimensions=config.embeddings_oracle_dimensions,
         query_prefix=query_prefix,
         passage_prefix=passage_prefix,
+        query_cache_size=getattr(
+            config, "embeddings_oracle_query_cache_size", DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE
+        ),
+        query_cache_ttl=getattr(config, "embeddings_oracle_query_cache_ttl", DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL),
     )
