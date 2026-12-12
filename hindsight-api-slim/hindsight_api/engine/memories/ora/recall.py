@@ -73,7 +73,18 @@ def build_oracle_temporal_pool_sql(spec: OracleTemporalPoolSpec) -> str:
     """
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
+class _RecallFilterSpec:
+    """Filter criteria shared across Oracle semantic, BM25, and fallback recall arms."""
+
+    tags: list[str] | None = None
+    tags_match: TagsMatch = "any"
+    tag_groups: list[TagGroup] | None = None
+    created_after: datetime | None = None
+    created_before: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _RecallFilterClauses:
     tags_clause: str
     groups_clause: str
@@ -81,36 +92,28 @@ class _RecallFilterClauses:
     filter_params: list[Any]
 
 
-def _build_filter_clauses(
-    *,
-    tags: list[str] | None,
-    tags_match: TagsMatch,
-    tag_groups: list[TagGroup] | None,
-    created_after: datetime | None,
-    created_before: datetime | None,
-    tags_param_idx: int,
-) -> _RecallFilterClauses:
-    tags_clause = build_tags_where_clause_simple(tags, tags_param_idx, match=tags_match)
-    tag_groups_param_start = tags_param_idx + (1 if tags else 0)
-    built = build_tag_groups_where_clause(tag_groups, tag_groups_param_start)
+def _build_filter_clauses(spec: _RecallFilterSpec, tags_param_idx: int) -> _RecallFilterClauses:
+    tags_clause = build_tags_where_clause_simple(spec.tags, tags_param_idx, match=spec.tags_match)
+    tag_groups_param_start = tags_param_idx + (1 if spec.tags else 0)
+    built = build_tag_groups_where_clause(spec.tag_groups, tag_groups_param_start)
     groups_clause = built.sql
     groups_params = built.params
 
     next_idx = tag_groups_param_start + len(groups_params)
     updated_range_clause = ""
     updated_range_params: list[Any] = []
-    if created_after is not None:
-        updated_range_params.append(created_after)
+    if spec.created_after is not None:
+        updated_range_params.append(spec.created_after)
         updated_range_clause += f" AND updated_at > ${next_idx}"
         next_idx += 1
-    if created_before is not None:
-        updated_range_params.append(created_before)
+    if spec.created_before is not None:
+        updated_range_params.append(spec.created_before)
         updated_range_clause += f" AND updated_at < ${next_idx}"
         next_idx += 1
 
     filter_params: list[Any] = []
-    if tags:
-        filter_params.append(tags)
+    if spec.tags:
+        filter_params.append(spec.tags)
     filter_params.extend(groups_params)
     filter_params.extend(updated_range_params)
     return _RecallFilterClauses(
@@ -121,47 +124,50 @@ def _build_filter_clauses(
     )
 
 
-def _build_semantic_arms(
-    *,
-    dialect: Any,
-    config: Any,
-    table: str,
-    cols: str,
-    fact_types: list[str],
-    fetch_limit: int,
-    min_similarity: float,
-    filters: _RecallFilterClauses,
-) -> list[str]:
+@dataclass(frozen=True, slots=True)
+class _SemanticArmSpec:
+    """Parameters for building Oracle semantic recall SQL arms."""
+
+    config: Any
+    table: str
+    cols: str
+    fact_types: list[str]
+    fetch_limit: int
+    min_similarity: float
+    filters: _RecallFilterClauses
+
+
+def _build_semantic_arms(dialect: Any, spec: _SemanticArmSpec) -> list[str]:
     # Exact mode: the dialect's own build_semantic_arms (upstream #6771) ranks every fact type
     # in one partition scan. APPROX keeps one arm per type: each needs its own FETCH APPROX
     # against the vector index, which a ROW_NUMBER window over all types cannot use.
-    if getattr(config, "oracle_vector_search", "exact") != "approx":
+    if getattr(spec.config, "oracle_vector_search", "exact") != "approx":
         return dialect.build_semantic_arms(
-            table=table,
-            cols=cols,
-            fact_types=fact_types,
+            table=spec.table,
+            cols=spec.cols,
+            fact_types=spec.fact_types,
             embedding_param="$1",
             bank_id_param="$2",
-            fetch_limit=fetch_limit,
-            min_similarity=min_similarity,
-            tags_clause=filters.tags_clause,
-            groups_clause=filters.groups_clause,
-            extra_where=filters.updated_range_clause,
+            fetch_limit=spec.fetch_limit,
+            min_similarity=spec.min_similarity,
+            tags_clause=spec.filters.tags_clause,
+            groups_clause=spec.filters.groups_clause,
+            extra_where=spec.filters.updated_range_clause,
         )
     return [
         dialect.build_semantic_arm(
-            table=table,
-            cols=cols,
+            table=spec.table,
+            cols=spec.cols,
             fact_type=ft,
             embedding_param="$1",
             bank_id_param="$2",
-            fetch_limit=fetch_limit,
-            min_similarity=min_similarity,
-            tags_clause=filters.tags_clause,
-            groups_clause=filters.groups_clause,
-            extra_where=filters.updated_range_clause,
+            fetch_limit=spec.fetch_limit,
+            min_similarity=spec.min_similarity,
+            tags_clause=spec.filters.tags_clause,
+            groups_clause=spec.filters.groups_clause,
+            extra_where=spec.filters.updated_range_clause,
         )
-        for ft in fact_types
+        for ft in spec.fact_types
     ]
 
 
@@ -215,23 +221,25 @@ async def retrieve_semantic_bm25_combined_sql(
             config=config,
         )
     _include_bm25 = bool(bm25_text_param)
-    filters = _build_filter_clauses(
+    filter_spec = _RecallFilterSpec(
         tags=tags,
         tags_match=tags_match,
         tag_groups=tag_groups,
         created_after=created_after,
         created_before=created_before,
-        tags_param_idx=5 if _include_bm25 else 3,
     )
+    filters = _build_filter_clauses(filter_spec, 5 if _include_bm25 else 3)
     arms = _build_semantic_arms(
-        dialect=dialect,
-        config=config,
-        table=table,
-        cols=cols,
-        fact_types=fact_types,
-        fetch_limit=semantic_fetch,
-        min_similarity=sem_min,
-        filters=filters,
+        dialect,
+        _SemanticArmSpec(
+            config=config,
+            table=table,
+            cols=cols,
+            fact_types=fact_types,
+            fetch_limit=semantic_fetch,
+            min_similarity=sem_min,
+            filters=filters,
+        ),
     )
 
     if _include_bm25:
@@ -266,23 +274,18 @@ async def retrieve_semantic_bm25_combined_sql(
         err_str = str(e)
         if _include_bm25 and any(code in err_str for code in _ORACLE_TEXT_FALLBACK_CODES):
             logger.warning("Oracle Text CONTAINS failed (%s), falling back to semantic-only search", err_str[:120])
-            fb_filters = _build_filter_clauses(
-                tags=tags,
-                tags_match=tags_match,
-                tag_groups=tag_groups,
-                created_after=created_after,
-                created_before=created_before,
-                tags_param_idx=3,
-            )
+            fb_filters = _build_filter_clauses(filter_spec, 3)
             fb_arms = _build_semantic_arms(
-                dialect=dialect,
-                config=config,
-                table=table,
-                cols=cols,
-                fact_types=fact_types,
-                fetch_limit=semantic_fetch,
-                min_similarity=sem_min,
-                filters=fb_filters,
+                dialect,
+                _SemanticArmSpec(
+                    config=config,
+                    table=table,
+                    cols=cols,
+                    fact_types=fact_types,
+                    fetch_limit=semantic_fetch,
+                    min_similarity=sem_min,
+                    filters=fb_filters,
+                ),
             )
             rows = await conn.fetch(
                 "\nUNION ALL\n".join(fb_arms), query_emb_str, lit_bank_id, *fb_filters.filter_params
@@ -307,7 +310,7 @@ class _Bm25ArmSpec:
     bank_id_param: str
     limit_param: str
     text_param: str
-    filters: _FilterClauses
+    filters: _RecallFilterClauses
     config: Any
     bm25_min: float
 
@@ -413,6 +416,16 @@ class OracleParallelRecallRequest:
     graph_seed_min_similarity: float | None = None
     enable_text_search: bool = True
 
+    def filter_spec(self) -> _RecallFilterSpec:
+        """Build the shared filter specification for this parallel recall request."""
+        return _RecallFilterSpec(
+            tags=self.tags,
+            tags_match=self.tags_match,
+            tag_groups=self.tag_groups,
+            created_after=self.created_after,
+            created_before=self.created_before,
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class OracleParallelRecallResult:
@@ -430,23 +443,18 @@ async def _fetch_semantic_arm_ora(
 ) -> list[Any]:
     config = get_config()
     dialect = create_sql_dialect("oracle")
-    filters = _build_filter_clauses(
-        tags=req.tags,
-        tags_match=req.tags_match,
-        tag_groups=req.tag_groups,
-        created_after=req.created_after,
-        created_before=req.created_before,
-        tags_param_idx=3,
-    )
+    filters = _build_filter_clauses(req.filter_spec(), 3)
     arms = _build_semantic_arms(
-        dialect=dialect,
-        config=config,
-        table=fq_table("memory_units"),
-        cols=_RECALL_COLS,
-        fact_types=req.fact_types,
-        fetch_limit=semantic_fetch,
-        min_similarity=sem_min,
-        filters=filters,
+        dialect,
+        _SemanticArmSpec(
+            config=config,
+            table=fq_table("memory_units"),
+            cols=_RECALL_COLS,
+            fact_types=req.fact_types,
+            fetch_limit=semantic_fetch,
+            min_similarity=sem_min,
+            filters=filters,
+        ),
     )
     params: list[Any] = [req.query_embedding, OracleLiteralStr(req.bank_id), *filters.filter_params]
     async with acquire_with_retry(pool) as conn:
@@ -461,14 +469,7 @@ async def _fetch_bm25_arm_ora(
 ) -> list[Any]:
     config = get_config()
     dialect = create_sql_dialect("oracle")
-    filters = _build_filter_clauses(
-        tags=req.tags,
-        tags_match=req.tags_match,
-        tag_groups=req.tag_groups,
-        created_after=req.created_after,
-        created_before=req.created_before,
-        tags_param_idx=4,
-    )
+    filters = _build_filter_clauses(req.filter_spec(), 4)
     async with acquire_with_retry(pool) as conn:
         bm25_text = await build_bm25_query_text(
             conn,
