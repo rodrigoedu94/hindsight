@@ -504,8 +504,33 @@ class TestOracleDialect:
         assert "VECTOR_DISTANCE" in arm
         assert ">= 0.58" in arm
         assert "fact_type = 'world'" in arm
-        assert "FETCH FIRST 100 ROWS ONLY" in arm
+        # EXACT is spelled out: on Autonomous Database a bare FETCH FIRST is answered from a
+        # vector index when one exists, i.e. approximately.
+        assert "FETCH EXACT FIRST 100 ROWS ONLY" in arm
+        assert "APPROX" not in arm
         assert "'semantic' AS source" in arm
+
+    def test_build_semantic_arm_approx_uses_fetch_approx(self, d, monkeypatch):
+        """FETCH APPROX is what lets Oracle answer from the embedding's vector index."""
+        from hindsight_api.config import clear_config_cache
+
+        monkeypatch.setenv("HINDSIGHT_API_ORACLE_VECTOR_SEARCH", "approx")
+        monkeypatch.setenv("HINDSIGHT_API_ORACLE_VECTOR_TARGET_ACCURACY", "90")
+        clear_config_cache()
+        try:
+            arm = d.build_semantic_arm(
+                table="memory_units",
+                cols="id, text",
+                fact_type="world",
+                embedding_param=":1",
+                bank_id_param=":2",
+                fetch_limit=100,
+                min_similarity=0.58,
+            )
+        finally:
+            clear_config_cache()
+        assert "FETCH APPROX FIRST 100 ROWS ONLY WITH TARGET ACCURACY 90" in arm
+        assert "bank_id = :2" in arm
 
     def test_build_bm25_arm(self, d):
         arm = d.build_bm25_arm(
@@ -608,6 +633,115 @@ class TestOracleQueryRewriter:
         query, _, _ = _rewrite_pg_to_oracle("$1::jsonb")
         assert "::jsonb" not in query
         assert ":1" in query
+
+    def test_vector_ordered_limit_is_an_exact_fetch(self):
+        """On Autonomous Database a bare FETCH FIRST over a vector index is approximate.
+
+        The temporal arm and link expansion order by `embedding <=> $1 LIMIT n`; measured on
+        Oracle AI Database 26ai (ADB) with the baseline IVF index present, that plain FETCH FIRST
+        returned 42% of the true top-20, so vector-ordered limits must ask for EXACT.
+        """
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle(
+            "SELECT id FROM memory_units WHERE bank_id = $2 ORDER BY embedding <=> $1::vector LIMIT 5"
+        )
+        assert "ORDER BY VECTOR_DISTANCE(embedding, :1, COSINE) FETCH EXACT FIRST 5 ROWS ONLY" in query
+
+        query, _, _ = _rewrite_pg_to_oracle("SELECT id FROM t ORDER BY created_at LIMIT 5 OFFSET 10")
+        assert query.endswith("OFFSET 10 ROWS FETCH FIRST 5 ROWS ONLY")
+
+    def test_vector_distance_params_bind_as_native_vectors(self):
+        """A query embedding bound as text fails with ORA-01460 once it passes 32,767 bytes.
+
+        str() of a 1536-dimension embedding with full-precision floats is ~33 KB, so recall
+        failed on every query with such a provider; a native VECTOR bind has no such limit.
+        Other JSON-looking params (tag lists) keep their text/CLOB binding.
+        """
+        import array
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        params = {"1": "[0.123456789, -0.5]", "2": "bank", "3": '["tag"]'}
+        OracleConnection._bind_vectors_natively(
+            "SELECT id FROM memory_units WHERE bank_id = :2 AND tags = :3 "
+            "ORDER BY VECTOR_DISTANCE(mu.embedding, :1, COSINE)",
+            params,
+        )
+        assert isinstance(params["1"], array.array)
+        assert params["1"].typecode == "f"
+        assert list(params["1"]) == pytest.approx([0.123456789, -0.5])
+        assert params["2"] == "bank"
+        assert params["3"] == '["tag"]'
+
+    def test_vector_distance_operand_wrapped_in_to_vector_binds_natively(self):
+        """The retain link probe (link_utils) wraps the operand: VECTOR_DISTANCE(embedding, TO_VECTOR($3), ...)."""
+        import array
+
+        from hindsight_api.engine.db.oracle import OracleConnection, _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle(
+            "SELECT id, 1 - VECTOR_DISTANCE(embedding, TO_VECTOR($3), COSINE) AS similarity "
+            "FROM memory_units WHERE bank_id = $1 AND id <> $2 "
+            "ORDER BY VECTOR_DISTANCE(embedding, TO_VECTOR($3), COSINE)"
+        )
+        params = {"1": "bank", "2": "id", "3": "[0.5, -0.25]"}
+        OracleConnection._bind_vectors_natively(query, params)
+        assert isinstance(params["3"], array.array)
+        assert params["1"] == "bank"
+
+    @pytest.mark.parametrize(
+        "query",
+        [
+            "INSERT INTO memory_units (\n id, bank_id, text, fact_type, embedding, tags\n)\n"
+            "VALUES (:1, :2, :3, 'observation', :4, :5) RETURNING id INTO :ret_0",
+            "UPDATE memory_units SET text = :3, embedding = :4, tags = :5 WHERE id = :1 AND bank_id = :2",
+        ],
+    )
+    def test_embedding_column_writes_bind_as_native_vectors(self, query):
+        """Writing a ~33 KB embedding string into the column failed with ORA-01461 (consolidation)."""
+        import array
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        params = {"1": "id", "2": "bank", "3": "text", "4": "[0.5, -0.25]", "5": '["t"]'}
+        OracleConnection._bind_vectors_natively(query, params)
+        assert isinstance(params["4"], array.array)
+        assert params["5"] == '["t"]'
+
+    def test_executemany_binds_embeddings_as_native_vectors(self):
+        """The batch write path (insert_facts_batch) carried the same str() embeddings but
+        never ran the conversion, so an oversized embedding still failed on retain."""
+        import array
+        from unittest.mock import AsyncMock, MagicMock
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        cursor = MagicMock()
+        cursor.execute = AsyncMock()
+        cursor.executemany = AsyncMock()
+        cursor.setinputsizes = MagicMock()
+        cursor.close = MagicMock()
+        raw = MagicMock()
+        raw.cursor.return_value = cursor
+        conn = OracleConnection(raw)
+
+        asyncio.run(
+            conn.executemany(
+                "INSERT INTO memory_units (id, bank_id, text, embedding, tags) VALUES ($1, $2, $3, $4, $5)",
+                [
+                    ("id-1", "bank", "text a", "[0.123456789, -0.5]", "t1"),
+                    ("id-2", "bank", "text b", "[0.25, 0.5]", "t2"),
+                ],
+            )
+        )
+
+        query, rows = cursor.executemany.call_args.args
+        assert "embedding" in query
+        assert [type(row["4"]) for row in rows] == [array.array, array.array]
+        assert rows[0]["4"].typecode == "f"
+        assert list(rows[0]["4"]) == pytest.approx([0.123456789, -0.5])
+        assert rows[0]["5"] == "t1"
 
     def test_multiple_casts(self):
         from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
@@ -1537,6 +1671,137 @@ class TestOracleSessionAndClobBinding:
         assert not _needs_blob_bind(bytes(16))  # a UUID bound as RAW(16)
         assert not _needs_blob_bind("x" * 5000)
         assert not _needs_blob_bind(None)
+
+    @pytest.mark.asyncio
+    async def test_long_embedding_binds_as_vector_not_clob(self):
+        # A 1536-dimension embedding at full float precision is ~33 KB of text: it must be
+        # bound as a native VECTOR before the temporary-LOB pass, or it becomes a CLOB.
+        pytest.importorskip("oracledb")
+        import array
+        import json
+
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        class FakeCursor:
+            def __init__(self):
+                self.params = None
+
+            def setinputsizes(self, **kwargs):
+                pass
+
+            async def execute(self, query, params):
+                self.params = dict(params)
+
+            async def fetchall(self):
+                return []
+
+            def close(self):
+                pass
+
+            description = None
+            rowcount = 0
+
+        class FakeConn:
+            def __init__(self):
+                self.cursor_obj = FakeCursor()
+                self.created = []
+
+            def cursor(self):
+                return self.cursor_obj
+
+            async def createlob(self, lob_type):
+                self.created.append(lob_type)
+                raise AssertionError("an embedding must not be bound as a LOB")
+
+        conn = OracleConnection.__new__(OracleConnection)
+        conn._conn = FakeConn()
+        embedding = json.dumps([-0.1234567890123456789 - i * 1e-9 for i in range(1536)])
+        assert len(embedding.encode()) > 32767
+        await conn.execute("UPDATE memory_units SET embedding = $1 WHERE id = $2", embedding, "unit-1")
+
+        bound = conn._conn.cursor_obj.params["1"]
+        assert isinstance(bound, array.array) and len(bound) == 1536
+        assert conn._conn.created == []
+
+    def test_vector_bind_keys_handles_quoted_literals_and_to_vector_across_dml(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, _split_respecting_parens, _top_level_paren_contents
+
+        values_tail = "('it''s (a, b)', :1, TO_VECTOR(:2)), ('close)paren,comma', :3, :4)"
+        groups = _top_level_paren_contents(values_tail)
+        assert groups == ["'it''s (a, b)', :1, TO_VECTOR(:2)", "'close)paren,comma', :3, :4"]
+        assert _split_respecting_parens(groups[0]) == ["'it''s (a, b)'", ":1", "TO_VECTOR(:2)"]
+
+        insert_sql = f"INSERT INTO memory_units (text, bank_id, embedding) VALUES {values_tail}"
+        assert OracleConnection._vector_bind_keys(insert_sql) == {"2", "4"}
+
+        merge_sql = (
+            "MERGE INTO memory_units t USING (SELECT :1 AS id, TO_VECTOR(:2) AS embedding FROM DUAL) s ON (t.id = s.id)"
+        )
+        assert OracleConnection._vector_bind_keys(merge_sql) == {"2"}
+
+        update_sql = "UPDATE memory_units SET embedding = TO_VECTOR(:3) WHERE id = :1"
+        assert OracleConnection._vector_bind_keys(update_sql) == {"3"}
+
+        literal_sql = "SELECT 'embedding = TO_VECTOR(:9)', :9 FROM DUAL WHERE text = 'VECTOR_DISTANCE(embedding, :8)'"
+        assert OracleConnection._vector_bind_keys(literal_sql) == set()
+
+    def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        keys = OracleConnection._vector_bind_keys
+        # Comments are not SQL: a bind named only inside one is not an embedding.
+        assert keys("UPDATE memory_units SET metadata = :1 /* embedding = TO_VECTOR(:1) */ WHERE id = :2") == set()
+        assert keys("SELECT :3 FROM DUAL -- VECTOR_DISTANCE(embedding, :3)\nWHERE 1 = 1") == set()
+        # A quote inside a comment does not open a literal, and -- inside a literal is not a comment.
+        assert keys("SELECT :1 FROM DUAL -- don't\nWHERE VECTOR_DISTANCE(embedding, :2) < 1") == {"2"}
+        assert keys("UPDATE memory_units SET text = 'a -- b', embedding = :3 WHERE id = :1") == {"3"}
+        # Oracle alternative quoting, including an apostrophe and INSERT punctuation inside it.
+        assert keys("SELECT q'[it's embedding = :9]', :9 FROM DUAL") == set()
+        assert keys("SELECT nq'!don't VECTOR_DISTANCE(embedding, :8)!' FROM DUAL") == set()
+        insert_sql = (
+            "INSERT INTO memory_units (text, bank_id, embedding) "
+            "VALUES (q'{it's (a, b), :7}', :1, TO_VECTOR(:2)), (Q'<x) y,>', :3, /* c, ) */ :4)"
+        )
+        assert keys(insert_sql) == {"2", "4"}
+
+    @pytest.mark.asyncio
+    async def test_vector_bind_keys_matches_to_vector_with_dim_and_leading_whitespace(self, monkeypatch):
+        import array
+        import types
+        from unittest.mock import AsyncMock, MagicMock
+
+        from hindsight_api.engine.db import oracle as oracle_mod
+        from hindsight_api.engine.db.oracle import OracleConnection
+
+        sql = "INSERT INTO kb_passages (bank_id, document_id, idx, embedding) VALUES (:1, :2, :3, TO_VECTOR(:4, 384, FLOAT32))"
+        assert OracleConnection._vector_bind_keys(sql) == {"4"}
+
+        params = {"4": "  [0.5, 1.5] "}
+        OracleConnection._convert_vector_params({"4"}, params)
+        assert isinstance(params["4"], array.array)
+        assert params["4"].typecode == "f"
+        assert list(params["4"]) == [0.5, 1.5]
+
+        monkeypatch.setattr(
+            oracle_mod,
+            "_import_oracledb",
+            lambda: types.SimpleNamespace(DatabaseError=Exception, DB_TYPE_CLOB="CLOB"),
+        )
+        cursor = MagicMock()
+        cursor.execute = AsyncMock()
+        cursor.executemany = AsyncMock()
+        cursor.getbatcherrors = MagicMock(return_value=[])
+        raw_conn = MagicMock()
+        raw_conn.cursor.return_value = cursor
+        conn = OracleConnection(raw_conn)
+        await conn.executemany_filtered(
+            "INSERT INTO kb_passages (bank_id, document_id, idx, embedding) VALUES ($1, $2, $3, TO_VECTOR($4, 384, FLOAT32))",
+            [("b1", "d1", 0, " [0.25, 0.75]")],
+            is_ignored_error=lambda _e: False,
+        )
+        bound_rows = cursor.executemany.await_args.args[1]
+        assert isinstance(bound_rows[0]["4"], array.array)
+        assert list(bound_rows[0]["4"]) == [0.25, 0.75]
 
     def test_clob_lob_covers_text_past_32k_bytes(self):
         from hindsight_api.engine.db.oracle import _needs_clob_lob

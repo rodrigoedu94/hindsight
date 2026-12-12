@@ -799,6 +799,14 @@ def ensure_embedding_dimension(
     Raises:
         RuntimeError: If dimension mismatch with existing data
     """
+    if is_oracle_url(database_url):
+        from .engine.db.oracle_migrations import _ensure_embedding_dimension_oracle
+
+        _ensure_embedding_dimension_oracle(
+            database_url, required_dimension, schema, store_owned_memories=store_owned_memories
+        )
+        return
+
     schema_name = schema or "public"
 
     engine = create_engine(to_libpq_url(database_url), poolclass=NullPool)
@@ -1866,6 +1874,41 @@ def _make_migration_executor(max_workers: int):
     return ProcessPoolExecutor(max_workers=max_workers, mp_context=multiprocessing.get_context("spawn"))
 
 
+def _run_pg_migrations_for_schemas(
+    database_url: str,
+    schemas: list[str],
+    concurrency: int,
+    worker_kwargs: dict[str, Any],
+) -> None:
+    effective = max(1, min(concurrency, len(schemas)))
+    if effective == 1:
+        # Inline, in-process — no subprocess overhead for the common single
+        # tenant / sequential case (and keeps embedded pg0 dev simple).
+        for schema in schemas:
+            _migrate_one_schema_pg(database_url, schema, **worker_kwargs)
+        return
+
+    logger.info("Migrating %d schema(s) with concurrency=%d", len(schemas), effective)
+    errors: dict[str, BaseException] = {}
+    with _make_migration_executor(effective) as executor:
+        futures = {
+            executor.submit(_migrate_one_schema_pg, database_url, schema, **worker_kwargs): schema for schema in schemas
+        }
+        for future in futures:
+            schema = futures[future]
+            try:
+                future.result()
+            except Exception as exc:  # noqa: BLE001 — aggregate per-schema, re-raise below
+                errors[schema] = exc
+                logger.error("Migration failed for schema '%s': %s", schema, exc)
+
+    if errors:
+        failed = ", ".join(sorted(errors))
+        raise RuntimeError(
+            f"Database migrations failed for {len(errors)} of {len(schemas)} schema(s): {failed}"
+        ) from next(iter(errors.values()))
+
+
 def run_migrations_for_schemas(
     database_url: str,
     schemas: list[str],
@@ -1926,6 +1969,19 @@ def run_migrations_for_schemas(
     if not schemas:
         return
 
+    if is_oracle_url(database_url):
+        from .engine.db.oracle_migrations import OracleSchemaMigrationSpec, run_oracle_migrations_for_schemas
+
+        spec = OracleSchemaMigrationSpec(
+            run_migrations_fn=run_migrations,
+            ensure_embedding_dimension_fn=ensure_embedding_dimension,
+            embedding_dimension=embedding_dimension,
+            migration_database_url=migration_database_url,
+            store_owned_memories=store_owned_memories,
+        )
+        run_oracle_migrations_for_schemas(database_url, schemas, spec)
+        return
+
     # A kwargs BAG, assembled conditionally below. Inferred, its value type is the union of
     # everything in it, so the `**` unpack is checked as if every key could be every type --
     # one diagnostic per parameter of the callee, none of them real.
@@ -1938,34 +1994,7 @@ def run_migrations_for_schemas(
         ensure_extensions=ensure_extensions,
         store_owned_memories=store_owned_memories,
     )
-
-    effective = max(1, min(concurrency, len(schemas)))
-    if effective == 1:
-        # Inline, in-process — no subprocess overhead for the common single
-        # tenant / sequential case (and keeps embedded pg0 dev simple).
-        for schema in schemas:
-            _migrate_one_schema_pg(database_url, schema, **worker_kwargs)
-        return
-
-    logger.info("Migrating %d schema(s) with concurrency=%d", len(schemas), effective)
-    errors: dict[str, BaseException] = {}
-    with _make_migration_executor(effective) as executor:
-        futures = {
-            executor.submit(_migrate_one_schema_pg, database_url, schema, **worker_kwargs): schema for schema in schemas
-        }
-        for future in futures:
-            schema = futures[future]
-            try:
-                future.result()
-            except Exception as exc:  # noqa: BLE001 — aggregate per-schema, re-raise below
-                errors[schema] = exc
-                logger.error("Migration failed for schema '%s': %s", schema, exc)
-
-    if errors:
-        failed = ", ".join(sorted(errors))
-        raise RuntimeError(
-            f"Database migrations failed for {len(errors)} of {len(schemas)} schema(s): {failed}"
-        ) from next(iter(errors.values()))
+    _run_pg_migrations_for_schemas(database_url, schemas, concurrency, worker_kwargs)
 
 
 def _main() -> None:

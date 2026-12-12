@@ -1283,6 +1283,8 @@ ENV_BM25_MIN_SCORE = "HINDSIGHT_API_BM25_MIN_SCORE"
 ENV_BM25_MAX_QUERY_TERMS = "HINDSIGHT_API_BM25_MAX_QUERY_TERMS"
 ENV_BM25_SELECTIVE_TERMS = "HINDSIGHT_API_BM25_SELECTIVE_TERMS"
 ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ"
+ENV_ORACLE_VECTOR_SEARCH = "HINDSIGHT_API_ORACLE_VECTOR_SEARCH"
+ENV_ORACLE_VECTOR_TARGET_ACCURACY = "HINDSIGHT_API_ORACLE_VECTOR_TARGET_ACCURACY"
 ENV_RECALL_MAX_CANDIDATES_PER_SOURCE = "HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE"
 # Per-strategy recall boost. Prioritises specific retrieval arms (semantic,
 # bm25, graph, temporal) on recall via a human priority level — e.g.
@@ -1597,6 +1599,9 @@ DEFAULT_BM25_SELECTIVE_TERMS = True
 # of the bank and can push PostgreSQL off the GIN index (#6953). The rarest term
 # is always kept so the query never goes empty. 1.0 keeps every term (off).
 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = 1.0
+VALID_ORACLE_VECTOR_SEARCH = ("exact", "approx")
+DEFAULT_ORACLE_VECTOR_SEARCH = "exact"
+DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY = 95
 # Per-source candidate cap applied to each retrieval arm (semantic, BM25, graph,
 # temporal) before RRF, so a single over-expanding backend cannot fill the
 # reranker's global candidate budget on its own. 0 disables the cap.
@@ -4450,6 +4455,8 @@ class HindsightConfig:
     bm25_max_query_terms: int = DEFAULT_BM25_MAX_QUERY_TERMS
     bm25_selective_terms: bool = DEFAULT_BM25_SELECTIVE_TERMS
     text_search_extension_native_max_term_doc_freq: float = DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ
+    oracle_vector_search: str = DEFAULT_ORACLE_VECTOR_SEARCH  # "exact" or "approx"
+    oracle_vector_target_accuracy: int = DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY
 
     # Webhook SSRF hardening (static, server-level only — deliberately NOT
     # per-bank configurable: a tenant must not be able to re-open the private
@@ -5009,6 +5016,18 @@ class HindsightConfig:
 
         if self.bm25_max_query_terms < 0:
             raise ValueError(f"Invalid bm25_max_query_terms: {self.bm25_max_query_terms}. Must be >= 0")
+
+        if self.oracle_vector_search not in VALID_ORACLE_VECTOR_SEARCH:
+            raise ValueError(
+                f"Invalid oracle_vector_search: {self.oracle_vector_search}. "
+                f"Must be one of: {', '.join(VALID_ORACLE_VECTOR_SEARCH)}"
+            )
+        # Inlined into the SQL text (WITH TARGET ACCURACY <n>), so it must be a plain integer.
+        if type(self.oracle_vector_target_accuracy) is not int or not 1 <= self.oracle_vector_target_accuracy <= 100:
+            raise ValueError(
+                f"Invalid oracle_vector_target_accuracy: {self.oracle_vector_target_accuracy}. "
+                "Must be an integer between 1 and 100"
+            )
 
         # Validate bedrock_service_tier
         valid_bedrock_tiers = (None, "flex", "priority", "reserved")
@@ -5732,6 +5751,12 @@ class HindsightConfig:
                 ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
                 os.getenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ),
                 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
+            ),
+            oracle_vector_search=os.getenv(ENV_ORACLE_VECTOR_SEARCH, DEFAULT_ORACLE_VECTOR_SEARCH).strip().lower(),
+            oracle_vector_target_accuracy=_parse_non_negative_int(
+                ENV_ORACLE_VECTOR_TARGET_ACCURACY,
+                os.getenv(ENV_ORACLE_VECTOR_TARGET_ACCURACY),
+                DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY,
             ),
             recall_max_candidates_per_source=int(
                 os.getenv(ENV_RECALL_MAX_CANDIDATES_PER_SOURCE, str(DEFAULT_RECALL_MAX_CANDIDATES_PER_SOURCE))

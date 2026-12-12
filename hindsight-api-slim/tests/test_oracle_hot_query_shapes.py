@@ -9,10 +9,10 @@ import uuid
 
 import pytest
 
-from hindsight_api.engine.db.oracle import OracleConnection, _rewrite_pg_to_oracle
 from hindsight_api.engine.db.ops_oracle import OracleOps
+from hindsight_api.engine.db.oracle import OracleBackend, OracleConnection, _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.pg.banks import bank_page_rows, list_bank_rows
-from hindsight_api.engine.sql.oracle import OracleDialect
+from hindsight_api.engine.sql.oracle import OracleDialect, append_sdata_bank_filter
 from hindsight_api.engine.sql.postgresql import PostgreSQLDialect
 
 _ARM = dict(
@@ -102,8 +102,26 @@ def test_oracle_bm25_arm_pins_the_text_index() -> None:
         limit_param=":3",
         text_param=":4",
     )
-    assert "/*+ INDEX(m idx_mu_content_text) */" in arm
+    assert "/*+ FIRST_ROWS(50) DOMAIN_INDEX_SORT INDEX(m idx_mu_content_text) */" in arm
     assert "FROM memory_units m" in arm
+
+
+def test_oracle_sdata_bank_filter_guards_whitespace_length_and_control_chars() -> None:
+    assert append_sdata_bank_filter("{oracle}", "bank-1") == "({oracle}) AND SDATA(bank_key = 'bank-1')"
+    assert append_sdata_bank_filter("{oracle}", "o'hare") == "({oracle}) AND SDATA(bank_key = 'o''hare')"
+    assert append_sdata_bank_filter("{oracle}", " acme") == "{oracle}"
+    assert append_sdata_bank_filter("{oracle}", "acme ") == "{oracle}"
+    assert append_sdata_bank_filter("{oracle}", "my bank") == "({oracle}) AND SDATA(bank_key = 'my bank')"
+    assert append_sdata_bank_filter("{oracle}", "a" * 201) == "{oracle}"
+    assert append_sdata_bank_filter("{oracle}", "a\nb") == "{oracle}"
+    assert append_sdata_bank_filter("", "bank-1") == ""
+    assert append_sdata_bank_filter("{oracle}", "") == "{oracle}"
+
+
+def test_oracle_multi_ft_semantic_arm_uses_late_materialization_and_backend_parallel_flag() -> None:
+    (arm,) = OracleDialect().build_semantic_arms(fact_types=["world", "experience"], **_ARM)
+    assert "/*+ LEADING(r) USE_NL(m) */" in arm
+    assert OracleBackend().supports_parallel_queries is True
 
 
 @pytest.mark.asyncio

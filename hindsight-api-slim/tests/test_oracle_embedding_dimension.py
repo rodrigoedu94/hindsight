@@ -1,0 +1,621 @@
+"""Embedding-dimension management on the Oracle backend.
+
+The Oracle baseline declares ``VECTOR(384, FLOAT32)`` and, unlike PostgreSQL, nothing used to
+reconcile it with the configured embeddings model: the startup path never ran the check and
+``run-db-migration --embedding-dimension`` reached PostgreSQL-only SQL. These unit tests drive
+``_ensure_oracle_table_embedding_dimension`` with a scripted cursor; the ``oracle``-marked tests
+at the bottom exercise the same code against a live database.
+"""
+
+import array
+import json
+import re
+import uuid
+from dataclasses import dataclass, field
+
+import pytest
+
+from hindsight_api.engine.db.oracle import _oracle_connect_params
+from hindsight_api.engine.db.oracle_migrations import (
+    _ORACLE_PENDING_INDEXES_MARKER,
+    _ensure_oracle_table_embedding_dimension,
+)
+
+
+class _Crash(Exception):
+    """The process dying between two DDL statements."""
+
+
+def _crashes_on(sql: str, step: str | None) -> bool:
+    # The pending-index marker (a COMMENT) quotes the CREATE statements, so it is never the step.
+    return bool(step) and step in sql and not sql.startswith("COMMENT ON")
+
+
+@dataclass
+class _ScriptedCursor:
+    """Answers the dictionary/data queries the dimension check issues; records every statement."""
+
+    vector_info: str | None = None
+    stored_dimensions: list[int] = field(default_factory=list)
+    vector_indexes: list[tuple[str, str, str]] = field(default_factory=list)
+    vector_index_params: dict[str, tuple[str, int]] = field(default_factory=dict)
+    has_legacy: bool = False
+    legacy_rows: int = 0
+    comments: dict[str, str] = field(default_factory=dict)
+    fail_on: str | None = None
+    statements: list[str] = field(default_factory=list)
+    _result: list[tuple] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.comments = dict(self.comments)
+
+    def _apply_ddl(self, sql: str) -> None:
+        if "RENAME COLUMN embedding TO embedding_legacy" in sql:
+            self.vector_info, self.has_legacy = None, True
+            if "EMBEDDING" in self.comments:
+                self.comments["EMBEDDING_LEGACY"] = self.comments.pop("EMBEDDING")
+        elif added := re.search(r"ADD \(embedding VECTOR\((\d+), FLOAT32\)\)", sql):
+            self.vector_info = f"VECTOR({added.group(1)},FLOAT32,DENSE)"
+        elif "DROP COLUMN embedding_legacy" in sql:
+            self.has_legacy = False
+            self.comments.pop("EMBEDDING_LEGACY", None)
+        elif comment := re.match(r"COMMENT ON COLUMN \w+\.(\w+) IS '(.*)'$", sql, re.DOTALL):
+            self.comments[comment.group(1).upper()] = comment.group(2).replace("''", "'")
+        elif dropped := re.match(r'DROP INDEX "(\w+)"', sql):
+            self.vector_indexes = [i for i in self.vector_indexes if i[0] != dropped.group(1)]
+        elif created := re.match(r'CREATE VECTOR INDEX "(\w+)" .*ORGANIZATION (INMEMORY )?', sql):
+            if any(i[0] == created.group(1) for i in self.vector_indexes):
+                raise Exception("ORA-00955: name is already used by an existing object")
+            subtype = "INMEMORY_NEIGHBOR_GRAPH_HNSW" if created.group(2) else "NEIGHBOR_PARTITIONS_IVF"
+            self.vector_indexes.append((created.group(1), subtype, "YES" if sql.endswith(" LOCAL") else "NO"))
+
+    def _query_col_comments(self, sql: str, binds: dict | None) -> list[tuple]:
+        wants_one = "column_name = :column_name" in sql
+        wanted = (binds or {}).get("column_name")
+        if wants_one and not wanted:
+            raise AssertionError(f"single-column comment read missing :column_name bind: {sql}")
+        values = [self.comments.get(str(wanted).upper())] if wants_one else self.comments.values()
+        return [(c,) for c in values if c is not None]
+
+    def _query_vector_info(self, _sql: str, _binds: dict | None) -> list[tuple]:
+        emb = [("EMBEDDING", self.vector_info)] if self.vector_info is not None else []
+        leg = [("EMBEDDING_LEGACY", None)] if self.has_legacy else []
+        return emb + leg
+
+    def _query_dimension_count(self, _sql: str, binds: dict | None) -> list[tuple]:
+        wanted = (binds or {}).get("dim")
+        for dim in self.stored_dimensions:
+            if wanted is None or dim != wanted:
+                return [(dim,)]
+        return []
+
+    def _query_vector_index_params(self, _sql: str, binds: dict | None) -> list[tuple]:
+        params = self.vector_index_params.get((binds or {}).get("index_name", ""))
+        return [params] if params else []
+
+    def _query_result(self, sql: str, binds: dict | None) -> list[tuple]:
+        handlers = (
+            ("all_col_comments" in sql, self._query_col_comments),
+            ("vector_info" in sql.lower(), self._query_vector_info),
+            ("embedding_legacy IS NOT NULL" in sql, lambda _s, _b: [(1,)] * min(self.legacy_rows, 1)),
+            ("VECTOR_DIMENSION_COUNT" in sql, self._query_dimension_count),
+            ("index_type = 'VECTOR'" in sql, lambda _s, _b: list(self.vector_indexes)),
+            (
+                any(tbl in sql for tbl in ("all_vector_indexes", "v$vector_index", "vecsys.vector$index")),
+                self._query_vector_index_params,
+            ),
+        )
+        for matched, handler in handlers:
+            if matched:
+                return handler(sql, binds)
+        return []
+
+    def execute(self, sql: str, binds: dict | None = None) -> None:
+        if _crashes_on(sql, self.fail_on):
+            raise _Crash(sql)
+        self.statements.append(sql)
+        self._apply_ddl(sql)
+        self._result = self._query_result(sql, binds)
+
+    def fetchone(self):
+        return self._result[0] if self._result else None
+
+    def fetchall(self):
+        return list(self._result)
+
+
+def _ddl(cursor: _ScriptedCursor) -> list[str]:
+    return [s for s in cursor.statements if re.match(r"\s*(ALTER TABLE|DROP INDEX|CREATE)", s)]
+
+
+def test_matching_fixed_dimension_changes_nothing():
+    cursor = _ScriptedCursor(vector_info="VECTOR(1536,FLOAT32,DENSE)", stored_dimensions=[1536])
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == []
+
+
+@pytest.mark.parametrize("required", [384, 768, 1536, 3072])
+def test_empty_table_is_resized_and_its_vector_index_rebuilt(required):
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)" if required != 384 else "VECTOR(1024,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU_EMBEDDING_HNSW", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", required)
+    # MODIFY is not an option: Oracle rejects any VECTOR dimension change with ORA-51859.
+    assert _ddl(cursor) == [
+        'DROP INDEX "IDX_MU_EMBEDDING_HNSW"',
+        "ALTER TABLE MEMORY_UNITS RENAME COLUMN embedding TO embedding_legacy",
+        f"ALTER TABLE MEMORY_UNITS ADD (embedding VECTOR({required}, FLOAT32))",
+        "ALTER TABLE MEMORY_UNITS DROP COLUMN embedding_legacy",
+        'CREATE VECTOR INDEX "IDX_MU_EMBEDDING_HNSW" ON MEMORY_UNITS (embedding) '
+        "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95",
+    ]
+
+
+def test_resize_keeps_a_local_hnsw_index_local():
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("MU_HNSW", "INMEMORY_NEIGHBOR_GRAPH_HNSW", "YES")],
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor)[-1] == (
+        'CREATE VECTOR INDEX "MU_HNSW" ON MEMORY_UNITS (embedding) '
+        "ORGANIZATION INMEMORY NEIGHBOR GRAPH DISTANCE COSINE WITH TARGET ACCURACY 95 LOCAL"
+    )
+
+
+def test_resize_bounds_local_ivf_neighbor_partitions():
+    """Rebuilding a LOCAL IVF index must bound NEIGHBOR PARTITIONS rather than emitting bare LOCAL."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("MU_IVF_LOCAL", "NEIGHBOR_PARTITIONS_IVF", "YES")],
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    rebuilt = _ddl(cursor)[-1]
+    assert rebuilt == (
+        'CREATE VECTOR INDEX "MU_IVF_LOCAL" ON MEMORY_UNITS (embedding) '
+        "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95 "
+        "PARAMETERS (TYPE IVF, NEIGHBOR PARTITIONS 4) LOCAL"
+    )
+
+
+def test_resize_keeps_a_custom_index_distance_and_accuracy():
+    """A non-baseline DISTANCE/TARGET ACCURACY must survive the rebuild, not revert to COSINE/95."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU_EUCLIDEAN", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        vector_index_params={"IDX_MU_EUCLIDEAN": ("EUCLIDEAN", 80)},
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor)[-1] == (
+        'CREATE VECTOR INDEX "IDX_MU_EUCLIDEAN" ON MEMORY_UNITS (embedding) '
+        "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE EUCLIDEAN WITH TARGET ACCURACY 80"
+    )
+
+
+def test_resize_defaults_when_the_index_params_catalog_is_unreadable():
+    """ALL_VECTOR_INDEXES/V$VECTOR_INDEX/VECSYS.VECTOR$INDEX may all be unreadable or empty."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU_EMBEDDING_HNSW", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert "DISTANCE COSINE WITH TARGET ACCURACY 95" in _ddl(cursor)[-1]
+
+
+def test_resize_locks_the_table_around_the_emptiness_check():
+    """A writer must not slip an insert between the empty check and the column rename."""
+    cursor = _ScriptedCursor(vector_info="VECTOR(384,FLOAT32,DENSE)")
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert "LOCK TABLE MEMORY_UNITS IN EXCLUSIVE MODE WAIT 30" in cursor.statements
+
+
+def test_resize_aborts_instead_of_dropping_a_row_that_raced_in():
+    """A write landing mid-resize ends up in embedding_legacy; dropping it would lose the row."""
+    cursor = _ScriptedCursor(vector_info="VECTOR(1536,FLOAT32,DENSE)", has_legacy=True, legacy_rows=1)
+    with pytest.raises(RuntimeError, match="embedding_legacy"):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert not any("DROP COLUMN embedding_legacy" in s for s in cursor.statements)
+
+
+def test_resize_restores_a_prior_column_comment():
+    """The pending-index marker borrows the column comment; the operator's own text must survive."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        comments={"EMBEDDING": "operator note"},
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert cursor.comments["EMBEDDING"] == "operator note"
+
+
+def test_resize_without_indexes_still_restores_a_prior_column_comment():
+    """The rename carries the comment onto the soon-dropped legacy column even with no marker."""
+    cursor = _ScriptedCursor(vector_info="VECTOR(384,FLOAT32,DENSE)", comments={"EMBEDDING": "operator note"})
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert cursor.comments["EMBEDDING"] == "operator note"
+
+
+def test_crash_at_the_legacy_drop_keeps_the_operator_comment_on_the_live_column():
+    """The comment must reach the new column before the legacy one (its only other holder) is dropped."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        comments={"EMBEDDING": "operator note"},
+        fail_on="DROP COLUMN embedding_legacy",
+    )
+    with pytest.raises(_Crash):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+
+    assert cursor.has_legacy, "the crash happened before the drop"
+    assert cursor.comments.get("EMBEDDING") == "operator note"
+
+
+def test_resume_restores_the_prior_comment_the_marker_carried():
+    """A crash after the marker overwrote the comment loses the local variable; the marker holds it."""
+    marker = _ORACLE_PENDING_INDEXES_MARKER + json.dumps(
+        {
+            "ddl": [
+                'CREATE VECTOR INDEX "IDX_MU_EMBEDDING_HNSW" ON MEMORY_UNITS (embedding) '
+                "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95"
+            ],
+            "comment": "operator note",
+        }
+    )
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(1536,FLOAT32,DENSE)",
+        comments={"EMBEDDING": marker},
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert [i[0] for i in cursor.vector_indexes] == ["IDX_MU_EMBEDDING_HNSW"]
+    assert cursor.comments["EMBEDDING"] == "operator note"
+
+
+def test_resume_restores_the_comment_directly_over_the_marker():
+    """Clearing the marker and restoring the comment must be one DDL: a crash between the two
+    leaves the column uncommented with the marker's copy of the text already gone."""
+    marker = _ORACLE_PENDING_INDEXES_MARKER + json.dumps(
+        {
+            "ddl": [
+                'CREATE VECTOR INDEX "IDX_MU" ON MEMORY_UNITS (embedding) '
+                "ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95"
+            ],
+            "comment": "operator note",
+        }
+    )
+    cursor = _ScriptedCursor(vector_info="VECTOR(1536,FLOAT32,DENSE)", comments={"EMBEDDING": marker})
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    comments_ddl = [s for s in cursor.statements if s.startswith("COMMENT ON")]
+    assert comments_ddl == ["COMMENT ON COLUMN MEMORY_UNITS.embedding IS 'operator note'"]
+    assert cursor.comments["EMBEDDING"] == "operator note"
+
+
+def test_resize_restores_the_comment_directly_over_the_marker():
+    """The uninterrupted resize has the same single-statement restore as the resume path."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        comments={"EMBEDDING": "operator note"},
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    comments_ddl = [s for s in cursor.statements if s.startswith("COMMENT ON")]
+    assert comments_ddl[-1] == "COMMENT ON COLUMN MEMORY_UNITS.embedding IS 'operator note'"
+    assert not any(s.endswith("IS ''") for s in comments_ddl)
+
+
+def test_pending_marker_round_trips_through_the_typed_payload():
+    """The marker is read back with the same typed model that writes it."""
+    from hindsight_api.engine.db.oracle_migrations import _OraclePendingIndexesPayload
+
+    payload = _OraclePendingIndexesPayload(ddl=["DDL"], comment="operator note")
+    assert _OraclePendingIndexesPayload.from_json(payload.to_json()) == payload
+    # Markers written before the comment field existed are a bare DDL list.
+    assert _OraclePendingIndexesPayload.from_json('["DDL"]') == _OraclePendingIndexesPayload(ddl=["DDL"])
+
+
+def test_a_comment_too_long_for_the_marker_still_survives_the_resize():
+    """Marker + comment would exceed Oracle's 4000-byte comment cap, so only the DDL rides in it."""
+    note = "x" * 3900
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        comments={"EMBEDDING": note},
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert cursor.comments["EMBEDDING"] == note
+    markers = [s for s in cursor.statements if _ORACLE_PENDING_INDEXES_MARKER in s]
+    assert markers and all(note not in s for s in markers)
+
+
+def test_resize_refuses_an_index_it_cannot_rebuild():
+    cursor = _ScriptedCursor(vector_info="VECTOR(384,FLOAT32,DENSE)", vector_indexes=[("X", "SOMETHING_NEW", "NO")])
+    with pytest.raises(RuntimeError, match="unknown subtype 'SOMETHING_NEW'"):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == []
+
+
+def test_resize_interrupted_after_the_rename_is_finished():
+    cursor = _ScriptedCursor(vector_info=None, has_legacy=True)
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == [
+        "ALTER TABLE MEMORY_UNITS ADD (embedding VECTOR(1536, FLOAT32))",
+        "ALTER TABLE MEMORY_UNITS DROP COLUMN embedding_legacy",
+    ]
+
+
+def test_resize_interrupted_after_the_new_column_is_finished():
+    cursor = _ScriptedCursor(vector_info="VECTOR(1536,FLOAT32,DENSE)", has_legacy=True)
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == ["ALTER TABLE MEMORY_UNITS DROP COLUMN embedding_legacy"]
+
+
+@pytest.mark.parametrize(
+    "crash_at",
+    [
+        "DROP INDEX",
+        "RENAME COLUMN",
+        "ADD (embedding",
+        "DROP COLUMN embedding_legacy",
+        "CREATE VECTOR INDEX",
+    ],
+)
+def test_resize_interrupted_at_any_step_still_ends_with_the_vector_index(crash_at):
+    """Oracle DDL is not transactional; a crash between steps must not lose the baseline index."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(384,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU_EMBEDDING_HNSW", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        fail_on=crash_at,
+    )
+    with pytest.raises(_Crash):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+
+    cursor.fail_on = None  # the next boot
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+
+    assert cursor.vector_info == "VECTOR(1536,FLOAT32,DENSE)"
+    assert not cursor.has_legacy
+    assert [i[:2] for i in cursor.vector_indexes] == [("IDX_MU_EMBEDDING_HNSW", "NEIGHBOR_PARTITIONS_IVF")]
+    assert not any(cursor.comments.values()), "the pending-index marker is cleared once rebuilt"
+
+
+def test_a_worker_that_lost_the_race_to_create_the_index_finishes_cleanly():
+    """Another worker rebuilt the index between our DROP and CREATE: ORA-00955 is not an error."""
+    cursor = _ScriptedCursor(
+        vector_info="VECTOR(1536,FLOAT32,DENSE)",
+        vector_indexes=[("IDX_MU_EMBEDDING_HNSW", "NEIGHBOR_PARTITIONS_IVF", "NO")],
+        comments={
+            "EMBEDDING": 'hindsight:pending-vector-indexes:["CREATE VECTOR INDEX \\"IDX_MU_EMBEDDING_HNSW\\" '
+            'ON MEMORY_UNITS (embedding) ORGANIZATION NEIGHBOR PARTITIONS DISTANCE COSINE WITH TARGET ACCURACY 95"]'
+        },
+    )
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert len(cursor.vector_indexes) == 1
+    assert not any(cursor.comments.values())
+
+
+def test_table_with_embeddings_of_another_dimension_fails_explicitly():
+    cursor = _ScriptedCursor(vector_info="VECTOR(384,FLOAT32,DENSE)", stored_dimensions=[384])
+    with pytest.raises(RuntimeError, match=r"from 384 to 1536.*MEMORY_UNITS"):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == []
+
+
+def test_flexible_column_holding_only_the_model_dimension_is_accepted():
+    """A VECTOR(*, *) column (as found on a live Autonomous deployment) is left as is."""
+    cursor = _ScriptedCursor(vector_info="VECTOR(*,*,DENSE)", stored_dimensions=[1536])
+    _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == []
+
+
+def test_flexible_column_holding_another_dimension_fails_explicitly():
+    cursor = _ScriptedCursor(vector_info="VECTOR(*,*,DENSE)", stored_dimensions=[384])
+    with pytest.raises(RuntimeError, match=r"MEMORY_UNITS.*384.*1536"):
+        _ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    assert _ddl(cursor) == []
+
+
+def test_missing_table_is_skipped():
+    cursor = _ScriptedCursor(vector_info=None)
+    _ensure_oracle_table_embedding_dimension(cursor, "MENTAL_MODELS", 1536)
+    assert _ddl(cursor) == []
+
+
+@pytest.fixture()
+def oracle_cursor(oracle_db_url):
+    """A live cursor on the test schema plus a scratch table name, dropped afterwards."""
+    oracledb = pytest.importorskip("oracledb")
+    conn = oracledb.connect(**_oracle_connect_params(oracle_db_url))
+    conn.autocommit = True
+    cursor = conn.cursor()
+    table = f"HS_DIM_{uuid.uuid4().hex[:8].upper()}"
+    try:
+        yield cursor, table
+    finally:
+        try:
+            cursor.execute(f"DROP TABLE {table} PURGE")
+        except oracledb.DatabaseError:
+            pass
+        conn.close()
+
+
+def _vector_info(cursor, table: str) -> str:
+    cursor.execute(
+        "SELECT vector_info FROM user_tab_columns WHERE table_name = :t AND column_name = 'EMBEDDING'", {"t": table}
+    )
+    return cursor.fetchone()[0]
+
+
+def _vector_indexes(cursor, table: str) -> list[str]:
+    cursor.execute(
+        "SELECT index_name FROM user_indexes WHERE table_name = :t AND index_type = 'VECTOR' ORDER BY 1", {"t": table}
+    )
+    return [r[0] for r in cursor.fetchall()]
+
+
+def _vector_index_params(cursor, table: str) -> dict[str, tuple[str, int]]:
+    """DISTANCE/ACCURACY of the table's vector indexes, from ALL_VECTOR_INDEXES or, on Autonomous
+    AI Database where that view is not exposed, V$VECTOR_INDEX (the migration's own fallback order)."""
+    for sql in (
+        "SELECT index_name, distance_metric, accuracy FROM all_vector_indexes "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND target_table = :t",
+        "SELECT DISTINCT v.index_name, v.distance_type, v.default_accuracy FROM v$vector_index v "
+        "JOIN user_indexes i ON i.index_name = v.index_name AND i.table_name = :t "
+        "WHERE v.owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')",
+    ):
+        try:
+            cursor.execute(sql, {"t": table})
+        except Exception:
+            continue
+        rows = cursor.fetchall()
+        if rows:
+            return {name: (metric, acc) for name, metric, acc in rows}
+    return {}
+
+
+@pytest.mark.oracle
+def test_live_resize_leaves_a_vector_index_on_another_column_alone(oracle_cursor):
+    cursor, table = oracle_cursor
+    cursor.execute(
+        f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, embedding VECTOR(384, FLOAT32), other_vec VECTOR(384, FLOAT32))"
+    )
+    for name, column in (("EMB", "embedding"), ("OTH", "other_vec")):
+        cursor.execute(
+            f"CREATE VECTOR INDEX {table}_{name} ON {table} ({column}) ORGANIZATION NEIGHBOR PARTITIONS "
+            "DISTANCE COSINE WITH TARGET ACCURACY 95"
+        )
+
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+
+    assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
+    cursor.execute(
+        "SELECT c.index_name, c.column_name FROM user_ind_columns c JOIN user_indexes i "
+        "ON i.index_name = c.index_name WHERE c.table_name = :t AND i.index_type = 'VECTOR' ORDER BY 1",
+        {"t": table},
+    )
+    # Only the EMBEDDING index is rebuilt; the other column's index is neither dropped nor re-pointed.
+    assert cursor.fetchall() == [(f"{table}_EMB", "EMBEDDING"), (f"{table}_OTH", "OTHER_VEC")]
+
+
+@pytest.mark.oracle
+def test_live_resize_replaces_the_column_and_keeps_the_vector_index(oracle_cursor):
+    cursor, table = oracle_cursor
+    # Same shape as the baseline: VECTOR(384, FLOAT32) with an IVF (neighbor partitions) index.
+    cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, text CLOB, embedding VECTOR(384, FLOAT32))")
+    cursor.execute(
+        f"CREATE VECTOR INDEX {table}_IVF ON {table} (embedding) ORGANIZATION NEIGHBOR PARTITIONS "
+        "DISTANCE COSINE WITH TARGET ACCURACY 95"
+    )
+
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+
+    assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
+    assert _vector_indexes(cursor, table) == [f"{table}_IVF"]
+    cursor.execute(
+        "SELECT comments FROM user_col_comments WHERE table_name = :t AND comments IS NOT NULL", {"t": table}
+    )
+    assert cursor.fetchall() == [], "the pending-index marker is cleared once the index is rebuilt"
+
+    # Idempotent: a second run with the same model changes nothing.
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+    assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
+
+    # Once embeddings are stored, a model with another dimension is refused, not mixed in.
+    cursor.execute(f"INSERT INTO {table} VALUES (1, 'x', :v)", {"v": array.array("f", [0.1] * 1536)})
+    with pytest.raises(RuntimeError, match="from 1536 to 768"):
+        _ensure_oracle_table_embedding_dimension(cursor, table, 768)
+    assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
+
+
+@pytest.mark.oracle
+def test_live_resize_preserves_a_custom_index_distance_and_accuracy(oracle_cursor):
+    """The rebuilt index must keep the original DISTANCE/TARGET ACCURACY, not revert to COSINE/95."""
+    cursor, table = oracle_cursor
+    cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, embedding VECTOR(384, FLOAT32))")
+    cursor.execute(
+        f"CREATE VECTOR INDEX {table}_IVF ON {table} (embedding) ORGANIZATION NEIGHBOR PARTITIONS "
+        "DISTANCE EUCLIDEAN WITH TARGET ACCURACY 80"
+    )
+    if _vector_index_params(cursor, table).get(f"{table}_IVF") is None:
+        pytest.skip("no vector-index catalog is readable from this account")
+
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+
+    assert _vector_index_params(cursor, table).get(f"{table}_IVF") == ("EUCLIDEAN", 80)
+
+
+class _CrashingCursor:
+    """Wraps a live cursor and dies once, just before the first statement containing ``crash_at``."""
+
+    def __init__(self, cursor, crash_at: str | None) -> None:
+        self._cursor, self._crash_at = cursor, crash_at
+
+    def execute(self, sql: str, binds: dict | None = None) -> None:
+        if _crashes_on(sql, self._crash_at):
+            self._crash_at = None
+            raise _Crash(sql)
+        if binds is None:
+            self._cursor.execute(sql)
+        else:
+            self._cursor.execute(sql, binds)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize("crash_at", ["ADD (embedding", "CREATE VECTOR INDEX"])
+def test_live_resize_interrupted_mid_way_rebuilds_the_vector_index(oracle_cursor, crash_at):
+    """Crashing after the rename only works out if Oracle keeps the column comment across RENAME COLUMN."""
+    cursor, table = oracle_cursor
+    cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, embedding VECTOR(384, FLOAT32))")
+    cursor.execute(
+        f"CREATE VECTOR INDEX {table}_IVF ON {table} (embedding) ORGANIZATION NEIGHBOR PARTITIONS "
+        "DISTANCE COSINE WITH TARGET ACCURACY 95"
+    )
+    crashing = _CrashingCursor(cursor, crash_at)
+    with pytest.raises(_Crash):
+        _ensure_oracle_table_embedding_dimension(crashing, table, 1536)
+    assert _vector_indexes(cursor, table) == []
+
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+
+    assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
+    assert _vector_indexes(cursor, table) == [f"{table}_IVF"]
+    cursor.execute(
+        "SELECT comments FROM user_col_comments WHERE table_name = :t AND comments IS NOT NULL", {"t": table}
+    )
+    assert cursor.fetchall() == []
+
+
+@pytest.mark.oracle
+def test_live_flexible_column_is_validated_not_altered(oracle_cursor):
+    cursor, table = oracle_cursor
+    cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, embedding VECTOR)")
+    cursor.execute(f"INSERT INTO {table} VALUES (1, :v)", {"v": array.array("f", [0.1] * 1536)})
+
+    _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
+    assert _vector_info(cursor, table) == "VECTOR(*,*,DENSE)"
+
+    with pytest.raises(RuntimeError, match="flexible VECTOR column holding 1536"):
+        _ensure_oracle_table_embedding_dimension(cursor, table, 384)
+
+
+def test_vector_index_lookup_filters_to_embedding_column():
+    """Ensure Oracle vector-index discovery restricts drops/rebuilds to the EMBEDDING column."""
+    from hindsight_api.engine.db import oracle_migrations
+
+    seen_sql: list[str] = []
+
+    class _SpyCursor(_ScriptedCursor):
+        def execute(self, sql, binds=None):
+            seen_sql.append(sql)
+            super().execute(sql, binds)
+
+    cursor = _SpyCursor(vector_info="VECTOR(384,FLOAT32,DENSE)", vector_indexes=[])
+    oracle_migrations._ensure_oracle_table_embedding_dimension(cursor, "MEMORY_UNITS", 1536)
+    idx_queries = [s for s in seen_sql if "index_type = 'VECTOR'" in s]
+    assert len(idx_queries) == 1
+    assert "all_ind_columns" in idx_queries[0]
+    assert "column_name = 'EMBEDDING'" in idx_queries[0]

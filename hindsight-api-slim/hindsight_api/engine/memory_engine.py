@@ -3051,6 +3051,19 @@ def _assemble_graph_data(
     return {"nodes": nodes, "edges": edges, "table_rows": table_rows, "total_units": total_count, "limit": limit}
 
 
+def _stored_embedding_vector(value: Any) -> np.ndarray:
+    """A stored embedding as a float32 vector, whatever the backend handed back.
+
+    Postgres casts it to pgvector text (``"[0.1,0.2,...]"``); Oracle's rewriter drops that cast
+    and python-oracledb returns the ``VECTOR`` column as an ``array.array`` (or a list), which
+    has no ``.split`` — slicing it as text raised and silently disabled recall dedup's cosine
+    pre-filter on Oracle.
+    """
+    if isinstance(value, str):
+        return np.array(value.strip()[1:-1].split(","), dtype=np.float32)
+    return np.asarray(value, dtype=np.float32)
+
+
 class MemoryEngine(MemoryEngineInterface):
     """
     Advanced memory system using temporal and semantic linking with PostgreSQL.
@@ -6779,10 +6792,25 @@ class MemoryEngine(MemoryEngineInterface):
                     # unnecessary; run sequentially via the backend's own runner.
                     # normalize_schema() maps PG's "public" default to None (the
                     # connecting user's schema) on Oracle.
+                    from ..migrations import ensure_embedding_dimension
+                    from .memories import get_memories
+
                     for tenant in tenants:
                         if tenant.schema:
-                            self._backend.run_migrations(
-                                self.db_url, schema=self._backend.normalize_schema(tenant.schema)
+                            schema = self._backend.normalize_schema(tenant.schema)
+                            effective_schema = schema or self._backend.normalize_schema(config.database_schema)
+                            self._backend.run_migrations(self.db_url, schema=effective_schema)
+                            # The Oracle baseline declares VECTOR(384); reconcile it with the model
+                            # like the PG path does. It alters tables, so it runs as the migration
+                            # user when one is configured. Its DDL (index rebuilds included) can take
+                            # a while on Autonomous Database, so it runs off the event loop, as the
+                            # PG path does.
+                            await asyncio.to_thread(
+                                ensure_embedding_dimension,
+                                config.migration_database_url or self.db_url,
+                                self.embeddings.dimension,
+                                schema=effective_schema,
+                                store_owned_memories=get_memories().store_owned,
                             )
                 logger.info("Schema migrations completed")
             # PG only: the maintenance routines it installs are PG functions, and the
@@ -10417,11 +10445,8 @@ class MemoryEngine(MemoryEngineInterface):
                 rows = await get_memories().unit_embeddings(
                     conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids
                 )
-            # pgvector text, "[0.1,0.2,...]". Parsed inside the try: a malformed row must not fail the recall.
             vectors = {
-                row["id"]: np.array(row["embedding"][1:-1].split(","), dtype=np.float32)
-                for row in rows
-                if row["embedding"] is not None
+                row["id"]: _stored_embedding_vector(row["embedding"]) for row in rows if row["embedding"] is not None
             }
         except Exception:
             logger.warning("recall dedup: embeddings unavailable, asking every pair", exc_info=True)

@@ -13,6 +13,7 @@ Requires: python-oracledb (thin mode — pure Python, no Oracle client needed).
 Supports multi-tenant schema isolation via ALTER SESSION SET CURRENT_SCHEMA.
 """
 
+import array
 import datetime
 import functools
 import inspect
@@ -93,6 +94,33 @@ _JSON_ARROW_TEXT_RE = re.compile(r'("?\w+"?)\s*->>\s*\'(\w+)\'')  # handles both
 _JSON_HAS_KEY_RE = re.compile(r"(\"?\w+\"?)\s*\?\s*'(\w+)'")
 _JSONB_CONTAINS_RE = re.compile(r"(\w+)\s*@>\s*:(\d+)")
 _RESULT_METADATA_CONTAINS_RE = re.compile(r"((?:\w+\.)?result_metadata)\s*@>\s*:(\d+)", re.IGNORECASE)
+# Parameters that carry an embedding: the query-side operand of VECTOR_DISTANCE(<column>, :N, ...),
+# bare or wrapped in TO_VECTOR (which accepts a native VECTOR bind too), values written to an
+# embedding column (SET embedding = :N, INSERT column/value lists), and the source column of an
+# upsert rewritten to MERGE (:N AS embedding in the USING select — the INSERT arm writes s.embedding,
+# bound by that same :N).
+_VECTOR_DISTANCE_PARAM_RE = re.compile(
+    r"\bVECTOR_DISTANCE\s*\(\s*[\w.\"]+\s*,\s*(?:TO_VECTOR\(\s*)?:(\w+)", re.IGNORECASE
+)
+_VECTOR_DISTANCE_CALL_RE = re.compile(r"\bVECTOR_DISTANCE\s*\(", re.IGNORECASE)
+_EMBEDDING_ASSIGN_PARAM_RE = re.compile(r'\b"?embedding"?\s*=\s*(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?', re.IGNORECASE)
+_MERGE_SOURCE_EMBEDDING_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?\s+AS\s+\"?embedding\"?", re.IGNORECASE)
+_INSERT_COLUMNS_VALUES_RE = re.compile(
+    r"INSERT\s+INTO\s+[\w.\"]+\s*\(([^()]*)\)\s*VALUES\s*(\(.*)", re.IGNORECASE | re.DOTALL
+)
+_INSERT_EMBEDDING_VALUE_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*,[^)]*)?(?:\s*\))?", re.IGNORECASE)
+# Text the vector-bind scan must not read as SQL: Oracle alternative-quoted literals
+# (q'[...]', q'{...}', q'(...)', q'<...>', q'!...!', optionally N-prefixed), ordinary '...'
+# literals ('' escapes a quote), -- line comments and /* */ block comments. A single
+# left-to-right alternation, so a quote inside a comment, or a comment marker inside a
+# literal, is read as what it is.
+_SQL_TEXT_OR_COMMENT_RE = re.compile(
+    r"(?<![\w$#])[nN]?[qQ]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|([^\s\[{(<]).*?\1)'"
+    r"|'(?:''|[^'])*'"
+    r"|--[^\n]*"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
 
 # Oracle caps an IN list at 1000 expressions (ORA-01795); IN lists up to that
 # size are padded to one of these, so a query has at most 11 distinct SQL texts.
@@ -270,29 +298,81 @@ _UPSERT_RE = re.compile(
 )
 
 
+def _consume_quoted_literal(s: str, start: int) -> int:
+    """Advance ``start`` (pointing at an opening quote) to the index after its closing quote."""
+    i = start + 1
+    n = len(s)
+    while i < n:
+        if s[i] == "'":
+            if i + 1 < n and s[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
 def _split_respecting_parens(s: str) -> list[str]:
-    """Split a comma-separated string while respecting parenthesised groups.
+    """Split a comma-separated string while respecting parenthesised groups and SQL string literals.
 
     e.g. "$1, COALESCE($2, NOW()), $3" → ["$1", "COALESCE($2, NOW())", "$3"]
     """
     parts: list[str] = []
     depth = 0
-    current: list[str] = []
-    for ch in s:
+    start = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            i = _consume_quoted_literal(s, i)
+            continue
         if ch == "(":
             depth += 1
-            current.append(ch)
         elif ch == ")":
             depth -= 1
-            current.append(ch)
         elif ch == "," and depth == 0:
-            parts.append("".join(current).strip())
-            current = []
-        else:
-            current.append(ch)
-    if current:
-        parts.append("".join(current).strip())
+            parts.append(s[start:i].strip())
+            start = i + 1
+        i += 1
+    tail = s[start:].strip()
+    if tail:
+        parts.append(tail)
     return parts
+
+
+def _step_paren_group(s: str, i: int, state: list[int], groups: list[str]) -> None:
+    ch = s[i]
+    if ch == "(":
+        state[0] += 1
+        state[1] = i + 1 if state[0] == 1 else state[1]
+        return
+    if ch != ")":
+        return
+    state[0] -= 1
+    if state[0] == 0 and state[1] >= 0:
+        groups.append(s[state[1] : i])
+        state[1] = -1
+
+
+def _top_level_paren_contents(s: str) -> list[str]:
+    """Inner text of each top-level parenthesized group in ``s``.
+
+    e.g. "(:1, :2), (:3, :4)" → [":1, :2", ":3, :4"] — the row groups of a
+    multi-row VALUES list, which naive splitting mispairs against the columns.
+    Ignores parentheses inside single-quoted SQL string literals.
+    """
+    groups: list[str] = []
+    state = [0, -1]
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "'":
+            i = _consume_quoted_literal(s, i)
+            continue
+        _step_paren_group(s, i, state, groups)
+        i += 1
+    return groups
 
 
 def _rewrite_upsert_to_merge(query: str) -> str | None:
@@ -347,6 +427,37 @@ def _rewrite_upsert_to_merge(query: str) -> str | None:
     )
 
     return merge_query
+
+
+def _rewrite_limit_offset(query: str) -> str:
+    """Translate LIMIT/OFFSET clauses into Oracle FETCH [EXACT] FIRST / OFFSET ROWS syntax."""
+    # On Autonomous Database a bare FETCH FIRST over a vector index is answered
+    # approximately; vector-ordered queries must ask for FETCH EXACT FIRST.
+    fetch_first = "FETCH EXACT FIRST" if _VECTOR_DISTANCE_CALL_RE.search(query) else "FETCH FIRST"
+    query = re.sub(
+        r"\bLIMIT\s+(\d+|:\w+)\s+OFFSET\s+(\d+|:\w+)\b",
+        rf"OFFSET \2 ROWS {fetch_first} \1 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(
+        r"\bOFFSET\s+(\d+|:\w+)\s+LIMIT\s+(\d+|:\w+)\b",
+        rf"OFFSET \1 ROWS {fetch_first} \2 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    query = re.sub(
+        r"\bLIMIT\s+(\d+|:\w+)\b",
+        rf"{fetch_first} \1 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(
+        r"\bOFFSET\s+(\d+|:\w+)\b(?!\s+ROWS)",
+        r"OFFSET \1 ROWS",
+        query,
+        flags=re.IGNORECASE,
+    )
 
 
 # The rewrite is a pure function of the query text and the same few hundred query
@@ -571,35 +682,7 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
                 flags=re.IGNORECASE,
             )
     else:
-        # No FOR UPDATE: use standard FETCH FIRST / OFFSET ROWS syntax
-        # First handle "LIMIT N OFFSET M" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
-        query = re.sub(
-            r"\bLIMIT\s+(\d+|:\w+)\s+OFFSET\s+(\d+|:\w+)\b",
-            r"OFFSET \2 ROWS FETCH FIRST \1 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle "OFFSET M LIMIT N" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
-        query = re.sub(
-            r"\bOFFSET\s+(\d+|:\w+)\s+LIMIT\s+(\d+|:\w+)\b",
-            r"OFFSET \1 ROWS FETCH FIRST \2 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle standalone "LIMIT N" (no OFFSET)
-        query = re.sub(
-            r"\bLIMIT\s+(\d+|:\w+)\b",
-            r"FETCH FIRST \1 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle standalone "OFFSET N" (no LIMIT, less common)
-        query = re.sub(
-            r"\bOFFSET\s+(\d+|:\w+)\b(?!\s+ROWS)",
-            r"OFFSET \1 ROWS",
-            query,
-            flags=re.IGNORECASE,
-        )
+        query = _rewrite_limit_offset(query)
 
     # PG non-empty array check: tags != '{}' → Oracle: NOT (DBMS_LOB empty check)
     query = re.sub(
@@ -884,6 +967,68 @@ class OracleConnection(DatabaseConnection):
                     params[f"ret_{i}"] = cursor.var(oracledb.DB_TYPE_VARCHAR, arraysize=1)
 
         return params
+
+    @staticmethod
+    def _mask_sql_text_and_comments(query: str) -> str:
+        """Collapse string literals to ``''`` and comments to a space, so regex scans read only SQL.
+
+        Literals keep a placeholder so a masked VALUES list still pairs with its columns by position.
+        For scanning only: the result drops literal values and is never executed.
+        """
+        if not any(marker in query for marker in ("'", "--", "/*")):
+            return query
+        return _SQL_TEXT_OR_COMMENT_RE.sub(lambda m: " " if m.group(0)[0] in "-/" else "''", query)
+
+    @staticmethod
+    def _insert_embedding_bind_keys(sql: str) -> set[str]:
+        insert = _INSERT_COLUMNS_VALUES_RE.search(sql)
+        if not insert:
+            return set()
+        columns = [c.strip().strip('"').lower() for c in insert.group(1).split(",")]
+        keys: set[str] = set()
+        for group in _top_level_paren_contents(insert.group(2)):
+            for column, value in zip(columns, _split_respecting_parens(group), strict=False):
+                if column != "embedding":
+                    continue
+                m_val = _INSERT_EMBEDDING_VALUE_RE.fullmatch(value.strip())
+                if m_val:
+                    keys.add(m_val.group(1))
+        return keys
+
+    @staticmethod
+    def _vector_bind_keys(query: str) -> set[str]:
+        """Names of the bind parameters that carry an embedding in ``query`` (see _bind_vectors_natively)."""
+        sql = OracleConnection._mask_sql_text_and_comments(query)
+        return (
+            set(_VECTOR_DISTANCE_PARAM_RE.findall(sql))
+            | set(_EMBEDDING_ASSIGN_PARAM_RE.findall(sql))
+            | set(_MERGE_SOURCE_EMBEDDING_RE.findall(sql))
+            | OracleConnection._insert_embedding_bind_keys(sql)
+        )
+
+    @staticmethod
+    def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
+        for key in keys:
+            value = params.get(key)
+            if isinstance(value, str) and value.lstrip().startswith("["):
+                params[key] = array.array("f", json.loads(value))
+
+    @staticmethod
+    def _bind_vectors_natively(query: str, params: dict[str, Any] | None) -> None:
+        """Bind embedding parameters as native vectors instead of text.
+
+        Callers pass embeddings as their str() — "[0.0123, ...]" — which bind as text. Oracle
+        converts text to VECTOR through a 32,767-byte buffer, and str() of a 1536-dimension
+        embedding with full-precision floats is ~33 KB: recall failed with ORA-01460 and
+        writes (e.g. consolidation inserting an observation) with ORA-01461 for such
+        providers, and always at 3072 dimensions. An array('f') binds as DB_TYPE_VECTOR with
+        no size limit; the columns are FLOAT32, so nothing is lost. Only parameters used as
+        an embedding are converted (VECTOR_DISTANCE operand or a value of the embedding
+        column); other JSON-looking parameters keep their text binding.
+        """
+        if not params:
+            return
+        OracleConnection._convert_vector_params(OracleConnection._vector_bind_keys(query), params)
 
     async def _bind_large_values_as_lobs(self, params: dict[str, Any] | None) -> None:
         """Bind bytes past RAW's 2000-byte limit as a BLOB and text past 32 767 bytes as a CLOB.
@@ -1197,6 +1342,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            self._bind_vectors_natively(query, params)
             await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
@@ -1231,12 +1377,14 @@ class OracleConnection(DatabaseConnection):
     async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
         query, ignore_dup, _ = _rewrite_pg_to_oracle(query)
         converted = _convert_args_list(args)
+        vector_keys = self._vector_bind_keys(query)
         cursor = self._conn.cursor()
         try:
             if ignore_dup:
                 # Row-by-row with individual dup suppression
                 for row in converted:
                     params = {str(i + 1): v for i, v in enumerate(row)}
+                    self._convert_vector_params(vector_keys, params)
                     await self._bind_large_values_as_lobs(params)
                     self._apply_clob_input_sizes(cursor, query, params)
                     try:
@@ -1249,7 +1397,11 @@ class OracleConnection(DatabaseConnection):
                 # LOBs here: the batched callers are plain INSERT ... VALUES (chunks,
                 # attachments, links), where a CLOB input size binds long text fine —
                 # ORA-01461 only hits a bind in a select list such as MERGE ... USING.
-                converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
+                converted_dicts: list[dict[str, Any]] = []
+                for row in converted:
+                    params = {str(i + 1): v for i, v in enumerate(row)}
+                    self._convert_vector_params(vector_keys, params)
+                    converted_dicts.append(params)
                 # The driver types each column from the first row, so a column holding
                 # any CLOB-sized value must be declared CLOB for the whole batch.
                 clob_keys = {k for row in converted_dicts for k, v in row.items() if _needs_clob_bind(v)}
@@ -1281,7 +1433,12 @@ class OracleConnection(DatabaseConnection):
             return
         query, ignore_dup, _ = _rewrite_pg_to_oracle(query)
         converted = _convert_args_list(args)
-        converted_dicts = [{str(i + 1): v for i, v in enumerate(row)} for row in converted]
+        vector_keys = self._vector_bind_keys(query)
+        converted_dicts: list[dict[str, Any]] = []
+        for row in converted:
+            params = {str(i + 1): v for i, v in enumerate(row)}
+            self._convert_vector_params(vector_keys, params)
+            converted_dicts.append(params)
         oracledb = _import_oracledb()
         async with self.transaction():
             cursor = self._conn.cursor()
@@ -1347,6 +1504,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            self._bind_vectors_natively(query, params)
             await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
@@ -1389,6 +1547,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            self._bind_vectors_natively(query, params)
             await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
@@ -1431,6 +1590,7 @@ class OracleConnection(DatabaseConnection):
         try:
             params = self._make_bind_params(cursor, args, ret_cols)
             query, params = self._expand_any_lists(query, params)
+            self._bind_vectors_natively(query, params)
             await self._bind_large_values_as_lobs(params)
             self._apply_clob_input_sizes(cursor, query, params)
             if ignore_dup:
@@ -1484,6 +1644,8 @@ class OracleConnection(DatabaseConnection):
 class OracleBackend(DatabaseBackend):
     """DatabaseBackend implementation wrapping an oracledb async connection pool."""
 
+    supports_parallel_queries: bool = True
+
     # -- Capability overrides (Oracle differs from the PG defaults) ------
     @property
     def backend_type(self) -> str:
@@ -1517,9 +1679,14 @@ class OracleBackend(DatabaseBackend):
 
     def run_migrations(self, dsn: str, *, schema: str | None = None) -> None:
         """Run Oracle DDL migrations through the shared Alembic pipeline."""
+        from ...config import get_config
         from ...migrations import run_migrations
+        from .oracle_migrations import validate_oracle_migration_schema
 
-        run_migrations(dsn, schema=schema)
+        cfg = get_config()
+        effective_schema = self.normalize_schema(schema) or self.normalize_schema(cfg.database_schema)
+        validate_oracle_migration_schema(dsn, effective_schema, cfg.migration_database_url)
+        run_migrations(dsn, schema=effective_schema, migration_database_url=cfg.migration_database_url)
 
     def create_task_backend(self, *, pool_getter: Any = None, schema_getter: Any = None) -> Any:
         """Oracle now uses BrokerTaskBackend — worker/poller is backend-agnostic."""
