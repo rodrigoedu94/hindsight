@@ -1540,7 +1540,7 @@ async def import_bank(
     after a crash discard the half-restored bank instead of refusing it.
     """
     with _open_archive(archive, produced_by="the bank export endpoint") as zf:
-        return await _restore_bank(
+        result = await _restore_bank(
             zf,
             backend=backend,
             embeddings_model=embeddings_model,
@@ -1554,6 +1554,11 @@ async def import_bank(
             on_bank_created=on_bank_created,
             check_alive=check_alive,
         )
+    if not result.cancelled:
+        from ..db._oracle_helpers import maybe_gather_oracle_post_load_stats
+
+        await maybe_gather_oracle_post_load_stats(backend, result.facts_imported + result.observations_imported)
+    return result
 
 
 async def _restore_bank(
@@ -1874,10 +1879,6 @@ async def _restore_bank(
             result.cancelled = True
             logger.info("[transfer] Bank import cancelled for %s during final restore", bank_id)
             return result
-
-    from ..db._oracle_helpers import maybe_gather_oracle_post_load_stats
-
-    await maybe_gather_oracle_post_load_stats(backend, result.facts_imported + result.observations_imported)
 
     logger.info(
         "[transfer] Imported bank %s (data=%s, bank_config=%s, history=%s): %d doc(s), %d fact(s), "

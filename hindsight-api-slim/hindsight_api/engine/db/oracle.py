@@ -1915,6 +1915,42 @@ class OracleBackend(DatabaseBackend):
     def is_ready(self) -> bool:
         return self._pool is not None
 
+    async def _resolve_default_schema(self, conn: Any) -> tuple[str, Any]:
+        """Resolve and cache SESSION_USER once for the Oracle backend."""
+        if self._default_schema is not None:
+            return self._default_schema, None
+        cursor = conn.cursor()
+        await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
+        row = await cursor.fetchone()
+        if not row or not row[0]:
+            raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
+        self._default_schema = str(row[0])
+        return self._default_schema, cursor
+
+    def _apply_native_schema(self, conn: Any, target_schema: str) -> None:
+        """Assign conn.current_schema, flushing statement cache on change or DRCP."""
+        active_schema = conn.current_schema or self._default_schema
+        if active_schema != target_schema or self._drcp_enabled:
+            # Flush on every DRCP schema assignment as well: the client-side
+            # value proves nothing about a reattached server session's cache.
+            _flush_statement_cache(conn)
+            conn.current_schema = target_schema
+
+    async def _apply_alter_session_schema(self, conn: Any, cursor: Any, target_schema: str) -> Any:
+        """Fallback ALTER SESSION SET CURRENT_SCHEMA for stubs without current_schema."""
+        prev_schema = getattr(conn, "_hindsight_current_schema", self._default_schema)
+        if self._drcp_enabled or prev_schema != target_schema:
+            _flush_statement_cache(conn)
+        if cursor is None:
+            cursor = conn.cursor()
+        safe_schema = target_schema.replace('"', '""')
+        await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
+        try:
+            conn._hindsight_current_schema = target_schema
+        except Exception:
+            pass
+        return cursor
+
     async def _set_session_schema(self, conn: Any) -> None:
         """Set the session schema on an Oracle connection.
 
@@ -1931,36 +1967,17 @@ class OracleBackend(DatabaseBackend):
         has_native_current_schema = isinstance(getattr(conn, "current_schema", False), (str, type(None)))
         cursor = None
         try:
-            if self._default_schema is None and (not schema or schema == "public" or has_native_current_schema):
-                cursor = conn.cursor()
-                await cursor.execute("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
-                row = await cursor.fetchone()
-                if not row or not row[0]:
-                    raise RuntimeError("Oracle did not return SESSION_USER while resetting CURRENT_SCHEMA")
-                self._default_schema = str(row[0])
-
-            target_schema = self._default_schema if not schema or schema == "public" else schema
+            needs_default = not schema or schema == "public" or has_native_current_schema
+            if needs_default:
+                default_schema, cursor = await self._resolve_default_schema(conn)
+            else:
+                default_schema = self._default_schema
+            target_schema = default_schema if not schema or schema == "public" else schema
             assert target_schema is not None
             if has_native_current_schema:
-                active_schema = conn.current_schema or self._default_schema
-                if active_schema != target_schema or self._drcp_enabled:
-                    # Flush on every DRCP schema assignment as well: the client-side
-                    # value proves nothing about a reattached server session's cache.
-                    _flush_statement_cache(conn)
-                    conn.current_schema = target_schema
+                self._apply_native_schema(conn, target_schema)
                 return
-
-            prev_schema = getattr(conn, "_hindsight_current_schema", self._default_schema)
-            if self._drcp_enabled or prev_schema != target_schema:
-                _flush_statement_cache(conn)
-            if cursor is None:
-                cursor = conn.cursor()
-            safe_schema = target_schema.replace('"', '""')
-            await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
-            try:
-                conn._hindsight_current_schema = target_schema
-            except Exception:
-                pass
+            cursor = await self._apply_alter_session_schema(conn, cursor, target_schema)
         finally:
             if cursor is not None:
                 # oracledb's AsyncCursor.close() is synchronous (not a coroutine);

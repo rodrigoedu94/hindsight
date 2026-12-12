@@ -7,6 +7,7 @@ import logging
 import re
 import time
 import uuid as _uuid_mod
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -250,6 +251,23 @@ def build_gather_table_stats_plsql(
 
 ORACLE_POST_LOAD_STATS_MIN_ROWS = 100
 ORACLE_POST_LOAD_STATS_TIMEOUT_S = 30.0
+ORACLE_POST_LOAD_STATS_COOLDOWN_S = 300.0
+
+
+@dataclass(frozen=True, slots=True)
+class PostLoadStatsConfig:
+    """Thresholds for best-effort post-load Oracle ``DBMS_STATS`` gathering."""
+
+    min_rows: int = ORACLE_POST_LOAD_STATS_MIN_ROWS
+    timeout: float = ORACLE_POST_LOAD_STATS_TIMEOUT_S
+    cooldown_s: float = ORACLE_POST_LOAD_STATS_COOLDOWN_S
+
+
+DEFAULT_POST_LOAD_STATS_CONFIG = PostLoadStatsConfig()
+
+_LAST_POST_LOAD_STATS_AT: weakref.WeakKeyDictionary[Any, float] = weakref.WeakKeyDictionary()
+_INFLIGHT_POST_LOAD_STATS: weakref.WeakSet[Any] = weakref.WeakSet()
+_BACKGROUND_POST_LOAD_STATS_TASKS: set[asyncio.Task[bool]] = set()
 
 
 async def gather_oracle_table_stats(
@@ -269,23 +287,35 @@ async def gather_oracle_table_stats(
     await conn.execute(plsql)
 
 
+def _can_start_post_load_stats(backend: Any, row_count: int, config: PostLoadStatsConfig) -> bool:
+    """Return True when post-load DBMS_STATS should run for *backend*."""
+    if getattr(backend, "backend_type", None) != "oracle" or row_count < config.min_rows:
+        return False
+    if backend in _INFLIGHT_POST_LOAD_STATS:
+        return False
+    last_run = _LAST_POST_LOAD_STATS_AT.get(backend)
+    return last_run is None or (time.monotonic() - last_run) >= config.cooldown_s
+
+
 async def maybe_gather_oracle_post_load_stats(
     backend: Any,
     row_count: int,
     *,
-    min_rows: int = ORACLE_POST_LOAD_STATS_MIN_ROWS,
-    timeout: float = ORACLE_POST_LOAD_STATS_TIMEOUT_S,
+    config: PostLoadStatsConfig = DEFAULT_POST_LOAD_STATS_CONFIG,
 ) -> bool:
-    """Gather Oracle optimizer stats post-commit when a bulk load meets *min_rows*.
+    """Gather Oracle optimizer stats post-commit when a bulk load meets *config.min_rows*.
 
-    No-op on non-Oracle backends or small writes below *min_rows*. Runs best-effort
-    on a fresh connection so stats collection never fails a committed write.
+    No-op on non-Oracle backends, small writes below *config.min_rows*, concurrent
+    in-flight gathers on the same backend, or calls within *config.cooldown_s*.
+    Runs best-effort on a fresh connection so stats collection never fails a write.
     """
-    if getattr(backend, "backend_type", None) != "oracle" or row_count < min_rows:
+    if not _can_start_post_load_stats(backend, row_count, config):
         return False
+    _INFLIGHT_POST_LOAD_STATS.add(backend)
     try:
         async with backend.acquire() as conn:
-            await gather_oracle_table_stats(conn, timeout=timeout)
+            await gather_oracle_table_stats(conn, timeout=config.timeout)
+        _LAST_POST_LOAD_STATS_AT[backend] = time.monotonic()
         return True
     except Exception:
         logger.warning(
@@ -294,6 +324,27 @@ async def maybe_gather_oracle_post_load_stats(
             exc_info=True,
         )
         return False
+    finally:
+        _INFLIGHT_POST_LOAD_STATS.discard(backend)
+
+
+def schedule_oracle_post_load_stats(
+    backend: Any,
+    row_count: int,
+    *,
+    config: PostLoadStatsConfig = DEFAULT_POST_LOAD_STATS_CONFIG,
+) -> asyncio.Task[bool] | None:
+    """Schedule post-load DBMS_STATS in the background without blocking request latency."""
+    if not _can_start_post_load_stats(backend, row_count, config):
+        return None
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return None
+    task = loop.create_task(maybe_gather_oracle_post_load_stats(backend, row_count, config=config))
+    _BACKGROUND_POST_LOAD_STATS_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_POST_LOAD_STATS_TASKS.discard)
+    return task
 
 
 _BATCH_INSERT_CHUNK_SIZE = 5000
@@ -447,10 +498,10 @@ async def delete_unit_links_in_order(conn: Any, spec: LinkDeleteSpec) -> None:
     """Delete Oracle ``memory_links`` rows in canonical pair order to prevent ORA-00060 deadlocks."""
     keep = " AND NOT (link_type = ANY($3::text[]))" if spec.keep_link_types else ""
     sorted_unit_ids = sorted({str(uid) for uid in spec.unit_ids})
-    ordered_rids: list[str] = []
+    ordered_rows: list[tuple[str, Any, Any, Any, Any]] = []
     seen_rids: set[str] = set()
     select_sql = f"""
-        SELECT ROWIDTOCHAR(ROWID) AS rid
+        SELECT ROWIDTOCHAR(ROWID) AS rid, from_unit_id, to_unit_id, link_type
         FROM {spec.table}
         WHERE bank_id = $2
           AND (from_unit_id = ANY($1::uuid[]) OR to_unit_id = ANY($1::uuid[])){keep}
@@ -469,13 +520,18 @@ async def delete_unit_links_in_order(conn: Any, spec: LinkDeleteSpec) -> None:
             rid = str(row["rid"])
             if rid not in seen_rids:
                 seen_rids.add(rid)
-                ordered_rids.append(rid)
-    for start in range(0, len(ordered_rids), _BATCH_INSERT_CHUNK_SIZE):
-        rid_chunk = ordered_rids[start : start + _BATCH_INSERT_CHUNK_SIZE]
-        await conn.executemany(
-            f"DELETE FROM {spec.table} WHERE ROWID = CHARTOROWID($1)",
-            [(rid,) for rid in rid_chunk],
-        )
+                ordered_rows.append((rid, spec.lit_bank_id, row["from_unit_id"], row["to_unit_id"], row["link_type"]))
+    delete_sql = (
+        f"DELETE FROM {spec.table} "
+        "WHERE ROWID = CHARTOROWID($1) "
+        "AND bank_id = $2 "
+        "AND from_unit_id = $3 "
+        "AND to_unit_id = $4 "
+        "AND link_type = $5"
+    )
+    for start in range(0, len(ordered_rows), _BATCH_INSERT_CHUNK_SIZE):
+        row_chunk = ordered_rows[start : start + _BATCH_INSERT_CHUNK_SIZE]
+        await conn.executemany(delete_sql, row_chunk)
 
 
 def build_temporal_neighbor_payload(

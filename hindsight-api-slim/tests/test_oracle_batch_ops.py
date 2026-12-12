@@ -22,6 +22,7 @@ from hindsight_api.engine.db._oracle_helpers import (
     dedup_sorted_reassert_items,
     gather_oracle_table_stats,
     maybe_gather_oracle_post_load_stats,
+    schedule_oracle_post_load_stats,
 )
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr
@@ -254,7 +255,12 @@ async def test_oracle_release_entity_postings_locks_units_before_postings() -> N
 async def test_oracle_delete_unit_links_deletes_in_canonical_rowid_order() -> None:
     ops = OracleOps()
     conn = _RecordingConn()
-    conn.fetch_responses.append([{"rid": "AAAR1"}, {"rid": "AAAR2"}])
+    conn.fetch_responses.append(
+        [
+            {"rid": "AAAR1", "from_unit_id": _ID_A, "to_unit_id": _ID_B, "link_type": "semantic"},
+            {"rid": "AAAR2", "from_unit_id": _ID_B, "to_unit_id": _ID_A, "link_type": "entity"},
+        ]
+    )
     await ops.delete_unit_links(conn, "memory_links", _UUID_BANK, [_ID_B, _ID_A], keep_link_types=["causal"])
     assert len(conn.fetched) == 1
     sel_sql, sel_args = conn.fetched[0]
@@ -265,7 +271,16 @@ async def test_oracle_delete_unit_links_deletes_in_canonical_rowid_order() -> No
     assert len(conn.executemany_calls) == 1
     del_sql, del_rows = conn.executemany_calls[0]
     assert "CHARTOROWID($1)" in del_sql
-    assert del_rows == [("AAAR1",), ("AAAR2",)]
+    assert "bank_id = $2" in del_sql
+    assert "from_unit_id = $3" in del_sql
+    assert "to_unit_id = $4" in del_sql
+    assert "link_type = $5" in del_sql
+    assert len(del_rows) == 2
+    assert del_rows[0][0] == "AAAR1"
+    assert isinstance(del_rows[0][1], OracleLiteralStr)
+    assert del_rows[0][2:] == (_ID_A, _ID_B, "semantic")
+    assert del_rows[1][0] == "AAAR2"
+    assert del_rows[1][2:] == (_ID_B, _ID_A, "entity")
 
 
 def test_oracle_named_helper_records_replace_untyped_tuples_and_dicts() -> None:
@@ -293,13 +308,26 @@ async def test_maybe_gather_oracle_post_load_stats_guards_backend_and_threshold(
         async def acquire(self):
             yield oracle_conn
 
+    oracle_backend = _FakeBackend("oracle")
     assert await maybe_gather_oracle_post_load_stats(_FakeBackend("postgresql"), 500) is False
-    assert await maybe_gather_oracle_post_load_stats(_FakeBackend("oracle"), 50) is False
+    assert await maybe_gather_oracle_post_load_stats(oracle_backend, 50) is False
     assert oracle_conn.executed == []
 
-    assert await maybe_gather_oracle_post_load_stats(_FakeBackend("oracle"), 100) is True
+    assert await maybe_gather_oracle_post_load_stats(oracle_backend, 100) is True
     assert len(oracle_conn.executed) == 1
     assert "DBMS_STATS.GATHER_TABLE_STATS" in oracle_conn.executed[0][0]
+    # Cooldown prevents back-to-back gathers on the same backend.
+    assert await maybe_gather_oracle_post_load_stats(oracle_backend, 200) is False
+    assert len(oracle_conn.executed) == 1
+
+    # Background scheduler runs without blocking and respects the threshold/cooldown.
+    bg_backend = _FakeBackend("oracle")
+    assert schedule_oracle_post_load_stats(bg_backend, 10) is None
+    task = schedule_oracle_post_load_stats(bg_backend, 120)
+    assert task is not None
+    assert await task is True
+    assert len(oracle_conn.executed) == 2
+    assert schedule_oracle_post_load_stats(bg_backend, 120) is None
 
 
 @pytest.mark.asyncio
