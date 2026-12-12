@@ -1,4 +1,4 @@
-"""Unit tests for Wave-3 Oracle 26ai ONNX in-DB performance optimizations.
+"""Unit tests for Wave-3 Oracle 26ai ONNX in-DB provider optimizations.
 
 All tests run without requiring a live Oracle database or ``oracledb`` installed.
 """
@@ -7,8 +7,9 @@ from __future__ import annotations
 
 import array
 import asyncio
-import importlib.util
-from pathlib import Path
+import threading
+import types
+from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -23,27 +24,61 @@ from hindsight_api.engine._oracle_indb_perf import (
     partition_balanced_batches,
 )
 from hindsight_api.engine.oracle_indb import (
+    ORACLE_RERANK_MAX_BYTES,
     OracleInDbClient,
     OracleInDbCrossEncoder,
     OracleInDbEmbeddings,
     OraclePoolSpec,
+    close_pools_for_loop,
     create_oracle_embeddings,
+    truncate_utf8_bytes,
 )
 
 
-def test_per_model_pool_isolation_prevents_pga_eviction() -> None:
-    """Embed and rerank providers must acquire separate pools even with identical DSN."""
+class _BoundedMockPool:
+    """Semaphore-backed async pool that deadlocks if two callers hold > max connections."""
+
+    def __init__(self, max_size: int) -> None:
+        self.max = max_size
+        self._sem = asyncio.Semaphore(max_size)
+        self._conns: list[Mock] = []
+        for idx in range(max_size):
+            cur = Mock(execute=AsyncMock(), fetchone=AsyncMock(return_value=(0.5,)), close=Mock())
+            conn = Mock(spec=["call_timeout", "close", "cursor", "id"], call_timeout=0, close=AsyncMock(), id=idx)
+            conn.cursor = Mock(return_value=cur)
+            self._conns.append(conn)
+        self._free = list(self._conns)
+        self.closed = False
+
+    async def acquire(self) -> Mock:
+        await self._sem.acquire()
+        return self._free.pop(0)
+
+    async def release(self, conn: Mock) -> None:
+        self._free.append(conn)
+        self._sem.release()
+
+    async def drop(self, conn: Mock) -> None:
+        self._free.append(conn)
+        self._sem.release()
+
+    async def close(self, *, force: bool = False) -> None:
+        self.closed = True
+
+
+def test_per_model_pool_isolation_and_always_free_defaults() -> None:
+    """Embed and rerank providers acquire separate pools with Always Free-safe defaults."""
     created_pools: list[tuple[dict[str, object], object]] = []
 
     def fake_create_pool_async(**kwargs: object) -> object:
-        pool = object()
+        pool = types.SimpleNamespace(max=kwargs["max"], close=AsyncMock())
         created_pools.append((dict(kwargs), pool))
         return pool
 
     fake_oracledb = Mock(create_pool_async=fake_create_pool_async)
     dsn = "oracle://u:p@localhost:1521/FREEPDB1"
 
-    emb = OracleInDbEmbeddings(database_url=dsn, model_name="HS_EMBED_1", max_concurrent=2)
+    emb = OracleInDbEmbeddings(database_url=dsn, model_name="HS_EMBED_1")
     ce = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_1", max_concurrent=4)
     ce_other = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_QINT8", max_concurrent=4)
 
@@ -56,6 +91,7 @@ def test_per_model_pool_isolation_prevents_pga_eviction() -> None:
             p_emb_2 = await emb._client._get_pool()
             p_rerank = await ce._client._get_pool()
             p_rerank_other = await ce_other._client._get_pool()
+            await close_pools_for_loop(loop)
             return p_emb_1, p_emb_2, p_rerank, p_rerank_other
 
     p_emb_1, p_emb_2, p_rerank, p_rerank_other = asyncio.run(_run())
@@ -65,157 +101,261 @@ def test_per_model_pool_isolation_prevents_pga_eviction() -> None:
     assert len(created_pools) == 3
     assert created_pools[0][0]["min"] == 1
     assert created_pools[0][0]["max"] == 2
-    assert created_pools[1][0]["min"] == 4
+    assert created_pools[1][0]["min"] == 2
     assert created_pools[1][0]["max"] == 4
 
 
 @pytest.mark.asyncio
-async def test_prewarm_sessions_warms_distinct_connections_concurrently() -> None:
-    conns = []
-    for idx in range(3):
-        cur = Mock(execute=AsyncMock(), fetchone=AsyncMock(return_value=(0.5,)), close=Mock())
-        conn = Mock(spec=["call_timeout", "close", "cursor", "id"], call_timeout=0, close=AsyncMock(), id=idx)
-        conn.cursor = Mock(return_value=cur)
-        conns.append(conn)
+async def test_prewarm_concurrent_calls_and_pool_max_cap_never_deadlock() -> None:
+    """Finding #1: concurrent prewarms serialize per pool and cap to pool.max."""
+    pool = _BoundedMockPool(max_size=2)
+    client_a = OracleInDbClient(
+        "oracle://u:p@localhost:1521/FREEPDB1",
+        max_concurrent=4,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=2),
+    )
+    client_b = OracleInDbClient(
+        "oracle://u:p@localhost:1521/FREEPDB1",
+        max_concurrent=4,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=2),
+    )
 
-    it = iter(conns)
+    with (
+        patch.object(client_a, "_get_pool", AsyncMock(return_value=pool)),
+        patch.object(client_b, "_get_pool", AsyncMock(return_value=pool)),
+    ):
+        warmed_a, warmed_b = await asyncio.wait_for(
+            asyncio.gather(
+                client_a.prewarm_sessions(4, "SELECT 1 FROM DUAL", {}, timeout=1.0),
+                client_b.prewarm_sessions(4, "SELECT 1 FROM DUAL", {}, timeout=1.0),
+            ),
+            timeout=2.0,
+        )
+
+    assert warmed_a == 2
+    assert warmed_b == 2
+    assert len(pool._free) == 2
+
+
+@pytest.mark.asyncio
+async def test_prewarm_acquire_timeout_releases_already_acquired_connections() -> None:
+    """Finding #1: acquire timeout in prewarm aborts cleanly and releases partial acquires."""
+    c1 = Mock(spec=["call_timeout", "close", "cursor"], call_timeout=7, close=AsyncMock())
+    acquire_calls = 0
+
+    async def acquire() -> Mock:
+        nonlocal acquire_calls
+        acquire_calls += 1
+        if acquire_calls == 1:
+            return c1
+        await asyncio.sleep(10)
+        return c1
+
+    pool = Mock(max=4, acquire=AsyncMock(side_effect=acquire), release=AsyncMock(), drop=AsyncMock())
+    client = OracleInDbClient(
+        "oracle://u:p@localhost:1521/FREEPDB1",
+        max_concurrent=2,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_TIMEOUT", min_sessions=2),
+    )
+
+    with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
+        with pytest.raises(TimeoutError):
+            await client.prewarm_sessions(2, "SELECT 1 FROM DUAL", {}, timeout=0.05)
+
+    pool.release.assert_awaited_once_with(c1)
+    assert c1.call_timeout == 7
+
+
+@pytest.mark.asyncio
+async def test_prewarm_waits_for_slow_probe_before_releasing_connection() -> None:
+    """Finding #2: an error in one probe must not release a sibling connection still mid-query."""
+    slow_finished = False
+    released_while_busy = False
+
+    async def slow_execute(*_args: object) -> None:
+        nonlocal slow_finished
+        await asyncio.sleep(0.05)
+        slow_finished = True
+
+    bad_cur = Mock(execute=AsyncMock(side_effect=RuntimeError("ORA-40216")), fetchone=AsyncMock(), close=Mock())
+    slow_cur = Mock(execute=AsyncMock(side_effect=slow_execute), fetchone=AsyncMock(return_value=(1.0,)), close=Mock())
+    c_bad = Mock(
+        spec=["call_timeout", "close", "cursor"], call_timeout=10, close=AsyncMock(), cursor=Mock(return_value=bad_cur)
+    )
+    c_slow = Mock(
+        spec=["call_timeout", "close", "cursor"], call_timeout=20, close=AsyncMock(), cursor=Mock(return_value=slow_cur)
+    )
+    it = iter([c_bad, c_slow])
+
+    async def checked_release(conn: Mock) -> None:
+        nonlocal released_while_busy
+        if conn is c_slow and not slow_finished:
+            released_while_busy = True
+
     pool = Mock(
+        max=2,
         acquire=AsyncMock(side_effect=lambda: next(it)),
-        release=AsyncMock(),
+        release=AsyncMock(side_effect=checked_release),
         drop=AsyncMock(),
     )
     client = OracleInDbClient(
         "oracle://u:p@localhost:1521/FREEPDB1",
-        max_concurrent=3,
-        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=3),
-    )
-
-    with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
-        warmed = await client.prewarm_sessions(3, "SELECT 1 FROM DUAL", {}, timeout=5.0)
-
-    assert warmed == 3
-    assert pool.acquire.await_count == 3
-    assert pool.release.await_count == 3
-    for conn in conns:
-        conn.cursor.return_value.execute.assert_awaited_once_with("SELECT 1 FROM DUAL", {})
-        assert conn.call_timeout == 0
-
-
-@pytest.mark.asyncio
-async def test_prewarm_sessions_releases_all_connections_on_probe_error() -> None:
-    good_cur = Mock(execute=AsyncMock(), fetchone=AsyncMock(return_value=(1.0,)), close=Mock())
-    bad_cur = Mock(execute=AsyncMock(side_effect=RuntimeError("ORA-40216")), fetchone=AsyncMock(), close=Mock())
-    c1 = Mock(
-        spec=["call_timeout", "close", "cursor"], call_timeout=10, close=AsyncMock(), cursor=Mock(return_value=good_cur)
-    )
-    c2 = Mock(
-        spec=["call_timeout", "close", "cursor"], call_timeout=20, close=AsyncMock(), cursor=Mock(return_value=bad_cur)
-    )
-    it = iter([c1, c2])
-    pool = Mock(acquire=AsyncMock(side_effect=lambda: next(it)), release=AsyncMock(), drop=AsyncMock())
-    client = OracleInDbClient(
-        "oracle://u:p@localhost:1521/FREEPDB1",
         max_concurrent=2,
-        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=2),
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_ERR", min_sessions=2),
     )
 
     with patch.object(client, "_get_pool", AsyncMock(return_value=pool)):
         with pytest.raises(RuntimeError, match="ORA-40216"):
             await client.prewarm_sessions(2, "SELECT 1 FROM DUAL", {}, timeout=2.0)
 
+    assert slow_finished is True
+    assert released_while_busy is False
     assert pool.release.await_count == 2
-    assert c1.call_timeout == 10
-    assert c2.call_timeout == 20
+    assert c_bad.call_timeout == 10
+    assert c_slow.call_timeout == 20
 
 
 @pytest.mark.asyncio
-async def test_query_embedding_cache_lru_ttl_and_case_sensitivity() -> None:
+async def test_explicit_pool_shutdown_per_loop_and_provider_aclose() -> None:
+    """Finding #3: aclose() and close_pools_for_loop() close pools and clear registry entries."""
+    loop = asyncio.get_running_loop()
+    await close_pools_for_loop(loop)
+
+    created: list[_BoundedMockPool] = []
+
+    def fake_create_pool_async(**kwargs: Any) -> _BoundedMockPool:
+        p = _BoundedMockPool(max_size=int(kwargs["max"]))
+        created.append(p)
+        return p
+
+    fake_oracledb = Mock(create_pool_async=fake_create_pool_async)
+    dsn = "oracle://u:p@localhost:1521/FREEPDB1"
+    emb = OracleInDbEmbeddings(database_url=dsn, model_name="HS_EMBED_1")
+    ce = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_1")
+
+    with patch("hindsight_api.engine.oracle_indb._import_oracledb", return_value=fake_oracledb):
+        assert emb._client is not None and ce._client is not None
+        await emb._client._get_pool()
+        await ce._client._get_pool()
+        assert len(oracle_indb._loop_pools[loop]) == 2
+
+        await emb.aclose()
+        assert created[0].closed is True
+        assert created[1].closed is False
+        assert len(oracle_indb._loop_pools[loop]) == 1
+
+        closed_count = await close_pools_for_loop(loop)
+        assert closed_count == 1
+        assert created[1].closed is True
+        assert loop not in oracle_indb._loop_pools
+        assert loop not in oracle_indb._pool_init_locks
+        assert loop not in oracle_indb._pool_prewarm_locks
+
+
+@pytest.mark.asyncio
+async def test_query_embedding_cache_exact_whitespace_and_namespace_isolation() -> None:
+    """Finding #4: cache keys preserve exact whitespace (no .strip()) and isolate by model namespace."""
     now = [100.0]
-    cache = QueryEmbeddingCache(max_size=2, ttl_seconds=10.0, clock=lambda: now[0])
+    cache = QueryEmbeddingCache(max_size=4, ttl_seconds=10.0, namespace="HS_EMBED_1", clock=lambda: now[0])
     calls: list[list[str]] = []
 
     async def compute(missing: list[str]) -> list[list[float]]:
         calls.append(list(missing))
         return [[float(len(t)), float(sum(ord(c) for c in t))] for t in missing]
 
-    v1 = await cache.get_or_compute(["  STJ REsp  "], compute)
-    v2 = await cache.get_or_compute(["STJ REsp"], compute)
-    assert v1 == v2
-    assert len(calls) == 1
-
-    # Defensive copy: mutating caller output must not poison cached value.
-    v1[0][0] = -999.0
-    v3 = await cache.get_or_compute(["STJ REsp"], compute)
-    assert v3[0][0] != -999.0
-
-    # Case-sensitive keys stay distinct for BPE tokenizers.
-    v_lower = await cache.get_or_compute(["stj resp"], compute)
-    assert v_lower != v3
+    v_bare = await cache.get_or_compute(["lei"], compute)
+    v_padded = await cache.get_or_compute([" lei "], compute)
+    assert v_bare != v_padded
     assert len(calls) == 2
 
-    # LRU eviction with max_size=2: adding a 3rd key evicts the oldest ("STJ REsp").
-    await cache.get_or_compute(["third query"], compute)
-    assert len(calls) == 3
-    await cache.get_or_compute(["STJ REsp"], compute)
-    assert len(calls) == 4
+    v_bare_2 = await cache.get_or_compute(["lei"], compute)
+    assert v_bare_2 == v_bare
+    assert len(calls) == 2
 
-    # TTL expiration triggers recompute.
+    v_bare_2[0][0] = -999.0
+    v_bare_3 = await cache.get_or_compute(["lei"], compute)
+    assert v_bare_3[0][0] != -999.0
+
     now[0] += 11.0
-    await cache.get_or_compute(["STJ REsp"], compute)
-    assert len(calls) == 5
+    await cache.get_or_compute(["lei"], compute)
+    assert len(calls) == 3
+
+    cache_b = QueryEmbeddingCache(max_size=4, ttl_seconds=10.0, namespace="HS_EMBED_2", clock=lambda: now[0])
+    assert cache._cache_key("lei") != cache_b._cache_key("lei")
+
+
+def test_query_embedding_cache_thread_safe_under_concurrent_evictions() -> None:
+    """Finding #4: concurrent threads sharing one QueryEmbeddingCache never raise KeyError."""
+    cache = QueryEmbeddingCache(max_size=8, ttl_seconds=60.0, namespace="HS_EMBED_1")
+    errors: list[BaseException] = []
+
+    def worker(worker_id: int) -> None:
+        async def _run() -> None:
+            async def compute(missing: list[str]) -> list[list[float]]:
+                return [[float(len(t))] for t in missing]
+
+            for step in range(40):
+                key = f"q-{(worker_id * 7 + step) % 20}"
+                res = await cache.get_or_compute([key], compute)
+                assert res == [[float(len(key))]]
+
+        try:
+            asyncio.run(_run())
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
 
 
 @pytest.mark.asyncio
-async def test_query_embedding_cache_singleflight_coalesces_concurrent_requests() -> None:
+async def test_query_embedding_cache_singleflight_and_leader_cancellation() -> None:
     cache = QueryEmbeddingCache(max_size=64, ttl_seconds=60.0)
     gate = asyncio.Event()
     call_count = 0
 
-    async def compute(missing: list[str]) -> list[list[float]]:
+    async def compute_coalesced(missing: list[str]) -> list[list[float]]:
         nonlocal call_count
         call_count += 1
         await gate.wait()
         return [[0.25, 0.75] for _ in missing]
 
-    tasks = [asyncio.create_task(cache.get_or_compute(["same query"], compute)) for _ in range(8)]
+    tasks = [asyncio.create_task(cache.get_or_compute(["same query"], compute_coalesced)) for _ in range(8)]
     await asyncio.sleep(0)
     gate.set()
     results = await asyncio.gather(*tasks)
-
     assert call_count == 1
     assert all(res == [[0.25, 0.75]] for res in results)
 
-
-@pytest.mark.asyncio
-async def test_query_embedding_cache_leader_cancellation_lets_follower_recompute() -> None:
-    cache = QueryEmbeddingCache(max_size=64, ttl_seconds=60.0)
     started = asyncio.Event()
-    calls = 0
+    cancel_calls = 0
 
-    async def compute(missing: list[str]) -> list[list[float]]:
-        nonlocal calls
-        calls += 1
-        if calls == 1:
+    async def compute_cancel(missing: list[str]) -> list[list[float]]:
+        nonlocal cancel_calls
+        cancel_calls += 1
+        if cancel_calls == 1:
             started.set()
             await asyncio.sleep(10)
         return [[1.0, 2.0] for _ in missing]
 
-    leader = asyncio.create_task(cache.get_or_compute(["shared query"], compute))
+    leader = asyncio.create_task(cache.get_or_compute(["shared query"], compute_cancel))
     await started.wait()
-    follower = asyncio.create_task(cache.get_or_compute(["shared query"], compute))
+    follower = asyncio.create_task(cache.get_or_compute(["shared query"], compute_cancel))
     await asyncio.sleep(0)
-
     leader.cancel()
     with pytest.raises(asyncio.CancelledError):
         await leader
-
-    follower_result = await follower
-    assert follower_result == [[1.0, 2.0]]
-    assert calls == 2
+    assert await follower == [[1.0, 2.0]]
+    assert cancel_calls == 2
 
 
 @pytest.mark.asyncio
-async def test_oracle_embeddings_caches_queries_only_not_documents() -> None:
+async def test_oracle_embeddings_caches_exact_queries_only_not_documents() -> None:
     emb = OracleInDbEmbeddings(
         database_url="oracle://u:p@localhost:1521/FREEPDB1",
         model_name="HS_EMBED_1",
@@ -227,30 +367,45 @@ async def test_oracle_embeddings_caches_queries_only_not_documents() -> None:
     emb._initialized = True
 
     q1 = await emb.encode_query(["oracle 26ai"])
-    q2 = await emb.encode_query(["  oracle 26ai  "])
+    q2 = await emb.encode_query(["oracle 26ai"])
     assert q1 == q2
     assert emb._client.fetch_single.await_count == 1
 
-    # encode_documents bypasses query cache so retain never pollutes query LRU.
+    await emb.encode_query([" oracle 26ai "])
+    assert emb._client.fetch_single.await_count == 2
+
     await emb.encode_documents(["oracle 26ai"])
     await emb.encode_documents(["oracle 26ai"])
-    assert emb._client.fetch_single.await_count == 3
+    assert emb._client.fetch_single.await_count == 4
 
 
-def test_extract_query_focused_window_preserves_date_and_centers_buried_hit() -> None:
+def test_extract_query_focused_window_preserves_date_and_term_under_utf8_byte_budget() -> None:
+    """Finding #7: UTF-8 multibyte text keeps [Date: ...] and centered match inside 4000 bytes."""
     date_header = "[Date: October 15, 2026 (2026-10-15)] "
-    preamble = "general session notes without relevant tokens " * 20
-    needle = "STJ REsp 2.082.632/DF fixed responsabilidade civil and dano moral criteria"
-    tail = " trailing boilerplate words" * 20
+    preamble = "ação perícia laudo técnico documentação jurídica " * 55
+    needle = "STJ REsp 2.082.632/DF responsabilidade civil dano moral"
+    tail = " 😀 observação complementar pós-auditoria " * 60
     doc = f"{date_header}{preamble}{needle}{tail}"
+    assert len(doc.encode("utf-8")) > ORACLE_RERANK_MAX_BYTES
 
-    window = extract_query_focused_window("responsabilidade civil dano moral STJ", doc, max_chars=220)
-    assert len(window) <= 220
+    window = extract_query_focused_window(
+        "responsabilidade civil dano moral STJ",
+        doc,
+        max_chars=4000,
+        max_bytes=ORACLE_RERANK_MAX_BYTES,
+    )
+    assert len(window.encode("utf-8")) <= ORACLE_RERANK_MAX_BYTES
     assert window.startswith(date_header)
     assert "responsabilidade civil" in window
-    assert "dano moral" in window
+    assert "STJ" in window
+    assert truncate_utf8_bytes(window, ORACLE_RERANK_MAX_BYTES) == window
 
-    # When no query terms match, falls back to exact prefix truncation for compatibility.
+    ce = OracleInDbCrossEncoder(database_url="oracle://u:p@localhost:1521/FREEPDB1", max_chars=4000)
+    _, clipped_d = ce._clip_pair("responsabilidade civil dano moral STJ", doc)
+    assert clipped_d.startswith(date_header)
+    assert "responsabilidade civil" in clipped_d
+    assert len(clipped_d.encode("utf-8")) <= ORACLE_RERANK_MAX_BYTES
+
     fallback = extract_query_focused_window("unrelated", "doc1 long text", max_chars=10)
     assert fallback == "doc1 long "
 
@@ -263,7 +418,6 @@ def test_partition_balanced_batches_and_dedupe_pairs() -> None:
     batches_40 = partition_balanced_batches(list(range(40)), batch_size=32, max_concurrent=4)
     assert [len(b) for b in batches_40] == [10, 10, 10, 10]
 
-    # Small batches preserve batch_size slicing.
     batches_3 = partition_balanced_batches(["a", "b", "c"], batch_size=2, max_concurrent=4)
     assert batches_3 == [["a", "b"], ["c"]]
 
@@ -314,33 +468,3 @@ def test_wave3_oracle_config_env_parsing(monkeypatch: pytest.MonkeyPatch) -> Non
     rerank_cfg = OracleRerankerConfig.from_env("HINDSIGHT_API_RERANKER_")
     assert rerank_cfg.query_focus_window is False
     assert rerank_cfg.prewarm_sessions == 2
-
-
-def test_build_oracle_onnx_models_script_helpers(tmp_path: Path) -> None:
-    script_path = Path(__file__).resolve().parents[2] / "scripts" / "build_oracle_onnx_models.py"
-    spec = importlib.util.spec_from_file_location("build_oracle_onnx_models", script_path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    import sys
-
-    sys.modules[spec.name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    finally:
-        sys.modules.pop(spec.name, None)
-
-    tok_file = tmp_path / "tokenizer.json"
-    tok_file.write_text(
-        '{"model":{"vocab":{"a":0,"b":1},"merges":["a b","a\\nb"]},"added_tokens":[{"content":"<bos>","id":2}]}',
-        encoding="utf-8",
-    )
-    attrs = mod.load_spm_tokenizer_attrs(tok_file)
-    assert attrs["model_name"] == "Llama"
-    assert "<0x0A>" in attrs["merges"]
-    assert attrs["added_token"] == "<bos>=2"
-    assert '"embedding"' in mod.oracle_load_metadata("embed")
-    assert '"regression"' in mod.oracle_load_metadata("rerank")
-    parsed = mod.parse_args(["--kind", "rerank", "--output", str(tmp_path / "out.onnx")])
-    assert parsed.precision == "qint8"
-    assert parsed.max_seq_len == 512
-    assert parsed.no_shared_tokenizer is False

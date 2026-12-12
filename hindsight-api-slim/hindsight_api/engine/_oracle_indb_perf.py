@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import math
 import re
+import threading
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
@@ -30,6 +31,19 @@ class _SingleflightLeaderCancelled(Exception):
     """Internal sentinel signaling followers to recompute when the leader task was cancelled."""
 
 
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    if max_bytes <= 0 or not text:
+        return ""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
 def _find_term_hits(body_lower: str, query_terms: set[str]) -> list[int]:
     hits: list[int] = []
     for term in query_terms:
@@ -44,10 +58,10 @@ def _find_term_hits(body_lower: str, query_terms: set[str]) -> list[int]:
     return hits
 
 
-def _best_window_start(hits: list[int], body_len: int, budget: int) -> int:
+def _best_cluster_midpoint(hits: list[int], budget: int) -> int:
     span_limit = max(0, budget - _CLUSTER_TAIL_MARGIN)
     best_count = 0
-    best_start = 0
+    best_mid = hits[0]
     left = 0
     for right, hit_pos in enumerate(hits):
         while hit_pos - hits[left] > span_limit:
@@ -55,17 +69,20 @@ def _best_window_start(hits: list[int], body_len: int, budget: int) -> int:
         count = right - left + 1
         if count > best_count:
             best_count = count
-            midpoint = (hits[left] + hit_pos) // 2
-            best_start = max(0, min(body_len - budget, midpoint - budget // 2))
-    return best_start
+            best_mid = (hits[left] + hit_pos) // 2
+    return best_mid
 
 
-def _split_date_header(doc: str, max_chars: int) -> tuple[str, str]:
+def _split_date_header(doc: str, max_chars: int, max_bytes: int | None) -> tuple[str, str]:
     match = _DATE_HEADER_RE.match(doc)
-    if match and len(match.group(1)) < max_chars // 2:
-        header = match.group(1)
-        return header, doc[len(header) :]
-    return "", doc
+    if not match:
+        return "", doc
+    header = match.group(1)
+    if len(header) >= max_chars // 2:
+        return "", doc
+    if max_bytes is not None and _utf8_len(header) >= max_bytes // 2:
+        return "", doc
+    return header, doc[len(header) :]
 
 
 def _extract_query_terms(query: str) -> set[str]:
@@ -82,30 +99,80 @@ def _snap_to_word_boundary(body: str, start: int) -> int:
     return start
 
 
-def extract_query_focused_window(query: str, doc: str, max_chars: int) -> str:
-    """Return a slice of *doc* up to *max_chars* centered on *query* terms.
+def _fit_utf8_centered(body: str, midpoint: int, char_budget: int, byte_budget: int) -> str:
+    """Center a slice around *midpoint* that fits within both *char_budget* and *byte_budget*."""
+    # Expand/shrink symmetrically around midpoint using binary search on half-width in chars.
+    max_span = min(len(body), char_budget)
+    lo, hi = 0, max_span
+    best = ""
+    while lo <= hi:
+        span = (lo + hi) // 2
+        start = max(0, min(len(body) - span, midpoint - span // 2))
+        candidate = body[start : start + span]
+        if _utf8_len(candidate) <= byte_budget:
+            best = candidate
+            lo = span + 1
+        else:
+            hi = span - 1
+    return best
 
-    Preserves any leading ``[Date: ...]`` prefix injected by ``CrossEncoderReranker``.
-    Falls back to ``doc[:max_chars]`` when *doc* already fits or when no query
-    term appears in the document body.
+
+def _fallback_prefix(doc: str, max_chars: int, max_bytes: int | None) -> str:
+    clipped = doc[:max_chars]
+    return _truncate_utf8(clipped, max_bytes) if max_bytes is not None else clipped
+
+
+def _fits_budget(text: str, max_chars: int, max_bytes: int | None) -> bool:
+    if len(text) > max_chars:
+        return False
+    return max_bytes is None or _utf8_len(text) <= max_bytes
+
+
+def _is_empty_window_request(doc: str, max_chars: int, max_bytes: int | None) -> bool:
+    if not doc or max_chars <= 0:
+        return True
+    return max_bytes is not None and max_bytes <= 0
+
+
+def _select_body_window(body: str, hits: list[int], char_budget: int, byte_budget: int | None) -> str:
+    midpoint = _best_cluster_midpoint(hits, char_budget)
+    if byte_budget is not None:
+        return _fit_utf8_centered(body, midpoint, char_budget, byte_budget)
+    raw_start = max(0, min(len(body) - char_budget, midpoint - char_budget // 2))
+    start = _snap_to_word_boundary(body, raw_start)
+    return body[start : start + char_budget]
+
+
+def extract_query_focused_window(
+    query: str,
+    doc: str,
+    max_chars: int,
+    *,
+    max_bytes: int | None = None,
+) -> str:
+    """Return a slice of *doc* centered on *query* terms within both *max_chars* and *max_bytes*.
+
+    Reserves explicit character and UTF-8 byte budgets for any leading ``[Date: ...]``
+    prefix injected by ``CrossEncoderReranker`` so subsequent UTF-8 byte capping
+    never amputates the date header or the centered query match.
     """
-    if max_chars <= 0 or not doc:
+    if _is_empty_window_request(doc, max_chars, max_bytes):
         return ""
-    if len(doc) <= max_chars:
+    if _fits_budget(doc, max_chars, max_bytes):
         return doc
 
-    header, body = _split_date_header(doc, max_chars)
-    budget = max_chars - len(header)
-    if len(body) <= budget:
+    header, body = _split_date_header(doc, max_chars, max_bytes)
+    char_budget = max_chars - len(header)
+    byte_budget = (max_bytes - _utf8_len(header)) if max_bytes is not None else None
+    if _fits_budget(body, char_budget, byte_budget):
         return header + body
 
     query_terms = _extract_query_terms(query)
     hits = _find_term_hits(body.lower(), query_terms) if query_terms else []
     if not hits:
-        return doc[:max_chars]
+        return _fallback_prefix(doc, max_chars, max_bytes)
 
-    start = _snap_to_word_boundary(body, _best_window_start(hits, len(body), budget))
-    return header + body[start : start + budget]
+    return header + _select_body_window(body, hits, char_budget, byte_budget)
 
 
 def _balanced_chunk_sizes(total: int, num_shards: int) -> list[int]:
@@ -184,10 +251,11 @@ def _set_future_exception(fut: asyncio.Future[tuple[float, ...]], exc: BaseExcep
 
 
 class QueryEmbeddingCache:
-    """Bounded LRU+TTL query embedding cache with per-loop async singleflight deduplication.
+    """Thread-safe bounded LRU+TTL query embedding cache with per-loop async singleflight.
 
-    Keys normalize only outer whitespace (``text.strip()``) so case-sensitive
-    tokenizers (e.g. ModernBERT/Gemma BPE) preserve exact vector parity.
+    Keys are exact ``(namespace, text)`` pairs with **no whitespace stripping**,
+    because SentencePiece/BPE tokenizers treat leading/trailing whitespace as
+    meaningful tokens that shift embeddings significantly.
     """
 
     def __init__(
@@ -195,11 +263,14 @@ class QueryEmbeddingCache:
         *,
         max_size: int = 512,
         ttl_seconds: float = 300.0,
+        namespace: str = "",
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.max_size = max(0, max_size)
         self.ttl_seconds = max(0.0, ttl_seconds)
+        self.namespace = namespace
         self._clock = clock
+        self._lock = threading.Lock()
         self._entries: OrderedDict[str, tuple[float, tuple[float, ...]]] = OrderedDict()
         self._inflight: LoopLocal[dict[str, asyncio.Future[tuple[float, ...]]]] = LoopLocal(dict)
 
@@ -207,32 +278,34 @@ class QueryEmbeddingCache:
     def enabled(self) -> bool:
         return self.max_size > 0 and self.ttl_seconds > 0.0
 
-    @staticmethod
-    def _normalize(text: str) -> str:
-        return text.strip()
+    def _cache_key(self, text: str) -> str:
+        return f"{self.namespace}\0{text}" if self.namespace else text
 
     def _get_fresh(self, key: str, now: float) -> tuple[float, ...] | None:
-        entry = self._entries.get(key)
-        if entry is None:
-            return None
-        expires_at, vec = entry
-        if expires_at <= now:
-            self._entries.pop(key, None)
-            return None
-        self._entries.move_to_end(key)
-        return vec
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            expires_at, vec = entry
+            if expires_at <= now:
+                self._entries.pop(key, None)
+                return None
+            self._entries.move_to_end(key)
+            return vec
 
     def _put(self, key: str, vec: tuple[float, ...], now: float) -> None:
         if not self.enabled:
             return
-        self._entries[key] = (now + self.ttl_seconds, vec)
-        self._entries.move_to_end(key)
-        while len(self._entries) > self.max_size:
-            self._entries.popitem(last=False)
+        with self._lock:
+            self._entries[key] = (now + self.ttl_seconds, vec)
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_size:
+                self._entries.popitem(last=False)
 
     def clear(self) -> None:
         """Drop all cached entries (does not cancel in-flight lookups)."""
-        self._entries.clear()
+        with self._lock:
+            self._entries.clear()
 
     def _register_miss(
         self,
@@ -258,7 +331,7 @@ class QueryEmbeddingCache:
     ) -> _CachePlan:
         now = self._clock()
         plan = _CachePlan(
-            keys=[self._normalize(t) for t in texts],
+            keys=[self._cache_key(t) for t in texts],
             resolved={},
             waiters={},
             owned_keys=[],

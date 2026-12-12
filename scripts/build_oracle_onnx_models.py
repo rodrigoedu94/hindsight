@@ -25,6 +25,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import secrets
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -34,7 +36,10 @@ from typing import Any
 DEFAULT_EMBED_REPO = "hindsight-ai/hs-embed-1"
 DEFAULT_RERANK_REPO = "hindsight-ai/hs-rerank-1"
 DEFAULT_MAX_SEQ_LEN = 512
+DEFAULT_EMBED_DIM = 384
+DEFAULT_MIN_COSINE = 0.98
 _ORACLE_IDENT_MAX_LEN = 128
+_SPECIAL_TOKENS_PER_PAIR = 3  # <bos> + <sep> + <eos>
 
 
 @dataclass(frozen=True)
@@ -254,6 +259,11 @@ slice_ab (int64[both_n, seq] ids_both, int64[both_n, seq] mask_both, int64[1] sp
 def _rerank_pair_subgraphs(max_seq_len: int) -> tuple[Any, Any]:
     import onnx
 
+    content_budget = max(2, max_seq_len - _SPECIAL_TOKENS_PER_PAIR)
+    # Cap query tokens to half of the content budget so even 400+ token queries
+    # always preserve document tokens and the trailing <eos> token.
+    max_query_tokens = max(1, content_budget // 2)
+
     sub_pair = onnx.parser.parse_graph(
         f"""
 pair_row (int64[La] ra, int64[La] ma, int64[Lb] rb, int64[Lb] mb)
@@ -262,13 +272,17 @@ pair_row (int64[La] ra, int64[La] ma, int64[Lb] rb, int64[Lb] mb)
     c0 = Constant <value = int64[1] {{0}}> ()
     c1 = Constant <value = int64[1] {{1}}> ()
     c2 = Constant <value = int64[1] {{2}}> ()
-    cmax = Constant <value = int64[1] {{{max_seq_len}}}> ()
+    cmax_q = Constant <value = int64[1] {{{max_query_tokens}}}> ()
+    cbudget = Constant <value = int64[1] {{{content_budget}}}> ()
     len_a_full = ReduceSum <keepdims = 1> (ma, c0)
     len_b_full = ReduceSum <keepdims = 1> (mb, c0)
-    va = Slice (ra, c1, len_a_full, c0)
-    vb = Slice (rb, c1, len_b_full, c0)
-    raw = Concat <axis = 0> (c2, va, c1, vb, c1)
-    pair_ids = Slice (raw, c0, cmax, c0)
+    va_full = Slice (ra, c1, len_a_full, c0)
+    vb_full = Slice (rb, c1, len_b_full, c0)
+    va = Slice (va_full, c0, cmax_q, c0)
+    len_a_kept = Shape (va)
+    doc_budget = Sub (cbudget, len_a_kept)
+    vb = Slice (vb_full, c0, doc_budget, c0)
+    pair_ids = Concat <axis = 0> (c2, va, c1, vb, c1)
     sh = Shape (pair_ids)
     pair_len = Slice (sh, c0, c1, c0)
 }}
@@ -437,62 +451,235 @@ def oracle_load_metadata(kind: str) -> str:
     raise ValueError(f"Unsupported model kind {kind!r}")
 
 
-def verify_onnx_locally(onnx_path: Path, kind: str) -> dict[str, Any]:
-    """Run a local ``onnxruntime`` + ``onnxruntime_extensions`` smoke check on *onnx_path*."""
-    import numpy as np
+def _open_ort_session(onnx_path: Path) -> Any:
     import onnxruntime as ort
     import onnxruntime_extensions as ortx
 
     opts = ort.SessionOptions()
     opts.register_custom_ops_library(ortx.get_library_path())
-    sess = ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
+    return ort.InferenceSession(str(onnx_path), opts, providers=["CPUExecutionProvider"])
 
-    if kind == "embed":
-        vec = sess.run(["embedding"], {"input": ["Oracle 26ai ONNX embedding smoke probe"]})[0][0]
-        return {"dim": int(vec.shape[0]), "l2_norm": round(float(np.linalg.norm(vec)), 6)}
 
-    scores = sess.run(
-        ["output"],
-        {
-            "input_a": ["Oracle 26ai ONNX reranker", "Oracle 26ai ONNX reranker"],
-            "input_b": [
-                "Oracle AI Database 26ai executes ONNX rerankers in-database via PREDICTION().",
-                "Chocolate cake recipe with butter and sugar.",
-            ],
-        },
-    )[0]
-    relevant, irrelevant = float(scores[0]), float(scores[1])
+def _assert_finite_array(values: Any, label: str) -> Any:
+    import numpy as np
+
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size == 0 or not np.all(np.isfinite(arr)):
+        raise RuntimeError(f"{label} produced non-finite or empty output")
+    return arr
+
+
+@dataclass(frozen=True)
+class VerifySpec:
+    """Verification thresholds and optional FP32 reference for ``verify_onnx_locally``."""
+
+    expected_dim: int = DEFAULT_EMBED_DIM
+    reference_onnx_path: Path | None = None
+    min_cosine: float = DEFAULT_MIN_COSINE
+
+
+@dataclass(frozen=True)
+class OracleUploadSpec:
+    """Target parameters for staged Oracle 26ai ONNX BLOB upload."""
+
+    kind: str
+    model_name: str
+    database_url: str
+    expected_dim: int = DEFAULT_EMBED_DIM
+
+
+def _check_embed_reference(vecs: Any, probes: list[str], spec: VerifySpec) -> float | None:
+    import numpy as np
+
+    if spec.reference_onnx_path is None:
+        return None
+    ref_vecs = _assert_finite_array(
+        _open_ort_session(spec.reference_onnx_path).run(["embedding"], {"input": probes})[0],
+        "Reference embedding",
+    )
+    worst = min(float(np.dot(ref_vecs[i], vecs[i])) for i in range(len(probes)))
+    if worst < spec.min_cosine:
+        raise RuntimeError(f"Embedding cosine parity {worst:.5f} below threshold {spec.min_cosine:.5f}")
+    return round(worst, 6)
+
+
+def _assert_unit_norms(vecs: Any) -> float:
+    import numpy as np
+
+    norms = np.linalg.norm(vecs, axis=1)
+    if not np.all(np.isfinite(norms)) or float(np.max(np.abs(norms - 1.0))) > 1e-2:
+        raise RuntimeError(f"Embedding L2 norm out of bounds: {norms.tolist()}")
+    return round(float(norms[0]), 6)
+
+
+def _verify_embed_outputs(sess: Any, spec: VerifySpec) -> dict[str, Any]:
+    probes = [
+        "Oracle 26ai ONNX embedding smoke probe",
+        "responsabilidade civil STJ dano moral pericia",
+    ]
+    vecs = _assert_finite_array(sess.run(["embedding"], {"input": probes})[0], "Embedding verification")
+    if vecs.ndim != 2 or vecs.shape[1] != spec.expected_dim:
+        raise RuntimeError(f"Embedding dimension mismatch: expected (*, {spec.expected_dim}), got {tuple(vecs.shape)}")
+    summary: dict[str, Any] = {"dim": int(vecs.shape[1]), "l2_norm": _assert_unit_norms(vecs)}
+    min_cos = _check_embed_reference(vecs, probes, spec)
+    if min_cos is not None:
+        summary["min_cosine_vs_ref"] = min_cos
+    return summary
+
+
+def _check_rerank_reference(
+    scores: Any,
+    queries: list[str],
+    docs: list[str],
+    reference_path: Path | None,
+) -> float | None:
+    if reference_path is None:
+        return None
+    ref_scores = _assert_finite_array(
+        _open_ort_session(reference_path).run(["output"], {"input_a": queries, "input_b": docs})[0],
+        "Reference reranker",
+    ).reshape(-1)
+    if (float(ref_scores[0]) > float(ref_scores[1])) != (float(scores[0]) > float(scores[1])):
+        raise RuntimeError("Reranker pairwise ordering disagrees with reference model")
+    return round(float(max(abs(ref_scores - scores))), 4)
+
+
+def _assert_rerank_separation(scores: Any) -> tuple[float, float, float]:
+    relevant, irrelevant, long_rel, long_irrel = (float(s) for s in scores)
     if relevant <= irrelevant:
         raise RuntimeError(f"Reranker sanity check failed: relevant={relevant:.4f} <= irrelevant={irrelevant:.4f}")
-    return {"relevant_logit": round(relevant, 4), "irrelevant_logit": round(irrelevant, 4)}
+    if abs(long_rel - long_irrel) <= 1e-4:
+        raise RuntimeError(
+            f"Long-query reranker probe collapsed document scores ({long_rel:.5f} vs {long_irrel:.5f}); "
+            "query tokens likely starved document tokens."
+        )
+    return round(relevant, 4), round(irrelevant, 4), round(long_rel - long_irrel, 4)
 
 
-def load_into_oracle(onnx_path: Path, kind: str, model_name: str, database_url: str) -> None:
-    """Upload *onnx_path* as a BLOB via ``DBMS_VECTOR.LOAD_ONNX_MODEL`` (replaces existing model)."""
+def _verify_rerank_outputs(sess: Any, reference_path: Path | None) -> dict[str, Any]:
+    long_query = " ".join(["oracle", "hindsight", "reranker", "benchmark"] * 105)
+    queries = ["Oracle 26ai ONNX reranker", "Oracle 26ai ONNX reranker", long_query, long_query]
+    docs = [
+        "Oracle AI Database 26ai executes ONNX rerankers in-database via PREDICTION().",
+        "Chocolate cake recipe with butter and sugar.",
+        "Oracle AI Database 26ai executes ONNX rerankers natively with QInt8 quantization.",
+        "Traditional banana bread recipe with cinnamon and walnuts.",
+    ]
+    scores = _assert_finite_array(
+        sess.run(["output"], {"input_a": queries, "input_b": docs})[0],
+        "Reranker verification",
+    ).reshape(-1)
+    if scores.shape[0] != 4:
+        raise RuntimeError(f"Reranker output length mismatch: expected 4, got {scores.shape[0]}")
+
+    relevant, irrelevant, long_delta = _assert_rerank_separation(scores)
+    summary: dict[str, Any] = {
+        "relevant_logit": relevant,
+        "irrelevant_logit": irrelevant,
+        "long_query_delta": long_delta,
+    }
+    max_diff = _check_rerank_reference(scores, queries, docs, reference_path)
+    if max_diff is not None:
+        summary["max_abs_diff_vs_ref"] = max_diff
+    return summary
+
+
+def verify_onnx_locally(
+    onnx_path: Path,
+    kind: str,
+    *,
+    spec: VerifySpec | None = None,
+) -> dict[str, Any]:
+    """Run strict local ``onnxruntime`` verification (finite outputs, dim, long-query, optional FP32 parity)."""
+    resolved = spec or VerifySpec()
+    sess = _open_ort_session(onnx_path)
+    if kind == "embed":
+        return _verify_embed_outputs(sess, resolved)
+    if kind == "rerank":
+        return _verify_rerank_outputs(sess, resolved.reference_onnx_path)
+    raise ValueError(f"Unsupported model kind {kind!r}")
+
+
+def _staging_model_name(target_name: str) -> str:
+    suffix = f"_STG_{secrets.token_hex(4).upper()}"
+    prefix = target_name[: _ORACLE_IDENT_MAX_LEN - len(suffix)]
+    return f"{prefix}{suffix}"
+
+
+def _drop_oracle_model_quietly(cur: Any, model_name: str, db_error_cls: type[BaseException]) -> None:
+    try:
+        cur.execute(
+            "BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :m, force => TRUE); END;",
+            {"m": model_name},
+        )
+    except db_error_cls:
+        pass
+
+
+def _load_oracle_model_blob(cur: Any, model_name: str, blob_bytes: bytes, kind: str) -> None:
+    import oracledb
+
+    meta = oracle_load_metadata(kind)
+    cur.setinputsizes(b=oracledb.DB_TYPE_BLOB)
+    cur.execute(
+        f"BEGIN DBMS_VECTOR.LOAD_ONNX_MODEL(model_name => :m, model_data => :b, metadata => JSON('{meta}')); END;",
+        {"m": model_name, "b": blob_bytes},
+    )
+
+
+def _smoke_probe_embed(cur: Any, model_name: str, expected_dim: int) -> None:
+    cur.execute(f"SELECT VECTOR_EMBEDDING({model_name} USING :txt AS DATA) FROM DUAL", {"txt": "oracle smoke"})
+    row = cur.fetchone()
+    vec = list(row[0]) if row and row[0] is not None else []
+    if len(vec) != expected_dim or not all(math.isfinite(float(x)) for x in vec):
+        raise RuntimeError(
+            f"Oracle in-DB probe failed for {model_name}: expected {expected_dim} finite floats, got len={len(vec)}"
+        )
+
+
+def _smoke_probe_rerank(cur: Any, model_name: str) -> None:
+    cur.execute(
+        f"SELECT PREDICTION({model_name} USING :q AS DATA1, :d AS DATA2) FROM DUAL",
+        {"q": "oracle onnx reranker", "d": "Oracle 26ai executes ONNX rerankers in-database."},
+    )
+    row = cur.fetchone()
+    value = row[0] if row else None
+    if value is None or not math.isfinite(float(value)):
+        raise RuntimeError(f"Oracle in-DB reranker probe returned non-finite/NULL for {model_name}")
+
+
+def _smoke_probe_oracle_model(cur: Any, model_name: str, kind: str, expected_dim: int) -> None:
+    if kind == "embed":
+        _smoke_probe_embed(cur, model_name, expected_dim)
+        return
+    _smoke_probe_rerank(cur, model_name)
+
+
+def load_into_oracle(onnx_path: Path, upload: OracleUploadSpec) -> None:
+    """Validate *onnx_path* under a temporary staging model before replacing *upload.model_name*."""
     import oracledb
     from hindsight_api.engine.db.oracle import _oracle_connect_params
     from hindsight_api.engine.oracle_indb import validate_oracle_model_name
 
-    validated = validate_oracle_model_name(model_name)
-    meta = oracle_load_metadata(kind)
+    validated = validate_oracle_model_name(upload.model_name)
+    staging = validate_oracle_model_name(_staging_model_name(validated))
     blob_bytes = onnx_path.read_bytes()
 
-    conn = oracledb.connect(**_oracle_connect_params(database_url))
+    conn = oracledb.connect(**_oracle_connect_params(upload.database_url))
     try:
         cur = conn.cursor()
         try:
             try:
-                cur.execute(
-                    "BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :m, force => TRUE); END;",
-                    {"m": validated},
-                )
-            except oracledb.DatabaseError:
-                pass
-            cur.setinputsizes(b=oracledb.DB_TYPE_BLOB)
-            cur.execute(
-                f"BEGIN DBMS_VECTOR.LOAD_ONNX_MODEL(model_name => :m, model_data => :b, metadata => JSON('{meta}')); END;",
-                {"m": validated, "b": blob_bytes},
-            )
+                _load_oracle_model_blob(cur, staging, blob_bytes, upload.kind)
+                _smoke_probe_oracle_model(cur, staging, upload.kind, upload.expected_dim)
+            except BaseException:
+                _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
+                raise
+
+            _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
+            _drop_oracle_model_quietly(cur, validated, oracledb.DatabaseError)
+            _load_oracle_model_blob(cur, validated, blob_bytes, upload.kind)
+            _smoke_probe_oracle_model(cur, validated, upload.kind, upload.expected_dim)
         finally:
             cur.close()
     finally:
@@ -510,6 +697,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--precision", choices=("qint8", "fp32"), default="qint8", help="MatMul weight precision.")
     parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN, help="Max token sequence length.")
     parser.add_argument(
+        "--expected-dim", type=int, default=DEFAULT_EMBED_DIM, help="Expected embedding dimension for verification."
+    )
+    parser.add_argument(
+        "--reference-onnx", type=Path, default=None, help="Optional FP32 Oracle ONNX reference for parity checks."
+    )
+    parser.add_argument(
         "--no-shared-tokenizer", action="store_true", help="Disable shared SpmTokenizer deduplication (rerank)."
     )
     parser.add_argument("--verify", action="store_true", help="Run local onnxruntime smoke verification after build.")
@@ -523,8 +716,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _validate_args(args: argparse.Namespace) -> None:
-    if args.max_seq_len < 16 or args.max_seq_len > 8192:
+    if not (16 <= args.max_seq_len <= 8192):
         raise ValueError(f"--max-seq-len must be in [16, 8192], got {args.max_seq_len}")
+    if args.expected_dim <= 0:
+        raise ValueError(f"--expected-dim must be positive, got {args.expected_dim}")
     if args.load_database_url and not args.model_name:
         raise ValueError("--model-name is required when --load-database-url is provided")
 
@@ -557,11 +752,18 @@ def main(argv: list[str] | None = None) -> int:
         f"Built {out_path} ({size_mb:.2f} MB, kind={args.kind}, precision={args.precision}, max_seq={args.max_seq_len})"
     )
     if args.verify:
-        summary = verify_onnx_locally(out_path, args.kind)
+        verify_spec = VerifySpec(expected_dim=args.expected_dim, reference_onnx_path=args.reference_onnx)
+        summary = verify_onnx_locally(out_path, args.kind, spec=verify_spec)
         print(f"Local ORT verification passed: {summary}")
     if args.load_database_url:
-        load_into_oracle(out_path, args.kind, args.model_name, args.load_database_url)
-        print(f"Loaded Oracle mining model {args.model_name.upper()} via DBMS_VECTOR.LOAD_ONNX_MODEL.")
+        upload = OracleUploadSpec(
+            kind=args.kind,
+            model_name=args.model_name,
+            database_url=args.load_database_url,
+            expected_dim=args.expected_dim,
+        )
+        load_into_oracle(out_path, upload)
+        print(f"Loaded Oracle mining model {args.model_name.upper()} via staged DBMS_VECTOR.LOAD_ONNX_MODEL.")
     return 0
 
 
