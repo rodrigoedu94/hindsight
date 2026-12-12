@@ -328,6 +328,65 @@ class OracleDialect(SQLDialect):
             f" FETCH FIRST {limit_param} ROWS ONLY) t{arm_index}"
         )
 
+    def build_bm25_arms(
+        self,
+        *,
+        table: str,
+        cols: str,
+        fact_types: list[str],
+        bank_id_param: str,
+        limit_param: str,
+        text_param: str,
+        tags_clause: str = "",
+        groups_clause: str = "",
+        text_search_extension: str = "native",
+        bm25_language: str = "english",
+        bm25_min_score: float = 0.0,
+        pg_search_function_schema: str = "paradedb",
+        pg_search_tokenizer: str = "",
+        max_query_terms: int = 0,
+        extra_where: str = "",
+    ) -> list[str]:
+        """Build Oracle Text BM25 arm(s); collapses multiple fact_types into one CONTAINS scan."""
+        if len(fact_types) < 2:
+            return [
+                self.build_bm25_arm(
+                    table=table,
+                    cols=cols,
+                    fact_type=ft,
+                    bank_id_param=bank_id_param,
+                    limit_param=limit_param,
+                    text_param=text_param,
+                    tags_clause=tags_clause,
+                    groups_clause=groups_clause,
+                    arm_index=i,
+                    text_search_extension=text_search_extension,
+                    bm25_language=bm25_language,
+                    bm25_min_score=bm25_min_score,
+                    pg_search_function_schema=pg_search_function_schema,
+                    pg_search_tokenizer=pg_search_tokenizer,
+                    max_query_terms=max_query_terms,
+                    extra_where=extra_where,
+                )
+                for i, ft in enumerate(fact_types)
+            ]
+        ft_list = ", ".join(f"'{ft}'" for ft in fact_types)
+        return [
+            f"SELECT * FROM (SELECT {cols}, NULL AS similarity, bm25_score, 'bm25' AS source"
+            f" FROM (SELECT /*+ INDEX(m idx_mu_content_text) */ {cols},"
+            f"        SCORE(10) AS bm25_score,"
+            f"        ROW_NUMBER() OVER (PARTITION BY fact_type ORDER BY SCORE(10) DESC) AS rn_"
+            f" FROM {table} m"
+            f" WHERE bank_id = {bank_id_param}"
+            f"   AND fact_type IN ({ft_list})"
+            f"   AND CONTAINS(m.text, {text_param}, 10) {bm25_score_gate(bm25_min_score)}"
+            f"   {tags_clause}"
+            f"   {groups_clause}"
+            f"   {extra_where})"
+            f" WHERE rn_ <= {limit_param}"
+            f" ORDER BY fact_type, rn_) t_bm25"
+        ]
+
     def prepare_bm25_text(
         self,
         tokens: list[str],

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import json
 import logging
 import re
 import time
@@ -16,6 +18,105 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
+_MAX_MULTIVALUE_TAG_BINDS = 64
+
+_REWRITTEN_TAG_OVERLAP_RE = re.compile(
+    r"EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+JSON_TABLE\(:(\w+),\s*'\$\[\*\]'\s+COLUMNS\s+\(val\s+VARCHAR2\(256\)\s+PATH\s+'\$'\)\)\s+jt\s+"
+    r'WHERE\s+JSON_EXISTS\(([\w.]+),\s*\'\$\[\*\]\?\(@ == \$v\)\'\s+PASSING\s+jt\.val\s+AS\s+"v"\)\)',
+)
+_REWRITTEN_TAG_CONTAINS_RE = re.compile(
+    r"\(\s*SELECT\s+COUNT\(\*\)\s+FROM\s+JSON_TABLE\(:(\w+),\s*'\$\[\*\]'\s+COLUMNS\s+\(val\s+VARCHAR2\(256\)\s+PATH\s+'\$'\)\)\s+jt\s+"
+    r'WHERE\s+JSON_EXISTS\(([\w.]+),\s*\'\$\[\*\]\?\(@ == \$v\)\'\s+PASSING\s+jt\.val\s+AS\s+"v"\)\)\s*=\s*'
+    r"JSON_VALUE\(:(\w+),\s*'\$\.size\(\)'\s+RETURNING\s+NUMBER\)",
+)
+
+
+def _decode_raw_tag_sequence(raw: Any) -> list[Any] | None:
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    if not isinstance(raw, str):
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, list) else None
+
+
+def _extract_tag_list(raw: Any) -> list[str] | None:
+    items = _decode_raw_tag_sequence(raw)
+    if items is None or len(items) > _MAX_MULTIVALUE_TAG_BINDS:
+        return None
+    if not all(isinstance(v, str) for v in items):
+        return None
+    return list(dict.fromkeys(items))
+
+
+def _needs_tag_expansion(query: str, params: dict[str, Any] | None) -> bool:
+    if params is None:
+        return False
+    return "JSON_TABLE(" in query and "JSON_EXISTS(" in query
+
+
+def expand_tag_array_predicates(
+    query: str,
+    params: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Rewrite bounded ``JSON_TABLE`` tag array predicates into ``MULTIVALUE``-indexable ``JSON_EXISTS``.
+
+    Oracle 26ai's ``MULTIVALUE INDEX`` requires direct ``JSON_EXISTS(col, '$[*]?(@.string() in (...))')``
+    (for overlap / ``&&``) or ``AND``-joined ``JSON_EXISTS(col, '$[*]?(@.string() == $t)')``
+    (for containment / ``@>``) predicates instead of correlated ``JSON_TABLE`` subqueries.
+    The expanded SQL also executes cleanly against legacy ``CLOB`` JSON columns.
+    """
+    if not _needs_tag_expansion(query, params):
+        return query, params
+    assert params is not None
+
+    slot_counter = itertools.count(0)
+    consumed_keys: set[str] = set()
+
+    def _replace_overlap(match: re.Match[str]) -> str:
+        param_key, col = match.group(1), match.group(2)
+        tags = _extract_tag_list(params.get(param_key))
+        if tags is None:
+            return match.group(0)
+        consumed_keys.add(param_key)
+        if not tags:
+            return "1=0"
+        slot = next(slot_counter)
+        var_names = [f"$t{i}" for i in range(len(tags))]
+        passing_parts: list[str] = []
+        for i, tag in enumerate(tags):
+            bind_name = f"tag{slot}_{i}"
+            params[bind_name] = tag
+            passing_parts.append(f':{bind_name} AS "t{i}"')
+        return f"JSON_EXISTS({col}, '$[*]?(@.string() in ({', '.join(var_names)}))' PASSING {', '.join(passing_parts)})"
+
+    def _replace_contains(match: re.Match[str]) -> str:
+        param_key, col, size_key = match.group(1), match.group(2), match.group(3)
+        if param_key != size_key:
+            return match.group(0)
+        tags = _extract_tag_list(params.get(param_key))
+        if tags is None:
+            return match.group(0)
+        consumed_keys.add(param_key)
+        if not tags:
+            return "1=1"
+        slot = next(slot_counter)
+        clauses: list[str] = []
+        for i, tag in enumerate(tags):
+            bind_name = f"tag{slot}_{i}"
+            params[bind_name] = tag
+            clauses.append(f"JSON_EXISTS({col}, '$[*]?(@.string() == $t0)' PASSING :{bind_name} AS \"t0\")")
+        return "(" + " AND ".join(clauses) + ")"
+
+    updated = _REWRITTEN_TAG_OVERLAP_RE.sub(_replace_overlap, query)
+    updated = _REWRITTEN_TAG_CONTAINS_RE.sub(_replace_contains, updated)
+    for key in consumed_keys:
+        if not re.search(rf":{re.escape(key)}\b", updated):
+            params.pop(key, None)
+    return updated, params
 
 
 def is_oracle_timeout(exc: BaseException) -> bool:

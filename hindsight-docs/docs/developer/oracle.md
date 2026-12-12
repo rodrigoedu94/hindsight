@@ -490,6 +490,41 @@ server-side `CROSS APPLY` execution dominates once round trips become constant.
 The `9` round trips at `N=200` are array fetches that return `4,000` rows, not
 per-item queries.
 
+## Tags indexing, LOB fetch, and parallel recall performance
+
+Migration `d8e9f0a1b2c3` adds `idx_documents_tags` (`GIN` on PostgreSQL,
+upstream `#7408`) and upgrades Oracle 26ai tag filtering from full-table
+`JSON_TABLE` scans over `CLOB` columns to native `JSON` (OSON) columns with
+`MULTIVALUE` indexes (`idx_docs_tags_mv` on `documents(tags.string())` and
+`LOCAL` `idx_mu_tags_mv` on `memory_units(tags.string())`). At statement
+preparation time, `OracleConnection` expands bounded tag array filters (`&&`
+and `@>`) into `JSON_EXISTS(..., '$[*]?(@.string() in (...))' PASSING ...)`
+and `AND`-joined equality predicates so the optimizer selects `INDEX RANGE SCAN
+(MULTI VALUE)` (with `JSON_TABLE` fallback for tag lists exceeding `64` items).
+
+Measured live on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP,
+isolated schema `HS26_PROTO_LAB`, `15,000` `memory_units` rows / `12,000`-row
+target bank, `2,000` `documents` rows, `20–25` timed iterations after `3`
+warmup runs, `100%` result parity across all pairs):
+
+| Workload | Baseline p50 / p95 | Optimized p50 / p95 | Improvement (p50) | Index storage | Plan / mechanism |
+|---|---:|---:|---:|---:|---|
+| LOB fetch (`60` rows × `4` CLOBs) | `166.75 / 237.29 ms` (`fetch_lobs=True`, `242.1` RT) | `1.35 / 1.50 ms` (`fetch_lobs=False`, `arr=500`, `1.1` RT) | `-99.2%` | `0.0 MB` | Inline `fetch_lobs=False` + `arraysize=500` / `prefetchrows=500`. |
+| `documents.tags` (`any` overlap, `2k` rows) | `6.69 / 10.08 ms` | `0.94 / 1.02 ms` | `-85.9%` | `0.12 MB` | `INDEX RANGE SCAN (MULTI VALUE)` (`idx_docs_tags_mv`). |
+| `documents.tags` (`all` contains, `2k` rows) | `8.05 / 9.73 ms` | `0.94 / 1.80 ms` | `-88.3%` | `0.12 MB` | `INDEX RANGE SCAN (MULTI VALUE)` (`idx_docs_tags_mv`). |
+| `memory_units.tags` (`any` overlap, `12k` bank) | `70.60 / 82.95 ms` | `1.53 / 3.25 ms` | `-97.8%` | `0.56 MB` | `LOCAL` `INDEX RANGE SCAN (MULTI VALUE)` (`idx_mu_tags_mv`). |
+| `memory_units.tags` (`all` contains, `12k` bank) | `79.41 / 86.35 ms` | `1.13 / 1.56 ms` | `-98.6%` | `0.56 MB` | `LOCAL` `INDEX RANGE SCAN (MULTI VALUE)` (`idx_mu_tags_mv`). |
+| Oracle Text BM25 (`3` fact types) | `17.81 / 28.59 ms` (`3` arms) | `12.73 / 17.51 ms` (`1` pass) | `-28.5%` | `0.0 MB` | Single-pass `ROW_NUMBER() OVER (PARTITION BY fact_type ...)`. |
+| Temporal entry-point (`3` fact types) | `133.80 / 149.52 ms` (`3` arms) | `54.52 / 62.08 ms` (`1` pass) | `-59.3%` | `0.0 MB` | Single-pass `ROW_NUMBER() OVER (PARTITION BY fact_type ...)`. |
+| Full recall (`semantic + BM25 + temporal`, `3` fact types) | `238.61 / 252.27 ms` (serial) | `61.45 / 74.41 ms` (parallel) | `-74.2%` | `0.0 MB` | `asyncio.gather` across pooled Oracle connections + single-pass arms. |
+
+`CREATE SEARCH INDEX ... FOR JSON` on `CLOB` was also benchmarked and rejected:
+it consumed `3.75 MB` (`1.31 MB` + `2.44 MB`), was bypassed by `JSON_TABLE`
+(`72.10 ms` p50), and ran slower than a full partition scan even when chosen by
+`JSON_EXISTS` (`76.53 ms` vs `70.60 ms` p50). Native `JSON` + `MULTIVALUE`
+indexes use `0.68 MB` total (`< 1.4%` of a `50 MB` budget) while cutting tag
+query latency by `46×–70×` on `memory_units`.
+
 ## Oracle 26ai advanced feature assessment (ADR — LIN-258)
 
 **Status: NO-GO on adopting Hybrid Vector Index, in-database ONNX embeddings, or JSON Relational Duality Views for the current Oracle 26ai backend.**

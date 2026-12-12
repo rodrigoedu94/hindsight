@@ -35,6 +35,7 @@ from ._oracle_helpers import (
     close_cursor_safely,
     coerce_uuid_value,
     execute_ignoring_dup,
+    expand_tag_array_predicates,
     fetch_rows_within_deadline,
     finalize_session_conn,
     is_conn_cancelled,
@@ -605,7 +606,7 @@ def _rewrite_interval(m: re.Match) -> str:
 
 def _rewrite_empty_eq(m: re.Match) -> str:
     col = m.group(1)
-    return f"(DBMS_LOB.GETLENGTH({col}) IS NULL OR DBMS_LOB.GETLENGTH({col}) <= 2)"
+    return f"({col} IS NULL OR JSON_VALUE({col}, '$.size()' RETURNING NUMBER) = 0)"
 
 
 def _rewrite_array_overlap(m: re.Match) -> str:
@@ -740,8 +741,8 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
         query = _LIMIT_RE.sub(rf"{fetch_first} \1 ROWS ONLY", query)
         query = _STANDALONE_OFFSET_RE.sub(r"OFFSET \1 ROWS", query)
 
-    # PG non-empty / empty array checks
-    query = _NON_EMPTY_ARR_RE.sub(r"NOT (DBMS_LOB.GETLENGTH(\1) IS NULL OR DBMS_LOB.GETLENGTH(\1) <= 2)", query)
+    # PG non-empty / empty array checks (works on both native JSON and legacy CLOB)
+    query = _NON_EMPTY_ARR_RE.sub(r"NVL(JSON_VALUE(\1, '$.size()' RETURNING NUMBER), 0) > 0", query)
     query = _EMPTY_ARR_OR_RE.sub(_rewrite_empty_eq, query)
     query = _EMPTY_ARR_AND_RE.sub(_rewrite_empty_eq, query)
     query = _EMPTY_ARR_WHERE_RE.sub(_rewrite_empty_eq, query)
@@ -1418,6 +1419,7 @@ class OracleConnection(DatabaseConnection):
         """Bind positional parameters, expand ANY lists, convert vectors, and stage temporary LOBs."""
         params = self._make_bind_params(cursor, args, ret_cols)
         query, params = self._expand_any_lists(query, params)
+        query, params = expand_tag_array_predicates(query, params)
         # Vectors first: an embedding literal past 32 767 bytes must become a VECTOR,
         # not a temporary CLOB.
         self._bind_vectors_natively(query, params)

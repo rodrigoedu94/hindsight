@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 from datetime import datetime
@@ -9,6 +10,7 @@ from typing import Any
 
 from ....config import get_config
 from ...db.oracle import OracleLiteralStr
+from ...db_utils import acquire_with_retry
 from ...schema import fq_store_table as fq_table
 from ...search.bm25_term_selection import build_bm25_query_text
 from ...search.retrieval import tokenize_query
@@ -18,6 +20,57 @@ from ...sql import create_sql_dialect
 from ..base import GRAPH_SEED_LIMIT, SemanticBm25Result
 
 logger = logging.getLogger(__name__)
+
+_ORACLE_TEXT_FALLBACK_CODES = ("DRG-10599", "ORA-30600", "ORA-29902")
+_RECALL_COLS = (
+    "id, text, context, event_date, occurred_start, occurred_end, mentioned_at, "
+    "fact_type, document_id, chunk_id, tags, metadata, proof_count"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class OracleTemporalPoolSpec:
+    """Parameters for building the single-pass Oracle temporal entry-point query."""
+
+    table: str
+    pool_cols: str
+    fact_types: list[str]
+    pool_size: int
+    tags_clause: str = ""
+    groups_clause: str = ""
+    updated_range_clause: str = ""
+
+
+def build_oracle_temporal_pool_sql(spec: OracleTemporalPoolSpec) -> str:
+    """Rank all requested fact_types in one Oracle partition scan via ROW_NUMBER()."""
+    ft_list = ", ".join(f"'{ft}'" for ft in spec.fact_types)
+    return f"""
+        SELECT {spec.pool_cols}, similarity FROM (
+            SELECT {spec.pool_cols},
+                   1 - VECTOR_DISTANCE(embedding, $1, COSINE) AS similarity,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY fact_type
+                       ORDER BY VECTOR_DISTANCE(embedding, $1, COSINE)
+                   ) AS rn_
+            FROM {spec.table}
+            WHERE bank_id = $2
+              AND fact_type IN ({ft_list})
+              AND embedding IS NOT NULL
+              AND (
+                  (occurred_start IS NOT NULL AND occurred_end IS NOT NULL
+                   AND occurred_start <= $4 AND occurred_end >= $3)
+                  OR (mentioned_at IS NOT NULL AND mentioned_at BETWEEN $3 AND $4)
+                  OR (occurred_start IS NOT NULL AND occurred_start BETWEEN $3 AND $4)
+                  OR (occurred_end IS NOT NULL AND occurred_end BETWEEN $3 AND $4)
+              )
+              AND VECTOR_DISTANCE(embedding, $1, COSINE) <= (1 - $5)
+              {spec.tags_clause}
+              {spec.groups_clause}
+              {spec.updated_range_clause}
+        )
+        WHERE rn_ <= {spec.pool_size}
+        ORDER BY fact_type, rn_
+    """
 
 
 @dataclass(frozen=True)
@@ -130,8 +183,6 @@ async def retrieve_semantic_bm25_combined_sql(
     enable_text_search: bool = True,
 ) -> dict[str, SemanticBm25Result]:
     """Oracle dense + Oracle Text BM25 retrieval with single-pass exact scan and DRG fallback."""
-    result_dict = {ft: SemanticBm25Result(semantic=[], bm25=[], graph_seeds=None) for ft in fact_types}
-
     config = get_config()
     tokens = tokenize_query(query_text) if enable_text_search else []
 
@@ -184,28 +235,22 @@ async def retrieve_semantic_bm25_combined_sql(
     )
 
     if _include_bm25:
-        text_ext = config.text_search_extension
-        for i, ft in enumerate(fact_types):
-            arms.append(
-                dialect.build_bm25_arm(
+        arms.extend(
+            _build_bm25_arms_for_dialect(
+                dialect,
+                _Bm25ArmSpec(
                     table=table,
                     cols=cols,
-                    fact_type=ft,
+                    fact_types=fact_types,
                     bank_id_param="$2",
                     limit_param="$3",
                     text_param="$4",
-                    tags_clause=filters.tags_clause,
-                    groups_clause=filters.groups_clause,
-                    arm_index=i,
-                    text_search_extension=text_ext,
-                    bm25_language=config.text_search_extension_native_language,
-                    bm25_min_score=bm25_min,
-                    pg_search_function_schema=config.text_search_extension_pg_search_function_schema,
-                    pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
-                    max_query_terms=config.bm25_max_query_terms,
-                    extra_where=filters.updated_range_clause,
-                )
+                    filters=filters,
+                    config=config,
+                    bm25_min=bm25_min,
+                ),
             )
+        )
 
     query = "\nUNION ALL\n".join(arms)
     lit_bank_id = OracleLiteralStr(bank_id)
@@ -219,7 +264,7 @@ async def retrieve_semantic_bm25_combined_sql(
         rows = await conn.fetch(query, *params)
     except Exception as e:
         err_str = str(e)
-        if _include_bm25 and ("DRG-10599" in err_str or "ORA-30600" in err_str or "ORA-29902" in err_str):
+        if _include_bm25 and any(code in err_str for code in _ORACLE_TEXT_FALLBACK_CODES):
             logger.warning("Oracle Text CONTAINS failed (%s), falling back to semantic-only search", err_str[:120])
             fb_filters = _build_filter_clauses(
                 tags=tags,
@@ -239,35 +284,285 @@ async def retrieve_semantic_bm25_combined_sql(
                 min_similarity=sem_min,
                 filters=fb_filters,
             )
-            fb_query = "\nUNION ALL\n".join(fb_arms)
-            fb_params: list[Any] = [query_emb_str, lit_bank_id, *fb_filters.filter_params]
-            rows = await conn.fetch(fb_query, *fb_params)
+            rows = await conn.fetch(
+                "\nUNION ALL\n".join(fb_arms), query_emb_str, lit_bank_id, *fb_filters.filter_params
+            )
         else:
             raise
 
-    semantic_candidates: dict[str, list[RetrievalResult]] = {ft: [] for ft in fact_types}
+    spec = _ResultAssemblySpec(
+        fact_types=fact_types,
+        limit=limit,
+        semantic_fetch=semantic_fetch,
+        graph_seed_threshold=graph_seed_threshold,
+    )
+    return _assemble_semantic_bm25_results(rows, spec)
+
+
+@dataclass(frozen=True, slots=True)
+class _Bm25ArmSpec:
+    table: str
+    cols: str
+    fact_types: list[str]
+    bank_id_param: str
+    limit_param: str
+    text_param: str
+    filters: _FilterClauses
+    config: Any
+    bm25_min: float
+
+
+def _build_bm25_arms_for_dialect(dialect: Any, spec: _Bm25ArmSpec) -> list[str]:
+    bm25_arms_builder = getattr(dialect, "build_bm25_arms", None)
+    if callable(bm25_arms_builder):
+        return list(
+            bm25_arms_builder(
+                table=spec.table,
+                cols=spec.cols,
+                fact_types=spec.fact_types,
+                bank_id_param=spec.bank_id_param,
+                limit_param=spec.limit_param,
+                text_param=spec.text_param,
+                tags_clause=spec.filters.tags_clause,
+                groups_clause=spec.filters.groups_clause,
+                text_search_extension=spec.config.text_search_extension,
+                bm25_language=spec.config.text_search_extension_native_language,
+                bm25_min_score=spec.bm25_min,
+                pg_search_function_schema=spec.config.text_search_extension_pg_search_function_schema,
+                pg_search_tokenizer=spec.config.text_search_extension_pg_search_tokenizer,
+                max_query_terms=spec.config.bm25_max_query_terms,
+                extra_where=spec.filters.updated_range_clause,
+            )
+        )
+    return [
+        dialect.build_bm25_arm(
+            table=spec.table,
+            cols=spec.cols,
+            fact_type=ft,
+            bank_id_param=spec.bank_id_param,
+            limit_param=spec.limit_param,
+            text_param=spec.text_param,
+            tags_clause=spec.filters.tags_clause,
+            groups_clause=spec.filters.groups_clause,
+            arm_index=i,
+            text_search_extension=spec.config.text_search_extension,
+            bm25_language=spec.config.text_search_extension_native_language,
+            bm25_min_score=spec.bm25_min,
+            pg_search_function_schema=spec.config.text_search_extension_pg_search_function_schema,
+            pg_search_tokenizer=spec.config.text_search_extension_pg_search_tokenizer,
+            max_query_terms=spec.config.bm25_max_query_terms,
+            extra_where=spec.filters.updated_range_clause,
+        )
+        for i, ft in enumerate(spec.fact_types)
+    ]
+
+
+@dataclass(frozen=True, slots=True)
+class _ResultAssemblySpec:
+    fact_types: list[str]
+    limit: int
+    semantic_fetch: int
+    graph_seed_threshold: float | None
+
+
+def _select_graph_seeds(candidates: list[RetrievalResult], threshold: float | None) -> list[RetrievalResult] | None:
+    if threshold is None:
+        return None
+    return [c for c in candidates if c.similarity is not None and c.similarity >= threshold][:GRAPH_SEED_LIMIT]
+
+
+def _assemble_semantic_bm25_results(rows: list[Any], spec: _ResultAssemblySpec) -> dict[str, SemanticBm25Result]:
+    result_dict = {ft: SemanticBm25Result(semantic=[], bm25=[], graph_seeds=None) for ft in spec.fact_types}
+    semantic_candidates: dict[str, list[RetrievalResult]] = {ft: [] for ft in spec.fact_types}
     for r in rows:
         row = dict(r)
         source = row.pop("source")
         ft = row.get("fact_type")
         if ft not in result_dict:
             continue
-        if source == "semantic":
-            if len(semantic_candidates[ft]) < semantic_fetch:
-                semantic_candidates[ft].append(RetrievalResult.from_db_row(row))
-        else:
+        if source != "semantic":
             result_dict[ft].bm25.append(RetrievalResult.from_db_row(row))
+            continue
+        if len(semantic_candidates[ft]) < spec.semantic_fetch:
+            semantic_candidates[ft].append(RetrievalResult.from_db_row(row))
 
     for ft, candidates in semantic_candidates.items():
-        result_dict[ft].semantic.extend(candidates[:limit])
-        if graph_seed_threshold is not None:
-            result_dict[ft].graph_seeds = [
-                candidate
-                for candidate in candidates
-                if candidate.similarity is not None and candidate.similarity >= graph_seed_threshold
-            ][:GRAPH_SEED_LIMIT]
-
+        result_dict[ft].semantic.extend(candidates[: spec.limit])
+        result_dict[ft].graph_seeds = _select_graph_seeds(candidates, spec.graph_seed_threshold)
     return result_dict
+
+
+@dataclass(frozen=True, slots=True)
+class OracleParallelRecallRequest:
+    """Parameters for parallel Oracle semantic + BM25 + temporal recall."""
+
+    bank_id: str
+    fact_types: list[str]
+    query_embedding: str
+    query_text: str
+    limit: int
+    temporal_window: tuple[datetime, datetime] | None = None
+    temporal_semantic_threshold: float = 0.1
+    tags: list[str] | None = None
+    tags_match: TagsMatch = "any"
+    tag_groups: list[TagGroup] | None = None
+    created_after: datetime | None = None
+    created_before: datetime | None = None
+    min_semantic: float | None = None
+    min_keyword: float | None = None
+    graph_seed_min_similarity: float | None = None
+    enable_text_search: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class OracleParallelRecallResult:
+    """Combined outputs from concurrent Oracle semantic, BM25, and temporal arms."""
+
+    semantic_bm25: dict[str, SemanticBm25Result]
+    temporal_by_ft: dict[str, list[RetrievalResult]]
+
+
+async def _fetch_semantic_arm_ora(
+    pool: Any,
+    req: OracleParallelRecallRequest,
+    semantic_fetch: int,
+    sem_min: float,
+) -> list[Any]:
+    config = get_config()
+    dialect = create_sql_dialect("oracle")
+    filters = _build_filter_clauses(
+        tags=req.tags,
+        tags_match=req.tags_match,
+        tag_groups=req.tag_groups,
+        created_after=req.created_after,
+        created_before=req.created_before,
+        tags_param_idx=3,
+    )
+    arms = _build_semantic_arms(
+        dialect=dialect,
+        config=config,
+        table=fq_table("memory_units"),
+        cols=_RECALL_COLS,
+        fact_types=req.fact_types,
+        fetch_limit=semantic_fetch,
+        min_similarity=sem_min,
+        filters=filters,
+    )
+    params: list[Any] = [req.query_embedding, OracleLiteralStr(req.bank_id), *filters.filter_params]
+    async with acquire_with_retry(pool) as conn:
+        return list(await conn.fetch("\nUNION ALL\n".join(arms), *params))
+
+
+async def _fetch_bm25_arm_ora(
+    pool: Any,
+    req: OracleParallelRecallRequest,
+    tokens: list[str],
+    bm25_min: float,
+) -> list[Any]:
+    config = get_config()
+    dialect = create_sql_dialect("oracle")
+    filters = _build_filter_clauses(
+        tags=req.tags,
+        tags_match=req.tags_match,
+        tag_groups=req.tag_groups,
+        created_after=req.created_after,
+        created_before=req.created_before,
+        tags_param_idx=4,
+    )
+    async with acquire_with_retry(pool) as conn:
+        bm25_text = await build_bm25_query_text(
+            conn,
+            dialect,
+            tokens=tokens,
+            query_text=req.query_text,
+            table="memory_units",
+            language=config.text_search_extension_native_language,
+            config=config,
+        )
+        if not bm25_text:
+            return []
+        arms = dialect.build_bm25_arms(
+            table=fq_table("memory_units"),
+            cols=_RECALL_COLS,
+            fact_types=req.fact_types,
+            bank_id_param="$1",
+            limit_param="$2",
+            text_param="$3",
+            tags_clause=filters.tags_clause,
+            groups_clause=filters.groups_clause,
+            text_search_extension=config.text_search_extension,
+            bm25_language=config.text_search_extension_native_language,
+            bm25_min_score=bm25_min,
+            max_query_terms=config.bm25_max_query_terms,
+            extra_where=filters.updated_range_clause,
+        )
+        params: list[Any] = [OracleLiteralStr(req.bank_id), req.limit, bm25_text, *filters.filter_params]
+        try:
+            return list(await conn.fetch("\nUNION ALL\n".join(arms), *params))
+        except Exception as err:
+            if any(code in str(err) for code in _ORACLE_TEXT_FALLBACK_CODES):
+                logger.warning("Oracle Text CONTAINS failed (%s), skipping BM25 arm", str(err)[:120])
+                return []
+            raise
+
+
+async def _fetch_temporal_arm_ora(
+    pool: Any,
+    req: OracleParallelRecallRequest,
+) -> dict[str, list[RetrievalResult]]:
+    if req.temporal_window is None:
+        return {}
+    from ..pg.recall import retrieve_temporal_combined_sql
+
+    start_date, end_date = req.temporal_window
+    async with acquire_with_retry(pool) as conn:
+        return await retrieve_temporal_combined_sql(
+            conn,
+            req.query_embedding,
+            req.bank_id,
+            req.fact_types,
+            start_date,
+            end_date,
+            req.limit,
+            semantic_threshold=req.temporal_semantic_threshold,
+            tags=req.tags,
+            tags_match=req.tags_match,
+            tag_groups=req.tag_groups,
+            created_after=req.created_after,
+            created_before=req.created_before,
+        )
+
+
+async def retrieve_recall_arms_parallel_ora(
+    pool: Any,
+    req: OracleParallelRecallRequest,
+) -> OracleParallelRecallResult:
+    """Run Oracle semantic, BM25, and temporal recall arms concurrently on pooled connections."""
+    config = get_config()
+    tokens = tokenize_query(req.query_text) if req.enable_text_search else []
+    sem_min = req.min_semantic if req.min_semantic is not None else config.semantic_min_similarity
+    bm25_min = req.min_keyword if req.min_keyword is not None else config.bm25_min_score
+    graph_seed_threshold = (
+        req.graph_seed_min_similarity
+        if req.graph_seed_min_similarity is not None and sem_min <= req.graph_seed_min_similarity
+        else None
+    )
+    semantic_fetch = max(req.limit, GRAPH_SEED_LIMIT if graph_seed_threshold is not None else 0)
+
+    sem_coro = _fetch_semantic_arm_ora(pool, req, semantic_fetch, sem_min)
+    bm25_coro = _fetch_bm25_arm_ora(pool, req, tokens, bm25_min) if tokens else asyncio.sleep(0, result=[])
+    temp_coro = _fetch_temporal_arm_ora(pool, req) if req.temporal_window is not None else asyncio.sleep(0, result={})
+
+    sem_rows, bm25_rows, temporal_by_ft = await asyncio.gather(sem_coro, bm25_coro, temp_coro)
+    combined_rows = [*sem_rows, *bm25_rows]
+    spec = _ResultAssemblySpec(
+        fact_types=req.fact_types,
+        limit=req.limit,
+        semantic_fetch=semantic_fetch,
+        graph_seed_threshold=graph_seed_threshold,
+    )
+    semantic_bm25 = _assemble_semantic_bm25_results(combined_rows, spec)
+    return OracleParallelRecallResult(semantic_bm25=semantic_bm25, temporal_by_ft=temporal_by_ft)
 
 
 async def fetch_temporal_spreading_neighbors_ora(

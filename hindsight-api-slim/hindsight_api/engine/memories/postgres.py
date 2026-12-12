@@ -125,6 +125,54 @@ class PostgresMemories(MemoriesExtension):
 
     # ------------------------------------------------------------------ recall
 
+    async def _recall_non_graph_arms(self, pool: Any, req: Any) -> tuple[dict[str, Any], dict[str, list]]:
+        """Run dense + BM25 (+ temporal) arms via parallel Oracle dispatch or single PG connection."""
+        from ..db_utils import acquire_with_retry
+
+        if getattr(pool, "backend_type", None) == "oracle":
+            from .ora.recall import retrieve_recall_arms_parallel_ora
+
+            ora_parallel = await retrieve_recall_arms_parallel_ora(pool, req)
+            return ora_parallel.semantic_bm25, ora_parallel.temporal_by_ft
+
+        async with acquire_with_retry(pool) as db_conn:
+            semantic_bm25 = await self.search(
+                conn=db_conn,
+                bank_id=req.bank_id,
+                fact_types=req.fact_types,
+                query_embedding=req.query_embedding,
+                query_text=req.query_text,
+                limit=req.limit,
+                tags=req.tags,
+                tags_match=req.tags_match,
+                tag_groups=req.tag_groups,
+                created_after=req.created_after,
+                created_before=req.created_before,
+                min_semantic=req.min_semantic,
+                min_keyword=req.min_keyword,
+                graph_seed_min_similarity=req.graph_seed_min_similarity,
+                enable_text_search=req.enable_text_search,
+            )
+            temporal_by_ft: dict[str, list] = {}
+            if req.temporal_window is not None:
+                start_date, end_date = req.temporal_window
+                temporal_by_ft = await self.temporal_search(
+                    conn=db_conn,
+                    bank_id=req.bank_id,
+                    fact_types=req.fact_types,
+                    query_embedding=req.query_embedding,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=req.limit,
+                    semantic_threshold=req.temporal_semantic_threshold,
+                    tags=req.tags,
+                    tags_match=req.tags_match,
+                    tag_groups=req.tag_groups,
+                    created_after=req.created_after,
+                    created_before=req.created_before,
+                )
+        return semantic_bm25, temporal_by_ft
+
     async def recall_unified(
         self,
         *,
@@ -150,71 +198,43 @@ class PostgresMemories(MemoriesExtension):
 
         The per-arm split is Postgres's own business, kept off the interface: this reproduces the
         exact orchestration recall used before it was unified — one dense+BM25 UNION query and the
-        temporal query share a single connection, then the graph retriever runs per fact_type on the
-        pool in parallel, seeded by the same dense results. Result is byte-identical to running the
-        arms separately; fusion/rerank still happen downstream.
+        temporal query share a single connection on PostgreSQL (or run concurrently on pooled
+        connections on Oracle), then the graph retriever runs per fact_type on the pool in
+        parallel, seeded by the same dense results.
         """
         import asyncio
 
-        from ..db_utils import acquire_with_retry
         from ..search.retrieval import get_default_graph_retriever
+        from .ora.recall import OracleParallelRecallRequest
 
-        # `conn` is the connection pool: this store owns the per-arm orchestration and acquires its
-        # own connections from it (and runs the graph arm on it).
         pool = conn
-
-        # graph_seed_min_similarity restricts which dense hits seed the graph arm; only the graph
-        # arm consumes the seeds, so it is resolved only when that arm runs. It does not affect the
-        # semantic/bm25 lists, so the dense+BM25 result is identical whether or not it is passed.
         graph_seed_min_similarity = None
         retriever = None
         if enable_graph:
             from ...config import get_config
 
             graph_seed_min_similarity = get_config().graph_seed_min_similarity
-            # Resolving the retriever can lazily construct one, so only do it when the arm is on.
             retriever = get_default_graph_retriever()
 
-        # Semantic + BM25 (+ temporal) share ONE connection, exactly as before: the dense/keyword
-        # UNION runs first, then the temporal query on the same connection, which is then released
-        # before the graph arm opens its own connections.
-        async with acquire_with_retry(pool) as db_conn:
-            semantic_bm25 = await self.search(
-                conn=db_conn,
-                bank_id=bank_id,
-                fact_types=fact_types,
-                query_embedding=query_embedding,
-                query_text=query_text,
-                limit=limit,
-                tags=tags,
-                tags_match=tags_match,
-                tag_groups=tag_groups,
-                created_after=created_after,
-                created_before=created_before,
-                min_semantic=min_semantic,
-                min_keyword=min_keyword,
-                graph_seed_min_similarity=graph_seed_min_similarity,
-                enable_text_search=enable_text_search,
-            )
-
-            temporal_by_ft: dict[str, list] = {}
-            if temporal_window is not None:
-                start_date, end_date = temporal_window
-                temporal_by_ft = await self.temporal_search(
-                    conn=db_conn,
-                    bank_id=bank_id,
-                    fact_types=fact_types,
-                    query_embedding=query_embedding,
-                    start_date=start_date,
-                    end_date=end_date,
-                    limit=limit,
-                    semantic_threshold=temporal_semantic_threshold,
-                    tags=tags,
-                    tags_match=tags_match,
-                    tag_groups=tag_groups,
-                    created_after=created_after,
-                    created_before=created_before,
-                )
+        req = OracleParallelRecallRequest(
+            bank_id=bank_id,
+            fact_types=fact_types,
+            query_embedding=query_embedding,
+            query_text=query_text,
+            limit=limit,
+            temporal_window=temporal_window,
+            temporal_semantic_threshold=temporal_semantic_threshold,
+            tags=tags,
+            tags_match=tags_match,
+            tag_groups=tag_groups,
+            created_after=created_after,
+            created_before=created_before,
+            min_semantic=min_semantic,
+            min_keyword=min_keyword,
+            graph_seed_min_similarity=graph_seed_min_similarity,
+            enable_text_search=enable_text_search,
+        )
+        semantic_bm25, temporal_by_ft = await self._recall_non_graph_arms(pool, req)
 
         # Graph per fact_type in parallel, on the pool, after the dense connection is released —
         # seeded by the dense results (preselected_semantic_seeds), matching the prior path.
