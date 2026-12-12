@@ -75,7 +75,7 @@ BEGIN
                     IF SQLCODE != -1430 THEN RAISE; END IF;
             END;
         END IF;
-        EXECUTE IMMEDIATE 'UPDATE {table_name} SET tags_j = JSON(COALESCE(tags, ''[]''))';
+        EXECUTE IMMEDIATE 'UPDATE {table_name} SET tags_j = CASE WHEN tags IS NOT NULL AND DBMS_LOB.GETLENGTH(tags) > 0 AND tags IS JSON THEN JSON(tags) ELSE JSON(''[]'') END';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} DROP COLUMN tags';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN tags_j TO tags';
     END IF;
@@ -123,7 +123,7 @@ BEGIN
                     IF SQLCODE != -1430 THEN RAISE; END IF;
             END;
         END IF;
-        EXECUTE IMMEDIATE 'UPDATE {table_name} SET tags_c = COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), ''[]'')';
+        EXECUTE IMMEDIATE 'UPDATE {table_name} SET tags_c = COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), TO_CLOB(''[]''))';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} DROP COLUMN tags';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN tags_c TO tags';
     END IF;

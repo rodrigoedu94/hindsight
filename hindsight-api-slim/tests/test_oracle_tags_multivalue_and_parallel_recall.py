@@ -147,6 +147,11 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
         assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in up_sql[idx]
         assert f"ALTER TABLE {table} ADD (tags_j JSON" in up_sql[idx]
         assert "IF SQLCODE != -1430 THEN RAISE; END IF;" in up_sql[idx]
+        assert "COALESCE(tags," not in up_sql[idx]
+        assert (
+            f"UPDATE {table} SET tags_j = CASE WHEN tags IS NOT NULL AND DBMS_LOB.GETLENGTH(tags) > 0 "
+            "AND tags IS JSON THEN JSON(tags) ELSE JSON(''[]'') END"
+        ) in up_sql[idx]
     assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string())" in up_sql[3]
     assert "IF SQLCODE != -955 THEN RAISE; END IF;" in up_sql[3]
     assert "CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL" in up_sql[4]
@@ -155,12 +160,14 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
     assert "DROP INDEX idx_mu_tags_mv" in down_sql[0]
     assert "DROP INDEX idx_docs_tags_mv" in down_sql[1]
     assert "IF SQLCODE != -1418 THEN RAISE; END IF;" in down_sql[0]
-    assert "all_tab_columns" in down_sql[2].lower()
-    assert "user_tab_columns" not in down_sql[2].lower()
-    assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in down_sql[2]
-    assert "RENAME COLUMN tags_c TO tags" in down_sql[2]
-    assert "RENAME COLUMN tags_j TO tags" in down_sql[2]
-    assert "JSON_SERIALIZE(tags RETURNING CLOB)" in down_sql[2]
+    for idx, table in enumerate(("documents", "memory_units", "invalidated_memory_units"), start=2):
+        assert "all_tab_columns" in down_sql[idx].lower()
+        assert "user_tab_columns" not in down_sql[idx].lower()
+        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in down_sql[idx]
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in down_sql[idx]
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in down_sql[idx]
+        assert "COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), TO_CLOB(''[]''))" in down_sql[idx]
+        assert "COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), ''[]'')" not in down_sql[idx]
 
 
 def _translate_pg_sql(sql: str) -> str:
