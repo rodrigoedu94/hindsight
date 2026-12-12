@@ -8,6 +8,7 @@ variable-length edges) to avoid ``ORA-40998``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, cast
 
@@ -59,13 +60,18 @@ def build_pgq_entity_expansion_cte(
                 WHERE eur.rn <= {safe_limit}
                 GROUP BY eur.unit_id
             ),
-            entity_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       es.score, 'entity' AS source
+            entity_top AS (
+                SELECT es.unit_id, es.score
                 FROM entity_scores es
-                JOIN {mu_table} mu ON mu.id = es.unit_id
                 ORDER BY es.score DESC
                 FETCH FIRST $3 ROWS ONLY
+            ),
+            entity_expanded AS (
+                SELECT /*+ LEADING(et) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       et.score, 'entity' AS source
+                FROM entity_top et
+                JOIN {mu_table} mu ON mu.id = et.unit_id
+                ORDER BY et.score DESC
             )"""
 
 
@@ -140,13 +146,18 @@ def build_pgq_semantic_causal_cte(
 
     return f"""
             {_pgq_semantic_scores_cte(graph_name, fact_type_sql, window)},
-            semantic_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       ss.score, 'semantic' AS source
+            sem_top AS (
+                SELECT ss.id, ss.score
                 FROM sem_scores ss
-                JOIN {mu_table} mu ON mu.id = ss.id
                 ORDER BY ss.score DESC
                 FETCH FIRST {budget_bind} ROWS ONLY
+            ),
+            semantic_expanded AS (
+                SELECT /*+ LEADING(st) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       st.score, 'semantic' AS source
+                FROM sem_top st
+                JOIN {mu_table} mu ON mu.id = st.id
+                ORDER BY st.score DESC
             ),
             causal_scores AS (
                 SELECT id, MAX(weight) AS score
@@ -168,30 +179,39 @@ def build_pgq_semantic_causal_cte(
                 ) causal_raw
                 GROUP BY id
             ),
-            causal_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       cs.score, 'causal' AS source
+            causal_top AS (
+                SELECT cs.id, cs.score
                 FROM causal_scores cs
-                JOIN {mu_table} mu ON mu.id = cs.id
                 ORDER BY cs.score DESC
                 FETCH FIRST {budget_bind} ROWS ONLY
+            ),
+            causal_expanded AS (
+                SELECT /*+ LEADING(ct) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       ct.score, 'causal' AS source
+                FROM causal_top ct
+                JOIN {mu_table} mu ON mu.id = ct.id
+                ORDER BY ct.score DESC
             )"""
 
 
-def _build_observation_expansion_sql(
-    graph_name: str,
-    mu_table: str,
-    os_table: str,
-    safe_limit: int,
-    window: UpdatedWindow,
-    max_causal_hops: int,
-) -> str:
+@dataclass(frozen=True, slots=True)
+class _ObsExpansionSpec:
+    graph_name: str
+    mu_table: str
+    os_table: str
+    ue_table: str
+    safe_limit: int
+    window: UpdatedWindow
+    max_causal_hops: int
+
+
+def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
     """Build the SQL/PGQ query string for observation entity, semantic, and causal expansion."""
     return f"""
             WITH seed_sources AS (
                 SELECT DISTINCT source_id
                 FROM GRAPH_TABLE (
-                    {graph_name}
+                    {spec.graph_name}
                     MATCH (obs IS memory_unit) -[d IS derived_from]-> (src IS memory_unit)
                     WHERE obs.id = ANY($1::uuid[])
                     COLUMNS (
@@ -199,32 +219,31 @@ def _build_observation_expansion_sql(
                     )
                 )
             ),
-            source_entity_units_raw AS (
-                SELECT DISTINCT entity_id, unit_id
+            source_entities AS (
+                SELECT DISTINCT entity_id
                 FROM GRAPH_TABLE (
-                    {graph_name}
+                    {spec.graph_name}
                     MATCH (obs IS memory_unit) -[d IS derived_from]-> (src IS memory_unit)
                           -[m1 IS mentions]-> (e IS entity)
-                          <-[m2 IS mentions]- (tgt IS memory_unit)
                     WHERE obs.id = ANY($1::uuid[])
                     COLUMNS (
-                        e.id AS entity_id,
-                        tgt.id AS unit_id
+                        e.id AS entity_id
                     )
                 )
             ),
             entity_units_ranked AS (
-                SELECT unit_id,
+                SELECT ue.unit_id,
                        ROW_NUMBER() OVER (
-                           PARTITION BY entity_id
-                           ORDER BY unit_id DESC
+                           PARTITION BY ue.entity_id
+                           ORDER BY ue.unit_id DESC
                        ) AS rn
-                FROM source_entity_units_raw
+                FROM source_entities se
+                JOIN {spec.ue_table} ue ON ue.entity_id = se.entity_id
             ),
             connected_sources AS (
                 SELECT DISTINCT eur.unit_id AS source_id
                 FROM entity_units_ranked eur
-                WHERE eur.rn <= {safe_limit}
+                WHERE eur.rn <= {spec.safe_limit}
                   AND NOT EXISTS (
                       SELECT 1 FROM seed_sources ss WHERE ss.source_id = eur.unit_id
                   )
@@ -232,22 +251,28 @@ def _build_observation_expansion_sql(
             obs_scores AS (
                 SELECT os.observation_id, COUNT(DISTINCT cs.source_id) AS score
                 FROM connected_sources cs
-                JOIN {os_table} os ON os.source_id = cs.source_id
+                JOIN {spec.os_table} os ON os.source_id = cs.source_id
                 WHERE os.observation_id != ALL($1::uuid[])
                 GROUP BY os.observation_id
             ),
-            observation_entity_expanded AS (
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       s.score,
-                       'entity' AS source
+            obs_top AS (
+                SELECT s.observation_id, s.score
                 FROM obs_scores s
-                JOIN {mu_table} mu ON mu.id = s.observation_id
+                JOIN {spec.mu_table} mu ON mu.id = s.observation_id
                 WHERE mu.fact_type = 'observation'
-                  {window.clause("mu")}
+                  {spec.window.clause("mu")}
                 ORDER BY s.score DESC
                 FETCH FIRST $2 ROWS ONLY
             ),
-            {build_pgq_semantic_causal_cte(graph_name, mu_table, window, max_causal_hops=max_causal_hops, observation=True)}
+            observation_entity_expanded AS (
+                SELECT /*+ LEADING(ot) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       ot.score,
+                       'entity' AS source
+                FROM obs_top ot
+                JOIN {spec.mu_table} mu ON mu.id = ot.observation_id
+                ORDER BY ot.score DESC
+            ),
+            {build_pgq_semantic_causal_cte(spec.graph_name, spec.mu_table, spec.window, max_causal_hops=spec.max_causal_hops, observation=True)}
             SELECT * FROM observation_entity_expanded
             UNION ALL
             SELECT * FROM semantic_expanded
@@ -267,25 +292,29 @@ async def expand_observations_pgq(
     *,
     max_causal_hops: int = 2,
     os_table: str = "observation_sources",
+    ue_table: str = "unit_entities",
     timeout: float | None = None,
 ) -> LinkExpansionRows:
     """Expand observation memories via Oracle 26ai SQL/PGQ (derived_from, mentions, memory_link).
 
-    The entity arm ranks every unit that mentions a seed source's entities, the seed
-    sources included, and drops those only after the per-entity cap (``connected_sources``),
-    as ``OracleOps.expand_observations`` does, so both pick the same units under the cap.
-
-    The last hop, from the connected sources back to their observations, joins
-    ``observation_sources`` on ``source_id`` instead of matching ``derived_from`` again.
-    A GRAPH_TABLE cannot be seeded from a CTE, so that match enumerated every
-    observation-to-source edge and joined ``memory_units`` once per edge to bind its
-    ``src`` vertex: 6.2k buffer gets for this arm against 0.8k relational, on an
-    8.5k-unit bank. The join reads only the candidate sources' rows (0.9k).
+    The entity arm uses PGQ to resolve seed sources and their entities, then expands
+    ``unit_entities`` directly via ``idx_ue_entity_unit`` rather than matching a second
+    ``(tgt IS memory_unit)`` vertex in ``GRAPH_TABLE`` (which probed ``PK_MEMORY_UNITS``
+    once per entity posting only to read ``tgt.id``). Top-K selection runs before full
+    ``memory_units`` CLOB hydration so only ``<= budget`` rows touch table blocks.
     """
     if not seed_ids or budget <= 0:
         return LinkExpansionRows(entity=[], semantic=[], causal=[])
     sql = _build_observation_expansion_sql(
-        graph_name, mu_table, os_table, int(per_entity_limit), window, max_causal_hops
+        _ObsExpansionSpec(
+            graph_name=graph_name,
+            mu_table=mu_table,
+            os_table=os_table,
+            ue_table=ue_table,
+            safe_limit=int(per_entity_limit),
+            window=window,
+            max_causal_hops=max_causal_hops,
+        )
     )
     fetch_kwargs: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
     all_rows = await conn.fetch(sql, seed_ids, budget, *window.params, **fetch_kwargs)
@@ -316,95 +345,76 @@ async def query_entity_neighborhood_pgq(
     if not entity_ids or limit <= 0:
         return []
     hops = max(0, min(int(max_hops), 2))
-    # bank_id is VARCHAR2: keep a UUID-shaped bank id a string, not a RAW(16) bind.
     params: list[object] = [entity_ids, OracleLiteralStr(bank_id)]
+    has_temporal = occurred_after is not None or occurred_before is not None
     temporal_clauses: list[str] = []
     if occurred_after is not None:
         params.append(occurred_after)
         temporal_clauses.append(
-            f"AND COALESCE(mu.occurred_end, mu.occurred_start, mu.mentioned_at, mu.event_date) >= ${len(params)}"
+            f"AND COALESCE(g.occurred_end, g.occurred_start, g.mentioned_at, g.event_date) >= ${len(params)}"
         )
     if occurred_before is not None:
         params.append(occurred_before)
-        temporal_clauses.append(f"AND COALESCE(mu.occurred_start, mu.mentioned_at, mu.event_date) <= ${len(params)}")
+        temporal_clauses.append(f"AND COALESCE(g.occurred_start, g.mentioned_at, g.event_date) <= ${len(params)}")
     params.append(limit)
     limit_param = f"${len(params)}"
-    temporal_sql = " ".join(temporal_clauses)
+    temporal_where = f"WHERE 1 = 1 {' '.join(temporal_clauses)}" if temporal_clauses else ""
 
-    one_hop_arm = ""
-    if hops >= 1:
-        one_hop_arm = f"""
-                        UNION ALL
-                        SELECT unit_id, neighbor_entity_id, neighbor_entity_name, 1 AS hop_distance
-                        FROM GRAPH_TABLE (
-                            {graph_name}
-                            MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e2 IS entity)
-                                  <-[m IS mentions]- (u IS memory_unit)
-                            WHERE e1.id = ANY($1::uuid[])
-                              AND e2.id != e1.id
-                              AND u.bank_id = $2
-                            COLUMNS (
-                                u.id AS unit_id,
-                                e2.id AS neighbor_entity_id,
-                                e2.canonical_name AS neighbor_entity_name
-                            )
-                        )"""
-    two_hop_arm = ""
-    if hops >= 2:
-        two_hop_arm = f"""
-                        UNION ALL
-                        SELECT unit_id, neighbor_entity_id, neighbor_entity_name, 2 AS hop_distance
-                        FROM GRAPH_TABLE (
-                            {graph_name}
-                            MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e_mid IS entity)
-                                  -[co2 IS cooccurs_with]- (e2 IS entity)
-                                  <-[m IS mentions]- (u IS memory_unit)
-                            WHERE e1.id = ANY($1::uuid[])
-                              AND e_mid.id != e1.id
-                              AND e2.id != e1.id
-                              AND e2.id != e_mid.id
-                              AND u.bank_id = $2
-                            COLUMNS (
-                                u.id AS unit_id,
-                                e2.id AS neighbor_entity_id,
-                                e2.canonical_name AS neighbor_entity_name
-                            )
-                        )"""
-
+    extra_select = ", occurred_start, occurred_end, mentioned_at" if has_temporal else ""
+    extra_cols = (
+        ", u.occurred_start AS occurred_start, u.occurred_end AS occurred_end, u.mentioned_at AS mentioned_at"
+        if has_temporal
+        else ""
+    )
+    extra_agg = (
+        ", MAX(occurred_start) AS occurred_start, MAX(occurred_end) AS occurred_end, MAX(mentioned_at) AS mentioned_at"
+        if has_temporal
+        else ""
+    )
+    hop_defs = [
+        (0, "MATCH (e1 IS entity) <-[m IS mentions]- (u IS memory_unit)", "e1", ""),
+        (
+            1,
+            "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
+            "e2",
+            " AND e2.id != e1.id",
+        ),
+        (
+            2,
+            "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e_mid IS entity) -[co2 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
+            "e2",
+            " AND e_mid.id != e1.id AND e2.id != e1.id AND e2.id != e_mid.id",
+        ),
+    ]
+    hop_arms = "\n                        UNION ALL\n".join(
+        f"""SELECT unit_id, neighbor_entity_id, neighbor_entity_name, event_date{extra_select}, {dist} AS hop_distance
+            FROM GRAPH_TABLE ({graph_name} {match}
+                WHERE e1.id = ANY($1::uuid[]){extra_pred} AND u.bank_id = $2
+                COLUMNS (u.id AS unit_id, {alias}.id AS neighbor_entity_id, {alias}.canonical_name AS neighbor_entity_name, u.event_date AS event_date{extra_cols}))"""
+        for dist, match, alias, extra_pred in hop_defs[: hops + 1]
+    )
     return cast(
         "list[Any]",
         await conn.fetch(
             f"""
-                SELECT {memory_unit_columns("mu", indent=23)},
-                       n.neighbor_entity_id,
-                       n.neighbor_entity_name,
-                       n.hop_distance
+                SELECT /*+ LEADING(n) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
+                       n.neighbor_entity_id, n.neighbor_entity_name, n.hop_distance
                 FROM (
-                    SELECT unit_id,
-                           neighbor_entity_id,
-                           MAX(neighbor_entity_name) AS neighbor_entity_name,
-                           MIN(hop_distance) AS hop_distance
+                    SELECT g.unit_id, g.neighbor_entity_id, g.neighbor_entity_name, g.hop_distance
                     FROM (
-                        SELECT unit_id, neighbor_entity_id, neighbor_entity_name, 0 AS hop_distance
-                        FROM GRAPH_TABLE (
-                            {graph_name}
-                            MATCH (e1 IS entity) <-[m IS mentions]- (u IS memory_unit)
-                            WHERE e1.id = ANY($1::uuid[])
-                              AND u.bank_id = $2
-                            COLUMNS (
-                                u.id AS unit_id,
-                                e1.id AS neighbor_entity_id,
-                                e1.canonical_name AS neighbor_entity_name
-                            )
-                        ){one_hop_arm}{two_hop_arm}
-                    )
-                    GROUP BY unit_id, neighbor_entity_id
+                        SELECT unit_id, neighbor_entity_id,
+                               MAX(neighbor_entity_name) AS neighbor_entity_name,
+                               MIN(hop_distance) AS hop_distance, MAX(event_date) AS event_date{extra_agg}
+                        FROM ({hop_arms})
+                        GROUP BY unit_id, neighbor_entity_id
+                    ) g
+                    {temporal_where}
+                    ORDER BY g.hop_distance ASC, g.event_date DESC
+                    LIMIT {limit_param}
                 ) n
                 JOIN {mu_table} mu ON mu.id = n.unit_id
                 WHERE mu.bank_id = $2
-                  {temporal_sql}
                 ORDER BY n.hop_distance ASC, mu.event_date DESC
-                LIMIT {limit_param}
                 """,
             *params,
         ),

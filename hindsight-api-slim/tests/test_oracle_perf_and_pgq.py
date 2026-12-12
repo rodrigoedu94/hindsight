@@ -98,7 +98,9 @@ class TestOracleQueryPlansAndRecall:
             arm_index=1,
         )
         assert 'FROM "ADMIN".memory_units m' in arm
-        assert "/*+ INDEX(m idx_mu_content_text) */" in arm
+        assert "FIRST_ROWS(" in arm
+        assert "DOMAIN_INDEX_SORT" in arm
+        assert "INDEX(m idx_mu_content_text)" in arm
         assert "CONTAINS(m.text, $4, 11)" in arm
 
     def test_single_pass_semantic_arm_uses_window_partition(self):
@@ -386,8 +388,8 @@ class TestOracleOpsAndPropertyGraph:
         # Delegates to ora/pgq.py: explicit hop arms, no quantified edge (which reported 2 hops as 1).
         assert "{1,2}" not in sql
         assert "1 AS hop_distance" in sql and "2 AS hop_distance" in sql
-        assert "COALESCE(mu.occurred_end, mu.occurred_start, mu.mentioned_at, mu.event_date) >= $3" in sql
-        assert "COALESCE(mu.occurred_start, mu.mentioned_at, mu.event_date) <= $4" in sql
+        assert "COALESCE(g.occurred_end, g.occurred_start, g.mentioned_at, g.event_date) >= $3" in sql
+        assert "COALESCE(g.occurred_start, g.mentioned_at, g.event_date) <= $4" in sql
         assert "LIMIT $5" in sql
 
     def test_pgq_config_env_and_validation(self, monkeypatch):

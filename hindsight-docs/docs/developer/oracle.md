@@ -525,6 +525,72 @@ it consumed `3.75 MB` (`1.31 MB` + `2.44 MB`), was bypassed by `JSON_TABLE`
 indexes use `0.68 MB` total (`< 1.4%` of a `50 MB` budget) while cutting tag
 query latency by `46×–70×` on `memory_units`.
 
+### Wave-2 deep retrieval optimizations (Graph/PGQ, Oracle Text, Knowledge Banks & Hydration)
+
+Migration `e9f0a1b2c3d4` and the Wave-2 retrieval changes target the remaining
+query bottlenecks across SQL/PGQ link expansion, Oracle Text BM25,
+`OracleKnowledgeStore`, and post-recall enrichment hydration:
+
+- **Top-K pushdown before CLOB hydration (`ora/pgq.py`, `ops_oracle.py`).**
+  Every graph expansion arm (`entity`, `semantic`, `causal`, observation
+  expansion, and `query_entity_neighborhood_pgq`) ranks and caps candidate IDs
+  (`FETCH FIRST ... ROWS ONLY`) *before* joining `memory_units` via
+  `/*+ LEADING(...) USE_NL(mu) */` PK lookup, eliminating full-partition hash
+  joins over CLOB columns. Observation entity expansion uses PGQ for seed
+  sources/entities and joins `unit_entities` directly via `idx_ue_entity_unit`
+  instead of probing `PK_MEMORY_UNITS` per posting.
+- **Covering composite graph indexes (`e9f0a1b2c3d4`).** Upgrades
+  `idx_ml_from_type_weight` and `idx_ml_to_type_weight` to 4-column covering
+  indexes and adds `idx_ue_entity_unit`, `idx_ec_entity2_entity1`,
+  `idx_mu_id_ft_upd`, and `idx_kb_pvec_bank_role`.
+- **Oracle Text `FILTER BY fact_type` + `SDATA(bank_key)` + `DOMAIN_INDEX_SORT`.**
+  Rebuilds `idx_mu_content_text` (`FILTER BY fact_type` + `MULTI_COLUMN_DATASTORE`
+  `SDATA` over `SUBSTRB(bank_id, 1, 200)`) and `idx_kb_passages_text` (`SDATA`
+  over `SUBSTRB(bank_id, 1, 200)`), adds `FIRST_ROWS(N) DOMAIN_INDEX_SORT` hints,
+  and applies `SDATA(bank_key = ...)` pushdown when `bank_id` fits within 200
+  UTF-8 bytes (preventing `DRG-12258` on 255-byte bank IDs while keeping SQL
+  `WHERE bank_id = ...` exact).
+- **Semantic late materialization & early graph launch (`sql/oracle.py`, `ora/recall.py`).**
+  Single-pass multi-fact-type semantic recall ranks `(id, similarity)` before PK
+  CLOB hydration, and Oracle `recall_unified` launches graph expansion as soon as
+  semantic seeds land instead of waiting for BM25 and temporal to finish.
+- **Parallel `OracleKnowledgeStore.search()` & Stage 3 elimination (`store_oracle.py`).**
+  Fuses bank-existence + `SUM(passage_count)`, runs Stage 1 arms in parallel, runs
+  Stage 2 candidate hydration + all-role extra vectors (including `sentence`) in
+  parallel with `/*+ LEADING(k) USE_NL(...) */`, and applies sentence rescoring
+  in memory to the exact top paged candidates (eliminating Stage 3's round-trip).
+- **Parallel post-recall hydration (`recall_hydration.py`, `pg/documents.py`).**
+  Runs `include_chunks`, `include_source_facts`, and `include_entities` concurrently
+  after CPU token filtering, and fuses Oracle observation source-fact lookup into
+  one `observation_sources JOIN memory_units` query.
+
+Measured live on Oracle AI Database 26ai `23.26.4.1.0` Always Free (ATP,
+isolated schema `HS26_PROTO_LAB`, `12,000` `memory_units` across 5 banks,
+`59,975` `memory_links`, `28,800` `unit_entities`, `3,600` `observation_sources`,
+`3,000` `kb_passages` + `6,000` `kb_passage_vectors`, `25` timed iterations
+after `3` warmup runs, `100%` result parity):
+
+| Workload | Wave-1 p50 / p95 (buffers) | Wave-2 p50 / p95 (buffers) | Improvement (p50) | Notes |
+|---|---:|---:|---:|---|
+| PGQ LinkExpansion (`world`, combined) | `46.13 / 52.87 ms` (`6,039` bufs) | `21.26 / 23.80 ms` (`1,405` bufs) | **`-53.9%`** (`-76.7%` bufs) | Top-K pushdown + covering edge indexes (`idx_ml_*`, `idx_ue_entity_unit`). |
+| PGQ Observation entity arm | `27.35 / 31.11 ms` (`11,364` bufs) | `15.81 / 17.90 ms` (`480` bufs) | **`-42.2%`** (`-95.8%` bufs) | Direct `unit_entities` join + `obs_top` pushdown (`idx_mu_id_ft_upd`). |
+| PGQ `query_entity_neighborhood_pgq` (2-hop) | `32.45 / 38.62 ms` (`6,888` bufs) | `21.91 / 25.41 ms` (`4,974` bufs) | **`-32.5%`** (`-27.8%` bufs) | Project `event_date` + push `LIMIT` before CLOB hydration. |
+| Oracle Text BM25 (1 fact type, common term) | `17.72 / 21.84 ms` (`12,877` bufs) | `5.97 / 7.51 ms` (`226` bufs) | **`-66.3%`** (`-98.2%` bufs) | `FILTER BY fact_type` + `FIRST_ROWS(50) DOMAIN_INDEX_SORT`. |
+| Oracle Text BM25 (3 fact types, small bank) | `12.75 / 14.32 ms` | `9.64 / 11.42 ms` | **`-24.4%`** | `SDATA(bank_key)` prunes cross-bank posting hits (`9,765 -> 398` rows). |
+| Semantic single-pass (`3` fact types) | `22.27 / 25.44 ms` | `18.09 / 21.63 ms` | **`-18.8%`** | Late-materialize CLOBs after `ROW_NUMBER()` Top-K. |
+| Full 4-arm E2E recall (`sem + BM25 + temp + graph`) | `73.27 / 80.19 ms` | `47.15 / 58.18 ms` | **`-35.6%`** | Combined Wave-2 arms + early graph launch after `sem_task`. |
+| `OracleKnowledgeStore.search()` (E2E) | `27.44 / 40.84 ms` | `19.74 / 25.51 ms` | **`-28.1%`** (`-37.5%` p95) | Parallel Stage 1/2 + `SDATA` (`kw` `-68.4%`) + Stage 3 eliminated. |
+| Post-recall hydration (`chunks + sources + entities`) | `14.70 / 16.97 ms` | `10.57 / 13.09 ms` | **`-28.1%`** (`-22.9%` p95) | 3 concurrent branches + fused 1-RT Oracle source-fact join. |
+
+**Rejected Wave-2 candidates (tested live and dropped):**
+- `FILTER BY bank_id` on `CTXSYS.CONTEXT`: fails with `ORA-29855` / `DRG-11309` (`VARCHAR2(256)` exceeds Oracle Text's 249-byte `FILTER BY` limit).
+- `LOCAL` `CTXSYS.CONTEXT` on `memory_units`: fails with `ORA-29845` (unsupported on `LIST`-partitioned tables).
+- Virtual column `ORA_HASH(bank_id)` in `FILTER BY`: fails with `ORA-60300`.
+- `MDATA(bank_id)` pushdown: brace escaping is literal and parentheses in `bank_id` raise `ORA-30600`.
+- Raw `SDATA(bank_id)` without `SUBSTRB(..., 1, 200)`: fails indexing 255-byte `bank_id` with `DRG-12258`.
+- Single-query `UNION ALL` of 3 `FIRST_ROWS` BM25 arms: regressed `+13.6%` to `+40.8%` on rare queries / small banks.
+- Temporal single-pass late materialization: slight regression (`8.13 ms -> 8.57 ms`, `+5.4%`) on narrow temporal windows.
+
 ## Oracle 26ai advanced feature assessment (ADR — LIN-258)
 
 **Status: NO-GO on adopting Hybrid Vector Index, in-database ONNX embeddings, or JSON Relational Duality Views for the current Oracle 26ai backend.**

@@ -225,6 +225,55 @@ async def recall_source_facts(
     }
 
 
+async def recall_observation_source_facts(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, observation_ids: list[uuid.UUID]
+) -> tuple[dict[str, list[str]], dict[str, StoredMemory]]:
+    """Resolve observation source IDs and display columns in a single junction join query.
+
+    Uses ``observation_sources JOIN memory_units`` (ordered by observation rank) to
+    eliminate the second round-trip between ``recall_observation_sources`` and
+    ``recall_source_facts`` on Oracle.
+    """
+    if not observation_ids:
+        return {}, {}
+    rows = await conn.fetch(
+        f"""
+        SELECT os.observation_id AS obs_id,
+               mu.id, mu.text, mu.fact_type, mu.context, mu.occurred_start,
+               mu.occurred_end, mu.mentioned_at, mu.document_id, mu.chunk_id,
+               mu.tags, mu.metadata
+        FROM {fq_table("observation_sources")} os
+        JOIN {fq_table("memory_units")} mu ON mu.id = os.source_id
+        WHERE os.observation_id = ANY($1::uuid[])
+          AND mu.bank_id = $2
+        ORDER BY array_position($1::uuid[], os.observation_id)
+        """,
+        observation_ids,
+        bank_id,
+    )
+    sources_by_obs: dict[str, list[str]] = {str(oid): [] for oid in observation_ids}
+    facts_by_id: dict[str, StoredMemory] = {}
+    for r in rows:
+        obs_key = str(r["obs_id"])
+        src_key = str(r["id"])
+        sources_by_obs.setdefault(obs_key, []).append(src_key)
+        if src_key not in facts_by_id:
+            facts_by_id[src_key] = StoredMemory(
+                unit_id=src_key,
+                text=r["text"],
+                fact_type=r["fact_type"],
+                context=r["context"],
+                occurred_start=r["occurred_start"],
+                occurred_end=r["occurred_end"],
+                mentioned_at=r["mentioned_at"],
+                document_id=r["document_id"],
+                chunk_id=r["chunk_id"],
+                tags=list(r["tags"] or []),
+                metadata=r["metadata"],
+            )
+    return sources_by_obs, facts_by_id
+
+
 # ------------------------------------------------------------------ documents
 
 
