@@ -11,11 +11,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
-import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .._oracle_config import (
@@ -26,10 +23,26 @@ from .._oracle_config import (
     DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
 )
 from ._oracle_indb_perf import (
+    OraclePoolSpec,
     QueryEmbeddingCache,
+    _call_if_present,
+    _cap_prewarm_target,
+    _close_pool_safely,
+    _loop_pools,
+    _pool_init_locks,
+    _pool_prewarm_locks,
+    _PrewarmProbe,
+    _raise_prewarm_release_outcome,
+    _release_loop_pool_user,
+    _track_loop_pool_user,
     dedupe_pairs,
     extract_query_focused_window,
     partition_balanced_batches,
+    truncate_utf8_bytes,
+    validate_oracle_model_name,
+)
+from ._oracle_indb_perf import (
+    close_pools_for_loop as close_pools_for_loop,
 )
 from .aiohttp_session import LoopLocal
 from .cross_encoder import CrossEncoderModel
@@ -48,41 +61,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_ORACLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
 ORACLE_RERANK_MAX_BYTES = 4000
 ORACLE_EMBED_MAX_BYTES = 32000
 # Conservative default (2 rerank + 1 embed = 3 warmed sessions) fits comfortably
 # within Oracle Always Free's 30-session limit alongside the primary DB pool.
 _MAX_AUTO_PREWARM_SESSIONS = 2
 _DEFAULT_PREWARM_ACQUIRE_TIMEOUT = 30.0
-_loop_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = weakref.WeakKeyDictionary()
-_pool_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
-_pool_prewarm_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
-    weakref.WeakKeyDictionary()
-)
-
-
-def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
-    """Truncate *text* so its UTF-8 encoding fits within *max_bytes* without splitting a codepoint."""
-    if max_bytes <= 0 or not text:
-        return ""
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode("utf-8", errors="ignore")
-
-
-def validate_oracle_model_name(name: str) -> str:
-    """Validate and normalize an Oracle mining/ONNX model identifier.
-
-    ``VECTOR_EMBEDDING`` and ``PREDICTION`` require the model name as a SQL
-    identifier rather than a bind variable, so strict identifier validation is
-    mandatory before interpolating it into SQL.
-    """
-    cleaned = name.strip()
-    if not _ORACLE_IDENT_RE.fullmatch(cleaned):
-        raise ValueError(f"Invalid Oracle ONNX model name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_$#]{{0,127}}$")
-    return cleaned.upper()
 
 
 def _apply_target_schema(conn: Any, target_schema: str, drcp_enabled: bool) -> None:
@@ -105,64 +89,6 @@ def _resolve_indb_statement_cache_size() -> int:
     if not isinstance(configured, int):
         return 50
     return configured if configured > 0 else 50
-
-
-async def _close_pool_safely(pool: Any, *, force: bool = False) -> None:
-    close_fn = getattr(pool, "close", None)
-    if not callable(close_fn):
-        return
-    try:
-        await close_fn(force=force)
-    except TypeError:
-        await close_fn()
-
-
-async def close_pools_for_loop(
-    loop: asyncio.AbstractEventLoop | None = None,
-    *,
-    force: bool = False,
-) -> int:
-    """Close and deregister all Oracle in-DB ONNX pools bound to *loop*.
-
-    Call during application shutdown (or test teardown) so pools do not retain
-    references to closed event loops or hold idle Oracle sessions open.
-    """
-    target_loop = loop or asyncio.get_running_loop()
-    pools = _loop_pools.pop(target_loop, None)
-    _pool_init_locks.pop(target_loop, None)
-    _pool_prewarm_locks.pop(target_loop, None)
-    if not pools:
-        return 0
-    results = await asyncio.gather(
-        *(_close_pool_safely(p, force=force) for p in pools.values()), return_exceptions=True
-    )
-    for res in results:
-        if isinstance(res, Exception):
-            logger.warning("OracleInDbClient: error closing pooled ONNX connection pool: %s", res)
-    return len(pools)
-
-
-def _cap_prewarm_target(requested: int, pool: Any) -> int:
-    pool_max = getattr(pool, "max", None)
-    if isinstance(pool_max, bool) or not isinstance(pool_max, int):
-        return requested
-    return min(requested, pool_max) if pool_max > 0 else requested
-
-
-@dataclass(frozen=True, slots=True)
-class OraclePoolSpec:
-    """Pool isolation and sizing parameters for an :class:`OracleInDbClient`."""
-
-    pool_key: str | None = None
-    min_sessions: int = 1
-
-
-@dataclass(frozen=True, slots=True)
-class _PrewarmProbe:
-    pool: Any
-    sql: str
-    params: dict[str, Any]
-    discarded: set[int]
 
 
 class OracleInDbClient:
@@ -190,11 +116,13 @@ class OracleInDbClient:
         loop = asyncio.get_running_loop()
         pools = _loop_pools.setdefault(loop, {})
         if self._pool_cache_key in pools:
+            _track_loop_pool_user(loop, self._pool_cache_key, self)
             return pools[self._pool_cache_key]
 
         lock = _pool_init_locks.setdefault(loop, asyncio.Lock())
         async with lock:
             if self._pool_cache_key in pools:
+                _track_loop_pool_user(loop, self._pool_cache_key, self)
                 return pools[self._pool_cache_key]
             oracledb = _import_oracledb()
             kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
@@ -208,6 +136,7 @@ class OracleInDbClient:
                 stmtcachesize=stmtcachesize,
             )
             pools[self._pool_cache_key] = pool
+            _track_loop_pool_user(loop, self._pool_cache_key, self)
             logger.info(
                 "OracleInDbClient: created async pool (key=%s, min=%d, max=%d)",
                 self.pool_key or "default",
@@ -217,13 +146,19 @@ class OracleInDbClient:
             return pool
 
     async def aclose(self, *, force: bool = False) -> None:
-        """Close and deregister this client's pool on the running event loop."""
+        """Close and deregister this client's pool on the running event loop if no other client owns it."""
         loop = asyncio.get_running_loop()
+        if not _release_loop_pool_user(loop, self._pool_cache_key, self):
+            return
         pools = _loop_pools.get(loop)
         pool = pools.pop(self._pool_cache_key, None) if pools is not None else None
+        if pools is not None and not pools:
+            _loop_pools.pop(loop, None)
         prewarm_locks = _pool_prewarm_locks.get(loop)
         if prewarm_locks is not None:
             prewarm_locks.pop(self._pool_cache_key, None)
+            if not prewarm_locks:
+                _pool_prewarm_locks.pop(loop, None)
         if pool is not None:
             await _close_pool_safely(pool, force=force)
 
@@ -256,13 +191,14 @@ class OracleInDbClient:
 
     @staticmethod
     async def _discard(pool: Any, conn: Any) -> None:
-        # An interrupted Oracle round trip can leave the connection out of sync.
+        # An interrupted Oracle round trip or failed release can leave the connection out of sync.
         try:
-            await pool.drop(conn)
+            if await _call_if_present(pool, "drop", conn):
+                return
         except (Exception, asyncio.CancelledError):
-            logger.warning("OracleInDbClient: failed to drop a cancelled connection, trying to close it")
-            with suppress(Exception, asyncio.CancelledError):
-                await conn.close()
+            logger.warning("OracleInDbClient: failed to drop a broken/cancelled connection, trying to close it")
+        with suppress(Exception, asyncio.CancelledError):
+            await _call_if_present(conn, "close")
 
     @asynccontextmanager
     async def acquire(self, *, timeout: float | None = None) -> AsyncIterator[Any]:
@@ -337,7 +273,7 @@ class OracleInDbClient:
                 conn = await asyncio.wait_for(pool.acquire(), timeout=acquire_timeout)
                 acquired.append((conn, apply_call_timeout(conn, timeout)))
         except BaseException:
-            await self._release_prewarm_conns(pool, acquired, set())
+            await self._release_prewarm_conns(pool, acquired, set(), raise_on_release_error=False)
             raise
         return acquired
 
@@ -358,25 +294,44 @@ class OracleInDbClient:
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
+    async def _release_one_prewarm_conn(
+        self,
+        pool: Any,
+        conn_entry: tuple[Any, int | None],
+        idx: int,
+    ) -> tuple[asyncio.CancelledError | None, Exception | None]:
+        conn, prev_timeout = conn_entry
+        try:
+            await self._release(pool, conn, prev_timeout)
+            return None, None
+        except asyncio.CancelledError as exc:
+            return exc, None
+        except Exception as exc:
+            logger.warning("OracleInDbClient: failed to release prewarmed connection %d: %s", idx, exc)
+            await self._discard(pool, conn)
+            return None, exc
+
     async def _release_prewarm_conns(
         self,
         pool: Any,
         acquired: list[tuple[Any, int | None]],
         discarded: set[int],
+        *,
+        raise_on_release_error: bool = True,
     ) -> None:
-        for idx, (conn, prev_timeout) in enumerate(acquired):
-            if idx in discarded:
-                continue
-            try:
-                await self._release(pool, conn, prev_timeout)
-            except Exception as exc:
-                logger.warning("OracleInDbClient: failed to release prewarmed connection %d: %s", idx, exc)
+        outcomes = [
+            await self._release_one_prewarm_conn(pool, entry, idx)
+            for idx, entry in enumerate(acquired)
+            if idx not in discarded
+        ]
+        _raise_prewarm_release_outcome(outcomes, raise_on_release_error=raise_on_release_error)
 
     @staticmethod
-    def _raise_first_probe_error(results: list[BaseException | None]) -> None:
+    def _first_probe_error(results: list[BaseException | None]) -> BaseException | None:
         for outcome in results:
             if isinstance(outcome, BaseException):
-                raise outcome
+                return outcome
+        return None
 
     async def prewarm_sessions(
         self,
@@ -395,11 +350,22 @@ class OracleInDbClient:
             target = _cap_prewarm_target(requested, pool)
             acquired = await self._acquire_prewarm_conns(pool, target, timeout)
             probe = _PrewarmProbe(pool=pool, sql=sql, params=params, discarded=set())
+            probe_error: BaseException | None = None
             try:
                 results = await self._run_prewarm_probes(probe, acquired)
+                probe_error = self._first_probe_error(results)
+            except BaseException as exc:
+                probe_error = exc
+                raise
             finally:
-                await self._release_prewarm_conns(pool, acquired, probe.discarded)
-            self._raise_first_probe_error(results)
+                await self._release_prewarm_conns(
+                    pool,
+                    acquired,
+                    probe.discarded,
+                    raise_on_release_error=(probe_error is None),
+                )
+            if probe_error is not None:
+                raise probe_error
             return len(acquired)
 
     async def verify_mining_model(self, model_name: str, expected_function: str) -> None:

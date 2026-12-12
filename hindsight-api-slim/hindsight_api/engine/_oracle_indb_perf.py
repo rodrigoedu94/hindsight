@@ -7,14 +7,17 @@ import and validate these algorithms without the optional Oracle driver.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import math
 import re
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Any, TypeVar
 
 from .aiohttp_session import LoopLocal
 
@@ -42,13 +45,17 @@ def _utf8_len(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def _truncate_utf8(text: str, max_bytes: int) -> str:
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate *text* so its UTF-8 encoding fits within *max_bytes* without splitting a codepoint."""
     if max_bytes <= 0 or not text:
         return ""
     encoded = text.encode("utf-8")
     if len(encoded) <= max_bytes:
         return text
     return encoded[:max_bytes].decode("utf-8", errors="ignore")
+
+
+_truncate_utf8 = truncate_utf8_bytes
 
 
 def _find_term_spans(body: str, query_terms: set[str]) -> list[tuple[int, int]]:
@@ -487,3 +494,131 @@ class QueryEmbeddingCache:
         if plan.waiters:
             await self._await_waiters(plan, compute_missing)
         return [list(plan.resolved[key]) for key in plan.keys]
+
+
+_loop_pools: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, Any]] = weakref.WeakKeyDictionary()
+_loop_pool_users: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, weakref.WeakSet[Any]]] = (
+    weakref.WeakKeyDictionary()
+)
+_pool_init_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakKeyDictionary()
+_pool_prewarm_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Lock]] = (
+    weakref.WeakKeyDictionary()
+)
+_perf_logger = logging.getLogger(__name__)
+_ORACLE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$#]{0,127}$")
+
+
+def validate_oracle_model_name(name: str) -> str:
+    """Validate and normalize an Oracle mining/ONNX model identifier.
+
+    ``VECTOR_EMBEDDING`` and ``PREDICTION`` require the model name as a SQL
+    identifier rather than a bind variable, so strict identifier validation is
+    mandatory before interpolating it into SQL.
+    """
+    cleaned = name.strip()
+    if not _ORACLE_IDENT_RE.fullmatch(cleaned):
+        raise ValueError(f"Invalid Oracle ONNX model name {name!r}: must match ^[A-Za-z_][A-Za-z0-9_$#]{{0,127}}$")
+    return cleaned.upper()
+
+
+def _track_loop_pool_user(loop: asyncio.AbstractEventLoop, pool_cache_key: str, client: Any) -> None:
+    _loop_pool_users.setdefault(loop, {}).setdefault(pool_cache_key, weakref.WeakSet()).add(client)
+
+
+def _release_loop_pool_user(loop: asyncio.AbstractEventLoop, pool_cache_key: str, client: Any) -> bool:
+    pool_users_by_key = _loop_pool_users.get(loop)
+    if pool_users_by_key is None:
+        return True
+    users = pool_users_by_key.get(pool_cache_key)
+    if users is not None:
+        users.discard(client)
+        if users:
+            return False
+        pool_users_by_key.pop(pool_cache_key, None)
+    if not pool_users_by_key:
+        _loop_pool_users.pop(loop, None)
+    return True
+
+
+def _raise_prewarm_release_outcome(
+    outcomes: list[tuple[asyncio.CancelledError | None, Exception | None]],
+    *,
+    raise_on_release_error: bool,
+) -> None:
+    cancelled_exc = next((cancel_err for cancel_err, _ in outcomes if cancel_err is not None), None)
+    if cancelled_exc is not None:
+        raise cancelled_exc
+    if not raise_on_release_error:
+        return
+    first_release_error = next((rel_err for _, rel_err in outcomes if rel_err is not None), None)
+    if first_release_error is not None:
+        raise first_release_error
+
+
+async def _call_if_present(obj: Any, method_name: str, *args: Any) -> bool:
+    fn = getattr(obj, method_name, None)
+    if not callable(fn):
+        return False
+    res = fn(*args)
+    if inspect.isawaitable(res):
+        await res
+    return True
+
+
+async def _close_pool_safely(pool: Any, *, force: bool = False) -> None:
+    close_fn = getattr(pool, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        await close_fn(force=force)
+    except TypeError:
+        await close_fn()
+
+
+async def close_pools_for_loop(
+    loop: asyncio.AbstractEventLoop | None = None,
+    *,
+    force: bool = False,
+) -> int:
+    """Close and deregister all Oracle in-DB ONNX pools bound to *loop*.
+
+    Call during application shutdown (or test teardown) so pools do not retain
+    references to closed event loops or hold idle Oracle sessions open.
+    """
+    target_loop = loop or asyncio.get_running_loop()
+    pools = _loop_pools.pop(target_loop, None)
+    _loop_pool_users.pop(target_loop, None)
+    _pool_init_locks.pop(target_loop, None)
+    _pool_prewarm_locks.pop(target_loop, None)
+    if not pools:
+        return 0
+    results = await asyncio.gather(
+        *(_close_pool_safely(p, force=force) for p in pools.values()), return_exceptions=True
+    )
+    for res in results:
+        if isinstance(res, Exception):
+            _perf_logger.warning("OracleInDbClient: error closing pooled ONNX connection pool: %s", res)
+    return len(pools)
+
+
+def _cap_prewarm_target(requested: int, pool: Any) -> int:
+    pool_max = getattr(pool, "max", None)
+    if isinstance(pool_max, bool) or not isinstance(pool_max, int):
+        return requested
+    return min(requested, pool_max) if pool_max > 0 else requested
+
+
+@dataclass(frozen=True, slots=True)
+class OraclePoolSpec:
+    """Pool isolation and sizing parameters for an :class:`OracleInDbClient`."""
+
+    pool_key: str | None = None
+    min_sessions: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class _PrewarmProbe:
+    pool: Any
+    sql: str
+    params: dict[str, Any]
+    discarded: set[int]
