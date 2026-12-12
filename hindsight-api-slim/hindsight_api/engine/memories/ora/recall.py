@@ -580,6 +580,9 @@ async def _cancel_and_await(tasks: Any) -> None:
         task.cancel()
     if pending:
         await asyncio.gather(*pending, return_exceptions=True)
+    for task in tasks:
+        if task.done() and not task.cancelled():
+            task.exception()
 
 
 async def _await_all_or_cancel(tasks: list[asyncio.Task[Any]]) -> None:
