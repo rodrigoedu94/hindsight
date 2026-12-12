@@ -19,6 +19,12 @@ logger = logging.getLogger(__name__)
 
 ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
 _MAX_MULTIVALUE_TAG_BINDS = 64
+_MAX_MULTIVALUE_TAG_BYTES = 4000
+
+
+class OracleScalarVarchar(str):
+    """Scalar string bound explicitly as ``VARCHAR2`` (bypassing JSON/CLOB coercion)."""
+
 
 _REWRITTEN_TAG_OVERLAP_RE = re.compile(
     r"EXISTS\s*\(\s*SELECT\s+1\s+FROM\s+JSON_TABLE\(:(\w+),\s*'\$\[\*\]'\s+COLUMNS\s+\(val\s+VARCHAR2\(256\)\s+PATH\s+'\$'\)\)\s+jt\s+"
@@ -48,6 +54,8 @@ def _extract_tag_list(raw: Any) -> list[str] | None:
     if items is None or len(items) > _MAX_MULTIVALUE_TAG_BINDS:
         return None
     if not all(isinstance(v, str) for v in items):
+        return None
+    if any(len(v.encode("utf-8")) > _MAX_MULTIVALUE_TAG_BYTES for v in items):
         return None
     return list(dict.fromkeys(items))
 
@@ -89,7 +97,7 @@ def expand_tag_array_predicates(
         passing_parts: list[str] = []
         for i, tag in enumerate(tags):
             bind_name = f"tag{slot}_{i}"
-            params[bind_name] = tag
+            params[bind_name] = OracleScalarVarchar(tag)
             passing_parts.append(f':{bind_name} AS "t{i}"')
         return f"JSON_EXISTS({col}, '$[*]?(@.string() in ({', '.join(var_names)}))' PASSING {', '.join(passing_parts)})"
 
@@ -107,7 +115,7 @@ def expand_tag_array_predicates(
         clauses: list[str] = []
         for i, tag in enumerate(tags):
             bind_name = f"tag{slot}_{i}"
-            params[bind_name] = tag
+            params[bind_name] = OracleScalarVarchar(tag)
             clauses.append(f"JSON_EXISTS({col}, '$[*]?(@.string() == $t0)' PASSING :{bind_name} AS \"t0\")")
         return "(" + " AND ".join(clauses) + ")"
 

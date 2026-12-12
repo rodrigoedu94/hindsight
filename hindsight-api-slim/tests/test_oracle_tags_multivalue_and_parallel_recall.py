@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime
@@ -10,9 +11,10 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import oracledb
 import pytest
 
-from hindsight_api.engine.db._oracle_helpers import expand_tag_array_predicates
+from hindsight_api.engine.db._oracle_helpers import OracleScalarVarchar, expand_tag_array_predicates
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr, _rewrite_pg_to_oracle_cached
 from hindsight_api.engine.memories.ora.counts import observation_scope_counts
@@ -67,10 +69,15 @@ def test_tags_migration_pg_upgrade_and_downgrade_use_autocommit_concurrently() -
         executed.append(sql)
         in_autocommit.append(active_autocommit)
 
+    fake_bind = SimpleNamespace(execute=lambda *_a, **_kw: SimpleNamespace(scalar=lambda: False))
     fake_cfg = SimpleNamespace(get_main_option=lambda _k: "tenant_a")
     with (
         patch.object(mod, "context", SimpleNamespace(config=fake_cfg)),
-        patch.object(mod, "op", SimpleNamespace(get_context=lambda: _FakeContext(), execute=_record_execute)),
+        patch.object(
+            mod,
+            "op",
+            SimpleNamespace(get_bind=lambda: fake_bind, get_context=lambda: _FakeContext(), execute=_record_execute),
+        ),
     ):
         mod._pg_upgrade()
         mod._pg_downgrade()
@@ -81,6 +88,44 @@ def test_tags_migration_pg_upgrade_and_downgrade_use_autocommit_concurrently() -
         in executed[0]
     )
     assert 'DROP INDEX CONCURRENTLY IF EXISTS "tenant_a".idx_documents_tags' in executed[1]
+
+
+def test_tags_migration_pg_upgrade_drops_leftover_invalid_index() -> None:
+    """Interrupted CONCURRENTLY build leaving an INVALID index is dropped before recreate."""
+    mod = _load_tags_migration()
+    executed: list[str] = []
+    bind_queries: list[tuple[str, dict[str, Any]]] = []
+
+    class _FakeContext:
+        def autocommit_block(self):
+            @contextmanager
+            def _cm():
+                yield
+
+            return _cm()
+
+    class _FakeBind:
+        def execute(self, stmt: Any, params: dict[str, Any]) -> Any:
+            bind_queries.append((str(stmt), params))
+            return SimpleNamespace(scalar=lambda: True)
+
+    fake_cfg = SimpleNamespace(get_main_option=lambda _k: "tenant_a")
+    with (
+        patch.object(mod, "context", SimpleNamespace(config=fake_cfg)),
+        patch.object(
+            mod,
+            "op",
+            SimpleNamespace(get_bind=lambda: _FakeBind(), get_context=lambda: _FakeContext(), execute=executed.append),
+        ),
+    ):
+        mod._pg_upgrade()
+
+    assert "NOT i.indisvalid" in bind_queries[0][0]
+    assert bind_queries[0][1] == {"index_name": "idx_documents_tags", "target_schema": "tenant_a"}
+    assert executed == [
+        'DROP INDEX CONCURRENTLY IF EXISTS "tenant_a".idx_documents_tags',
+        'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_documents_tags ON "tenant_a".documents USING gin (tags)',
+    ]
 
 
 def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
@@ -96,6 +141,11 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
 
     assert len(up_sql) == 5
     for idx, table in enumerate(("documents", "memory_units", "invalidated_memory_units")):
+        assert "all_tab_columns" in up_sql[idx].lower()
+        assert "user_tab_columns" not in up_sql[idx].lower()
+        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in up_sql[idx]
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in up_sql[idx]
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in up_sql[idx]
         assert f"ALTER TABLE {table} ADD (tags_j JSON" in up_sql[idx]
         assert "IF SQLCODE != -1430 THEN RAISE; END IF;" in up_sql[idx]
     assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string())" in up_sql[3]
@@ -106,6 +156,11 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
     assert "DROP INDEX idx_mu_tags_mv" in down_sql[0]
     assert "DROP INDEX idx_docs_tags_mv" in down_sql[1]
     assert "IF SQLCODE != -1418 THEN RAISE; END IF;" in down_sql[0]
+    assert "all_tab_columns" in down_sql[2].lower()
+    assert "user_tab_columns" not in down_sql[2].lower()
+    assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in down_sql[2]
+    assert "RENAME COLUMN tags_c TO tags" in down_sql[2]
+    assert "RENAME COLUMN tags_j TO tags" in down_sql[2]
     assert "JSON_SERIALIZE(tags RETURNING CLOB)" in down_sql[2]
 
 
@@ -164,17 +219,71 @@ def test_expand_tag_array_predicates_handles_empty_and_large_lists_and_empty_eq(
 async def test_oracle_prepare_statement_integrates_multivalue_tag_expansion() -> None:
     """OracleConnection._prepare_statement applies tag expansion and drops unused JSON array binds."""
     conn = OracleConnection(MagicMock())
+    cursor = MagicMock()
     translated = _translate_pg_sql("SELECT id FROM documents WHERE bank_id = $1 AND tags && $2::varchar[]")
     sql, params = await conn._prepare_statement(
-        MagicMock(),
+        cursor,
         translated,
         ("bank-1", ["env:prod", "team:core"]),
         None,
     )
     assert "JSON_EXISTS(tags, '$[*]?(@.string() in ($t0, $t1))'" in sql
     assert "2" not in params
+    assert isinstance(params["tag0_0"], OracleScalarVarchar)
     assert params["tag0_0"] == "env:prod"
     assert params["tag0_1"] == "team:core"
+    cursor.setinputsizes.assert_called_once_with(
+        tag0_0=oracledb.DB_TYPE_VARCHAR,
+        tag0_1=oracledb.DB_TYPE_VARCHAR,
+    )
+
+
+@pytest.mark.asyncio
+async def test_oracle_prepare_statement_binds_bracket_and_brace_tags_as_varchar_and_falls_back_over_4000_bytes() -> (
+    None
+):
+    """Tags starting with '[' or '{' bind as VARCHAR2 (never CLOB); >4000-byte tags stay in JSON_TABLE."""
+    conn = OracleConnection(MagicMock())
+    cursor = MagicMock()
+    overlap_sql = _translate_pg_sql("SELECT id FROM memory_units WHERE bank_id = $1 AND tags && $2::varchar[]")
+    sql, params = await conn._prepare_statement(
+        cursor,
+        overlap_sql,
+        ("bank-1", ["[team]", "{group}"]),
+        None,
+    )
+    assert "JSON_EXISTS(tags, '$[*]?(@.string() in ($t0, $t1))'" in sql
+    assert params["tag0_0"] == "[team]"
+    assert params["tag0_1"] == "{group}"
+    cursor.setinputsizes.assert_called_once_with(
+        tag0_0=oracledb.DB_TYPE_VARCHAR,
+        tag0_1=oracledb.DB_TYPE_VARCHAR,
+    )
+
+    contains_sql = _translate_pg_sql("SELECT id FROM documents WHERE bank_id = $1 AND tags @> $2::varchar[]")
+    cursor_all = MagicMock()
+    sql_all, params_all = await conn._prepare_statement(
+        cursor_all,
+        contains_sql,
+        ("bank-1", ["{owner}"]),
+        None,
+    )
+    assert "JSON_EXISTS(tags, '$[*]?(@.string() == $t0)'" in sql_all
+    assert params_all["tag0_0"] == "{owner}"
+    cursor_all.setinputsizes.assert_called_once_with(tag0_0=oracledb.DB_TYPE_VARCHAR)
+
+    # >4000-byte tag value falls back cleanly to JSON_TABLE with the JSON array CLOB bind.
+    oversized_tag = "t" * 4001
+    cursor_big = MagicMock()
+    sql_big, params_big = await conn._prepare_statement(
+        cursor_big,
+        overlap_sql,
+        ("bank-1", [oversized_tag]),
+        None,
+    )
+    assert "JSON_TABLE(" in sql_big
+    assert "tag0_0" not in params_big
+    cursor_big.setinputsizes.assert_called_once_with(**{"2": oracledb.DB_TYPE_CLOB})
 
 
 @pytest.mark.asyncio
@@ -327,6 +436,71 @@ async def test_retrieve_recall_arms_parallel_ora_dispatches_arms_and_handles_drg
     assert len(out.semantic_bm25["world"].semantic) == 1
     assert out.semantic_bm25["world"].bm25 == []
     assert out.temporal_by_ft == {"world": [], "experience": []}
+
+
+class _FailingSiblingTrackingPool:
+    backend_type = "oracle"
+    _wraps_backend = True
+
+    def __init__(self) -> None:
+        self.active_conns = 0
+        self.cancelled_arms: list[str] = []
+        self._bm25_started = asyncio.Event()
+        self._temp_started = asyncio.Event()
+
+    async def _sleep_arm(self, name: str, started: asyncio.Event) -> list[dict[str, Any]]:
+        started.set()
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            self.cancelled_arms.append(name)
+            raise
+        return []
+
+    async def _handle_fetch(self, sql: str) -> list[dict[str, Any]]:
+        if "VECTOR_DISTANCE" in sql and "'semantic' AS source" in sql:
+            await asyncio.gather(self._bm25_started.wait(), self._temp_started.wait())
+            raise RuntimeError("semantic arm failed")
+        if "CONTAINS(" in sql:
+            return await self._sleep_arm("bm25", self._bm25_started)
+        if "occurred_start" in sql:
+            return await self._sleep_arm("temporal", self._temp_started)
+        return []
+
+    @asynccontextmanager
+    async def acquire(self):
+        self.active_conns += 1
+        pool = self
+
+        class _Conn:
+            backend_type = "oracle"
+
+            async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+                return await pool._handle_fetch(sql)
+
+        try:
+            yield _Conn()
+        finally:
+            self.active_conns -= 1
+
+
+@pytest.mark.asyncio
+async def test_retrieve_recall_arms_parallel_ora_cancels_and_awaits_siblings_on_arm_failure() -> None:
+    """If one parallel arm fails, sibling arms are cancelled and awaited so pooled connections release."""
+    pool = _FailingSiblingTrackingPool()
+    req = OracleParallelRecallRequest(
+        bank_id="bank-1",
+        fact_types=["world", "experience"],
+        query_embedding="[0.1,0.2]",
+        query_text="hello world",
+        limit=10,
+        temporal_window=(datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 12, 31, tzinfo=UTC)),
+    )
+    with pytest.raises(RuntimeError, match="semantic arm failed"):
+        await retrieve_recall_arms_parallel_ora(pool, req)
+
+    assert sorted(pool.cancelled_arms) == ["bm25", "temporal"]
+    assert pool.active_conns == 0
 
 
 @pytest.mark.asyncio

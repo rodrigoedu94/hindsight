@@ -534,6 +534,24 @@ async def _fetch_temporal_arm_ora(
         )
 
 
+async def _cancel_and_await(tasks: Any) -> None:
+    pending = [t for t in tasks if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _await_all_or_cancel(tasks: list[asyncio.Task[Any]]) -> None:
+    """Await all tasks; cancel and await siblings immediately on error or cancellation."""
+    try:
+        for fut in asyncio.as_completed(tasks):
+            await fut
+    except BaseException:
+        await _cancel_and_await(tasks)
+        raise
+
+
 async def retrieve_recall_arms_parallel_ora(
     pool: Any,
     req: OracleParallelRecallRequest,
@@ -550,11 +568,17 @@ async def retrieve_recall_arms_parallel_ora(
     )
     semantic_fetch = max(req.limit, GRAPH_SEED_LIMIT if graph_seed_threshold is not None else 0)
 
-    sem_coro = _fetch_semantic_arm_ora(pool, req, semantic_fetch, sem_min)
-    bm25_coro = _fetch_bm25_arm_ora(pool, req, tokens, bm25_min) if tokens else asyncio.sleep(0, result=[])
-    temp_coro = _fetch_temporal_arm_ora(pool, req) if req.temporal_window is not None else asyncio.sleep(0, result={})
+    sem_task = asyncio.create_task(_fetch_semantic_arm_ora(pool, req, semantic_fetch, sem_min))
+    bm25_task = asyncio.create_task(_fetch_bm25_arm_ora(pool, req, tokens, bm25_min)) if tokens else None
+    temp_task = asyncio.create_task(_fetch_temporal_arm_ora(pool, req)) if req.temporal_window is not None else None
 
-    sem_rows, bm25_rows, temporal_by_ft = await asyncio.gather(sem_coro, bm25_coro, temp_coro)
+    active_tasks = [t for t in (sem_task, bm25_task, temp_task) if t is not None]
+    await _await_all_or_cancel(active_tasks)
+
+    sem_rows = sem_task.result()
+    bm25_rows = bm25_task.result() if bm25_task is not None else []
+    temporal_by_ft = temp_task.result() if temp_task is not None else {}
+
     combined_rows = [*sem_rows, *bm25_rows]
     spec = _ResultAssemblySpec(
         fact_types=req.fact_types,
