@@ -40,6 +40,7 @@ from .base import (
     DeletePredicate,
     DocumentBase,
     DocumentChunkState,
+    DocumentCursor,
     DocumentSourceUnits,
     DocumentTags,
     EntityPrunePassResult,
@@ -54,6 +55,7 @@ from .base import (
     RelabelResult,
     RelinkPassResult,
     RetagResult,
+    RetainLinkCounts,
     ScanPage,
     SemanticBm25Result,
     StatsSummaryAggregates,
@@ -238,6 +240,15 @@ class PostgresMemories(MemoriesExtension):
         )
         return {ft: retrieved.results for ft, retrieved in zip(req.fact_types, graph_lists)}
 
+    async def hydrate_results(self, *, bank_id: str, results: "list") -> None:
+        """Hydrate unhydrated Oracle slim retrieval results in a single batch query."""
+        from .ora.slim_recall import get_oracle_slim_recall_context, hydrate_results_ora
+
+        slim_ctx = get_oracle_slim_recall_context()
+        if slim_ctx is None or not results:
+            return
+        await hydrate_results_ora(slim_ctx.pool, bank_id=bank_id, results=results)
+
     async def recall_unified(
         self,
         *,
@@ -262,8 +273,10 @@ class PostgresMemories(MemoriesExtension):
         """Run every recall arm for Postgres by orchestrating the split per-arm SQL internally."""
         from ..search.retrieval import get_default_graph_retriever
         from .ora.recall import OracleParallelRecallRequest
+        from .ora.slim_recall import configure_oracle_slim_recall
 
         pool = conn
+        use_slim = configure_oracle_slim_recall(pool, tags=tags, tag_groups=tag_groups, tags_match=tags_match)
         graph_seed_min_similarity = None
         retriever = None
         if enable_graph:
@@ -289,6 +302,7 @@ class PostgresMemories(MemoriesExtension):
             min_keyword=min_keyword,
             graph_seed_min_similarity=graph_seed_min_similarity,
             enable_text_search=enable_text_search,
+            slim=use_slim,
         )
         if enable_graph and getattr(pool, "backend_type", None) == "oracle":
             return await self._recall_unified_oracle(pool, req, retriever)
@@ -1196,6 +1210,7 @@ class PostgresMemories(MemoriesExtension):
         end_date: datetime | None,
         limit: int,
         offset: int,
+        cursor: DocumentCursor | None = None,
     ) -> dict:
         return await documents.list_documents(
             backend=backend,
@@ -1210,6 +1225,7 @@ class PostgresMemories(MemoriesExtension):
             end_date=end_date,
             limit=limit,
             offset=offset,
+            cursor=cursor,
         )
 
     async def get_chunk_row(self, *, conn, fq_table, bank_id: str | None, chunk_id: str) -> Mapping[str, Any] | None:
@@ -1629,10 +1645,7 @@ class PostgresMemories(MemoriesExtension):
             log_buffer=log_buffer,
         )
 
-    async def create_temporal_links(self, *, conn, ops, bank_id: str, unit_ids: list[str]) -> int:
-        return await pg_links.create_temporal_links_batch_per_fact(conn, bank_id, unit_ids, log_buffer=[], ops=ops)
-
-    async def create_semantic_links(
+    async def create_retain_links(
         self,
         *,
         conn,
@@ -1640,24 +1653,20 @@ class PostgresMemories(MemoriesExtension):
         bank_id: str,
         unit_ids: list[str],
         embeddings: Sequence[EmbeddingLike],
-        threshold: float,
-        pre_computed_ann_links: list[tuple] | None = None,
-    ) -> int:
-        return await pg_links.create_semantic_links_batch(
+        semantic_threshold: float | None,
+        pre_computed_ann_links: list[tuple] | None,
+        causal_relations_per_fact: list[list[CausalRelation]],
+    ) -> RetainLinkCounts:
+        return await pg_links.create_retain_links(
             conn,
             bank_id,
             unit_ids,
-            embeddings,
-            threshold=threshold,
-            log_buffer=[],
+            embeddings=embeddings,
+            semantic_threshold=semantic_threshold,
             pre_computed_ann_links=pre_computed_ann_links,
+            causal_relations_per_fact=causal_relations_per_fact,
             ops=ops,
         )
-
-    async def create_causal_links(
-        self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
-    ) -> int:
-        return await pg_links.create_causal_links_batch(conn, bank_id, unit_ids, causal_relations_per_fact, ops=ops)
 
     async def restore_legacy_causal_links(
         self, *, conn, ops, bank_id: str, unit_ids: list[str], causal_relations_per_fact: list[list[CausalRelation]]
