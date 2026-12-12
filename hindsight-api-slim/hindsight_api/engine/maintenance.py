@@ -708,11 +708,8 @@ class MaintenanceLoop:
             last_refreshed = utc_dt(row["last_refreshed_at"])
             refreshed_since_full = last_full is None or last_refreshed is None or last_refreshed > last_full
             full_due = _fired_since(row.get("full_refresh_cron"), last_full, row) and refreshed_since_full
-            if (
-                full_due
-                or _fired_since(row["refresh_cron"], last_refreshed, row)
-                or failed_refresh_recovery_due(row, now, cooldown_seconds)
-            ):
+            cron_due = full_due or _fired_since(row["refresh_cron"], last_refreshed, row)
+            if cron_due or failed_refresh_recovery_due(row, now, cooldown_seconds):
                 due.append(_DueScheduledRefresh(row=row, full=full_due))
         return due
 

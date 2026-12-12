@@ -34,10 +34,6 @@ def _parse_trigger_dict(raw: Any) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _has_auto_refresh_trigger(row: Any) -> bool:
-    return bool(row.get("refresh_after_consolidation") or row.get("refresh_cron") or row.get("full_refresh_cron"))
-
-
 def _is_failed_since_last_refresh(row: Any) -> datetime | None:
     failed_at = utc_dt(row.get("last_refresh_failed_at"))
     if failed_at is None:
@@ -49,8 +45,14 @@ def _is_failed_since_last_refresh(row: Any) -> datetime | None:
 
 
 def failed_refresh_recovery_due(row: Any, now: datetime, cooldown_seconds: int) -> bool:
-    """Return True when a failed automatic mental-model refresh has cleared its cooldown window."""
-    if cooldown_seconds < 0 or not _has_auto_refresh_trigger(row):
+    """Return True when a failed ``refresh_after_consolidation`` model has cleared its cooldown.
+
+    Cron-only triggers (``refresh_cron`` / ``full_refresh_cron``) are deliberately excluded:
+    a failed cron run does not advance ``last_refreshed_at`` or ``last_full_refreshed_at``,
+    so its cron predicate already keeps it due once the pause expires, and a cron-only model
+    must never be promoted to a normal refresh outside its configured schedule.
+    """
+    if cooldown_seconds < 0 or not row.get("refresh_after_consolidation"):
         return False
     failed_at = _is_failed_since_last_refresh(row)
     if failed_at is None:
