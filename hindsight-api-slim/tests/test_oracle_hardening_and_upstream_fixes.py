@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import threading
 import types
 import uuid
@@ -162,6 +161,7 @@ async def test_invalidate_memory_locks_unit_for_update_and_orders_unit_entities(
     assert ok is True
     assert calls[0][0] == "fetchval"
     assert "FOR UPDATE" in calls[0][1]
+    assert "FOR NO KEY UPDATE" not in calls[0][1]
     assert "memory_units" in calls[0][1]
     assert calls[1][0] == "fetch"
     assert "ORDER BY entity_id" in calls[1][1]
@@ -329,3 +329,279 @@ async def test_update_memory_retries_phase2_on_deadlock() -> None:
 
     assert attempts == 2
     assert result == {"id": str(memory_uuid), "state": "invalidated"}
+
+
+def _make_live_record(memory_uuid: uuid.UUID) -> Any:
+    return types.SimpleNamespace(
+        id=str(memory_uuid),
+        document_id="doc-1",
+        text="fact text",
+        context="",
+        fact_type="world",
+        occurred_start=None,
+        occurred_end=None,
+        event_date=datetime.now(UTC),
+        mentioned_at=datetime.now(UTC),
+        tags=[],
+        entity_ids=[],
+        invalidated_at=None,
+        invalidation_reason=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_update_memory_restores_pending_stats_on_deadlock_retry() -> None:
+    """Goldfish F9: Phase 2 restores captured pending_stats_snapshot on deadlock retry."""
+    memory_uuid = uuid.uuid4()
+    live_record = _make_live_record(memory_uuid)
+    snapshot_token = {"pending": [("e1", 1)]}
+
+    class DeadlockDetectedError(Exception):
+        pass
+
+    attempts = 0
+
+    class _DeadlockStore:
+        async def get_memories(self, **_kwargs: Any) -> list[Any]:
+            return [live_record]
+
+        async def get_archived_memory(self, **_kwargs: Any) -> Any:
+            return None
+
+        async def invalidate_memory(self, **_kwargs: Any) -> bool:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise DeadlockDetectedError("deadlock")
+            return True
+
+    engine = _make_deadlock_retry_engine(memory_uuid)
+    engine.entity_resolver.snapshot_pending_stats.return_value = snapshot_token
+    engine.entity_resolver.restore_pending_stats = MagicMock()
+    with (
+        patch("hindsight_api.engine.memories.get_memories", return_value=_DeadlockStore()),
+        patch("hindsight_api.engine.graph_maintenance.enqueue_relink_victims", AsyncMock()),
+        patch("hindsight_api.engine.graph_maintenance.enqueue_entity_prune_candidates", AsyncMock()),
+        patch("hindsight_api.engine.db_utils.asyncio.sleep", AsyncMock()),
+    ):
+        await engine.update_memory_unit(
+            bank_id="bank-1",
+            memory_id=str(memory_uuid),
+            state="invalidated",
+            reason="retired",
+            request_context=MagicMock(),
+        )
+    assert attempts == 2
+    assert engine.entity_resolver.restore_pending_stats.call_count == 2
+    engine.entity_resolver.restore_pending_stats.assert_called_with(snapshot_token)
+
+
+@pytest.mark.asyncio
+async def test_update_memory_phase2_does_not_retry_non_deadlock_errors() -> None:
+    """Goldfish F3: Phase 2 must not retry TimeoutError/ConnectionError/OSError."""
+    memory_uuid = uuid.uuid4()
+    live_record = _make_live_record(memory_uuid)
+    timeout_attempts = 0
+
+    class _TimeoutStore:
+        async def get_memories(self, **_kwargs: Any) -> list[Any]:
+            return [live_record]
+
+        async def get_archived_memory(self, **_kwargs: Any) -> Any:
+            return None
+
+        async def invalidate_memory(self, **_kwargs: Any) -> bool:
+            nonlocal timeout_attempts
+            timeout_attempts += 1
+            raise TimeoutError("commit reply lost")
+
+    engine = _make_deadlock_retry_engine(memory_uuid)
+    with (
+        patch("hindsight_api.engine.memories.get_memories", return_value=_TimeoutStore()),
+        patch("hindsight_api.engine.graph_maintenance.enqueue_relink_victims", AsyncMock()),
+        patch("hindsight_api.engine.graph_maintenance.enqueue_entity_prune_candidates", AsyncMock()),
+    ):
+        with pytest.raises(TimeoutError, match="commit reply lost"):
+            await engine.update_memory_unit(
+                bank_id="bank-1",
+                memory_id=str(memory_uuid),
+                state="invalidated",
+                reason="retired",
+                request_context=MagicMock(),
+            )
+    assert timeout_attempts == 1
+
+
+@pytest.mark.asyncio
+async def test_oracle_consolidation_and_stale_obs_use_lock_rows_in_id_order() -> None:
+    """Goldfish F1: Oracle consolidation fold and stale-observation sweep lock via lock_rows_in_id_order."""
+    from hindsight_api.engine.memories.ora.consolidation import fold_observation_into_twin
+    from hindsight_api.engine.memories.pg.writes import delete_stale_observations
+
+    src_b = uuid.UUID("00000000-0000-0000-0000-000000000002")
+    src_a = uuid.UUID("00000000-0000-0000-0000-000000000001")
+    obs_id = uuid.UUID("00000000-0000-0000-0000-000000000020")
+    twin_id = uuid.UUID("00000000-0000-0000-0000-000000000010")
+
+    class _OracleConn:
+        backend_type = "oracle"
+
+        def __init__(self) -> None:
+            self.executemany_calls: list[tuple[str, list[tuple[Any, ...]]]] = []
+            self.fetched_sql: list[str] = []
+
+        async def fetchrow(self, _sql: str, *_args: Any) -> dict[str, Any]:
+            return {"text": "obs", "source_memory_ids": [str(src_b), str(src_a)]}
+
+        async def fetch(self, sql: str, *_args: Any) -> list[dict[str, Any]]:
+            self.fetched_sql.append(sql)
+            if "WHERE id = ANY" in sql:
+                return [{"id": src_a}, {"id": src_b}]
+            return []
+
+        async def executemany(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+            self.executemany_calls.append((sql, list(rows)))
+
+        async def execute(self, _sql: str, *_args: Any) -> None:
+            pass
+
+    conn = _OracleConn()
+    await fold_observation_into_twin(
+        conn=conn,
+        fq_table=lambda name: name,
+        bank_id="bank-1",
+        observation_id=str(obs_id),
+        observation_text="obs",
+        twin_id=str(twin_id),
+        twin_text="twin",
+        merged_text="merged",
+    )
+    assert len(conn.executemany_calls) == 2
+    assert conn.executemany_calls[0][1] == [(str(src_a),), (str(src_b),)]
+    assert conn.executemany_calls[1][1] == [(str(twin_id),), (str(obs_id),)]
+    assert all("FOR UPDATE" not in sql for sql in conn.fetched_sql)
+
+    sweep_conn = _OracleConn()
+    with patch("hindsight_api.engine.memories.pg.writes.observations_for_sources", AsyncMock(return_value=[])):
+        deleted = await delete_stale_observations(
+            conn=sweep_conn,
+            ops=MagicMock(),
+            fq_table=lambda name: name,
+            bank_id="bank-1",
+            fact_ids=[src_b, src_a],
+        )
+    assert deleted == 0
+    assert len(sweep_conn.executemany_calls) == 1
+    assert sweep_conn.executemany_calls[0][1] == [(str(src_a),), (str(src_b),)]
+    assert sweep_conn.fetched_sql == []
+
+
+@pytest.mark.asyncio
+async def test_delete_unit_links_in_order_sorts_globally_across_chunks() -> None:
+    """Goldfish F2: link deletes are globally sorted across in_list_limit chunks."""
+    from hindsight_api.engine.db._oracle_helpers import LinkDeleteSpec, delete_unit_links_in_order
+
+    u1 = "00000000-0000-0000-0000-000000000001"
+    u2 = "00000000-0000-0000-0000-000000000002"
+    u3 = "00000000-0000-0000-0000-000000000003"
+    chunk_responses = [
+        [{"rid": "RID_HIGH", "from_unit_id": u2, "to_unit_id": u3, "link_type": "semantic", "entity_id": None}],
+        [{"rid": "RID_LOW", "from_unit_id": u1, "to_unit_id": u3, "link_type": "semantic", "entity_id": None}],
+    ]
+    deleted_batches: list[list[tuple[Any, ...]]] = []
+
+    class _Conn:
+        async def fetch(self, _sql: str, *_args: Any) -> list[dict[str, Any]]:
+            return chunk_responses.pop(0)
+
+        async def executemany(self, _sql: str, rows: list[tuple[Any, ...]]) -> None:
+            deleted_batches.append(list(rows))
+
+    await delete_unit_links_in_order(
+        _Conn(),
+        LinkDeleteSpec(
+            table="memory_links", lit_bank_id="bank-1", unit_ids=[u1, u2], keep_link_types=None, in_list_limit=1
+        ),
+    )
+    assert [row[0] for row in deleted_batches[0]] == ["RID_LOW", "RID_HIGH"]
+
+
+@pytest.mark.asyncio
+async def test_post_load_stats_cooldown_is_per_schema_and_set_on_error() -> None:
+    """Goldfish F4 + F5: cooldown isolates schemas and still engages after failure/timeout."""
+    from hindsight_api.engine.db._oracle_helpers import maybe_gather_oracle_post_load_stats
+
+    executed: list[str] = []
+    fail_next = False
+
+    class _Conn:
+        backend_type = "oracle"
+
+        async def execute(self, sql: str, **_kwargs: Any) -> None:
+            if fail_next:
+                raise TimeoutError("stats timed out")
+            executed.append(sql)
+
+    class _Backend:
+        backend_type = "oracle"
+
+        @asynccontextmanager
+        async def acquire(self):
+            yield _Conn()
+
+    backend = _Backend()
+    with patch("hindsight_api.engine.memory_engine.get_current_schema", return_value="TENANT_A"):
+        assert await maybe_gather_oracle_post_load_stats(backend, 150) is True
+        assert await maybe_gather_oracle_post_load_stats(backend, 150) is False
+
+    # Different schema on the same backend is NOT blocked by TENANT_A's cooldown.
+    with patch("hindsight_api.engine.memory_engine.get_current_schema", return_value="TENANT_B"):
+        fail_next = True
+        assert await maybe_gather_oracle_post_load_stats(backend, 150) is False
+        # Failure still recorded cooldown in finally, so immediate retry skips.
+        fail_next = False
+        assert await maybe_gather_oracle_post_load_stats(backend, 150) is False
+
+    assert len(executed) == 1
+
+
+@pytest.mark.asyncio
+async def test_retain_batch_schedules_oracle_stats_once_across_small_documents() -> None:
+    """Goldfish F6: batch of small documents sums unit counts once at retain_batch completion."""
+    from hindsight_api.engine.memory_engine import MemoryEngine
+    from hindsight_api.engine.retain.types import RetainBatchResult, TokenUsage
+
+    engine = MemoryEngine.__new__(MemoryEngine)
+    fake_pool = types.SimpleNamespace(backend_type="oracle")
+    batch_result = RetainBatchResult(
+        memory_ids=[[f"u{d}-{i}" for i in range(40)] for d in range(3)],
+        usage=TokenUsage(),
+        processed_content_tokens=0,
+    )
+    scheduled: list[tuple[Any, int]] = []
+
+    def _record_schedule(pool: Any, count: int) -> None:
+        scheduled.append((pool, count))
+
+    with (
+        patch("hindsight_api.engine.retain.orchestrator.retain_batch", AsyncMock(return_value=batch_result)),
+        patch("hindsight_api.engine.db._oracle_helpers.schedule_oracle_post_load_stats", side_effect=_record_schedule),
+    ):
+        out = await engine._retain_batch_with_append_retry(
+            pool=fake_pool,
+            contents_dicts=[{"content": "a"}, {"content": "b"}, {"content": "c"}],
+        )
+
+    assert out is batch_result
+    assert scheduled == [(fake_pool, 120)]
+
+
+def test_oracle_knowledge_store_mapping_falls_back_to_global_vector_config() -> None:
+    """Goldfish F10: partial Mapping config falls back to global oracle_vector_search settings."""
+    from hindsight_api.knowledge.store_oracle import OracleKnowledgeStore
+
+    global_cfg = types.SimpleNamespace(oracle_vector_search="approx", oracle_vector_target_accuracy=88)
+    with patch("hindsight_api.config.get_config", return_value=global_cfg):
+        store = OracleKnowledgeStore(AsyncMock(), config={"unrelated_key": "value"})
+    assert store._vector_mode == "approx"
+    assert store._vector_target_accuracy == 88

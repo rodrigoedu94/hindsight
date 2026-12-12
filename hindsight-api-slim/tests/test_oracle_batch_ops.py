@@ -276,11 +276,12 @@ async def test_oracle_delete_unit_links_deletes_in_canonical_rowid_order() -> No
     assert "to_unit_id = $4" in del_sql
     assert "link_type = $5" in del_sql
     assert len(del_rows) == 2
-    assert del_rows[0][0] == "AAAR1"
+    # Global canonical order sorts link_type 'entity' before 'semantic' for the same pair.
+    assert del_rows[0][0] == "AAAR2"
     assert isinstance(del_rows[0][1], OracleLiteralStr)
-    assert del_rows[0][2:] == (_ID_A, _ID_B, "semantic")
-    assert del_rows[1][0] == "AAAR2"
-    assert del_rows[1][2:] == (_ID_B, _ID_A, "entity")
+    assert del_rows[0][2:] == (_ID_B, _ID_A, "entity")
+    assert del_rows[1][0] == "AAAR1"
+    assert del_rows[1][2:] == (_ID_A, _ID_B, "semantic")
 
 
 def test_oracle_named_helper_records_replace_untyped_tuples_and_dicts() -> None:

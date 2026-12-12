@@ -8727,6 +8727,16 @@ class MemoryEngine(MemoryEngineInterface):
             return None
         return validator
 
+    @staticmethod
+    def _schedule_post_retain_oracle_stats(pool: Any, result: "RetainBatchResult") -> None:
+        try:
+            from .db._oracle_helpers import schedule_oracle_post_load_stats
+
+            total_units = sum(len(ids) for ids in result.memory_ids)
+            schedule_oracle_post_load_stats(pool, total_units)
+        except Exception:
+            logger.debug("Failed to schedule Oracle post-load stats after retain batch", exc_info=True)
+
     async def _retain_batch_with_append_retry(self, **kwargs) -> "RetainBatchResult":
         """Run ``orchestrator.retain_batch``, redoing an append that lost its race.
 
@@ -8748,7 +8758,9 @@ class MemoryEngine(MemoryEngineInterface):
         if not is_append:
             # Only appends can raise the conflict, so replace-mode retains skip
             # both the retry bookkeeping and the snapshot copy below.
-            return await orchestrator.retain_batch(**kwargs)
+            result = await orchestrator.retain_batch(**kwargs)
+            self._schedule_post_retain_oracle_stats(kwargs.get("pool"), result)
+            return result
 
         # retain_batch consumes its input: it releases the (potentially
         # multi-MB) content strings as they are chunked so the pipeline doesn't
@@ -8761,7 +8773,9 @@ class MemoryEngine(MemoryEngineInterface):
 
         for attempt in range(1, self._APPEND_CONFLICT_ATTEMPTS + 1):
             try:
-                return await orchestrator.retain_batch(**kwargs)
+                result = await orchestrator.retain_batch(**kwargs)
+                self._schedule_post_retain_oracle_stats(kwargs.get("pool"), result)
+                return result
             except ConcurrentAppendConflict:
                 if attempt == self._APPEND_CONFLICT_ATTEMPTS:
                     logger.warning(
@@ -14006,11 +14020,7 @@ class MemoryEngine(MemoryEngineInterface):
         live2 = None
         archived2 = None
         edit_changes: Any = None
-        pending_stats_snapshot = (
-            self.entity_resolver.snapshot_pending_stats()
-            if hasattr(self.entity_resolver, "snapshot_pending_stats")
-            else None
-        )
+        pending_stats_snapshot = self.entity_resolver.snapshot_pending_stats()
         missing_row = False
 
         async def _run_phase2_tx() -> None:
@@ -14220,7 +14230,9 @@ class MemoryEngine(MemoryEngineInterface):
                     phase2_committed = True
 
         try:
-            await retry_with_backoff(_run_phase2_tx)
+            from .db_utils import is_deadlock_error
+
+            await retry_with_backoff(_run_phase2_tx, retry_predicate=is_deadlock_error)
             if missing_row:
                 return None
         finally:

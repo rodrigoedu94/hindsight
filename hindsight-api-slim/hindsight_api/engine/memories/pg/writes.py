@@ -240,6 +240,26 @@ async def observations_for_sources(
     ]
 
 
+async def _lock_memory_units_in_order(
+    conn: Any,
+    mu_table: str,
+    bank_id: str,
+    to_lock: Sequence[uuid.UUID],
+) -> None:
+    """Lock memory_units rows in ascending id order for both Oracle and PostgreSQL."""
+    if getattr(conn, "backend_type", None) == "oracle":
+        from ...db._oracle_helpers import lock_rows_in_id_order
+
+        await lock_rows_in_id_order(conn, mu_table, [str(uid) for uid in to_lock])
+        return
+    for start in range(0, len(to_lock), 1000):
+        await conn.fetch(
+            f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND id = ANY($2::uuid[]) ORDER BY id FOR NO KEY UPDATE",
+            bank_id,
+            to_lock[start : start + 1000],
+        )
+
+
 async def delete_stale_observations(
     *,
     conn,
@@ -311,13 +331,7 @@ async def delete_stale_observations(
     # Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795), and a tag
     # update's own units are every unit of the document.
     to_lock = sorted({*fact_uuids, *also_lock, *obs_ids, *remaining_source_ids})
-    for start in range(0, len(to_lock), 1000):
-        await conn.fetch(
-            f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2::uuid[]) "
-            "ORDER BY id FOR NO KEY UPDATE",
-            bank_id,
-            to_lock[start : start + 1000],
-        )
+    await _lock_memory_units_in_order(conn, fq_table("memory_units"), bank_id, to_lock)
     if not obs_ids:
         return 0
 
@@ -436,7 +450,9 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     arch_cols = await _archive_columns(conn, fq_table)
 
     # Lock the target memory row first before touching postings/links/archive so
-    # invalidation serializes deterministically with consolidation and graph maintenance (#7388).
+    # invalidation serializes deterministically with consolidation, graph maintenance,
+    # and relinker KEY SHARE checks (#7388) — FOR NO KEY UPDATE would allow a relinker
+    # to take KEY SHARE and deadlock against the subsequent link/unit delete.
     locked = await conn.fetchval(
         f"SELECT id FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
         str(unit_id),
@@ -445,8 +461,8 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     if locked is None:
         return False
 
-    # Snapshot the entity ids in deterministic order before the delete cascade takes
-    # `unit_entities`, so revert can restore the postings the move is about to drop.
+    # Snapshot the entity ids in deterministic order for the archive payload before the
+    # delete cascade removes `unit_entities`, so revert can restore them.
     entity_ids = [
         r["entity_id"]
         for r in await conn.fetch(

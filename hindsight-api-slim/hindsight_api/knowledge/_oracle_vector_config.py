@@ -15,18 +15,25 @@ class OracleVectorSearchOptions:
     target_accuracy: int
 
 
-def _read_config_value(config: Any, *keys: str) -> Any:
+def _lookup_in_source(source: Any, keys: tuple[str, ...]) -> Any:
+    if source is None:
+        return None
     for key in keys:
-        val = getattr(config, key, None)
-        if val is None and isinstance(config, Mapping):
-            val = config.get(key)
+        val = getattr(source, key, None)
+        if val is None and isinstance(source, Mapping):
+            val = source.get(key)
         if val is not None:
             return val
     return None
 
 
-def _parse_vector_mode(config: Any) -> str:
-    raw = _read_config_value(config, "vector_mode", "oracle_vector_search")
+def _read_config_value(config: Any, *keys: str, fallback: Any | None = None) -> Any:
+    val = _lookup_in_source(config, keys)
+    return val if val is not None else _lookup_in_source(fallback, keys)
+
+
+def _parse_vector_mode(config: Any, fallback: Any | None = None) -> str:
+    raw = _read_config_value(config, "vector_mode", "oracle_vector_search", fallback=fallback)
     mode = str(raw).strip().lower() if raw is not None else ""
     mode = mode or "exact"
     if mode not in ("exact", "approx"):
@@ -34,12 +41,13 @@ def _parse_vector_mode(config: Any) -> str:
     return mode
 
 
-def _parse_target_accuracy(config: Any) -> int:
+def _parse_target_accuracy(config: Any, fallback: Any | None = None) -> int:
     raw = _read_config_value(
         config,
         "vector_target_accuracy",
         "oracle_vector_target_accuracy",
         "target_accuracy",
+        fallback=fallback,
     )
     if raw is None:
         return 95
@@ -51,11 +59,11 @@ def _parse_target_accuracy(config: Any) -> int:
     return accuracy
 
 
-def resolve_vector_search_options(config: Any) -> OracleVectorSearchOptions:
+def resolve_vector_search_options(config: Any, fallback: Any | None = None) -> OracleVectorSearchOptions:
     """Validate and return named vector search options for OracleKnowledgeStore."""
     return OracleVectorSearchOptions(
-        mode=_parse_vector_mode(config),
-        target_accuracy=_parse_target_accuracy(config),
+        mode=_parse_vector_mode(config, fallback=fallback),
+        target_accuracy=_parse_target_accuracy(config, fallback=fallback),
     )
 
 

@@ -860,6 +860,8 @@ _ORACLE_WALLET_PARAMS = (
 def _with_wallet_params(params: dict[str, Any], query_params: dict[str, list[str]]) -> dict[str, Any]:
     for key, env_name in _ORACLE_WALLET_PARAMS:
         raw = query_params.get(key, [""])[0] or os.environ.get(env_name, "")
+        # Preserve wallet_password verbatim: passwords may legitimately contain
+        # leading/trailing whitespace, unlike filesystem paths (config_dir/wallet_location).
         val = raw if key == "wallet_password" else raw.strip()
         if val:
             params[key] = val
