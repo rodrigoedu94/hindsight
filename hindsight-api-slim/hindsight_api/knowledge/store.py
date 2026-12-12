@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Literal, cast
+from typing import Any, Literal, Self, cast
 
 from .._text_search import text_search_index_name
 from .._vector_index import (
@@ -280,6 +280,11 @@ class BankStats:
 
 class KnowledgeStore(ABC):
     """Documents and passages of knowledge banks. Every method is scoped to one bank."""
+
+    @classmethod
+    def from_backend_provider(cls, backend_provider: Any, config: dict[str, str]) -> Self:
+        """Build an extension store. Override when the store needs the database backend."""
+        return cls(config)  # type: ignore[call-arg]
 
     @abstractmethod
     async def ensure_ready(self, dimension: int) -> None:
@@ -1537,10 +1542,7 @@ def fuse_keyword(dense: list[float], keyword: list[float], weight: float, has_te
     ]
 
 
-def load_knowledge_store(backend_provider: Any, extension_path: str | None) -> KnowledgeStore:
-    """The configured store: an extension class when one is named, else Postgres."""
-    if not extension_path:
-        return PostgresKnowledgeStore(backend_provider)
+def _load_extension_knowledge_store(backend_provider: Any, extension_path: str) -> KnowledgeStore:
     import importlib
     import os
 
@@ -1558,7 +1560,24 @@ def load_knowledge_store(backend_provider: Any, extension_path: str | None) -> K
         for k, v in os.environ.items()
         if k.startswith(prefix) and k != "HINDSIGHT_API_KB_STORE_EXTENSION"
     }
-    return cls(config)
+    return cls.from_backend_provider(backend_provider, config)
+
+
+def load_knowledge_store(
+    backend_provider: Any,
+    extension_path: str | None,
+    *,
+    backend_type: str | None = None,
+) -> KnowledgeStore:
+    """The configured store: an extension class when one is named, else Oracle or Postgres."""
+    if extension_path:
+        return _load_extension_knowledge_store(backend_provider, extension_path)
+    if backend_type == "oracle":
+        from ..config import get_config
+        from .store_oracle import OracleKnowledgeStore
+
+        return OracleKnowledgeStore(backend_provider, config=get_config())
+    return PostgresKnowledgeStore(backend_provider)
 
 
 #: Rows per insert. The command timeout (HINDSIGHT_API_DB_COMMAND_TIMEOUT, 60s) bounds one executemany, so a

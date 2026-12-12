@@ -107,16 +107,24 @@ _ORACLE_IN_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, ORACLE_IN_LIST_LIMI
 _UUID_STR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 
 
-def _convert_arg(value: Any) -> Any:
-    """Convert a single Python value to an Oracle-compatible bind value.
+class OracleLiteralStr(str):
+    """String value bound as VARCHAR2/CLOB without UUID-to-RAW(16) conversion."""
 
-    Handles:
-    - uuid.UUID → bytes (RAW(16))
-    - UUID-formatted strings (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) → bytes
-    - dict → JSON string
-    - list of UUIDs → list of bytes
-    - list → JSON string
-    """
+
+def _convert_list_arg(value: list[Any]) -> str:
+    """Serialize a list parameter to JSON text for Oracle ``JSON_TABLE``/``IN`` expansion."""
+    if not value:
+        return json.dumps(value, cls=_OracleJSONEncoder)
+    first = value[0]
+    if isinstance(first, _uuid_mod.UUID) or (isinstance(first, str) and _UUID_STR_RE.match(first)):
+        return json.dumps([str(v) for v in value])
+    return json.dumps(value, cls=_OracleJSONEncoder)
+
+
+def _convert_arg(value: Any) -> Any:
+    """Convert a single Python value to an Oracle-compatible bind value."""
+    if isinstance(value, OracleLiteralStr):
+        return str(value)
     if isinstance(value, _uuid_mod.UUID):
         return value.bytes
     if isinstance(value, str) and _UUID_STR_RE.match(value):
@@ -124,16 +132,7 @@ def _convert_arg(value: Any) -> Any:
     if isinstance(value, dict):
         return json.dumps(value, cls=_OracleJSONEncoder)
     if isinstance(value, list):
-        # Always serialize lists as JSON strings for Oracle compatibility.
-        # JSON_TABLE (used by && and @> rewrites) needs JSON strings,
-        # and _expand_any_lists handles re-parsing for IN () expansion.
-        if value and isinstance(value[0], _uuid_mod.UUID):
-            return json.dumps([str(v) for v in value])
-        if value and isinstance(value[0], str) and _UUID_STR_RE.match(value[0]):
-            return json.dumps([str(v) for v in value])
-        return json.dumps(value, cls=_OracleJSONEncoder)
-    if isinstance(value, (datetime.datetime, datetime.date)):
-        return value
+        return _convert_list_arg(value)
     return value
 
 
@@ -1483,6 +1482,8 @@ class OracleConnection(DatabaseConnection):
 
 class OracleBackend(DatabaseBackend):
     """DatabaseBackend implementation wrapping an oracledb async connection pool."""
+
+    supports_parallel_queries: bool = True
 
     # -- Capability overrides (Oracle differs from the PG defaults) ------
     @property

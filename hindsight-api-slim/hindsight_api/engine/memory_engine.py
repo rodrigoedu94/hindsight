@@ -710,6 +710,7 @@ from .bank_life import (
 )
 from .bank_templates import apply_default_bank_template_resources, load_default_bank_template_manifest
 from .cross_encoder import RANK_SCORE_PROVIDERS, CrossEncoderModel, recall_log_id
+from .db.oracle import OracleLiteralStr
 from .decision_model import DecisionEngineFor, DecisionModel, decision_engine
 from .embeddings import (
     EMBEDDING_MODEL_SETTING,
@@ -6404,6 +6405,7 @@ class MemoryEngine(MemoryEngineInterface):
                 return
 
             bank_id = row["bank_id"]
+            lit_bank_id = OracleLiteralStr(bank_id)
 
             # Lock the parent operation to prevent concurrent updates from other children
             # Use FOR UPDATE to ensure only one child can update the parent at a time.
@@ -6418,7 +6420,7 @@ class MemoryEngine(MemoryEngineInterface):
                 FOR UPDATE
                 """,
                 uuid.UUID(parent_operation_id),
-                bank_id,
+                lit_bank_id,
             )
 
             if not parent_row:
@@ -6441,7 +6443,7 @@ class MemoryEngine(MemoryEngineInterface):
                 WHERE bank_id = $1
                 AND result_metadata::jsonb @> $2::jsonb
                 """,
-                bank_id,
+                lit_bank_id,
                 json.dumps({"parent_operation_id": parent_operation_id}),
             )
 
@@ -12801,7 +12803,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # bank row held by a concurrent document delete.
                     bank_row = await conn.fetchrow(
                         f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR NO KEY UPDATE",
-                        bank_id,
+                        OracleLiteralStr(bank_id),
                     )
                     bank_present = bank_row is not None
                     from .memories import get_memories as _get_memories_for_delete
@@ -12851,7 +12853,7 @@ class MemoryEngine(MemoryEngineInterface):
                         if fact_type == "observation":
                             await conn.execute(
                                 f"DELETE FROM {fq_table('observation_history')} WHERE bank_id = $1",
-                                bank_id,
+                                OracleLiteralStr(bank_id),
                             )
 
                         if unit_ids:
@@ -12895,7 +12897,10 @@ class MemoryEngine(MemoryEngineInterface):
                                     and await conn.fetchval("SELECT to_regclass($1)", qualified) is None
                                 ):
                                     continue
-                                await conn.execute(f"DELETE FROM {qualified} WHERE {spec.bank_id_column} = $1", bank_id)
+                                await conn.execute(
+                                    f"DELETE FROM {qualified} WHERE {spec.bank_id_column} = $1",
+                                    OracleLiteralStr(bank_id),
+                                )
 
                         result = {
                             "memory_units_deleted": units_count,
@@ -12917,7 +12922,7 @@ class MemoryEngine(MemoryEngineInterface):
                                 await conn.execute(
                                     f"{llm_requests_locked_in_id_order(_llm_table, 'bank_id = $1')} "
                                     f"DELETE FROM {_llm_table} t USING target WHERE t.id = target.id",
-                                    bank_id,
+                                    OracleLiteralStr(bank_id),
                                 )
                             # The FK cascade drops these, but resolve() caches them: their
                             # names are evicted after commit, or a write to one would recreate
@@ -12925,12 +12930,14 @@ class MemoryEngine(MemoryEngineInterface):
                             freed_aliases = [
                                 row["alias"]
                                 for row in await conn.fetch(
-                                    f"SELECT alias FROM {fq_table('bank_aliases')} WHERE bank_id = $1", bank_id
+                                    f"SELECT alias FROM {fq_table('bank_aliases')} WHERE bank_id = $1",
+                                    OracleLiteralStr(bank_id),
                                 )
                             ]
                             # Delete the bank profile and retrieve internal_id for HNSW index cleanup
                             internal_id = await conn.fetchval(
-                                f"DELETE FROM {fq_table('banks')} WHERE bank_id = $1 RETURNING internal_id", bank_id
+                                f"DELETE FROM {fq_table('banks')} WHERE bank_id = $1 RETURNING internal_id",
+                                OracleLiteralStr(bank_id),
                             )
                             if internal_id:
                                 bank_internal_id = str(internal_id)
@@ -23353,6 +23360,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         async with acquire_with_retry(backend) as conn:
             payload_column = ", task_payload" if include_payload else ""
+            lit_bank_id = OracleLiteralStr(bank_id)
             row = await conn.fetchrow(
                 f"""
                 SELECT operation_id, operation_type, created_at, updated_at, claimed_at, completed_at, status,
@@ -23361,7 +23369,7 @@ class MemoryEngine(MemoryEngineInterface):
                 WHERE operation_id = $1 AND bank_id = $2
                 """,
                 op_uuid,
-                bank_id,
+                lit_bank_id,
             )
 
             if row:
@@ -23386,7 +23394,7 @@ class MemoryEngine(MemoryEngineInterface):
                         AND result_metadata::jsonb @> $2::jsonb
                         ORDER BY (result_metadata->>'sub_batch_index')::int
                         """,
-                        bank_id,
+                        lit_bank_id,
                         json.dumps({"parent_operation_id": operation_id}),
                     )
 
@@ -23529,13 +23537,14 @@ class MemoryEngine(MemoryEngineInterface):
         backend = await self._get_backend()
 
         op_uuid = uuid.UUID(operation_id)
+        lit_bank_id = OracleLiteralStr(bank_id)
 
         async with acquire_with_retry(backend) as conn:
             # Check if operation exists, belongs to this bank, and is in a cancellable state
             result = await conn.fetchrow(
                 f"SELECT bank_id, status FROM {fq_table('async_operations')} WHERE operation_id = $1 AND bank_id = $2",
                 op_uuid,
-                bank_id,
+                lit_bank_id,
             )
 
             if not result:
@@ -23603,6 +23612,7 @@ class MemoryEngine(MemoryEngineInterface):
         backend = await self._get_backend()
 
         op_uuid = uuid.UUID(operation_id)
+        lit_bank_id = OracleLiteralStr(bank_id)
 
         async with acquire_with_retry(backend) as conn:
             # Make the retry transition a single conditional write. This
@@ -23634,7 +23644,7 @@ class MemoryEngine(MemoryEngineInterface):
                 RETURNING operation_id
                 """,
                 op_uuid,
-                bank_id,
+                lit_bank_id,
             )
 
             if updated is None:
@@ -23642,7 +23652,7 @@ class MemoryEngine(MemoryEngineInterface):
                     f"SELECT status, operation_type, task_payload FROM {fq_table('async_operations')} "
                     f"WHERE operation_id = $1 AND bank_id = $2",
                     op_uuid,
-                    bank_id,
+                    lit_bank_id,
                 )
                 if not row:
                     raise ValueError(f"Operation {operation_id} not found for bank {bank_id}")
@@ -23678,7 +23688,7 @@ class MemoryEngine(MemoryEngineInterface):
                               OR (status = 'pending' AND next_retry_at > NOW())
                           )
                         """,
-                        bank_id,
+                        lit_bank_id,
                         child_filter,
                     )
                     revived = await conn.fetchrow(
@@ -23704,7 +23714,7 @@ class MemoryEngine(MemoryEngineInterface):
                         RETURNING operation_id
                         """,
                         op_uuid,
-                        bank_id,
+                        lit_bank_id,
                         child_filter,
                     )
                     if revived is not None:
@@ -23775,7 +23785,7 @@ class MemoryEngine(MemoryEngineInterface):
                       AND status IN ('failed', 'cancelled', 'completed')
                     RETURNING operation_id, result_metadata""",
                 op_uuid,
-                bank_id,
+                OracleLiteralStr(bank_id),
             )
             if deleted:
                 # An export operation owns a stored archive keyed in result_metadata;
