@@ -591,6 +591,43 @@ after `3` warmup runs, `100%` result parity):
 - Single-query `UNION ALL` of 3 `FIRST_ROWS` BM25 arms: regressed `+13.6%` to `+40.8%` on rare queries / small banks.
 - Temporal single-pass late materialization: slight regression (`8.13 ms -> 8.57 ms`, `+5.4%`) on narrow temporal windows.
 
+### Wave-3 in-database ONNX inference optimizations (`HS_EMBED_1` & `HS_RERANK_1`)
+
+Live profiling on Oracle AI Database 26ai (`23.26.4.1.0`, `2` ECPUs, isolated schema `HS26_PROTO_LAB`) uncovered why in-database ONNX inference dominated recall latency (`~6.35–6.97 s` total across `HS_EMBED_1` + `HS_RERANK_1`):
+
+1. **Oracle 26ai caches only one active ONNX model per database session PGA.** Calling `HS_EMBED_1` -> `HS_RERANK_1` -> `HS_EMBED_1` on the same session evicted and cold-reloaded both models on every switch (`embed: 1,523 ms -> 1,939 ms`, `rerank: 2,502 ms -> 2,679 ms`). Sharing a single pool across `OracleInDbEmbeddings` and `OracleInDbCrossEncoder` forced `~4.3 s` of model thrashing on every recall.
+2. **Per-model pool isolation + serialized session prewarm + explicit shutdown (`oracle_indb.py`).** `OracleInDbClient` now isolates pools by `(database_url, pool_key)` (`embed:<MODEL>` vs `rerank:<MODEL>`), exposes `aclose()` / `close_pools_for_loop()`, and `OracleInDbCrossEncoder.initialize()` prewarms `min(max_concurrent, 2)` sessions by default (`HINDSIGHT_API_RERANKER_ORACLE_PREWARM_SESSIONS`, serialized per pool and capped to `pool.max` to fit Always Free's 30-session limit), dropping steady-state query embedding from `1,489.3 ms` to `10.8 ms` (`-99.3%`, `138×` faster) even without replacing the ONNX models.
+3. **Thread-safe query embedding LRU+TTL cache with async singleflight (`_oracle_indb_perf.py`).** `OracleInDbEmbeddings.encode_query()` caches exact queries keyed by `(model_name, exact_text)` without whitespace stripping (`HINDSIGHT_API_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE=512`, `HINDSIGHT_API_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL=300`) and coalesces concurrent identical queries into one round trip, while leaving `encode_documents()` uncached.
+4. **Balanced sharding, pair deduplication, `VARCHAR2(4000)` `JSON_TABLE`, and UTF-8-aware query-focused windowing (`oracle_indb.py`, `_oracle_indb_perf.py`).** Large rerank pools (`>= max_concurrent * 4`) shard evenly (`20/20/20/20` instead of `32/32/16`), duplicate clipped `(query, doc)` pairs are scored once, `JSON_TABLE` avoids per-row temporary `CLOB` descriptors, and `extract_query_focused_window()` (`HINDSIGHT_API_RERANKER_ORACLE_QUERY_FOCUS_WINDOW=true`) reserves explicit UTF-8 byte budgets for `[Date: ...]` headers while centering bounded snippets around query terms.
+5. **Per-channel `QInt8` quantization + single shared `SpmTokenizer` + safe staged upload (`scripts/build_oracle_onnx_models.py`).** Quantizing transformer `MatMul` layers (`DynamicQuantizeLinear` + `MatMulInteger`, opset 17, IR v8), capping query tokens to half of `max_seq_len - 3` so long queries never starve documents, replacing `hs-rerank-1`'s two duplicate 256k-vocab `SpmTokenizer` nodes with one `Concat -> SpmTokenizer -> Slice` node, validating finite/dim/long-query outputs in `--verify`, and staging uploads before promoting target models cuts rerank steady-state PGA by `-88.4%` (`255.0 MB -> 29.5 MB`/session) and rerank compute latency by `-56.6%` at `NDCG@10 = 0.9994`.
+
+Measured live on Oracle AI Database 26ai `23.26.4.1.0` Always Free (`HS26_PROTO_LAB`, `2` ECPUs, `5` realistic PT-BR/EN queries × `80` candidates, `5` consecutive `embed -> rerank` recall cycles):
+
+| Configuration (`embed + rerank`) | Embed p50 | Rerank p50 | Total ONNX p50 | Speedup vs baseline | Top-5 / Top-10 | NDCG@10 | Session PGA (rerank) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Baseline: shared pool + FP32 (`N=80`, 3 shards `32/32/16`) | `1,489.3 ms` | `4,861.6 ms` | `6,350.2 ms` | `1.00×` | `1.000 / 1.000` | `1.0000` | `255.0 MB` |
+| Isolated pools + FP32 (`N=80` full, 4 shards, no model change) | `10.8 ms` | `3,461.1 ms` | `3,471.9 ms` | **`1.83×` (`-45.3%`)** | `1.000 / 1.000` | `1.0000` | `255.0 MB` |
+| Isolated pools + FP32 (`N=80`, `win=1000` qfocus, 4 shards) | `12.4 ms` | `2,996.9 ms` | `3,008.8 ms` | **`2.11×` (`-52.6%`)** | `1.000 / 0.960` | `0.9998` | `255.0 MB` |
+| Isolated pools + `QInt8` (`N=80` full, 4 shards) | `6.6 ms` | `1,490.9 ms` | `1,497.5 ms` | **`4.24×` (`-76.4%`)** | `0.960 / 0.960` | `0.9994` | `29.5 MB` (`-88.4%`) |
+| Isolated pools + `QInt8` (`N=80`, `win=750` qfocus, 4 shards) | `6.0 ms` | `1,190.1 ms` | `1,196.1 ms` | **`5.31×` (`-81.2%`)** | `1.000 / 0.960` | `0.9992` | `29.5 MB` |
+| Isolated pools + `QInt8` (`N=40`, `win=1000` qfocus, 4 shards) | `6.7 ms` | `866.3 ms` | `873.0 ms` | **`7.27×` (`-86.3%`)** | `0.960 / 0.820` | `0.9809` | `29.5 MB` |
+| Isolated pools + `QInt8` (`N=32`, `win=1000` qfocus, 4 shards) | `6.6 ms` | `408.0 ms` | `414.7 ms` | **`15.31×` (`-93.5%`)** | `0.840 / 0.700` | `0.9003` | `29.5 MB` |
+| Isolated pools + `QInt8` (`N=24`, `win=750` qfocus, 4 shards) | `6.4 ms` | `250.5 ms` | `256.8 ms` | **`24.73×` (`-96.0%`)** | `0.840 / 0.700` | `0.8994` | `29.5 MB` |
+
+To build and verify the `QInt8` Oracle 26ai ONNX artifacts reproducibly:
+
+```bash
+python scripts/build_oracle_onnx_models.py --kind embed --output hs_embed_1_qint8.onnx --verify
+python scripts/build_oracle_onnx_models.py --kind rerank --output hs_rerank_1_qint8.onnx --verify
+```
+
+**Rejected Wave-3 candidates (tested live and dropped):**
+- `/*+ PARALLEL(2) */` on single-connection `JSON_TABLE`: no speedup (`6,746 ms` vs `6,805 ms` FP32; `3,080 ms` vs `3,085 ms` `QInt8`) because `JSON_TABLE(:bind)` does not spawn parallel query slaves; explicit multi-connection sharding is `2.25×–2.34×` faster.
+- `TABLE(SYS.ODCIVARCHAR2LIST)` bind vs `JSON_TABLE(..., VARCHAR2(4000))`: no improvement (`1,725.8 ms` vs `1,675.9 ms` on 2 shards) while adding Oracle object-type lookup overhead.
+- `DBMS_VECTOR.INMEMORY_ONNX_MODEL` on single-BLOB models: still fails with `ORA-54485` (requires external initializers from `DATA_PUMP_DIR`).
+- `QUInt8` dynamic quantization vs `QInt8`: `1.66×` slower on Oracle 26ai x86_64 (`5,093.4 ms` vs `3,075.6 ms`) and `5×` higher session PGA (`147.0 MB` vs `29.5 MB`) because `QInt8` maps directly to AVX-512 VNNI `VPDPBUSD`.
+- Naive head truncation (`doc[:750]`): degraded `NDCG@10` to `0.8288` (`Top-5 = 0.680`) vs `0.8994` (`Top-5 = 0.840`) with query-focused windowing at identical latency.
+
 ## Oracle 26ai advanced feature assessment (ADR — LIN-258)
 
 **Status: NO-GO on adopting Hybrid Vector Index, in-database ONNX embeddings, or JSON Relational Duality Views for the current Oracle 26ai backend.**

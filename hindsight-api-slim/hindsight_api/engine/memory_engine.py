@@ -697,12 +697,13 @@ from .bank_life import (
     job_bank_bound,
 )
 from .bank_templates import apply_default_bank_template_resources, load_default_bank_template_manifest
-from .cross_encoder import RANK_SCORE_PROVIDERS, CrossEncoderModel, recall_log_id
+from .cross_encoder import RANK_SCORE_PROVIDERS, CrossEncoderModel, MultiCrossEncoder, recall_log_id
 from .db.oracle import OracleLiteralStr
 from .decision_model import DecisionEngineFor, DecisionModel, decision_engine
 from .embeddings import (
     EMBEDDING_MODEL_SETTING,
     Embeddings,
+    SplitEmbeddings,
     create_embeddings_from_env,
     embedding_model_id,
     is_embedding_model_mismatch,
@@ -3092,6 +3093,65 @@ def _stored_embedding_vector(value: Any) -> np.ndarray:
     return np.asarray(value, dtype=np.float32)
 
 
+_provider_refcounts_lock = threading.Lock()
+_provider_refcounts: dict[int, int] = {}
+
+
+def _expand_model_provider(provider: Any) -> list[Any]:
+    if provider is None:
+        return []
+    items = [provider]
+    if isinstance(provider, SplitEmbeddings):
+        items.extend((provider.query, provider.passage))
+    elif isinstance(provider, MultiCrossEncoder):
+        items.extend(provider._members)
+    return items
+
+
+def _register_provider_refs(providers: list[Any]) -> dict[str, Any]:
+    ids = [id(p) for p in providers]
+    with _provider_refcounts_lock:
+        for pid in ids:
+            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
+    return {"ids": ids, "providers": providers, "released": False}
+
+
+def _sync_provider_refs(state: dict[str, Any], providers: list[Any]) -> None:
+    new_ids = [id(p) for p in providers]
+    with _provider_refcounts_lock:
+        if state["released"] or state["ids"] == new_ids:
+            return
+        old_set = set(state["ids"])
+        new_set = set(new_ids)
+        for pid in old_set - new_set:
+            remaining = _provider_refcounts.get(pid, 0) - 1
+            if remaining <= 0:
+                _provider_refcounts.pop(pid, None)
+            else:
+                _provider_refcounts[pid] = remaining
+        for pid in new_set - old_set:
+            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
+        state["ids"] = new_ids
+        state["providers"] = providers
+
+
+def _release_provider_refs(state: dict[str, Any]) -> list[Any]:
+    with _provider_refcounts_lock:
+        if state["released"]:
+            return []
+        state["released"] = True
+        to_close: list[Any] = []
+        for pid, provider in zip(state["ids"], state["providers"], strict=True):
+            remaining = _provider_refcounts.get(pid, 0) - 1
+            if remaining <= 0:
+                _provider_refcounts.pop(pid, None)
+                to_close.append(provider)
+            else:
+                _provider_refcounts[pid] = remaining
+        state["providers"] = []
+        return to_close
+
+
 class MemoryEngine(MemoryEngineInterface):
     """
     Advanced memory system using temporal and semantic linking with PostgreSQL.
@@ -3819,6 +3879,36 @@ class MemoryEngine(MemoryEngineInterface):
                 ttl_seconds=config.bank_stats_cache_ttl_seconds,
                 max_entries=config.bank_stats_cache_max_entries,
             )
+
+        self._provider_ref_state = _register_provider_refs(self._collect_model_providers())
+        self._provider_ref_finalizer = weakref.finalize(self, _release_provider_refs, self._provider_ref_state)
+
+    def _collect_model_providers(self) -> list[Any]:
+        reranker = getattr(self, "_cross_encoder_reranker", None)
+        fallback = getattr(reranker, "fallback", None)
+        roots = (
+            getattr(self, "embeddings", None),
+            getattr(self, "cross_encoder", None),
+            getattr(reranker, "cross_encoder", None),
+            getattr(fallback, "cross_encoder", None),
+        )
+        unique: list[Any] = []
+        seen: set[int] = set()
+        for root in roots:
+            for item in _expand_model_provider(root):
+                pid = id(item)
+                if pid not in seen:
+                    seen.add(pid)
+                    unique.append(item)
+        return unique
+
+    def _ensure_model_providers_registered(self) -> None:
+        state = getattr(self, "_provider_ref_state", None)
+        if state is None or state["released"]:
+            self._provider_ref_state = _register_provider_refs(self._collect_model_providers())
+            self._provider_ref_finalizer = weakref.finalize(self, _release_provider_refs, self._provider_ref_state)
+        else:
+            _sync_provider_refs(state, self._collect_model_providers())
 
     @property
     def audit_logger(self) -> AuditLogger:
@@ -6717,6 +6807,7 @@ class MemoryEngine(MemoryEngineInterface):
             self._pg0_starting = None
 
     async def _initialize(self) -> None:
+        self._ensure_model_providers_registered()
         # Before anything can make an LLM call through it.
         if self._llm_request_extension is not None:
             await self._llm_request_extension.on_startup()
@@ -7284,6 +7375,27 @@ class MemoryEngine(MemoryEngineInterface):
             pass
         return stats
 
+    async def _close_model_providers(self) -> None:
+        """Close provider resources (such as Oracle in-DB ONNX pools) once the last engine reference closes."""
+        state = getattr(self, "_provider_ref_state", None)
+        if state is None:
+            return
+        _sync_provider_refs(state, self._collect_model_providers())
+        to_close = _release_provider_refs(state)
+        finalizer = getattr(self, "_provider_ref_finalizer", None)
+        if finalizer is not None:
+            finalizer.detach()
+        for target in to_close:
+            aclose_fn = getattr(target, "aclose", None)
+            if not callable(aclose_fn):
+                continue
+            try:
+                result = aclose_fn()
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as e:
+                logger.warning(f"Error closing model provider {type(target).__name__}: {e}")
+
     async def close(self):
         """Close the connection pool and shutdown background workers."""
         logger.info("close() started")
@@ -7334,10 +7446,12 @@ class MemoryEngine(MemoryEngineInterface):
             self._webhook_client = None
 
         # Embedding, reranker and LLM provider clients have no close hook of their
-        # own; close the aiohttp sessions they opened on this loop.
+        # own; close the aiohttp sessions they opened on this loop, plus any
+        # provider-owned resources (e.g. Oracle in-DB ONNX pools).
         from .aiohttp_session import close_loop_sessions
 
         await close_loop_sessions()
+        await self._close_model_providers()
 
         if self._read_backend is not None and self._read_backend is not self._backend:
             await self._read_backend.shutdown()
