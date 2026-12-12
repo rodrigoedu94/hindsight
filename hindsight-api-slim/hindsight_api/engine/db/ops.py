@@ -304,15 +304,15 @@ class UpdatedWindow:
     before: datetime | None
     first_param_index: int
 
-    def clause(self, alias: str) -> str:
+    def clause(self, alias: str, *, bind_template: str = "{}") -> str:
         """``AND <alias>.updated_at > $n ...`` — empty when the window is unbounded."""
         parts: list[str] = []
         index = self.first_param_index
         if self.after is not None:
-            parts.append(f" AND {alias}.updated_at > ${index}")
+            parts.append(f" AND {alias}.updated_at > {bind_template.format(f'${index}')}")
             index += 1
         if self.before is not None:
-            parts.append(f" AND {alias}.updated_at < ${index}")
+            parts.append(f" AND {alias}.updated_at < {bind_template.format(f'${index}')}")
         return "".join(parts)
 
     @property

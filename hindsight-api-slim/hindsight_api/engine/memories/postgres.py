@@ -22,6 +22,7 @@ and a second implementation cannot change it by accident.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -155,8 +156,6 @@ class PostgresMemories(MemoriesExtension):
         pool in parallel, seeded by the same dense results. Result is byte-identical to running the
         arms separately; fusion/rerank still happen downstream.
         """
-        import asyncio
-
         from ..db_utils import acquire_with_retry
         from ..search.retrieval import get_default_graph_retriever
 
@@ -257,13 +256,17 @@ class PostgresMemories(MemoriesExtension):
 
     def graph_retriever(self) -> GraphRetriever:
         from ...config import get_config
+        from .ora.link_expansion import OracleLinkExpansionRetriever
         from .pg.link_expansion import LinkExpansionRetriever
 
-        retriever_type = get_config().graph_retriever.lower()
+        config = get_config()
+        retriever_type = config.graph_retriever.lower()
         if retriever_type == "link_expansion":
             logger.info("Using LinkExpansion graph retriever")
         else:
             logger.warning(f"Unknown graph retriever '{retriever_type}', falling back to link_expansion")
+        if config.database_backend == "oracle":
+            return OracleLinkExpansionRetriever()
         return LinkExpansionRetriever()
 
     # ---- per-arm SQL helpers, private to Postgres (called only by recall_unified) ----

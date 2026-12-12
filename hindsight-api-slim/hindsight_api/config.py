@@ -1283,6 +1283,8 @@ ENV_BM25_MIN_SCORE = "HINDSIGHT_API_BM25_MIN_SCORE"
 ENV_BM25_MAX_QUERY_TERMS = "HINDSIGHT_API_BM25_MAX_QUERY_TERMS"
 ENV_BM25_SELECTIVE_TERMS = "HINDSIGHT_API_BM25_SELECTIVE_TERMS"
 ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = "HINDSIGHT_API_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ"
+ENV_ORACLE_USE_PROPERTY_GRAPH = "HINDSIGHT_API_ORACLE_USE_PROPERTY_GRAPH"
+ENV_ORACLE_PGQ_MAX_HOPS = "HINDSIGHT_API_ORACLE_PGQ_MAX_HOPS"
 ENV_RECALL_MAX_CANDIDATES_PER_SOURCE = "HINDSIGHT_API_RECALL_MAX_CANDIDATES_PER_SOURCE"
 # Per-strategy recall boost. Prioritises specific retrieval arms (semantic,
 # bm25, graph, temporal) on recall via a human priority level — e.g.
@@ -1597,6 +1599,8 @@ DEFAULT_BM25_SELECTIVE_TERMS = True
 # of the bank and can push PostgreSQL off the GIN index (#6953). The rarest term
 # is always kept so the query never goes empty. 1.0 keeps every term (off).
 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ = 1.0
+DEFAULT_ORACLE_USE_PROPERTY_GRAPH = True
+DEFAULT_ORACLE_PGQ_MAX_HOPS = 2
 # Per-source candidate cap applied to each retrieval arm (semantic, BM25, graph,
 # temporal) before RRF, so a single over-expanding backend cannot fill the
 # reranker's global candidate budget on its own. 0 disables the cap.
@@ -4450,6 +4454,8 @@ class HindsightConfig:
     bm25_max_query_terms: int = DEFAULT_BM25_MAX_QUERY_TERMS
     bm25_selective_terms: bool = DEFAULT_BM25_SELECTIVE_TERMS
     text_search_extension_native_max_term_doc_freq: float = DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ
+    oracle_use_property_graph: bool = DEFAULT_ORACLE_USE_PROPERTY_GRAPH
+    oracle_pgq_max_hops: int = DEFAULT_ORACLE_PGQ_MAX_HOPS
 
     # Webhook SSRF hardening (static, server-level only — deliberately NOT
     # per-bank configurable: a tenant must not be able to re-open the private
@@ -5009,6 +5015,9 @@ class HindsightConfig:
 
         if self.bm25_max_query_terms < 0:
             raise ValueError(f"Invalid bm25_max_query_terms: {self.bm25_max_query_terms}. Must be >= 0")
+
+        if type(self.oracle_pgq_max_hops) is not int or not 1 <= self.oracle_pgq_max_hops <= 2:
+            raise ValueError(f"Invalid oracle_pgq_max_hops: {self.oracle_pgq_max_hops}. Must be an integer in [1, 2]")
 
         # Validate bedrock_service_tier
         valid_bedrock_tiers = (None, "flex", "priority", "reserved")
@@ -5732,6 +5741,14 @@ class HindsightConfig:
                 ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
                 os.getenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ),
                 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
+            ),
+            oracle_use_property_graph=_parse_boolean_env(
+                ENV_ORACLE_USE_PROPERTY_GRAPH, DEFAULT_ORACLE_USE_PROPERTY_GRAPH
+            ),
+            oracle_pgq_max_hops=_parse_non_negative_int(
+                ENV_ORACLE_PGQ_MAX_HOPS,
+                os.getenv(ENV_ORACLE_PGQ_MAX_HOPS),
+                DEFAULT_ORACLE_PGQ_MAX_HOPS,
             ),
             recall_max_candidates_per_source=int(
                 os.getenv(ENV_RECALL_MAX_CANDIDATES_PER_SOURCE, str(DEFAULT_RECALL_MAX_CANDIDATES_PER_SOURCE))
