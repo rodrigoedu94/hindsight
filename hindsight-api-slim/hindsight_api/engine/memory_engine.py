@@ -883,7 +883,7 @@ from .search.tags import (
     tags_satisfy_groups,
     tags_writable,
 )
-from .search.types import ScoredResult
+from .search.types import MergedCandidate, ScoredResult
 from .stored_dates import bank_timezone, is_placeholder_date
 from .task_backend import TaskBackend
 from .time_filter import DOCUMENT_TIME_FIELDS, validate_time_window
@@ -2003,6 +2003,15 @@ def _resolve_reranking(config_dict: dict, reranking: "RecallReranking") -> "Reca
     return reranking
 
 
+def _graph_retrieval_on(config_dict: dict, override: bool | None) -> bool:
+    """The bank's enable_graph_retrieval, unless an internal caller overrides it.
+
+    Consolidation's observation lookup skips the 2-hop Oracle PGQ expansion: only close
+    observation matches matter there, and the expansion is the expensive arm.
+    """
+    return bool(config_dict.get("enable_graph_retrieval", True)) if override is None else override
+
+
 def utcnow():
     """Get current UTC time with timezone info."""
     return datetime.now(UTC)
@@ -2160,6 +2169,35 @@ class SearchRequest:
     quiet: bool = False
     query_embedding: list[float] | None = None
     recall_id: str = ""
+
+
+def _with_oracle_slim_recall(
+    search: Callable[["MemoryEngine", SearchRequest], Awaitable[RecallResultModel]],
+) -> Callable[["MemoryEngine", SearchRequest], Awaitable[RecallResultModel]]:
+    """Run ``search`` with slim Oracle recall: arms move ids and scores, payloads are hydrated later.
+
+    Off when tracing (the trace reports full payloads per arm) and on non-Oracle backends.
+    """
+    from .memories.ora.slim_recall import enter_oracle_slim_recall, exit_oracle_slim_recall
+
+    @functools.wraps(search)
+    async def _search(self: "MemoryEngine", request: SearchRequest) -> RecallResultModel:
+        token = None if request.enable_trace else enter_oracle_slim_recall(await self._get_read_backend())
+        try:
+            return await search(self, request)
+        finally:
+            exit_oracle_slim_recall(token)
+
+    return _search
+
+
+async def _hydrate_candidates(bank_id: str, candidates: list[MergedCandidate]) -> list[MergedCandidate]:
+    """Hydrate ``candidates`` in place; drop the ones the store declined (Oracle slim recall
+    re-enforces tag scope at hydration, and a row deleted since retrieval has nothing to load)."""
+    from .memories import get_memories
+
+    await get_memories().hydrate_results(bank_id=bank_id, results=[mc.retrieval for mc in candidates])
+    return [mc for mc in candidates if getattr(mc.retrieval, "hydrated", True)]
 
 
 @dataclass(frozen=True)
@@ -10333,9 +10371,7 @@ class MemoryEngine(MemoryEngineInterface):
         # all of them instead of one each (#5647). It must be the query-side vector of this
         # exact text: a stored document vector differs on asymmetric models.
         _query_embedding: list[float] | None = None,
-        # Optional internal override for graph retrieval (e.g. consolidation observation lookup
-        # skips expensive 2-hop Oracle PGQ expansion when only close observation matches matter).
-        _enable_graph_retrieval: bool | None = None,
+        _enable_graph_retrieval: bool | None = None,  # see _graph_retrieval_on
         reranking: RecallReranking = "cross_encoder",
         # Also search the knowledge banks this bank links (config `knowledge_banks`) and return
         # their passages as `documents`. Only reflect's recall tool turns it on, and not while it
@@ -10560,11 +10596,6 @@ class MemoryEngine(MemoryEngineInterface):
         # content cannot use, trading recall breadth for latency.
         enable_text_search = bool(budget_config_dict.get("enable_text_search", True))
         enable_temporal_retrieval = bool(budget_config_dict.get("enable_temporal_retrieval", True))
-        enable_graph_retrieval = (
-            bool(budget_config_dict.get("enable_graph_retrieval", True))
-            if _enable_graph_retrieval is None
-            else _enable_graph_retrieval
-        )
         reranking = _resolve_reranking(budget_config_dict, reranking)
         if prefer_observations is None:
             prefer_observations = bool(budget_config_dict.get("recall_prefer_observations", False))
@@ -10675,7 +10706,7 @@ class MemoryEngine(MemoryEngineInterface):
                                 reranker_max_candidates=reranker_max_candidates,
                                 enable_text_search=enable_text_search,
                                 enable_temporal_retrieval=enable_temporal_retrieval,
-                                enable_graph_retrieval=enable_graph_retrieval,
+                                enable_graph_retrieval=_graph_retrieval_on(budget_config_dict, _enable_graph_retrieval),
                                 recall_id=recall_id,
                             )
                         )
@@ -10847,6 +10878,7 @@ class MemoryEngine(MemoryEngineInterface):
             return None
         return vectors or None
 
+    @_with_oracle_slim_recall
     async def _search_with_retries(self, request: SearchRequest) -> RecallResultModel:
         """
         Search implementation with modular retrieval and reranking.
@@ -10909,10 +10941,8 @@ class MemoryEngine(MemoryEngineInterface):
 
         # Import tracing utilities
         from ..tracing import get_tracer
-        from .memories.ora.slim_recall import enter_oracle_slim_recall, exit_oracle_slim_recall
 
         tracer_otel = get_tracer()
-        slim_recall_token = None if request.enable_trace else enter_oracle_slim_recall(backend)
 
         try:
             # Step 1: Generate query embedding (for semantic search)
@@ -11505,12 +11535,7 @@ class MemoryEngine(MemoryEngineInterface):
                 # retrieval and here touches it except the tracer's entry-point log.
                 # A store that already returns full results makes this a single `return`.
                 _hydrate_start = time.perf_counter()
-                from .memories import get_memories as _get_memories_for_hydrate
-
-                await _get_memories_for_hydrate().hydrate_results(
-                    bank_id=request.bank_id, results=[mc.retrieval for mc in merged_candidates]
-                )
-                merged_candidates = [mc for mc in merged_candidates if getattr(mc.retrieval, "hydrated", True)]
+                merged_candidates = await _hydrate_candidates(request.bank_id, merged_candidates)
                 tracer.add_phase_metric(
                     "hydrate_results",
                     time.perf_counter() - _hydrate_start,
@@ -12097,8 +12122,6 @@ class MemoryEngine(MemoryEngineInterface):
             if not request.quiet:
                 logger.error("\n" + "\n".join(log_buffer), exc_info=True)
             raise RuntimeError(f"Failed to search memories ({type(e).__name__}): {error_text}") from e
-        finally:
-            exit_oracle_slim_recall(slim_recall_token)
 
     async def get_document(
         self,

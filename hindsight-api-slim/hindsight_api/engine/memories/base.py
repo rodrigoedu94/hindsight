@@ -4376,7 +4376,7 @@ class MemoriesExtension(Extension, ABC):
         if cur is None:
             # Nothing to fold into; the caller still skips its CREATE, as it always has here.
             return True
-        if not self._tags_match_expected(cur.tags, expected_tags):
+        if not MemoriesExtension._tags_match_expected(cur.tags, expected_tags):
             return False
         merged_sources = list(dict.fromkeys([*(cur.source_memory_ids or []), *(str(s) for s in source_memory_ids)]))
         merged_bounds = _TemporalBounds.of(cur).merged_with(bounds)
@@ -4433,7 +4433,7 @@ class MemoriesExtension(Extension, ABC):
         live_sources = [mid for mid in updated_sources if str(mid) in live]
         if not live_sources:
             return False
-        if not self._tags_match_expected(updated_obs[0].tags, expected_tags):
+        if not MemoriesExtension._tags_match_expected(updated_obs[0].tags, expected_tags):
             return False
         folded = await self.fold_sources_into_observation(
             conn=conn,

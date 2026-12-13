@@ -1780,21 +1780,12 @@ class PostgresMemories(MemoriesExtension):
         embeddings: Embeddings,  # noqa: ARG002 — the fold keeps the stored embedding.
         expected_tags: list[str] | None = None,
     ) -> bool:
-        if is_oracle_conn(conn):
-            from .ora import consolidation as oracle_consolidation
+        from .ora import consolidation as oracle_consolidation
 
-            return await oracle_consolidation.fold_sources_into_observation(
-                conn=conn,
-                fq_table=fq_store_table,
-                bank_id=bank_id,
-                observation_id=observation_id,
-                expected_text=expected_text,
-                merged_text=merged_text,
-                source_memory_ids=source_memory_ids,
-                bounds=bounds,
-                expected_tags=expected_tags,
-            )
-        return await pg_consolidation.fold_sources_into_observation(
+        dialect = oracle_consolidation if is_oracle_conn(conn) else pg_consolidation
+        # Oracle scopes the row lock by bank; the PostgreSQL fold addresses the row by id alone.
+        bank_scope = {} if dialect is pg_consolidation else {"bank_id": bank_id}
+        return await dialect.fold_sources_into_observation(
             conn=conn,
             fq_table=fq_store_table,
             observation_id=observation_id,
@@ -1803,6 +1794,7 @@ class PostgresMemories(MemoriesExtension):
             source_memory_ids=source_memory_ids,
             bounds=bounds,
             expected_tags=expected_tags,
+            **bank_scope,
         )
 
     async def fold_observation_into_twin(
@@ -1819,21 +1811,10 @@ class PostgresMemories(MemoriesExtension):
         embeddings: Embeddings,  # noqa: ARG002 — the fold keeps the twin's stored embedding.
         expected_tags: list[str] | None = None,
     ) -> bool:
-        if is_oracle_conn(conn):
-            from .ora import consolidation as oracle_consolidation
+        from .ora import consolidation as oracle_consolidation
 
-            return await oracle_consolidation.fold_observation_into_twin(
-                conn=conn,
-                fq_table=fq_store_table,
-                bank_id=bank_id,
-                observation_id=observation_id,
-                observation_text=observation_text,
-                twin_id=twin_id,
-                twin_text=twin_text,
-                merged_text=merged_text,
-                expected_tags=expected_tags,
-            )
-        return await pg_consolidation.fold_observation_into_twin(
+        dialect = oracle_consolidation if is_oracle_conn(conn) else pg_consolidation
+        return await dialect.fold_observation_into_twin(
             conn=conn,
             fq_table=fq_store_table,
             bank_id=bank_id,

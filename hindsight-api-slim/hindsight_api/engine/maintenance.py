@@ -65,7 +65,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
@@ -140,6 +140,54 @@ class _DueScheduledRefresh:
 
     row: Any
     full: bool
+
+
+class _CronFireCache:
+    """The most recent fire at or before ``now`` per cron expression; None = invalid cron.
+
+    A cron's last fire depends only on the expression, and rows share a handful of
+    them. Parsing one costs ~0.2 ms of event-loop CPU, so doing it per row stalled
+    the loop for seconds on a few thousand models (#6667).
+    """
+
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+        self._prev_fires: dict[str, datetime | None] = {}
+
+    def fired_since(self, cron: str | None, last: datetime | None, row: Any) -> bool:
+        """True when ``cron`` has fired after ``last`` (or ``last`` is unset)."""
+        if not cron:
+            return False
+        if cron not in self._prev_fires:
+            self._prev_fires[cron] = self._parse_prev_fire(cron, row)
+        prev_fire = self._prev_fires[cron]
+        return prev_fire is not None and (last is None or prev_fire > last)
+
+    def _parse_prev_fire(self, cron: str, row: Any) -> datetime | None:
+        from croniter import croniter
+
+        try:
+            return croniter(cron, self._now).get_prev(datetime)
+        except (ValueError, KeyError) as e:
+            logger.warning(
+                f"Scheduled mental model refresh: skipping invalid cron {cron!r} (first seen on "
+                f"{row['schema_name']}/{row['mental_model_id']}): {e}"
+            )
+            return None
+
+
+def _due_refresh_for_row(
+    row: Any, fires: _CronFireCache, now: datetime, cooldown_seconds: int
+) -> _DueScheduledRefresh | None:
+    """The refresh ``row`` is due for — full cron, refresh cron or failed-refresh recovery — if any."""
+    last_full = utc_dt(row.get("last_full_refreshed_at"))
+    last_refreshed = utc_dt(row["last_refreshed_at"])
+    refreshed_since_full = last_full is None or last_refreshed is None or last_refreshed > last_full
+    full_due = refreshed_since_full and fires.fired_since(row.get("full_refresh_cron"), last_full, row)
+    cron_due = full_due or fires.fired_since(row["refresh_cron"], last_refreshed, row)
+    if cron_due or failed_refresh_recovery_due(row, now, cooldown_seconds):
+        return _DueScheduledRefresh(row=row, full=full_due)
+    return None
 
 
 @dataclass(frozen=True)
@@ -217,16 +265,25 @@ class MaintenanceLoop:
         # runs directly against Oracle tables.
         if _is_oracle():
             return mm_refresh_on
-        reconcile_on = cfg.consolidation_reconcile_interval_seconds > 0
+        return mm_refresh_on or MaintenanceLoop._pg_only_job_enabled(cfg)
+
+    @staticmethod
+    def _retention_sweep_enabled(cfg: ConfigLike) -> bool:
         # Not gated on audit_log_enabled: that is per-bank overridable, so rows
         # can exist even when the deployment default is off. Retention is driven
         # purely by the (server-level) window.
-        sweep_on = cfg.retention_sweep_interval_seconds > 0
-        audit_on = sweep_on and cfg.audit_log_retention_days > 0
-        llm_on = sweep_on and cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
+        if cfg.retention_sweep_interval_seconds <= 0:
+            return False
+        llm_on = cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
+        return cfg.audit_log_retention_days > 0 or llm_on
+
+    @staticmethod
+    def _pg_only_job_enabled(cfg: ConfigLike) -> bool:
+        """Any job backed by a PostgreSQL-only routine or table is enabled."""
+        reconcile_on = cfg.consolidation_reconcile_interval_seconds > 0
         op_cleanup_on = cfg.operation_cleanup_interval_seconds > 0 and cfg.operation_retention_days > 0
         attachment_sweep_on = cfg.attachment_sweep_interval_seconds > 0
-        return reconcile_on or audit_on or llm_on or mm_refresh_on or op_cleanup_on or attachment_sweep_on
+        return reconcile_on or op_cleanup_on or attachment_sweep_on or MaintenanceLoop._retention_sweep_enabled(cfg)
 
     # ── loop ───────────────────────────────────────────────────────────────
 
@@ -272,35 +329,41 @@ class MaintenanceLoop:
         self._last_run[job] = now
         return True
 
-    async def _tick_oracle(self, cfg: ConfigLike) -> None:
-        mm_interval = cfg.mental_model_refresh_tick_seconds
-        if mm_interval > 0 and self._is_due("mm_refresh", mm_interval):
-            await self._run_timed("scheduled mental model refresh", self._run_scheduled_mm_refresh())
+    async def _run_if_due(
+        self, job: str, interval_seconds: int, name: str, run: Callable[[], Coroutine[Any, Any, None]]
+    ) -> None:
+        """Run ``job`` (timed, as ``name``) when its interval is enabled and has elapsed."""
+        if interval_seconds > 0 and self._is_due(job, interval_seconds):
+            await self._run_timed(name, run())
+
+    async def _tick_mm_refresh(self, cfg: ConfigLike) -> None:
+        await self._run_if_due(
+            "mm_refresh",
+            cfg.mental_model_refresh_tick_seconds,
+            "scheduled mental model refresh",
+            self._run_scheduled_mm_refresh,
+        )
 
     async def _tick(self) -> None:
         cfg = get_config()
         if _is_oracle():
-            await self._tick_oracle(cfg)
+            # The only job on Oracle: the PG-only routines/tables behind the others are absent there.
+            await self._tick_mm_refresh(cfg)
             return
-        retention_interval = cfg.retention_sweep_interval_seconds
-        if retention_interval > 0 and self._is_due("retention", retention_interval):
-            await self._run_timed("retention", self._run_retention(cfg))
-        interval = cfg.consolidation_reconcile_interval_seconds
-        if interval > 0 and self._is_due("reconcile", interval):
-            await self._run_timed("consolidation reconcile", self._run_reconcile())
-        mm_interval = cfg.mental_model_refresh_tick_seconds
-        if mm_interval > 0 and self._is_due("mm_refresh", mm_interval):
-            await self._run_timed("scheduled mental model refresh", self._run_scheduled_mm_refresh())
-        cleanup_interval = cfg.operation_cleanup_interval_seconds
-        if (
-            cleanup_interval > 0
-            and cfg.operation_retention_days > 0
-            and self._is_due("operation_cleanup", cleanup_interval)
-        ):
-            await self._run_timed("operation cleanup", self._run_operation_cleanup(cfg))
-        attachment_interval = cfg.attachment_sweep_interval_seconds
-        if attachment_interval > 0 and self._is_due("attachment_sweep", attachment_interval):
-            await self._run_timed("attachment sweep", self._run_attachment_sweep())
+        await self._run_if_due(
+            "retention", cfg.retention_sweep_interval_seconds, "retention", lambda: self._run_retention(cfg)
+        )
+        await self._run_if_due(
+            "reconcile", cfg.consolidation_reconcile_interval_seconds, "consolidation reconcile", self._run_reconcile
+        )
+        await self._tick_mm_refresh(cfg)
+        cleanup_interval = cfg.operation_cleanup_interval_seconds if cfg.operation_retention_days > 0 else 0
+        await self._run_if_due(
+            "operation_cleanup", cleanup_interval, "operation cleanup", lambda: self._run_operation_cleanup(cfg)
+        )
+        await self._run_if_due(
+            "attachment_sweep", cfg.attachment_sweep_interval_seconds, "attachment sweep", self._run_attachment_sweep
+        )
 
     async def _run_timed(self, name: str, coro: Coroutine[Any, Any, None]) -> None:
         """Run a maintenance job and emit one timing line for it.
@@ -674,52 +737,17 @@ class MaintenanceLoop:
 
     @staticmethod
     def _collect_due_mm_refreshes(rows: list[Any], now: datetime, cooldown_seconds: int) -> list[_DueScheduledRefresh]:
-        from croniter import croniter
-
-        # A cron's last fire depends only on the expression, and rows share a handful of
-        # them. Parsing one costs ~0.2 ms of event-loop CPU, so doing it per row stalled
-        # the loop for seconds on a few thousand models (#6667). None = invalid cron.
-        prev_fires: dict[str, datetime | None] = {}
-
-        def _prev_fire(cron: str, row: Any) -> datetime | None:
-            if cron not in prev_fires:
-                try:
-                    prev_fires[cron] = croniter(cron, now).get_prev(datetime)
-                except (ValueError, KeyError) as e:
-                    prev_fires[cron] = None
-                    logger.warning(
-                        f"Scheduled mental model refresh: skipping invalid cron {cron!r} (first seen on "
-                        f"{row['schema_name']}/{row['mental_model_id']}): {e}"
-                    )
-            return prev_fires[cron]
-
-        def _fired_since(cron: str | None, last: datetime | None, row: Any) -> bool:
-            if not cron:
-                return False
-            prev_fire = _prev_fire(cron, row)
-            if prev_fire is None:
-                return False
-            last_utc = utc_dt(last)
-            return last_utc is None or prev_fire > last_utc
-
-        due: list[_DueScheduledRefresh] = []
-        for row in rows:
-            last_full = utc_dt(row.get("last_full_refreshed_at"))
-            last_refreshed = utc_dt(row["last_refreshed_at"])
-            refreshed_since_full = last_full is None or last_refreshed is None or last_refreshed > last_full
-            full_due = _fired_since(row.get("full_refresh_cron"), last_full, row) and refreshed_since_full
-            cron_due = full_due or _fired_since(row["refresh_cron"], last_refreshed, row)
-            if cron_due or failed_refresh_recovery_due(row, now, cooldown_seconds):
-                due.append(_DueScheduledRefresh(row=row, full=full_due))
-        return due
+        fires = _CronFireCache(now)
+        due = (_due_refresh_for_row(row, fires, now, cooldown_seconds) for row in rows)
+        return [item for item in due if item is not None]
 
     async def _run_scheduled_mm_refresh(self) -> None:
         """Refresh mental models whose ``trigger.refresh_cron`` or ``full_refresh_cron`` is due.
 
-        Discovery (the set of cron-scheduled models, minus any with an in-flight
-        refresh) is one cross-tenant round-trip via
-        ``mental_models_with_cron()`` on PostgreSQL, or a direct per-schema scan
-        on Oracle (which also recovers failed automatic refreshes after cooldown).
+        Discovery (cron-scheduled models plus failed ``refresh_after_consolidation`` ones,
+        minus any in flight) is one cross-tenant ``mental_models_with_cron()`` call on
+        PostgreSQL or a per-schema scan on Oracle; both re-submit a failed automatic
+        refresh once ``mental_model_failed_refresh_cooldown_seconds`` has elapsed.
         Cron *due-ness* is evaluated here in Python — a scheduled fire has elapsed
         when the most recent cron boundary at or before now is later than
         ``last_refreshed_at`` — because cron arithmetic isn't expressible in plain
