@@ -57,3 +57,38 @@ def test_restore_rows_streams_in_batches_per_column_set(monkeypatch):
     assert asyncio.run(importer._restore_rows(conn, "audit_log", rows)) == 4
     assert [count for _query, count in conn.batches] == [2, 1, 1]
     assert conn.batches[0][0] == conn.batches[1][0] != conn.batches[2][0]
+
+
+def test_restore_rows_on_oracle_preserves_quoted_case_and_varchar_uuids(monkeypatch):
+    """Exact Oracle column casing (e.g. lowercase quoted "trigger") and literal VARCHAR2 UUIDs."""
+    monkeypatch.setattr("hindsight_api.engine.schema._is_oracle", lambda: True)
+    from hindsight_api.engine.db.oracle import OracleLiteralStr, _convert_arg
+    from hindsight_api.engine.transfer.importer import _restore_rows
+
+    bank_uuid = "550e8400-e29b-41d4-a716-446655440000"
+    mm_uuid = "660e8400-e29b-41d4-a716-446655440001"
+    entity_uuid = "770e8400-e29b-41d4-a716-446655440002"
+    conn = _FakeConn(
+        [
+            {"column_name": "id", "db_column_name": "ID", "data_type": "varchar2"},
+            {"column_name": "bank_id", "db_column_name": "BANK_ID", "data_type": "varchar2"},
+            {"column_name": "entity_id", "db_column_name": "ENTITY_ID", "data_type": "raw"},
+            {"column_name": "trigger", "db_column_name": "trigger", "data_type": "clob"},
+        ]
+    )
+    rows = [
+        {
+            "id": mm_uuid,
+            "bank_id": bank_uuid,
+            "entity_id": entity_uuid,
+            "trigger": {"refresh_after_consolidation": False},
+        }
+    ]
+
+    assert asyncio.run(_restore_rows(conn, "mental_models", rows)) == 1
+
+    insert, values = conn.executes[0]
+    assert '("ID", "BANK_ID", "ENTITY_ID", "trigger")' in insert
+    assert isinstance(values[0], OracleLiteralStr) and _convert_arg(values[0]) == mm_uuid
+    assert isinstance(values[1], OracleLiteralStr) and _convert_arg(values[1]) == bank_uuid
+    assert isinstance(_convert_arg(values[2]), bytes) and len(_convert_arg(values[2])) == 16

@@ -36,6 +36,7 @@ from .. import bank_aliases, schema
 from ..bank_life import assert_job_bank_alive, assert_job_bank_alive_on_pool, bind_job_bank_internal_id
 from ..causal_links import CANONICAL_CAUSAL_LINK_TYPE, LEGACY_CAUSAL_LINK_TYPES
 from ..db.ops_postgresql import pg_search_vector_expr
+from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, as_connection
 from ..retain import (
     bank_utils,
@@ -930,6 +931,40 @@ async def _restore_mental_models(
     )
 
 
+#: Oracle text/CLOB data types whose UUID-shaped string values must stay literal VARCHAR2/CLOB
+#: rather than being auto-converted to RAW(16) by ``OracleConnection``.
+_ORACLE_TEXT_DATA_TYPES = frozenset({"varchar2", "nvarchar2", "char", "nchar", "clob", "nclob"})
+
+
+def _coerce_restored_value(
+    value: Any,
+    data_type: str,
+    position: int,
+    *,
+    oracle: bool,
+    bank_rows_json_encoding: BankRowsJSONEncoding,
+) -> tuple[str, Any]:
+    """Return ``(placeholder, coerced_value)`` for one column in ``_restore_rows``."""
+    if data_type in ("jsonb", "json"):
+        # asyncpg has no JSON codec on these raw connections; pass JSON text and cast.
+        # Provenance is required because a decoded JSON scalar containing JSON text is
+        # indistinguishable from a raw serialized object after the outer archive JSON is parsed.
+        if value is not None and (bank_rows_json_encoding == "decoded" or not isinstance(value, str)):
+            value = json.dumps(value)
+        return f"${position}::jsonb", value
+    if value is not None and isinstance(value, str):
+        # Oracle reports e.g. "timestamp(6) with time zone".
+        if data_type.startswith("timestamp"):
+            value = datetime.fromisoformat(value)
+        elif data_type == "date":
+            value = date.fromisoformat(value)
+        elif data_type == "uuid":
+            value = uuid.UUID(value)
+        elif oracle and data_type in _ORACLE_TEXT_DATA_TYPES:
+            value = OracleLiteralStr(value)
+    return f"${position}", value
+
+
 async def _restore_rows(
     conn_or_backend: Any,
     table: str,
@@ -958,8 +993,10 @@ async def _restore_rows(
     async with as_connection(conn_or_backend) as conn:
         if oracle:
             # No information_schema on Oracle; the backend sets CURRENT_SCHEMA per session.
+            # Keep the actual column_name casing (e.g. lowercase quoted "trigger" on mental_models).
             col_rows = await conn.fetch(
-                "SELECT LOWER(column_name) AS column_name, LOWER(data_type) AS data_type FROM all_tab_columns "
+                "SELECT LOWER(column_name) AS column_name, column_name AS db_column_name, LOWER(data_type) AS data_type "
+                "FROM all_tab_columns "
                 "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER($1)",
                 table,
             )
@@ -971,6 +1008,14 @@ async def _restore_rows(
                 table,
             )
     col_types = {r["column_name"]: r["data_type"] for r in col_rows}
+    col_names = {
+        r["column_name"]: (
+            r["db_column_name"]
+            if oracle and "db_column_name" in r
+            else (r["column_name"].upper() if oracle else r["column_name"])
+        )
+        for r in col_rows
+    }
     inserted = 0
     pending_sql: str | None = None
     pending: list[tuple[Any, ...]] = []
@@ -979,30 +1024,16 @@ async def _restore_rows(
         placeholders: list[str] = []
         values: list[Any] = []
         for position, col in enumerate(cols, start=1):
-            data_type = col_types[col]
-            value = row[col]
-            if data_type in ("jsonb", "json"):
-                # asyncpg has no JSON codec on these raw connections; pass JSON
-                # text and cast. Provenance is required because a decoded JSON
-                # scalar containing JSON text is indistinguishable from a raw
-                # serialized object after the outer archive JSON is parsed.
-                if value is not None and (bank_rows_json_encoding == "decoded" or not isinstance(value, str)):
-                    value = json.dumps(value)
-                values.append(value)
-                placeholders.append(f"${position}::jsonb")
-                continue
-            if value is not None and isinstance(value, str):
-                # Oracle reports e.g. "timestamp(6) with time zone".
-                if data_type.startswith("timestamp"):
-                    value = datetime.fromisoformat(value)
-                elif data_type == "date":
-                    value = date.fromisoformat(value)
-                elif data_type == "uuid":
-                    value = uuid.UUID(value)
-            placeholders.append(f"${position}")
-            values.append(value)
-        # Oracle folds unquoted DDL identifiers to upper case; quoted lower case would not match.
-        col_list = ", ".join(f'"{c.upper()}"' if oracle else f'"{c}"' for c in cols)
+            placeholder, coerced = _coerce_restored_value(
+                row[col],
+                col_types[col],
+                position,
+                oracle=oracle,
+                bank_rows_json_encoding=bank_rows_json_encoding,
+            )
+            placeholders.append(placeholder)
+            values.append(coerced)
+        col_list = ", ".join(f'"{col_names[c]}"' for c in cols)
         sql = f"INSERT INTO {fq(table)} ({col_list}) VALUES ({', '.join(placeholders)}) ON CONFLICT DO NOTHING"
         if pending and (sql != pending_sql or len(pending) >= _RESTORE_BATCH_SIZE):
             async with as_connection(conn_or_backend) as conn:
@@ -1062,17 +1093,22 @@ async def _apply_mental_model_derived_state(
     """
     if not mm_embeddings:
         return
-    sv_expr = pg_search_vector_expr(
-        config, text_col="name", context_col="content", signals_col=None, native_inline=False
+    sv_expr = (
+        None
+        if schema._is_oracle()
+        else pg_search_vector_expr(
+            config, text_col="name", context_col="content", signals_col=None, native_inline=False
+        )
     )
     sv_clause = f", search_vector = {sv_expr}" if sv_expr else ""
+    lit_bank_id = OracleLiteralStr(bank_id)
     async with as_connection(conn_or_backend) as conn:
         for mm_id, vector in mm_embeddings.items():
             await conn.execute(
                 f"UPDATE {fq_table('mental_models')} SET embedding = $3::vector{sv_clause} "
                 f"WHERE bank_id = $1 AND id = $2",
-                bank_id,
-                mm_id,
+                lit_bank_id,
+                OracleLiteralStr(mm_id),
                 str(vector),
             )
 
@@ -1131,8 +1167,8 @@ async def _index_restored_pages(
         rows = await conn.fetch(
             f"SELECT id, name, content, tags, last_refreshed_at FROM {fq_table('mental_models')} "
             f"WHERE bank_id = $1 AND id = ANY($2::text[])",
-            bank_id,
-            mm_ids,
+            OracleLiteralStr(bank_id),
+            [OracleLiteralStr(mm_id) for mm_id in mm_ids],
         )
     # The store round trip below runs with the connection released.
     entries = [
@@ -1163,6 +1199,7 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
     """
     if not pages:
         return 0
+    lit_bank_id = OracleLiteralStr(bank_id)
     async with as_connection(conn_or_backend) as conn:
         inserted = 0
         id_map: dict[str, str] = {}
@@ -1173,11 +1210,14 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
             # collisions and rewrite parent links below.
             page_id = page.id
             if await conn.fetchval(
-                f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2", page_id, bank_id
+                f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2",
+                OracleLiteralStr(page_id),
+                lit_bank_id,
             ):
                 page_id = str(uuid.uuid4())
             id_map[page.id] = page_id
         for page in _topological_page_order(pages):
+            parent_id = id_map.get(page.parent_id) if page.parent_id else None
             await conn.execute(
                 f"""
                 INSERT INTO {fq_table("knowledge_pages")}
@@ -1185,12 +1225,12 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, now()), COALESCE($10, now()))
                 ON CONFLICT DO NOTHING
                 """,
-                id_map[page.id],
-                bank_id,
-                id_map.get(page.parent_id) if page.parent_id else None,
+                OracleLiteralStr(id_map[page.id]),
+                lit_bank_id,
+                OracleLiteralStr(parent_id) if parent_id is not None else None,
                 page.kind,
-                page.name,
-                page.mental_model_id,
+                OracleLiteralStr(page.name),
+                OracleLiteralStr(page.mental_model_id) if page.mental_model_id is not None else None,
                 page.sort_order,
                 page.managed,
                 page.created_at,
@@ -1344,15 +1384,15 @@ async def _restore_attachments(
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()))
             ON CONFLICT DO NOTHING
             """,
-                bank_id,
-                document_id,
+                OracleLiteralStr(bank_id),
+                OracleLiteralStr(document_id),
                 attachment.attachment_hash,
                 attachment.short_id,
                 attachment.media_type,
                 attachment.byte_size,
                 key,
                 attachment.kind,
-                attachment.filename,
+                OracleLiteralStr(attachment.filename) if attachment.filename is not None else None,
                 attachment.created_at,
             )
         restored += 1
@@ -1642,7 +1682,8 @@ async def _restore_bank(
             # does not merge. Merging would silently mix the archive's config/mental
             # models/webhooks with whatever is already there (and global-unique ids
             # like webhooks/directives would collide).
-            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", bank_id):
+            lit_bank_id = OracleLiteralStr(bank_id)
+            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", lit_bank_id):
                 raise BankRestoreRefusedError(
                     f"Target bank '{bank_id}' already exists; import-bank restores into a fresh bank "
                     f"(it is not a merge). Delete the bank first, or pass a different target bank id."
@@ -1663,7 +1704,7 @@ async def _restore_bank(
             else:
                 created = await bank_utils.create_bank_row_on_conn(conn, bank_id, ops=ops)
             internal_id = await conn.fetchval(
-                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", bank_id
+                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", lit_bank_id
             )
             if internal_id is None:
                 raise BankRestoreRefusedError("The archive's bank config carries no bank row to restore.")
