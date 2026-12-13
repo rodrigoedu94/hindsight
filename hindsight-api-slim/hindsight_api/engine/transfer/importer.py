@@ -936,6 +936,20 @@ async def _restore_mental_models(
 _ORACLE_TEXT_DATA_TYPES = frozenset({"varchar2", "nvarchar2", "char", "nchar", "clob", "nclob"})
 
 
+def _coerce_string_value(value: str, data_type: str, *, oracle: bool) -> Any:
+    """Coerce a JSON-decoded string to its target column's Python bind type."""
+    # Oracle reports e.g. "timestamp(6) with time zone".
+    if data_type.startswith("timestamp"):
+        return datetime.fromisoformat(value)
+    if data_type == "date":
+        return date.fromisoformat(value)
+    if data_type == "uuid":
+        return uuid.UUID(value)
+    if oracle and data_type in _ORACLE_TEXT_DATA_TYPES:
+        return OracleLiteralStr(value)
+    return value
+
+
 def _coerce_restored_value(
     value: Any,
     data_type: str,
@@ -952,16 +966,8 @@ def _coerce_restored_value(
         if value is not None and (bank_rows_json_encoding == "decoded" or not isinstance(value, str)):
             value = json.dumps(value)
         return f"${position}::jsonb", value
-    if value is not None and isinstance(value, str):
-        # Oracle reports e.g. "timestamp(6) with time zone".
-        if data_type.startswith("timestamp"):
-            value = datetime.fromisoformat(value)
-        elif data_type == "date":
-            value = date.fromisoformat(value)
-        elif data_type == "uuid":
-            value = uuid.UUID(value)
-        elif oracle and data_type in _ORACLE_TEXT_DATA_TYPES:
-            value = OracleLiteralStr(value)
+    if isinstance(value, str):
+        value = _coerce_string_value(value, data_type, oracle=oracle)
     return f"${position}", value
 
 
@@ -1159,7 +1165,7 @@ async def _index_restored_pages(
     store = get_memories()
     if not store.store_owned_for(bank_id):
         return 0
-    mm_ids = [p.mental_model_id for p in pages if p.kind == "page" and p.mental_model_id]
+    mm_ids = [OracleLiteralStr(p.mental_model_id) for p in pages if p.kind == "page" and p.mental_model_id]
     if not mm_ids:
         return 0
 
@@ -1168,7 +1174,7 @@ async def _index_restored_pages(
             f"SELECT id, name, content, tags, last_refreshed_at FROM {fq_table('mental_models')} "
             f"WHERE bank_id = $1 AND id = ANY($2::text[])",
             OracleLiteralStr(bank_id),
-            [OracleLiteralStr(mm_id) for mm_id in mm_ids],
+            mm_ids,
         )
     # The store round trip below runs with the connection released.
     entries = [
@@ -1682,8 +1688,7 @@ async def _restore_bank(
             # does not merge. Merging would silently mix the archive's config/mental
             # models/webhooks with whatever is already there (and global-unique ids
             # like webhooks/directives would collide).
-            lit_bank_id = OracleLiteralStr(bank_id)
-            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", lit_bank_id):
+            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", OracleLiteralStr(bank_id)):
                 raise BankRestoreRefusedError(
                     f"Target bank '{bank_id}' already exists; import-bank restores into a fresh bank "
                     f"(it is not a merge). Delete the bank first, or pass a different target bank id."
@@ -1704,7 +1709,7 @@ async def _restore_bank(
             else:
                 created = await bank_utils.create_bank_row_on_conn(conn, bank_id, ops=ops)
             internal_id = await conn.fetchval(
-                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", lit_bank_id
+                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", OracleLiteralStr(bank_id)
             )
             if internal_id is None:
                 raise BankRestoreRefusedError("The archive's bank config carries no bank row to restore.")

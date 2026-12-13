@@ -65,18 +65,20 @@ class _CapturingConn:
         self.executemany_calls.append((query, list(rows)))
 
 
-def _page_row(page_id: str, parent_id: str | None, *, kind: str = "folder", managed=0, sort_order=0) -> dict:
-    return {
+def _page_row(page_id: str, parent_id: str | None, **overrides: object) -> dict:
+    row: dict[str, object] = {
         "id": page_id,
         "parent_id": parent_id,
-        "kind": kind,
+        "kind": "folder",
         "name": f"name-{page_id}",
         "mental_model_id": None,
-        "sort_order": sort_order,
-        "managed": managed,
+        "sort_order": 0,
+        "managed": 0,
         "created_at": _NOW,
         "updated_at": _NOW,
     }
+    row.update(overrides)
+    return row
 
 
 def _load_pages_sql(rows: list[dict] | None = None, bank_id: str = _UUID_BANK) -> tuple[str, tuple, list]:
