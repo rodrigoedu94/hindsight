@@ -22,9 +22,10 @@ ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
 _EQ_TRUE_RE = re.compile(r"(?<![<>:=])=\s*TRUE\b", re.IGNORECASE)
 _EQ_FALSE_RE = re.compile(r"(?<![<>:=])=\s*FALSE\b", re.IGNORECASE)
 _UUID_STR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
-_SQL_TEXT_OR_COMMENT_RE = re.compile(
+_SQL_PROTECTED_SPAN_RE = re.compile(
     r"(?<![\w$#])[nN]?[qQ]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|([^\s\[{(<]).*?\1)'"
     r"|'(?:''|[^'])*'"
+    r'|"(?:""|[^"])*"'
     r"|--[^\n]*"
     r"|/\*.*?\*/",
     re.DOTALL,
@@ -38,13 +39,13 @@ class OracleLiteralList(str):
 
 
 def rewrite_boolean_eq_literals(query: str) -> str:
-    """Rewrite ``= TRUE`` / ``= FALSE`` to ``= 1`` / ``= 0`` outside SQL literals and comments."""
+    """Rewrite ``= TRUE`` / ``= FALSE`` to ``= 1`` / ``= 0`` outside literals, quoted identifiers and comments."""
     lowered = query.lower()
     if "true" not in lowered and "false" not in lowered:
         return query
     parts: list[str] = []
     pos = 0
-    for match in _SQL_TEXT_OR_COMMENT_RE.finditer(query):
+    for match in _SQL_PROTECTED_SPAN_RE.finditer(query):
         segment = query[pos : match.start()]
         if segment:
             parts.append(_EQ_FALSE_RE.sub("= 0", _EQ_TRUE_RE.sub("= 1", segment)))

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from hindsight_api.admin.rename_oracle import (
     rename_bank_oracle,
     run_rename_bank_oracle,
 )
+from hindsight_api.engine.db import oracle as oracle_db
 from hindsight_api.engine.db.oracle import OracleLiteralStr
 from hindsight_api.engine.memories.pg import admin as pg_admin
 
@@ -35,8 +37,9 @@ _RE_ROW_MOVEMENT = re.compile(r'^ALTER TABLE (?:"[^"]+"\.)?"([^"]+)" (ENABLE|DIS
 _RE_DROP_FK = re.compile(r'^ALTER TABLE (?:"[^"]+"\.)?"([^"]+)" DROP CONSTRAINT "([^"]+)"$')
 _RE_ADD_FK = re.compile(
     r'^ALTER TABLE (?:"[^"]+"\.)?"([^"]+)" ADD CONSTRAINT "([^"]+)" '
-    r'FOREIGN KEY \(([^)]+)\) REFERENCES (?:"[^"]+"\.)?"([^"]+)" \(([^)]+)\)'
-    r"(?: ON DELETE (CASCADE|SET NULL))? (DEFERRABLE INITIALLY IMMEDIATE|NOT DEFERRABLE)(?: (DISABLE))?$"
+    r'FOREIGN KEY \(([^)]+)\) REFERENCES (?:"([^"]+)"\.)?"([^"]+)" \(([^)]+)\)'
+    r"(?: ON DELETE (CASCADE|SET NULL))? (DEFERRABLE INITIALLY IMMEDIATE|NOT DEFERRABLE) "
+    r"(RELY|NORELY) (ENABLE|DISABLE) (VALIDATE|NOVALIDATE)$"
 )
 _RE_UPDATE_BANK = re.compile(r'^UPDATE "([^"]+)" SET BANK_ID = \$1 WHERE BANK_ID = \$2$')
 
@@ -116,8 +119,8 @@ def test_oracle_fk_ddl_builder_preserves_composite_columns_delete_rules_and_stat
     assert fk_cascade.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE") == (
         'ALTER TABLE "KB_PASSAGE_VECTORS" ADD CONSTRAINT "FK_KB_PVEC_PASSAGE" '
         'FOREIGN KEY ("BANK_ID", "DOCUMENT_ID", "IDX") '
-        'REFERENCES "KB_PASSAGES" ("BANK_ID", "DOCUMENT_ID", "IDX") '
-        "ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE"
+        'REFERENCES "HINDSIGHT"."KB_PASSAGES" ("BANK_ID", "DOCUMENT_ID", "IDX") '
+        "ON DELETE CASCADE DEFERRABLE INITIALLY IMMEDIATE NORELY ENABLE VALIDATE"
     )
 
     fk_no_action = OracleForeignKey(
@@ -130,27 +133,49 @@ def test_oracle_fk_ddl_builder_preserves_composite_columns_delete_rules_and_stat
         delete_rule="NO ACTION",
         status="DISABLED",
         owner="TENANT_A",
+        validated="NOT VALIDATED",
     )
     ddl = fk_no_action.add_constraint_sql("NOT DEFERRABLE")
     assert "ON DELETE" not in ddl
     assert '"TENANT_A"."AUDIT_LOG"' in ddl
     assert 'REFERENCES "TENANT_A"."BANKS"' in ddl
-    assert ddl.endswith("NOT DEFERRABLE DISABLE")
+    assert ddl.endswith("NOT DEFERRABLE NORELY DISABLE NOVALIDATE")
+
+
+def _fk_meta(columns: tuple[str, ...], r_table: str, r_columns: tuple[str, ...], **overrides: Any) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "columns": columns,
+        "r_owner": "HINDSIGHT",
+        "r_table_name": r_table,
+        "r_columns": r_columns,
+        "delete_rule": "CASCADE",
+        "status": "ENABLED",
+        "validated": "VALIDATED",
+        "rely": None,
+        "deferrable": "NOT DEFERRABLE",
+    }
+    meta.update(overrides)
+    return meta
 
 
 @dataclass
 class _StatefulOracleRenameHarness:
-    """In-memory Oracle DDL/DML engine tracking FKs, row movement, tx state, and table rows."""
+    """In-memory Oracle session: FK catalog, row movement, tx state, rows, implicit DDL commits."""
 
     fks: dict[tuple[str, str], dict[str, Any]]
     tables: dict[str, dict[str, Any]]
     rows: dict[str, list[dict[str, Any]]]
-    fail_on_sql_substring: str | None = None
-    fail_exc: Exception | None = None
+    failures: list[tuple[str, BaseException]] = field(default_factory=list)
+    fail_commit: BaseException | None = None
+    fail_rollback: BaseException | None = None
+    before_execute: Callable[[str], Awaitable[None]] | None = None
+    executed: list[str] = field(default_factory=list)
     constraints_deferred: bool = False
     ddl_lock_timeout: int | None = None
     commits: int = 0
     rollbacks: int = 0
+    implicit_commits: int = 0
+    closed: bool = False
     _tx_snapshot: dict[str, list[dict[str, Any]]] | None = None
 
     @property
@@ -162,21 +187,34 @@ class _StatefulOracleRenameHarness:
             self._tx_snapshot = {t: [dict(r) for r in rs] for t, rs in self.rows.items()}
 
     async def commit(self) -> None:
+        if self.fail_commit is not None:
+            raise self.fail_commit
         self.commits += 1
         self.constraints_deferred = False
         self._tx_snapshot = None
 
     async def rollback(self) -> None:
+        if self.fail_rollback is not None:
+            raise self.fail_rollback
         self.rollbacks += 1
         if self._tx_snapshot is not None:
             self.rows = self._tx_snapshot
             self._tx_snapshot = None
         self.constraints_deferred = False
 
-    def _fk_catalog_rows(self) -> list[dict[str, Any]]:
+    async def close(self) -> None:
+        """Closing an Oracle session rolls back its uncommitted transaction server-side."""
+        self.closed = True
+        if self._tx_snapshot is not None:
+            self.rows = self._tx_snapshot
+            self._tx_snapshot = None
+
+    def _fk_catalog_rows(self, *, rigid_only: bool) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for (tbl, cname), meta in sorted(self.fks.items()):
-            if meta["deferrable"] != "NOT DEFERRABLE" or "BANK_ID" not in meta["columns"]:
+            if "BANK_ID" not in meta["columns"]:
+                continue
+            if rigid_only and meta["deferrable"] != "NOT DEFERRABLE":
                 continue
             for pos, (col, rcol) in enumerate(zip(meta["columns"], meta["r_columns"], strict=True), start=1):
                 out.append(
@@ -185,6 +223,9 @@ class _StatefulOracleRenameHarness:
                         "constraint_name": cname,
                         "delete_rule": meta["delete_rule"],
                         "status": meta["status"],
+                        "validated": meta["validated"],
+                        "rely": meta["rely"],
+                        "deferrable": meta["deferrable"],
                         "r_owner": meta["r_owner"],
                         "r_table_name": meta["r_table_name"],
                         "column_name": col,
@@ -195,9 +236,10 @@ class _StatefulOracleRenameHarness:
         return out
 
     async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+        assert not self.closed, "query on a closed session"
         upper = " ".join(query.split()).upper()
         if "FROM USER_CONSTRAINTS C" in upper or "FROM ALL_CONSTRAINTS C" in upper:
-            return self._fk_catalog_rows()
+            return self._fk_catalog_rows(rigid_only="C.DEFERRABLE = 'NOT DEFERRABLE'" in upper)
         if "FROM USER_TAB_COLUMNS C" in upper or "FROM ALL_TAB_COLUMNS C" in upper:
             return [
                 {
@@ -235,18 +277,20 @@ class _StatefulOracleRenameHarness:
                 assert all(r["bank_id"] in live_banks for r in trows), f"Orphan FK row in {tname}"
 
     def _exec_add_fk(self, match: re.Match[str]) -> str:
-        tbl, cname, cols_s, rtbl, rcols_s, del_rule, defer_clause, disabled = match.groups()
+        tbl, cname, cols_s, r_owner, rtbl, rcols_s, del_rule, defer_clause, rely, enable, validate = match.groups()
         key = (tbl, cname)
         assert key not in self.fks, f"Duplicate FK {key}"
-        self.fks[key] = {
-            "columns": tuple(c.strip().strip('"') for c in cols_s.split(",")),
-            "r_owner": "HINDSIGHT",
-            "r_table_name": rtbl,
-            "r_columns": tuple(c.strip().strip('"') for c in rcols_s.split(",")),
-            "delete_rule": del_rule or "NO ACTION",
-            "status": "DISABLED" if disabled else "ENABLED",
-            "deferrable": "DEFERRABLE" if defer_clause.startswith("DEFERRABLE") else "NOT DEFERRABLE",
-        }
+        self.fks[key] = _fk_meta(
+            tuple(c.strip().strip('"') for c in cols_s.split(",")),
+            rtbl,
+            tuple(c.strip().strip('"') for c in rcols_s.split(",")),
+            r_owner=r_owner or "HINDSIGHT",
+            delete_rule=del_rule or "NO ACTION",
+            status="ENABLED" if enable == "ENABLE" else "DISABLED",
+            validated="VALIDATED" if validate == "VALIDATE" else "NOT VALIDATED",
+            rely="RELY" if rely == "RELY" else None,
+            deferrable="DEFERRABLE" if defer_clause.startswith("DEFERRABLE") else "NOT DEFERRABLE",
+        )
         return "ALTER 0"
 
     def _exec_update_bank(self, tname: str, args: tuple[Any, ...]) -> str:
@@ -267,6 +311,10 @@ class _StatefulOracleRenameHarness:
         if m_timeout := _RE_TIMEOUT.match(upper):
             self.ddl_lock_timeout = int(m_timeout.group(1))
             return "ALTER 0"
+        if upper.startswith("ALTER TABLE") and self._tx_snapshot is not None:
+            # Oracle commits the session's pending transaction before any DDL.
+            self.implicit_commits += 1
+            self._tx_snapshot = None
         if m_rm := _RE_ROW_MOVEMENT.match(upper):
             self.tables[m_rm.group(1)]["row_movement"] = m_rm.group(2) == "ENABLE"
             return "ALTER 0"
@@ -298,47 +346,33 @@ class _StatefulOracleRenameHarness:
             return self._exec_update_bank(m_upd.group(1), args)
         return None
 
-    async def execute(self, query: str, *args: Any) -> str:
-        upper = " ".join(query.split()).upper()
-        if self.fail_on_sql_substring and self.fail_on_sql_substring in upper:
-            assert self.fail_exc is not None
-            raise self.fail_exc
+    def _raise_if_injected_failure(self, upper: str) -> None:
+        for pattern, exc in self.failures:
+            if re.search(pattern, upper):
+                raise exc
+
+    def _dispatch_statement(self, query: str, upper: str, args: tuple[Any, ...]) -> str:
         for result in (self._exec_ddl(upper), self._exec_constraints_mode(upper), self._exec_dml(upper, args)):
             if result is not None:
                 return result
         raise AssertionError(f"Unexpected execute: {query} {args}")
 
+    async def execute(self, query: str, *args: Any) -> str:
+        assert not self.closed, "statement on a closed session"
+        upper = " ".join(query.split()).upper()
+        self.executed.append(upper)
+        if self.before_execute is not None:
+            await self.before_execute(upper)
+        self._raise_if_injected_failure(upper)
+        return self._dispatch_statement(query, upper, args)
+
 
 def _make_rename_harness() -> _StatefulOracleRenameHarness:
     return _StatefulOracleRenameHarness(
         fks={
-            ("DOCUMENTS", "FK_DOCUMENTS_BANK"): {
-                "columns": ("BANK_ID",),
-                "r_owner": "HINDSIGHT",
-                "r_table_name": "BANKS",
-                "r_columns": ("BANK_ID",),
-                "delete_rule": "CASCADE",
-                "status": "ENABLED",
-                "deferrable": "NOT DEFERRABLE",
-            },
-            ("MEMORY_UNITS", "FK_MU_DOCUMENT"): {
-                "columns": ("DOCUMENT_ID", "BANK_ID"),
-                "r_owner": "HINDSIGHT",
-                "r_table_name": "DOCUMENTS",
-                "r_columns": ("ID", "BANK_ID"),
-                "delete_rule": "CASCADE",
-                "status": "ENABLED",
-                "deferrable": "NOT DEFERRABLE",
-            },
-            ("BANK_ALIASES", "FK_BANK_ALIASES_BANK"): {
-                "columns": ("BANK_ID",),
-                "r_owner": "HINDSIGHT",
-                "r_table_name": "BANKS",
-                "r_columns": ("BANK_ID",),
-                "delete_rule": "CASCADE",
-                "status": "ENABLED",
-                "deferrable": "NOT DEFERRABLE",
-            },
+            ("DOCUMENTS", "FK_DOCUMENTS_BANK"): _fk_meta(("BANK_ID",), "BANKS", ("BANK_ID",)),
+            ("MEMORY_UNITS", "FK_MU_DOCUMENT"): _fk_meta(("DOCUMENT_ID", "BANK_ID"), "DOCUMENTS", ("ID", "BANK_ID")),
+            ("BANK_ALIASES", "FK_BANK_ALIASES_BANK"): _fk_meta(("BANK_ID",), "BANKS", ("BANK_ID",)),
         },
         tables={
             "ASYNC_OPERATIONS": {"partitioned": False, "row_movement": False},
@@ -412,8 +446,12 @@ async def test_rename_bank_oracle_restores_fks_on_preconditions_and_mid_prepare_
         await rename_bank_oracle(harness, _ctx(harness, UUID_BANK_A, "taken-by-other", dry_run=False))
     assert harness.fks == fks_before
 
-    harness.fail_on_sql_substring = 'DROP CONSTRAINT "FK_DOCUMENTS_BANK"'
-    harness.fail_exc = RuntimeError("ORA-00054: resource busy and acquire with NOWAIT specified or timeout expired")
+    harness.failures = [
+        (
+            'DROP CONSTRAINT "FK_DOCUMENTS_BANK"',
+            RuntimeError("ORA-00054: resource busy and acquire with NOWAIT specified or timeout expired"),
+        )
+    ]
     with pytest.raises(RenameBankError, match="could not lock the bank tables"):
         await rename_bank_oracle(harness, _ctx(harness, UUID_BANK_A, "new", dry_run=False))
     assert harness.fks == fks_before
@@ -568,7 +606,9 @@ async def test_run_rename_bank_oracle_disables_parallel_dml_and_skips_pg_vector_
             return raw_conn
 
     raw_conn = _FakeRawConn()
-    monkeypatch.setattr(rename_oracle, "_import_oracledb", lambda: _FakeOracledb())
+    fake_oracledb = _FakeOracledb()
+    monkeypatch.setattr(rename_oracle, "_import_oracledb", lambda: fake_oracledb)
+    monkeypatch.setattr(oracle_db, "_import_oracledb", lambda: fake_oracledb)
 
     async def _fake_rename(*_args: Any, **_kwargs: Any) -> dict[str, int]:
         return {"banks": 1}

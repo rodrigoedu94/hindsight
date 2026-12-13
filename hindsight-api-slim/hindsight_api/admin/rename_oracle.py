@@ -9,12 +9,21 @@ row movement on partitioned tables) before the rename transaction, executes the
 whole rename atomically under ``SET CONSTRAINTS ALL DEFERRED`` / ``IMMEDIATE``,
 and restores the original ``NOT DEFERRABLE`` constraints and row movement in
 ``finally``.
+
+Every DDL statement is recorded before it runs, the restore runs to completion even
+when the caller is cancelled, and the restored FKs are checked against the catalog:
+a restore that cannot be proven raises :class:`OracleSchemaRestoreError`. Oracle
+commits a session's pending transaction before any DDL, so when the rename
+transaction's commit or rollback fails, the restore DDL runs on a fresh session
+after the original one is closed (which rolls its pending work back).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any
+import asyncio
+from collections.abc import Coroutine
+from dataclasses import dataclass, field
+from typing import Any, Protocol
 
 import typer
 
@@ -33,10 +42,53 @@ from ..schema_context import _current_schema
 
 _DDL_LOCK_TIMEOUT_SECONDS = 5
 _ORACLE_LOCK_TIMEOUT_CODES = ("ORA-00054", "ORA-30006")
+_FK_RESTORE_ATTEMPTS = 2
+_SUPPORTED_FK_STATES: dict[str, tuple[str, ...]] = {
+    "delete_rule": ("NO ACTION", "CASCADE", "SET NULL"),
+    "status": ("ENABLED", "DISABLED"),
+    "validated": ("VALIDATED", "NOT VALIDATED"),
+    "rely": ("RELY", ""),
+}
 
 
 class RenameBankError(Exception):
     """A rename-bank precondition failed; nothing was changed."""
+
+
+class OracleSessionTaintedError(RuntimeError):
+    """The rename transaction's commit or rollback failed, so its session may still hold pending DML."""
+
+
+class OracleSchemaRestoreError(RuntimeError):
+    """CRITICAL: the rename could not prove the schema is back as it found it; manual DDL is required."""
+
+
+@dataclass(frozen=True, slots=True)
+class OracleAdminSession:
+    """An open admin Oracle session pairing the wrapper connection and raw driver connection."""
+
+    conn: Any
+    raw_conn: Any
+
+
+@dataclass(frozen=True, slots=True)
+class _OracleSessionSchema:
+    """Resolved Oracle tenant owner (``None`` for session user) and display label."""
+
+    owner: str | None
+    label: str
+
+
+class OracleAdminSessions(Protocol):
+    """Opens extra admin sessions; ``close`` on a session that is already closed is a no-op."""
+
+    async def open(self) -> OracleAdminSession:
+        """Open a fresh admin session."""
+        ...
+
+    async def close(self, raw_conn: Any) -> None:
+        """Close ``raw_conn``; Oracle rolls back its uncommitted work."""
+        ...
 
 
 def _quote_oracle_ident(ident: str) -> str:
@@ -77,6 +129,7 @@ class OracleRenameContext:
     old_bank_id: str
     new_bank_id: str
     dry_run: bool = False
+    sessions: OracleAdminSessions | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,16 +156,37 @@ class OracleForeignKey:
     delete_rule: str
     status: str
     owner: str | None = None
+    validated: str = "VALIDATED"
+    rely: str = ""
+    deferrable: str = "NOT DEFERRABLE"
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return (self.table_name, self.constraint_name)
+
+    def unsupported_state(self) -> str | None:
+        """Name the first catalog attribute this module cannot reproduce in DDL, if any."""
+        for attr, allowed in _SUPPORTED_FK_STATES.items():
+            value = getattr(self, attr)
+            if value not in allowed:
+                return f"{attr}={value!r}"
+        return None
 
     def table_ref(self) -> str:
         quoted = _quote_oracle_ident(self.table_name)
         return f"{_quote_oracle_ident(self.owner)}.{quoted}" if self.owner else quoted
 
     def ref_table_ref(self) -> str:
+        # The catalog's R_OWNER is the parent's true owner; an unqualified name would
+        # resolve against the session schema and could point at another table.
         quoted = _quote_oracle_ident(self.r_table_name)
-        if self.owner and self.r_owner:
-            return f"{_quote_oracle_ident(self.r_owner)}.{quoted}"
-        return quoted
+        return f"{_quote_oracle_ident(self.r_owner)}.{quoted}" if self.r_owner else quoted
+
+    def state_clause(self) -> str:
+        rely = "RELY" if self.rely == "RELY" else "NORELY"
+        enable = "DISABLE" if self.status == "DISABLED" else "ENABLE"
+        validate = "VALIDATE" if self.validated == "VALIDATED" else "NOVALIDATE"
+        return f"{rely} {enable} {validate}"
 
     def drop_constraint_sql(self) -> str:
         return f"ALTER TABLE {self.table_ref()} DROP CONSTRAINT {_quote_oracle_ident(self.constraint_name)}"
@@ -121,11 +195,10 @@ class OracleForeignKey:
         child_cols = ", ".join(_quote_oracle_ident(col) for col in self.columns)
         parent_cols = ", ".join(_quote_oracle_ident(col) for col in self.r_columns)
         on_delete = f" ON DELETE {self.delete_rule}" if self.delete_rule in ("CASCADE", "SET NULL") else ""
-        state = " DISABLE" if self.status == "DISABLED" else ""
         return (
             f"ALTER TABLE {self.table_ref()} ADD CONSTRAINT {_quote_oracle_ident(self.constraint_name)} "
             f"FOREIGN KEY ({child_cols}) REFERENCES {self.ref_table_ref()} ({parent_cols})"
-            f"{on_delete} {deferrability}{state}"
+            f"{on_delete} {deferrability} {self.state_clause()}"
         )
 
 
@@ -147,11 +220,14 @@ class OracleBankTable:
         return f"{_quote_oracle_ident(self.owner)}.{quoted}" if self.owner else quoted
 
 
-_USER_RIGID_BANK_ID_FKS_SQL = """
+_USER_BANK_ID_FKS_SQL = """
     SELECT c.table_name,
            c.constraint_name,
            c.delete_rule,
            c.status,
+           c.validated,
+           c.rely,
+           c.deferrable,
            c.r_owner,
            r.table_name AS r_table_name,
            cc.column_name,
@@ -169,22 +245,22 @@ _USER_RIGID_BANK_ID_FKS_SQL = """
      AND rcc.constraint_name = r.constraint_name
      AND rcc.position = cc.position
     WHERE c.constraint_type = 'R'
-      AND c.deferrable = 'NOT DEFERRABLE'
       AND EXISTS (
           SELECT 1
           FROM user_cons_columns bc
           WHERE bc.constraint_name = c.constraint_name
             AND bc.table_name = c.table_name
             AND bc.column_name = 'BANK_ID'
-      )
-    ORDER BY c.table_name, c.constraint_name, cc.position
-"""
+      )"""
 
-_ALL_RIGID_BANK_ID_FKS_SQL = """
+_ALL_BANK_ID_FKS_SQL = """
     SELECT c.table_name,
            c.constraint_name,
            c.delete_rule,
            c.status,
+           c.validated,
+           c.rely,
+           c.deferrable,
            c.r_owner,
            r.table_name AS r_table_name,
            cc.column_name,
@@ -204,7 +280,6 @@ _ALL_RIGID_BANK_ID_FKS_SQL = """
      AND rcc.position = cc.position
     WHERE c.owner = $1
       AND c.constraint_type = 'R'
-      AND c.deferrable = 'NOT DEFERRABLE'
       AND EXISTS (
           SELECT 1
           FROM all_cons_columns bc
@@ -212,9 +287,10 @@ _ALL_RIGID_BANK_ID_FKS_SQL = """
             AND bc.constraint_name = c.constraint_name
             AND bc.table_name = c.table_name
             AND bc.column_name = 'BANK_ID'
-      )
-    ORDER BY c.table_name, c.constraint_name, cc.position
-"""
+      )"""
+
+_RIGID_FK_FILTER = "\n      AND c.deferrable = 'NOT DEFERRABLE'"
+_FK_ORDER_BY = "\n    ORDER BY c.table_name, c.constraint_name, cc.position\n"
 
 _USER_BANK_ID_TABLES_SQL = """
     SELECT c.table_name, t.partitioned, t.row_movement
@@ -240,48 +316,64 @@ _ALL_BANK_ID_TABLES_SQL = """
 """
 
 
+def _upper_str(row: Any, key: str, default: str = "") -> str:
+    raw = row[key]
+    return str(raw).upper() if raw else default
+
+
+def _fk_from_rows(head: Any, column_pairs: list[tuple[str, str]], owner: str | None) -> OracleForeignKey:
+    rely = _upper_str(head, "rely")
+    return OracleForeignKey(
+        table_name=str(head["table_name"]),
+        constraint_name=str(head["constraint_name"]),
+        columns=tuple(col for col, _ in column_pairs),
+        r_owner=str(head["r_owner"] or ""),
+        r_table_name=str(head["r_table_name"]),
+        r_columns=tuple(r_col for _, r_col in column_pairs),
+        delete_rule=_upper_str(head, "delete_rule", "NO ACTION"),
+        status=_upper_str(head, "status", "ENABLED"),
+        owner=owner,
+        validated=_upper_str(head, "validated", "VALIDATED"),
+        rely="" if rely == "NORELY" else rely,
+        deferrable=_upper_str(head, "deferrable", "NOT DEFERRABLE"),
+    )
+
+
 def _group_foreign_keys(rows: list[Any], *, owner: str | None = None) -> list[OracleForeignKey]:
-    grouped: dict[tuple[str, str], dict[str, Any]] = {}
+    heads: dict[tuple[str, str], Any] = {}
+    pairs: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for row in rows:
         key = (str(row["table_name"]), str(row["constraint_name"]))
-        entry = grouped.get(key)
-        if entry is None:
-            entry = {
-                "table_name": str(row["table_name"]),
-                "constraint_name": str(row["constraint_name"]),
-                "delete_rule": str(row["delete_rule"] or "NO ACTION").upper(),
-                "status": str(row["status"] or "ENABLED").upper(),
-                "r_owner": str(row["r_owner"] or ""),
-                "r_table_name": str(row["r_table_name"]),
-                "columns": [],
-                "r_columns": [],
-            }
-            grouped[key] = entry
-        entry["columns"].append(str(row["column_name"]))
-        entry["r_columns"].append(str(row["r_column_name"]))
-    return [
-        OracleForeignKey(
-            table_name=item["table_name"],
-            constraint_name=item["constraint_name"],
-            columns=tuple(item["columns"]),
-            r_owner=item["r_owner"],
-            r_table_name=item["r_table_name"],
-            r_columns=tuple(item["r_columns"]),
-            delete_rule=item["delete_rule"],
-            status=item["status"],
-            owner=owner,
-        )
-        for item in grouped.values()
-    ]
+        heads.setdefault(key, row)
+        pairs.setdefault(key, []).append((str(row["column_name"]), str(row["r_column_name"])))
+    return [_fk_from_rows(heads[key], column_pairs, owner) for key, column_pairs in pairs.items()]
+
+
+async def _fetch_bank_id_fks(conn: Any, owner: str | None, *, rigid_only: bool) -> list[OracleForeignKey]:
+    base_sql = _USER_BANK_ID_FKS_SQL if owner is None else _ALL_BANK_ID_FKS_SQL
+    sql = base_sql + (_RIGID_FK_FILTER if rigid_only else "") + _FK_ORDER_BY
+    rows = await (conn.fetch(sql) if owner is None else conn.fetch(sql, OracleLiteralStr(owner)))
+    return _group_foreign_keys(rows, owner=owner)
 
 
 async def fetch_rigid_bank_id_fks(conn: Any, *, owner: str | None = None) -> list[OracleForeignKey]:
     """Discover all ``NOT DEFERRABLE`` foreign keys whose columns include ``BANK_ID``."""
-    if owner is None:
-        rows = await conn.fetch(_USER_RIGID_BANK_ID_FKS_SQL)
-    else:
-        rows = await conn.fetch(_ALL_RIGID_BANK_ID_FKS_SQL, OracleLiteralStr(owner))
-    return _group_foreign_keys(rows, owner=owner)
+    return await _fetch_bank_id_fks(conn, owner, rigid_only=True)
+
+
+async def _current_bank_id_fks(conn: Any, owner: str | None) -> dict[tuple[str, str], OracleForeignKey]:
+    return {fk.key: fk for fk in await _fetch_bank_id_fks(conn, owner, rigid_only=False)}
+
+
+def _require_supported_fks(fks: list[OracleForeignKey]) -> None:
+    """Refuse, before any DDL, FKs whose catalog state the drop/re-add cycle cannot reproduce."""
+    unsupported = [
+        f"{fk.table_name}.{fk.constraint_name} ({reason})" for fk in fks if (reason := fk.unsupported_state())
+    ]
+    if unsupported:
+        raise RenameBankError(
+            f"cannot recreate foreign key(s) faithfully: {', '.join(unsupported)}; nothing was changed"
+        )
 
 
 async def fetch_bank_id_tables(conn: Any, *, owner: str | None = None) -> list[OracleBankTable]:
@@ -301,18 +393,31 @@ async def fetch_bank_id_tables(conn: Any, *, owner: str | None = None) -> list[O
     ]
 
 
-async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], flipped: list[OracleForeignKey]) -> None:
-    """Recreate each rigid FK as ``DEFERRABLE INITIALLY IMMEDIATE``, recording each flipped FK in place."""
+@dataclass(slots=True)
+class _SchemaRestorePlan:
+    """DDL the rename must undo, recorded *before* each statement runs so no outcome can hide it."""
+
+    owner: str | None
+    fks: list[OracleForeignKey] = field(default_factory=list)
+    row_movement: list[OracleBankTable] = field(default_factory=list)
+    session_tainted: bool = False
+
+    def manual_restore_sql(self) -> list[str]:
+        fk_sql = [
+            f"{fk.drop_constraint_sql()} (only if it exists); {fk.add_constraint_sql('NOT DEFERRABLE')}"
+            for fk in self.fks
+        ]
+        return fk_sql + [f"ALTER TABLE {tbl.table_ref()} DISABLE ROW MOVEMENT" for tbl in self.row_movement]
+
+
+async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], touched: list[OracleForeignKey]) -> None:
+    """Recreate each rigid FK as ``DEFERRABLE INITIALLY IMMEDIATE``, recording it in ``touched`` before its DROP."""
     for fk in rigid:
-        dropped = False
+        touched.append(fk)
         try:
             await conn.execute(fk.drop_constraint_sql())
-            dropped = True
             await conn.execute(fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"))
-            flipped.append(fk)
         except Exception as exc:
-            if dropped:
-                await _best_effort_readd_fk(conn, fk, "NOT DEFERRABLE")
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
                     f"could not lock the bank tables within {_DDL_LOCK_TIMEOUT_SECONDS}s to prepare the rename; "
@@ -321,36 +426,56 @@ async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], flipped:
             raise
 
 
-async def _best_effort_readd_fk(conn: Any, fk: OracleForeignKey, deferrability: str) -> None:
-    try:
-        await conn.execute(fk.add_constraint_sql(deferrability))
-    except Exception as restore_exc:  # noqa: BLE001
-        typer.echo(
-            f"Warning: could not restore {deferrability} on {fk.table_name}.{fk.constraint_name} ({restore_exc}). "
-            f"Run manually: {fk.add_constraint_sql(deferrability)}",
-            err=True,
-        )
+async def _converge_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> None:
+    """Bring ``fk`` back to its original definition from whatever state the catalog shows (idempotent)."""
+    current = (await _current_bank_id_fks(conn, owner)).get(fk.key)
+    if current == fk:
+        return
+    if current is not None:
+        await conn.execute(fk.drop_constraint_sql())
+    await conn.execute(fk.add_constraint_sql("NOT DEFERRABLE"))
 
 
-async def _restore_oracle_fks(conn: Any, flipped: list[OracleForeignKey]) -> None:
-    """Restore flipped FKs back to ``NOT DEFERRABLE`` without masking the rename outcome."""
-    failed: list[str] = []
-    for fk in flipped:
-        dropped = False
+async def _restore_single_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> str | None:
+    """Retry restoring ``fk`` up to ``_FK_RESTORE_ATTEMPTS`` times, returning the last error if all fail."""
+    last_error: str | None = None
+    for _attempt in range(_FK_RESTORE_ATTEMPTS):
         try:
-            await conn.execute(fk.drop_constraint_sql())
-            dropped = True
-            await conn.execute(fk.add_constraint_sql("NOT DEFERRABLE"))
-        except Exception as exc:  # noqa: BLE001
-            failed.append(f"{fk.table_name}.{fk.constraint_name} ({exc})")
-            if dropped:
-                await _best_effort_readd_fk(conn, fk, "DEFERRABLE INITIALLY IMMEDIATE")
-    if failed:
-        typer.echo(
-            f"Warning: could not restore NOT DEFERRABLE on {', '.join(failed)}. "
-            "Restore by dropping and re-adding each constraint as NOT DEFERRABLE.",
-            err=True,
+            await _converge_fk(conn, fk, owner)
+            return None
+        except Exception as exc:  # noqa: BLE001 - every failure is re-checked in the catalog below
+            last_error = repr(exc)
+    return last_error
+
+
+async def _restore_oracle_fks(conn: Any, plan: _SchemaRestorePlan) -> None:
+    """Restore every touched FK, then prove each one against the catalog or raise a critical error."""
+    errors: dict[tuple[str, str], str] = {}
+    for fk in reversed(plan.fks):
+        error = await _restore_single_fk(conn, fk, plan.owner)
+        if error is not None:
+            errors[fk.key] = error
+    try:
+        current = await _current_bank_id_fks(conn, plan.owner)
+    except Exception as exc:
+        raise OracleSchemaRestoreError(_restore_failure_message(plan.fks, errors)) from exc
+    broken = [fk for fk in plan.fks if current.get(fk.key) != fk]
+    if broken:
+        raise OracleSchemaRestoreError(_restore_failure_message(broken, errors))
+
+
+def _restore_failure_message(broken: list[OracleForeignKey], errors: dict[tuple[str, str], str]) -> str:
+    lines = [
+        f"CRITICAL: could not prove {len(broken)} foreign key(s) are back to their original NOT DEFERRABLE "
+        "definition. Do not write to these tables until each one is restored manually:"
+    ]
+    for fk in broken:
+        reason = errors.get(fk.key, "catalog definition differs or could not be read")
+        lines.append(
+            f"  {fk.table_name}.{fk.constraint_name} [{reason}]: {fk.drop_constraint_sql()} (only if it exists); "
+            f"{fk.add_constraint_sql('NOT DEFERRABLE')}"
         )
+    return "\n".join(lines)
 
 
 async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled: list[OracleBankTable]) -> None:
@@ -358,9 +483,9 @@ async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled
     for tbl in tables:
         if not tbl.needs_row_movement:
             continue
+        enabled.append(tbl)  # before the DDL: DISABLE on a table that never enabled it is a no-op
         try:
             await conn.execute(f"ALTER TABLE {tbl.table_ref()} ENABLE ROW MOVEMENT")
-            enabled.append(tbl)
         except Exception as exc:
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
@@ -371,7 +496,7 @@ async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled
 
 
 async def _restore_row_movement(conn: Any, enabled: list[OracleBankTable]) -> None:
-    for tbl in enabled:
+    for tbl in reversed(enabled):
         try:
             await conn.execute(f"ALTER TABLE {tbl.table_ref()} DISABLE ROW MOVEMENT")
         except Exception as exc:  # noqa: BLE001
@@ -379,6 +504,70 @@ async def _restore_row_movement(conn: Any, enabled: list[OracleBankTable]) -> No
                 f"Warning: could not restore DISABLE ROW MOVEMENT on {tbl.table_name} ({exc}).",
                 err=True,
             )
+
+
+async def _restore_schema_on(conn: Any, plan: _SchemaRestorePlan) -> None:
+    try:
+        await _restore_oracle_fks(conn, plan)
+    finally:
+        await _restore_row_movement(conn, plan.row_movement)
+
+
+async def _restore_on_clean_session(ctx: OracleRenameContext, plan: _SchemaRestorePlan) -> None:
+    """Discard the tainted DML session and run the restore DDL on a fresh one.
+
+    Oracle commits a session's pending transaction before any DDL, so restore DDL on
+    the session whose rollback failed could commit a dry run. Closing that session
+    rolls its pending work back instead.
+    """
+    sessions = ctx.sessions
+    if sessions is None:
+        raise OracleSchemaRestoreError(
+            "CRITICAL: the rename transaction's outcome is unknown and no clean session is available, so the "
+            "schema was not restored. Run manually on a new session:\n  " + "\n  ".join(plan.manual_restore_sql())
+        )
+    try:
+        await sessions.close(ctx.raw_conn)
+    except Exception as exc:  # noqa: BLE001 - restore DDL waits on the dead session's locks instead
+        typer.echo(f"Warning: closing the tainted rename session failed ({exc!r}).", err=True)
+    try:
+        session = await sessions.open()
+    except Exception as exc:
+        raise OracleSchemaRestoreError(
+            "CRITICAL: could not open a clean session to restore the schema. Run manually:\n  "
+            + "\n  ".join(plan.manual_restore_sql())
+        ) from exc
+    try:
+        await session.conn.execute(f"ALTER SESSION SET DDL_LOCK_TIMEOUT = {_DDL_LOCK_TIMEOUT_SECONDS}")
+        await _restore_schema_on(session.conn, plan)
+    finally:
+        await sessions.close(session.raw_conn)
+
+
+async def _restore_schema(conn: Any, ctx: OracleRenameContext, plan: _SchemaRestorePlan) -> None:
+    if not plan.fks and not plan.row_movement:
+        return
+    if plan.session_tainted:
+        await _restore_on_clean_session(ctx, plan)
+    else:
+        await _restore_schema_on(conn, plan)
+
+
+async def _run_to_completion(coro: Coroutine[Any, Any, None]) -> None:
+    """Await ``coro`` to the end even if the caller is cancelled meanwhile, then re-raise the cancellation.
+
+    A failure of ``coro`` itself outranks the cancellation: it is the critical signal.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    task.result()
+    if cancelled:
+        raise asyncio.CancelledError
 
 
 async def _validate_and_prepare_bank_rows(conn: Any, ctx: OracleRenameContext) -> None:
@@ -405,6 +594,18 @@ async def _validate_and_prepare_bank_rows(conn: Any, ctx: OracleRenameContext) -
         )
 
 
+async def _end_transaction(raw_conn: Any, *, commit: bool) -> None:
+    """Commit or roll back; an unknown outcome taints the session so no DDL may run on it."""
+    try:
+        await (raw_conn.commit() if commit else raw_conn.rollback())
+    except BaseException as exc:
+        action = "commit" if commit else "rollback"
+        raise OracleSessionTaintedError(
+            f"{action} of the rename transaction failed ({exc!r}); its outcome is unknown, so the session is "
+            "closed without running DDL on it"
+        ) from exc
+
+
 async def _move_bank_rows_oracle(conn: Any, ctx: OracleRenameContext, tables: list[OracleBankTable]) -> dict[str, int]:
     """Execute the atomic rename transaction; all bank_id FKs must already be DEFERRABLE."""
     try:
@@ -419,12 +620,9 @@ async def _move_bank_rows_oracle(conn: Any, ctx: OracleRenameContext, tables: li
         )
         await conn.execute("SET CONSTRAINTS ALL IMMEDIATE")
     except BaseException:
-        await ctx.raw_conn.rollback()
+        await _end_transaction(ctx.raw_conn, commit=False)
         raise
-    if ctx.dry_run:
-        await ctx.raw_conn.rollback()
-    else:
-        await ctx.raw_conn.commit()
+    await _end_transaction(ctx.raw_conn, commit=not ctx.dry_run)
     return moved
 
 
@@ -432,16 +630,18 @@ async def rename_bank_oracle(conn: Any, ctx: OracleRenameContext) -> dict[str, i
     """Prepare Oracle FKs/row movement, move all rows of ``ctx.old_bank_id``, and restore schema DDL."""
     await conn.execute(f"ALTER SESSION SET DDL_LOCK_TIMEOUT = {_DDL_LOCK_TIMEOUT_SECONDS}")
     rigid = await fetch_rigid_bank_id_fks(conn, owner=ctx.owner)
+    _require_supported_fks(rigid)
     tables = await fetch_bank_id_tables(conn, owner=ctx.owner)
-    row_movement_toggled: list[OracleBankTable] = []
-    flipped: list[OracleForeignKey] = []
+    plan = _SchemaRestorePlan(owner=ctx.owner)
     try:
-        await _enable_row_movement(conn, tables, row_movement_toggled)
-        await _prepare_oracle_fks(conn, rigid, flipped)
+        await _enable_row_movement(conn, tables, plan.row_movement)
+        await _prepare_oracle_fks(conn, rigid, plan.fks)
         return await _move_bank_rows_oracle(conn, ctx, tables)
+    except OracleSessionTaintedError:
+        plan.session_tainted = True
+        raise
     finally:
-        await _restore_oracle_fks(conn, list(reversed(flipped)))
-        await _restore_row_movement(conn, list(reversed(row_movement_toggled)))
+        await _run_to_completion(_restore_schema(conn, ctx, plan))
 
 
 async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveSpec) -> int:
@@ -493,46 +693,70 @@ async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveS
         await backend.shutdown()
 
 
-async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schema: str) -> tuple[str | None, str]:
+async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schema: str) -> _OracleSessionSchema:
     """Disable parallel DML and resolve optional tenant schema on the admin Oracle session."""
     await _disable_parallel_dml(raw_conn, None)
     session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
     if _is_default_oracle_schema(schema, session_user):
-        return None, session_user or schema
+        return _OracleSessionSchema(owner=None, label=session_user or schema)
     safe_schema = schema.replace('"', '""')
     await conn.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
     active_schema = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL") or schema)
-    return active_schema, active_schema
+    return _OracleSessionSchema(owner=active_schema, label=active_schema)
+
+
+class _OwnedOracleSessions:
+    """Admin Oracle sessions opened for one rename, each closed exactly once."""
+
+    def __init__(self, db_url: str) -> None:
+        self._db_url = db_url
+        self._open: list[Any] = []
+
+    async def open(self) -> OracleAdminSession:
+        raw_conn = await _import_oracledb().connect_async(**_oracle_connect_params(self._db_url))
+        self._open.append(raw_conn)
+        return OracleAdminSession(conn=OracleConnection(raw_conn), raw_conn=raw_conn)
+
+    async def close(self, raw_conn: Any) -> None:
+        remaining = [open_conn for open_conn in self._open if open_conn is not raw_conn]
+        if len(remaining) == len(self._open):
+            return
+        self._open = remaining
+        await raw_conn.close()
+
+    async def close_all(self) -> None:
+        for raw_conn in reversed(self._open):
+            await self.close(raw_conn)
 
 
 async def run_rename_bank_oracle(request: OracleRenameRequest) -> dict[str, int]:
     """Run ``rename-bank`` against an Oracle 26ai database and move its stored files."""
-    oracledb = _import_oracledb()
-    raw_conn = await oracledb.connect_async(**_oracle_connect_params(request.db_url))
-    conn = OracleConnection(raw_conn)
+    sessions = _OwnedOracleSessions(request.db_url)
     try:
-        owner, schema_label = await _configure_oracle_session(conn, raw_conn, request.schema)
+        session = await sessions.open()
+        resolved = await _configure_oracle_session(session.conn, session.raw_conn, request.schema)
         ctx = OracleRenameContext(
-            raw_conn=raw_conn,
-            schema_label=schema_label,
-            owner=owner,
+            raw_conn=session.raw_conn,
+            schema_label=resolved.label,
+            owner=resolved.owner,
             old_bank_id=request.old_bank_id,
             new_bank_id=request.new_bank_id,
             dry_run=request.dry_run,
+            sessions=sessions,
         )
-        moved = await rename_bank_oracle(conn, ctx)
+        moved = await rename_bank_oracle(session.conn, ctx)
         if not request.dry_run:
             spec = OracleFileMoveSpec(
                 db_url=request.db_url,
                 schema=request.schema,
-                oracle_schema=owner,
+                oracle_schema=resolved.owner,
                 old_id=request.old_bank_id,
                 new_id=request.new_bank_id,
             )
-            files = await move_bank_files_oracle(conn, raw_conn, spec)
+            files = await move_bank_files_oracle(session.conn, session.raw_conn, spec)
             typer.echo(f"Stored files: {files} re-keyed under the new bank id")
         # Oracle uses LOCAL partitioned indexes on memory_units rather than PG partial
         # per-bank vector indexes, so there are no partial indexes to rebuild.
         return moved
     finally:
-        await raw_conn.close()
+        await sessions.close_all()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import types
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 
 from hindsight_api.engine import bank_aliases
 from hindsight_api.engine.db import _oracle_helpers
+from hindsight_api.engine.db import oracle as oracle_db
 from hindsight_api.engine.db.oracle import (
     _EQ_FALSE_RE,
     _EQ_TRUE_RE,
@@ -44,6 +46,25 @@ def test_eq_true_false_rewrite_handles_spaces_compact_forms_and_preserves_litera
     assert "q'[flag = TRUE]'" in rewritten
     assert "-- keep = TRUE in line comment" in rewritten
     assert "/* keep = FALSE in block comment */" in rewritten
+
+
+def test_eq_true_false_rewrite_preserves_quoted_identifiers():
+    sql = (
+        'SELECT "Flag = TRUE", "col"" = TRUE", "it\'s = FALSE" '
+        'FROM "tbl = FALSE" '
+        'WHERE "Flag = TRUE" = TRUE AND "is_primary = FALSE" = FALSE '
+        "AND note = 'say \"Flag = TRUE\"' "
+        '-- "Flag = TRUE"\n'
+        "AND active = TRUE"
+    )
+    rewritten, _, _ = _rewrite_pg_to_oracle(sql)
+    assert 'SELECT "Flag = TRUE", "col"" = TRUE", "it\'s = FALSE"' in rewritten
+    assert 'FROM "tbl = FALSE"' in rewritten
+    assert 'WHERE "Flag = TRUE" = 1' in rewritten
+    assert 'AND "is_primary = FALSE" = 0' in rewritten
+    assert "'say \"Flag = TRUE\"'" in rewritten
+    assert '-- "Flag = TRUE"' in rewritten
+    assert "AND active = 1" in rewritten
 
 
 def test_eq_true_false_rewrite_does_not_corrupt_plsql_operators():
@@ -322,6 +343,13 @@ class _FakeOraclePool:
 
 @pytest.mark.asyncio
 async def test_bank_aliases_full_lifecycle_on_oracle_with_uuid_ids(monkeypatch):
+    fake_oracledb = types.SimpleNamespace(
+        DB_TYPE_VARCHAR="VARCHAR",
+        DB_TYPE_NUMBER="NUMBER",
+        DB_TYPE_CLOB="CLOB",
+        DB_TYPE_TIMESTAMP_TZ="TIMESTAMP_TZ",
+    )
+    monkeypatch.setattr(oracle_db, "_import_oracledb", lambda: fake_oracledb)
     monkeypatch.setattr("hindsight_api.engine.schema._is_oracle", lambda: True)
     db = _InMemoryOracleAliasDB(banks={UUID_BANK_A, UUID_BANK_B})
     pool = _FakeOraclePool(db)
