@@ -44,6 +44,7 @@ from ._oracle_helpers import (
     restore_call_timeout,
     session_outcome,
 )
+from ._oracle_query_helpers import decode_expand_list, find_batch_null_timestamp_keys, rewrite_cte_clauses
 from .pool_instrumentation import PoolStats, acquire_conn
 
 
@@ -182,8 +183,6 @@ _ARRAY_OVERLAP_RE = re.compile(r"(\w+(?:\.\w+)?)\s*&&\s*(:\w+)")
 _ARRAY_CONTAINED_BY_RE = re.compile(r"(\w+(?:\.\w+)?)\s*<@\s*(:\w+)")
 _ARRAY_CONTAINS_FIX_RE = re.compile(r"JSON_EXISTS\((\w+(?:\.\w+)?),\s*'\$'\s*PASSING\s*(:\w+)\s*AS\s*cond\)")
 _ILIKE_RE = re.compile(r"(\w+(?:\.\w+)?)\s+ILIKE\s+(:\w+)", re.IGNORECASE)
-_MATERIALIZED_CTE_RE = re.compile(r"\bAS\s+MATERIALIZED\s*\(", re.IGNORECASE)
-_RECURSIVE_CTE_RE = re.compile(r"\bWITH\s+RECURSIVE\b", re.IGNORECASE)
 _COALESCE_NUM_RE = re.compile(r"COALESCE\(\s*(:\w+)\s*,\s*(\d+(?:\.\d+)?)\s*\)", re.IGNORECASE)
 _LATERAL_RE = re.compile(r"\bCROSS\s+JOIN\s+LATERAL\b", re.IGNORECASE)
 _DML_START_RE = re.compile(r"\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
@@ -643,27 +642,6 @@ def _rewrite_array_contains(m: re.Match) -> str:
     )
 
 
-def _rewrite_cte_clauses(query: str) -> str:
-    """Normalize PostgreSQL CTE modifiers (MATERIALIZED, RECURSIVE) for Oracle."""
-    query = _MATERIALIZED_CTE_RE.sub("AS (", query)
-    return _RECURSIVE_CTE_RE.sub("WITH", query)
-
-
-def _decode_expand_list(val: str, *, literal: bool) -> list[Any] | None:
-    """Decode a JSON-encoded list bind for ``/*EXPAND:N*/``, preserving literal UUID strings when requested."""
-    try:
-        parsed = json.loads(val)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(parsed, list):
-        return None
-    if literal:
-        return parsed
-    return [
-        _uuid_mod.UUID(item).bytes if isinstance(item, str) and _UUID_STR_RE.match(item) else item for item in parsed
-    ]
-
-
 # The rewrite is a pure function of the query text (and the server's FOR UPDATE row-limit
 # support) and the same few hundred query shapes repeat, so caching it skips re-running ~60
 # regexes on every statement. Table names carry the tenant schema, so each tenant adds its own
@@ -791,7 +769,7 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     query = _NOT_LIKE_ALL_RE.sub(r"\1 /*NOT_LIKE_ALL:\2:\1*/", query)
     query = _ARRAY_POSITION_RE.sub(r"/*ARRAY_POSITION:\1:\2*/", query)
 
-    query = _rewrite_cte_clauses(query)
+    query = rewrite_cte_clauses(query)
 
     # COALESCE(:N, <numeric_literal>) → COALESCE(TO_NUMBER(:N), <numeric_literal>)
     query = _COALESCE_NUM_RE.sub(r"COALESCE(TO_NUMBER(\1), \2)", query)
@@ -1254,7 +1232,7 @@ class OracleConnection(DatabaseConnection):
             val = params.get(param_key)
             # Handle JSON string lists (from _convert_arg serialization)
             if isinstance(val, str):
-                val = _decode_expand_list(val, literal=param_key in literal_list_keys)
+                val = decode_expand_list(val, literal=param_key in literal_list_keys)
             if val is None or not isinstance(val, (list, tuple)):
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
@@ -1527,35 +1505,20 @@ class OracleConnection(DatabaseConnection):
             converted_dicts.append(params)
         return converted_dicts
 
-    @classmethod
-    def _batch_null_timestamp_sizes(
-        cls, oracledb: Any, rows: list[dict[str, Any]], skip_keys: set[str], query: str
-    ) -> dict[str, Any]:
-        """Type all-None columns inside ``COALESCE(:N, <ts_col>)`` as TIMESTAMP WITH TIME ZONE."""
-        sizes: dict[str, Any] = {}
-        for key in rows[0]:
-            if key in skip_keys or any(row.get(key) is not None for row in rows):
-                continue
-            ts_type = cls._coalesce_timestamp_type(oracledb, query, key)
-            if ts_type is not None:
-                sizes[key] = ts_type
-        return sizes
-
-    @classmethod
-    def _set_batch_clob_inputsizes(cls, cursor: Any, rows: list[dict[str, Any]], query: str = "") -> None:
+    @staticmethod
+    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]], query: str = "") -> None:
         # The driver types each column from the first row, so any column holding
         # a CLOB-sized value in the chunk must be declared CLOB for the whole batch.
         # All-None timestamp columns inside COALESCE(:N, <ts_col>) likewise need
         # DB_TYPE_TIMESTAMP_TZ or Oracle rejects the default VARCHAR2 NULL (ORA-00932).
-        if not rows:
+        clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
+        ts_keys = find_batch_null_timestamp_keys(rows, clob_keys, query)
+        if not clob_keys and not ts_keys:
             return
         oracledb = _import_oracledb()
-        clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
         sizes: dict[str, Any] = dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB)
-        if query:
-            sizes.update(cls._batch_null_timestamp_sizes(oracledb, rows, clob_keys, query))
-        if sizes:
-            cursor.setinputsizes(**sizes)
+        sizes.update(dict.fromkeys(ts_keys, oracledb.DB_TYPE_TIMESTAMP_TZ))
+        cursor.setinputsizes(**sizes)
 
     @staticmethod
     def _is_duplicate_batch_error(err: Any) -> bool:
