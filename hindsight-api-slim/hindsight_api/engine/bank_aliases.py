@@ -70,7 +70,10 @@ def _key(alias: str) -> tuple[str, str]:
 async def _lookup(pool, alias: str) -> str | None:
     """Read the canonical bank id for ``alias``, uncached. None when it is not an alias."""
     async with acquire_with_retry(pool) as conn:
-        return await conn.fetchval(f"SELECT bank_id FROM {fq_table('bank_aliases')} WHERE alias = $1", alias)
+        return await conn.fetchval(
+            f"SELECT bank_id FROM {fq_table('bank_aliases')} WHERE alias = $1",
+            OracleLiteralStr(alias),
+        )
 
 
 async def resolve(pool, bank_id: str) -> str:
@@ -122,7 +125,7 @@ async def resolve_many(pool, bank_ids: list[str]) -> list[str]:
             f"SELECT a.alias, a.bank_id FROM {fq_table('bank_aliases')} a "
             "WHERE a.alias = ANY($1::text[]) "
             f"AND NOT EXISTS (SELECT 1 FROM {fq_table('banks')} b WHERE b.bank_id = a.alias)",
-            ids,
+            [OracleLiteralStr(bank_id) for bank_id in ids],
         )
     target = {row["alias"]: row["bank_id"] for row in rows}
     return list(dict.fromkeys(target.get(bank_id, bank_id) for bank_id in ids))
@@ -173,7 +176,7 @@ async def list_aliases(pool, bank_id: str) -> list[BankAlias]:
         rows = await conn.fetch(
             f"SELECT alias, is_primary FROM {fq_table('bank_aliases')} WHERE bank_id = $1 "
             "ORDER BY is_primary DESC, created_at, alias",
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
     return [BankAlias(alias=row["alias"], primary=bool(row["is_primary"])) for row in rows]
 
@@ -220,16 +223,17 @@ async def create_alias(pool, bank_id: str, alias: str, *, primary: bool = False)
         raise OperationValidationError("A bank cannot be an alias of itself", status_code=400)
 
     async with acquire_with_retry(pool) as conn:
+        from_dual = " FROM DUAL" if getattr(conn, "backend_type", None) == "oracle" else ""
         inserted = await conn.fetchval(
             f"""
             INSERT INTO {fq_table("bank_aliases")} (alias, bank_id)
-            SELECT $1, $2
+            SELECT $1, $2{from_dual}
             WHERE NOT EXISTS (SELECT 1 FROM {fq_table("banks")} WHERE bank_id = $1)
             ON CONFLICT (alias) DO NOTHING
             RETURNING alias
             """,
-            alias,
-            bank_id,
+            OracleLiteralStr(alias),
+            OracleLiteralStr(bank_id),
         )
     if inserted is None:
         raise OperationValidationError(f"'{alias}' is already taken by another bank or alias", status_code=409)
@@ -256,9 +260,15 @@ async def set_primary(pool, bank_id: str, alias: str, primary: bool) -> bool:
     Returns False when the bank has no such alias, which the caller turns into a 404.
     """
     aliases = fq_table("bank_aliases")
+    lit_alias = OracleLiteralStr(alias)
+    lit_bank_id = OracleLiteralStr(bank_id)
     async with acquire_with_retry(pool) as conn:
         async with conn.transaction():
-            owned = await conn.fetchval(f"SELECT 1 FROM {aliases} WHERE alias = $1 AND bank_id = $2", alias, bank_id)
+            owned = await conn.fetchval(
+                f"SELECT 1 FROM {aliases} WHERE alias = $1 AND bank_id = $2",
+                lit_alias,
+                lit_bank_id,
+            )
             if owned is None:
                 return False
             if primary:
@@ -266,14 +276,14 @@ async def set_primary(pool, bank_id: str, alias: str, primary: bool) -> bool:
                 # one first would create.
                 await conn.execute(
                     f"UPDATE {aliases} SET is_primary = FALSE WHERE bank_id = $1 AND is_primary = TRUE AND alias <> $2",
-                    bank_id,
-                    alias,
+                    lit_bank_id,
+                    lit_alias,
                 )
             await conn.execute(
                 f"UPDATE {aliases} SET is_primary = $1 WHERE alias = $2 AND bank_id = $3",
                 primary,
-                alias,
-                bank_id,
+                lit_alias,
+                lit_bank_id,
             )
     return True
 
@@ -287,8 +297,8 @@ async def delete_alias(pool, bank_id: str, alias: str) -> bool:
     async with acquire_with_retry(pool) as conn:
         deleted = await conn.fetchval(
             f"DELETE FROM {fq_table('bank_aliases')} WHERE alias = $1 AND bank_id = $2 RETURNING alias",
-            alias,
-            bank_id,
+            OracleLiteralStr(alias),
+            OracleLiteralStr(bank_id),
         )
     await invalidate(alias)
     return deleted is not None
