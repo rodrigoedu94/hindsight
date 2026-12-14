@@ -31,6 +31,13 @@ from typing import Any, NamedTuple
 
 from ...schema_context import get_current_schema
 from ._oracle_helpers import (
+    _EQ_FALSE_RE as _EQ_FALSE_RE,
+)
+from ._oracle_helpers import (
+    _EQ_TRUE_RE as _EQ_TRUE_RE,
+)
+from ._oracle_helpers import (
+    OracleLiteralList,
     OracleScalarVarchar,
     apply_call_timeout,
     close_cursor_safely,
@@ -42,6 +49,9 @@ from ._oracle_helpers import (
     is_conn_cancelled,
     mark_conn_cancelled,
     restore_call_timeout,
+    rewrite_boolean_eq_literals,
+    rewrite_pg_params,
+    serialize_oracle_list_arg,
     session_outcome,
 )
 from ._oracle_query_helpers import decode_expand_list, find_batch_null_timestamp_keys, rewrite_cte_clauses
@@ -77,8 +87,6 @@ class RewriteResult(NamedTuple):
 # ---------------------------------------------------------------------------
 # Regex patterns for PostgreSQL → Oracle query rewriting
 # ---------------------------------------------------------------------------
-
-_PG_PARAM_RE = re.compile(r"\$(\d+)")
 
 _PG_CAST_RE = re.compile(
     r"::(?:jsonb|json|text\[\]|text|uuid\[\]|uuid|varchar\[\]|varchar|"
@@ -157,8 +165,6 @@ _SET_SESSION_RE = re.compile(r"\s*SET\s+SESSION\s+CHARACTERISTICS\b", re.IGNOREC
 _NOW_UTC_RE = re.compile(r"\bNOW\(\)\s+AT\s+TIME\s+ZONE\s+'UTC'", re.IGNORECASE)
 _NOW_RE = re.compile(r"\bNOW\(\)", re.IGNORECASE)
 _GEN_UUID_RE = re.compile(r"\bgen_random_uuid\(\)", re.IGNORECASE)
-_EQ_TRUE_RE = re.compile(r"\b=\s*TRUE\b", re.IGNORECASE)
-_EQ_FALSE_RE = re.compile(r"\b=\s*FALSE\b", re.IGNORECASE)
 _FOR_NO_KEY_UPDATE_RE = re.compile(r"\bFOR\s+NO\s+KEY\s+UPDATE\b", re.IGNORECASE)
 _FOR_SHARE_RE = re.compile(r"\bFOR\s+SHARE\b", re.IGNORECASE)
 _TRIGGER_COL_RE = re.compile(r'(?<!")\btrigger\b(?!")')
@@ -227,13 +233,15 @@ def _convert_arg(value: Any) -> Any:
     """Convert a single Python value to an Oracle-compatible bind value.
 
     Handles:
+    - bool → int (Oracle schema stores booleans as NUMBER(1))
     - OracleLiteralStr → str (preserved verbatim, even if UUID-formatted)
     - uuid.UUID → bytes (RAW(16))
     - UUID-formatted strings (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) → bytes
     - dict → JSON string
-    - list of UUIDs → list of bytes
-    - list → JSON string
+    - list → JSON string (preserving OracleLiteralStr elements on ANY() expansion)
     """
+    if isinstance(value, bool):
+        return int(value)
     if isinstance(value, OracleLiteralStr):
         return str(value)
     if isinstance(value, _uuid_mod.UUID):
@@ -243,19 +251,24 @@ def _convert_arg(value: Any) -> Any:
     if isinstance(value, dict):
         return json.dumps(value, cls=_OracleJSONEncoder)
     if isinstance(value, list):
-        # Always serialize lists as JSON strings for Oracle compatibility.
-        # JSON_TABLE (used by && and @> rewrites) needs JSON strings,
-        # and _expand_any_lists handles re-parsing for IN () expansion.
-        if value and isinstance(value[0], _uuid_mod.UUID):
-            return json.dumps([str(v) for v in value])
-        if value and isinstance(value[0], str) and _UUID_STR_RE.match(value[0]):
-            return json.dumps([str(v) for v in value])
-        return json.dumps(value, cls=_OracleJSONEncoder)
+        return serialize_oracle_list_arg(value, literal_str_type=OracleLiteralStr, json_encoder=_OracleJSONEncoder)
     if isinstance(value, datetime.datetime):
         return value.astimezone(datetime.timezone.utc) if value.tzinfo is not None else value
     if isinstance(value, datetime.date):
         return value
     return value
+
+
+def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...] | None:
+    """Return the items of a ``/*EXPAND:N*/`` bind, or None when it is not a list.
+
+    Lists arrive JSON-serialized from ``_convert_arg``. One carrying ``OracleLiteralStr``
+    items stays literal whether the caller flagged its key (``literal_list_keys``) or it
+    was serialized as an ``OracleLiteralList``.
+    """
+    if isinstance(val, str):
+        return decode_expand_list(val, literal=literal or isinstance(val, OracleLiteralList))
+    return val if isinstance(val, (list, tuple)) else None
 
 
 def _convert_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -656,7 +669,7 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     returning_cols: tuple[str, ...] | None = None
 
     # $N → :N
-    query = _PG_PARAM_RE.sub(r":\1", query)
+    query = rewrite_pg_params(query)
 
     # LEFT(expr, n) does not exist in Oracle (ORA-00904). DBMS_LOB.SUBSTR takes
     # VARCHAR2 and CLOB alike and returns VARCHAR2, so snippets stay plain strings.
@@ -693,9 +706,8 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     query = _NOW_RE.sub("SYSTIMESTAMP", query)
     # gen_random_uuid() → SYS_GUID()
     query = _GEN_UUID_RE.sub("SYS_GUID()", query)
-    # Boolean literals: Oracle uses NUMBER(1) for booleans
-    query = _EQ_TRUE_RE.sub("= 1", query)
-    query = _EQ_FALSE_RE.sub("= 0", query)
+    # Boolean literals: Oracle uses NUMBER(1) for booleans (skip string literals and comments)
+    query = rewrite_boolean_eq_literals(query)
     # FOR NO KEY UPDATE / FOR SHARE → FOR UPDATE
     query = _FOR_NO_KEY_UPDATE_RE.sub("FOR UPDATE", query)
     query = _FOR_SHARE_RE.sub("FOR UPDATE", query)
@@ -1233,11 +1245,8 @@ class OracleConnection(DatabaseConnection):
             param_key = m.group(3)
             close_paren = m.group(4) or ""
             head = f"{col} {'NOT ' if not_kw else ''}IN (" if col else ""
-            val = params.get(param_key)
-            # Handle JSON string lists (from _convert_arg serialization)
-            if isinstance(val, str):
-                val = decode_expand_list(val, literal=param_key in literal_list_keys)
-            if val is None or not isinstance(val, (list, tuple)):
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys)
+            if val is None:
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
                 return f"{head}NULL{close_paren}"
