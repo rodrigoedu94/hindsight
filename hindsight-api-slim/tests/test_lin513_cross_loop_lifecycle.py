@@ -424,12 +424,44 @@ async def test_cancel_and_retry_deduplicates_pool_close(
         _shutdown_stopped_loop(owner_loop, thread)
 
 
+def _start_plain_loop_thread(loop: asyncio.AbstractEventLoop) -> threading.Thread:
+    ready = threading.Event()
+
+    def _run() -> None:
+        asyncio.set_event_loop(loop)
+        ready.set()
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2.0)
+    return thread
+
+
+def _drain_plain_loop_sync(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    if loop.is_running():
+        loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=2.0)
+    pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+    for task in pending:
+        task.cancel()
+    if pending:
+
+        async def _drain() -> None:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        loop.run_until_complete(_drain())
+    loop.close()
+
+
 @pytest.mark.asyncio
-async def test_owner_loop_stopped_after_timeout_triggers_force_close(
+@pytest.mark.parametrize("cancel_before_timeout", [False, True])
+async def test_plain_stop_arms_watchdog_and_force_closes(
     monkeypatch: pytest.MonkeyPatch,
+    cancel_before_timeout: bool,
 ) -> None:
-    """LIN-513 Codex+Kilo: stopping owner loop after timeout return still force-closes the pool."""
-    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+    """LIN-513 Codex+Kilo: timeout return or pre-timeout cancel arms watchdog for plain loop.stop()."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 5.0 if cancel_before_timeout else 0.05)
     pl._pending_close_tokens.clear()
 
     owner_loop = asyncio.new_event_loop()
@@ -447,26 +479,24 @@ async def test_owner_loop_stopped_after_timeout_triggers_force_close(
         force_done.set()
 
     pool = Mock(close=AsyncMock(side_effect=_slow_or_force_close))
-    # Start loop without cancelling tasks immediately on stop() so the watchdog handles plain stop().
-    ready = threading.Event()
-
-    def _run_plain() -> None:
-        asyncio.set_event_loop(owner_loop)
-        ready.set()
-        owner_loop.run_forever()
-
-    thread = threading.Thread(target=_run_plain, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=2.0)
+    thread = _start_plain_loop_thread(owner_loop)
     try:
-        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_STOP_AFTER_TO")
+        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_STOP_WD")
         with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
             mock_odb.return_value.create_pool_async.return_value = pool
             assert emb._client is not None
             await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), owner_loop))
 
         eng = _make_engine(emb)
-        await asyncio.wait_for(eng.close(), timeout=2.0)
+        if cancel_before_timeout:
+            t1 = asyncio.create_task(eng.close())
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            t1.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await t1
+        else:
+            await asyncio.wait_for(eng.close(), timeout=2.0)
+
         assert entered.is_set()
         assert calls == [False]
         assert completed == []
@@ -474,27 +504,13 @@ async def test_owner_loop_stopped_after_timeout_triggers_force_close(
         owner_loop.call_soon_threadsafe(owner_loop.stop)
         thread.join(timeout=2.0)
         assert await asyncio.to_thread(force_done.wait, 2.0)
+        if cancel_before_timeout:
+            await eng.close()
         assert calls == [False, True]
         assert completed == [True]
         assert len(pl._pending_close_tokens) == 0
     finally:
-        if owner_loop.is_running():
-            owner_loop.call_soon_threadsafe(owner_loop.stop)
-        thread.join(timeout=2.0)
-
-        def _cleanup_plain_loop() -> None:
-            pending = [t for t in asyncio.all_tasks(owner_loop) if not t.done()]
-            for task in pending:
-                task.cancel()
-            if pending:
-
-                async def _drain() -> None:
-                    await asyncio.gather(*pending, return_exceptions=True)
-
-                owner_loop.run_until_complete(_drain())
-            owner_loop.close()
-
-        await asyncio.to_thread(_cleanup_plain_loop)
+        await asyncio.to_thread(_drain_plain_loop_sync, owner_loop, thread)
 
 
 @pytest.mark.asyncio

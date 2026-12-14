@@ -451,7 +451,11 @@ class _PoolCloseHandle:
         for waiter_loop, wait_fut in waiters:
             _signal_close_waiter(waiter_loop, wait_fut)
 
-    async def wait_async(self, timeout: float | None = None) -> bool:
+    async def wait_async(
+        self,
+        timeout: float | None = None,
+        owner_loop: asyncio.AbstractEventLoop | None = None,
+    ) -> bool:
         waiter_loop = asyncio.get_running_loop()
         with self.lock:
             if self.done:
@@ -469,6 +473,8 @@ class _PoolCloseHandle:
         except asyncio.CancelledError:
             with self.lock:
                 _discard_waiter_item(self.waiters, wait_fut)
+            if owner_loop is not None:
+                self._ensure_watchdog(owner_loop)
             raise
 
     async def run_on_owner(self) -> None:
@@ -575,7 +581,7 @@ async def _await_existing_pool_handle(
         return True
     if handle.done:
         return False
-    finished = await handle.wait_async(timeout=timeout)
+    finished = await handle.wait_async(timeout=timeout, owner_loop=owner_loop)
     if not finished and owner_loop is not None:
         await handle.handle_timeout(owner_loop)
         return True
@@ -643,7 +649,7 @@ async def _close_pool_on_owner_loop(
         return
 
     fut.add_done_callback(handle.on_owner_future_done)
-    if not await handle.wait_async(timeout=_CROSS_LOOP_CLOSE_TIMEOUT):
+    if not await handle.wait_async(timeout=_CROSS_LOOP_CLOSE_TIMEOUT, owner_loop=owner_loop):
         await handle.handle_timeout(owner_loop)
 
 
