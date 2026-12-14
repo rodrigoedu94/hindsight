@@ -22,6 +22,7 @@ from uuid import UUID
 
 import pydantic_core
 
+from ..db.oracle import OracleLiteralStr
 from ..db_utils import as_connection, iter_keyset_pages
 from ..metadata_utils import as_string_metadata
 from ..retain.bank_utils import bank_exists_on_conn
@@ -440,7 +441,8 @@ async def _dump_bank_rows(conn: Any, table: str, bank_id: str) -> list[dict]:
     regenerates them with its own model/backend on import.
     """
     rows = await conn.fetch(
-        f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1 ORDER BY {_DUMP_ORDER_BY[table]}", bank_id
+        f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1 ORDER BY {_DUMP_ORDER_BY[table]}",
+        OracleLiteralStr(bank_id),
     )
     return [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
 
@@ -465,7 +467,7 @@ async def _iter_bank_row_pages(conn_or_backend: Any, table: str, bank_id: str) -
     async for rows in iter_keyset_pages(
         conn_or_backend,
         f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1",
-        [bank_id],
+        [OracleLiteralStr(bank_id)],
         key=_PAGED_ROW_KEYS[table],
         page_size=_ROW_PAGE,
     ):
@@ -479,23 +481,30 @@ async def _load_pages(conn: Any, bank_id: str) -> list[TransferPage]:
     ``parent_id`` so the archive is deterministic and import can insert in list
     order; import re-derives a safe order regardless. IDs, ``parent_id``,
     ``mental_model_id``, ``managed`` and ``sort_order`` are all preserved.
+
+    The walk carries only ``id`` and ``depth``, with the column list spelled out,
+    and the page columns are joined back afterwards: Oracle requires a recursive
+    CTE to name its columns and rejects a LOB (``name`` is a CLOB there) flowing
+    through the recursive member. The Oracle backend drops ``RECURSIVE``.
     """
     rows = await conn.fetch(
         f"""
-        WITH RECURSIVE tree AS (
-            SELECT kp.*, 0 AS depth
+        WITH RECURSIVE tree (id, depth) AS (
+            SELECT kp.id, 0
             FROM {fq_table("knowledge_pages")} kp
             WHERE kp.bank_id = $1 AND kp.parent_id IS NULL
             UNION ALL
-            SELECT kp.*, t.depth + 1
+            SELECT kp.id, t.depth + 1
             FROM {fq_table("knowledge_pages")} kp
             JOIN tree t ON kp.parent_id = t.id AND kp.bank_id = $1
         )
-        SELECT id, parent_id, kind, name, mental_model_id, sort_order, managed, created_at, updated_at
-        FROM tree
-        ORDER BY depth, sort_order, id
+        SELECT p.id, p.parent_id, p.kind, p.name, p.mental_model_id, p.sort_order, p.managed,
+               p.created_at, p.updated_at
+        FROM tree t
+        JOIN {fq_table("knowledge_pages")} p ON p.id = t.id
+        ORDER BY t.depth, p.sort_order, p.id
         """,
-        bank_id,
+        OracleLiteralStr(bank_id),
     )
     return [
         TransferPage(
@@ -746,7 +755,7 @@ async def _stream_attachments(
             f"SELECT bank_id, document_id, attachment_hash, short_id, media_type, byte_size, storage_key, kind, "
             f"filename, created_at "
             f"FROM {fq_table('attachments')} WHERE bank_id = $1 ORDER BY document_id, attachment_hash",
-            bank_id,
+            OracleLiteralStr(bank_id),
         )
     if not rows:
         return
