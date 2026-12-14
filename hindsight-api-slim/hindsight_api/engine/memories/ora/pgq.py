@@ -20,6 +20,22 @@ from .slim_recall import PgqExpandedCteSpec, active_pgq_projection, build_pgq_ex
 _PGQ_TIMESTAMP_BIND = "CAST({} AS TIMESTAMP WITH TIME ZONE)"
 
 
+def build_pgq_seed_ids_cte(param: str = "$1") -> str:
+    """Materialize UUID seed strings from a single JSON bind via ``JSON_TABLE``.
+
+    Replaces bucketed ``IN (:any0_0..:any0_N)`` expansion across PGQ arms with one
+    shared ``SQL_ID`` in the Oracle shared pool regardless of seed-list cardinality,
+    while preserving ``RAW(16)`` index access via ``HEXTORAW(REPLACE(..., '-', ''))``.
+    """
+    return f"""seed_ids AS (
+                SELECT /*+ MATERIALIZE CARDINALITY(jt 16) */
+                       HEXTORAW(REPLACE(jt.id_hex, '-', '')) AS id
+                FROM JSON_TABLE(
+                    {param}, '$[*]' COLUMNS (id_hex VARCHAR2(36) PATH '$')
+                ) jt
+            )"""
+
+
 def build_pgq_entity_expansion_cte(
     graph_name: str,
     mu_table: str,
@@ -32,20 +48,21 @@ def build_pgq_entity_expansion_cte(
     projection = active_pgq_projection()
     return f"""
             entity_units_raw AS (
-                SELECT DISTINCT entity_id, unit_id
-                FROM GRAPH_TABLE (
+                SELECT DISTINCT g.entity_id, g.unit_id
+                FROM seed_ids s
+                JOIN GRAPH_TABLE (
                     {graph_name}
                     MATCH (src IS memory_unit) -[m1 IS mentions]-> (e IS entity)
                           <-[m2 IS mentions]- (dst IS memory_unit)
-                    WHERE src.id = ANY($1::uuid[])
-                      AND dst.id != ALL($1::uuid[])
-                      AND dst.fact_type = $2
+                    WHERE dst.fact_type = $2
                       {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                     COLUMNS (
+                        src.id AS src_id,
                         e.id AS entity_id,
                         dst.id AS unit_id
                     )
-                )
+                ) g ON g.src_id = s.id
+                WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = g.unit_id)
             ),
             entity_units_ranked AS (
                 SELECT entity_id,
@@ -86,20 +103,21 @@ def _pgq_semantic_scores_cte(graph_name: str, fact_type_sql: str, window: Update
         "(dst IS memory_unit) -[l IS memory_link]-> (src IS memory_unit)",
     ):
         arms.append(f"""
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
+                    SELECT g.id, g.weight
+                    FROM seed_ids s
+                    JOIN GRAPH_TABLE (
                         {graph_name}
                         MATCH {pattern}
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l.link_type = 'semantic'
+                        WHERE l.link_type = 'semantic'
                           AND dst.fact_type = {fact_type_sql}
-                          AND dst.id != ALL($1::uuid[])
                           {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
+                            src.id AS src_id,
                             dst.id AS id,
                             l.weight AS weight
                         )
-                    )""")
+                    ) g ON g.src_id = s.id
+                    WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = g.id)""")
     union = "\n                    UNION ALL".join(arms)
     return f"""sem_scores AS (
                 SELECT id, MAX(weight) AS score
@@ -124,22 +142,23 @@ def build_pgq_semantic_causal_cte(
     if max_causal_hops >= 2:
         causal_two_hop = f"""
                     UNION ALL
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
+                    SELECT g.id, g.weight
+                    FROM seed_ids s
+                    JOIN GRAPH_TABLE (
                         {graph_name}
                         MATCH (src IS memory_unit) -[l1 IS memory_link]-> (mid IS memory_unit)
                               -[l2 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
+                        WHERE l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND l2.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = {fact_type_sql}
-                          AND dst.id != ALL($1::uuid[])
                           {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
+                            src.id AS src_id,
                             dst.id AS id,
                             (l1.weight * l2.weight * 0.7) AS weight
                         )
-                    )"""
+                    ) g ON g.src_id = s.id
+                    WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = g.id)"""
 
     return f"""
             {_pgq_semantic_scores_cte(graph_name, fact_type_sql, window)},
@@ -153,20 +172,21 @@ def build_pgq_semantic_causal_cte(
             causal_scores AS (
                 SELECT id, MAX(weight) AS score
                 FROM (
-                    SELECT id, weight
-                    FROM GRAPH_TABLE (
+                    SELECT g.id, g.weight
+                    FROM seed_ids s
+                    JOIN GRAPH_TABLE (
                         {graph_name}
                         MATCH (src IS memory_unit) -[l1 IS memory_link]-> (dst IS memory_unit)
-                        WHERE src.id = ANY($1::uuid[])
-                          AND l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
+                        WHERE l1.link_type IN ('causes', 'caused_by', 'enables', 'prevents')
                           AND dst.fact_type = {fact_type_sql}
-                          AND dst.id != ALL($1::uuid[])
                           {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                         COLUMNS (
+                            src.id AS src_id,
                             dst.id AS id,
                             l1.weight AS weight
                         )
-                    ){causal_two_hop}
+                    ) g ON g.src_id = s.id
+                    WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = g.id){causal_two_hop}
                 ) causal_raw
                 GROUP BY id
             ),
@@ -194,28 +214,25 @@ def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
     """Build the SQL/PGQ query string for observation entity, semantic, and causal expansion."""
     projection = active_pgq_projection()
     return f"""
-            WITH seed_sources AS (
-                SELECT DISTINCT source_id
-                FROM GRAPH_TABLE (
-                    {spec.graph_name}
-                    MATCH (obs IS memory_unit) -[d IS derived_from]-> (src IS memory_unit)
-                    WHERE obs.id = ANY($1::uuid[])
-                    COLUMNS (
-                        src.id AS source_id
-                    )
-                )
+            WITH {build_pgq_seed_ids_cte()},
+            seed_sources AS (
+                SELECT /*+ LEADING(s os) USE_NL(os) INDEX(os PK_OBSERVATION_SOURCES) */
+                       DISTINCT os.source_id
+                FROM seed_ids s
+                JOIN {spec.os_table} os ON os.observation_id = s.id
             ),
             source_entities AS (
-                SELECT DISTINCT entity_id
-                FROM GRAPH_TABLE (
+                SELECT DISTINCT g.entity_id
+                FROM seed_ids s
+                JOIN GRAPH_TABLE (
                     {spec.graph_name}
                     MATCH (obs IS memory_unit) -[d IS derived_from]-> (src IS memory_unit)
                           -[m1 IS mentions]-> (e IS entity)
-                    WHERE obs.id = ANY($1::uuid[])
                     COLUMNS (
+                        obs.id AS obs_id,
                         e.id AS entity_id
                     )
-                )
+                ) g ON g.obs_id = s.id
             ),
             entity_units_ranked AS (
                 SELECT ue.unit_id,
@@ -238,7 +255,7 @@ def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
                 SELECT os.observation_id, COUNT(DISTINCT cs.source_id) AS score
                 FROM connected_sources cs
                 JOIN {spec.os_table} os ON os.source_id = cs.source_id
-                WHERE os.observation_id != ALL($1::uuid[])
+                WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = os.observation_id)
                 GROUP BY os.observation_id
             ),
             obs_top AS (
@@ -366,16 +383,19 @@ async def query_entity_neighborhood_pgq(
         ),
     ]
     hop_arms = "\n                        UNION ALL\n".join(
-        f"""SELECT unit_id, neighbor_entity_id, neighbor_entity_name, event_date{extra_select}, {dist} AS hop_distance
-            FROM GRAPH_TABLE ({graph_name} {match}
-                WHERE e1.id = ANY($1::uuid[]){extra_pred} AND u.bank_id = $2
-                COLUMNS (u.id AS unit_id, {alias}.id AS neighbor_entity_id, {alias}.canonical_name AS neighbor_entity_name, u.event_date AS event_date{extra_cols}))"""
+        f"""SELECT gt.unit_id, gt.neighbor_entity_id, gt.neighbor_entity_name, gt.event_date{extra_select}, {dist} AS hop_distance
+            FROM seed_ids s
+            JOIN GRAPH_TABLE ({graph_name} {match}
+                WHERE u.bank_id = $2{extra_pred}
+                COLUMNS (e1.id AS seed_entity_id, u.id AS unit_id, {alias}.id AS neighbor_entity_id, {alias}.canonical_name AS neighbor_entity_name, u.event_date AS event_date{extra_cols})) gt
+            ON gt.seed_entity_id = s.id"""
         for dist, match, alias, extra_pred in hop_defs[: hops + 1]
     )
     return cast(
         "list[Any]",
         await conn.fetch(
             f"""
+                WITH {build_pgq_seed_ids_cte()}
                 SELECT /*+ LEADING(n) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
                        n.neighbor_entity_id, n.neighbor_entity_name, n.hop_distance
                 FROM (

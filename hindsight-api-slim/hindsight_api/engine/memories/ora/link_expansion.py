@@ -14,6 +14,7 @@ from ...schema import fq_store_table as fq_table
 from ..pg.link_expansion import LinkExpansionRetriever
 from .pgq import (
     build_pgq_entity_expansion_cte,
+    build_pgq_seed_ids_cte,
     build_pgq_semantic_causal_cte,
     expand_observations_pgq,
 )
@@ -74,7 +75,8 @@ async def _use_pgq(conn, ops) -> bool:
 async def _fetch_pgq_fallback_rows(conn, semantic_causal_cte: str, params: list, timeout: float) -> list | None:
     """Run semantic+causal PGQ query after timeout; return ``[]`` on timeout or ``None`` for relational."""
     fallback_query = f"""
-        WITH {semantic_causal_cte}
+        WITH {build_pgq_seed_ids_cte()},
+        {semantic_causal_cte}
         SELECT * FROM semantic_expanded
         UNION ALL
         SELECT * FROM causal_expanded
@@ -100,7 +102,8 @@ def _build_pgq_combined_queries(
         graph_name, mu, window, max_causal_hops=getattr(config, "oracle_pgq_max_hops", 2)
     )
     full_query = f"""
-        WITH {entity_cte},
+        WITH {build_pgq_seed_ids_cte()},
+        {entity_cte},
         {semantic_causal_cte}
         SELECT * FROM entity_expanded
         UNION ALL
