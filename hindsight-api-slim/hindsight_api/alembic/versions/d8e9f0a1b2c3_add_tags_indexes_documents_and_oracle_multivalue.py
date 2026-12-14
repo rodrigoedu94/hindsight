@@ -131,6 +131,28 @@ END;
 """.strip()
 
 
+def _oracle_enforce_not_null_plsql(table_name: str, col_name: str, default_expr: str, fill_expr: str) -> str:
+    drain = _oracle_drain_null_target_plsql(table_name, col_name, fill_expr)
+    return f"""
+        EXECUTE IMMEDIATE q'!ALTER TABLE {table_name} MODIFY ({col_name} DEFAULT {default_expr})!';
+        FOR v_try IN 1 .. 3 LOOP
+            BEGIN
+                EXECUTE IMMEDIATE 'ALTER TABLE {table_name} MODIFY ({col_name} NOT NULL)';
+                EXIT;
+            EXCEPTION
+                WHEN OTHERS THEN
+                    IF SQLCODE = -1442 THEN
+                        EXIT;
+                    ELSIF SQLCODE = -2296 AND v_try < 3 THEN
+                        EXECUTE IMMEDIATE q'!{drain}!';
+                    ELSE
+                        RAISE;
+                    END IF;
+            END;
+        END LOOP;
+""".strip("\n")
+
+
 def _oracle_convert_tags_column_plsql(
     table_name: str,
     *,
@@ -164,13 +186,16 @@ def _oracle_convert_tags_column_plsql(
         f"            IF SQLCODE != -4080 THEN RAISE; END IF;\n"
         f"    END;"
     )
+    # Oracle raises ORA-25006 if a CLOB column appears in `UPDATE OF col`; check UPDATING('TAGS') in body.
     trigger_ddl = (
         f"CREATE OR REPLACE TRIGGER {trg_name} "
         f"BEFORE INSERT OR UPDATE ON {table_name} "
-        f"FOR EACH ROW BEGIN IF INSERTING OR UPDATING('tags') THEN :NEW.{target_col} := {trigger_expr}; END IF; END;"
+        f"FOR EACH ROW BEGIN IF INSERTING OR UPDATING('TAGS') THEN :NEW.{target_col} := {trigger_expr}; END IF; END;"
     )
     batch_plsql = _oracle_keyset_batch_plsql(table_name, target_col, convert_expr)
-    drain_plsql = _oracle_drain_null_target_plsql(table_name, target_col, convert_expr)
+    enforce_target = _oracle_enforce_not_null_plsql(table_name, target_col, default_expr, convert_expr)
+    enforce_recovered_target = _oracle_enforce_not_null_plsql(table_name, target_col, default_expr, default_expr)
+    enforce_recovered_tags = _oracle_enforce_not_null_plsql(table_name, "tags", default_expr, default_expr)
 
     return f"""
 DECLARE
@@ -178,13 +203,15 @@ DECLARE
     v_tags_type       VARCHAR2(128);
     v_tags_j_type     VARCHAR2(128);
     v_tags_c_type     VARCHAR2(128);
+    v_tags_nullable   VARCHAR2(1);
     v_target_nullable VARCHAR2(1);
 BEGIN
     SELECT MAX(CASE WHEN column_name = 'TAGS' THEN data_type END),
            MAX(CASE WHEN column_name = 'TAGS_J' THEN data_type END),
            MAX(CASE WHEN column_name = 'TAGS_C' THEN data_type END),
+           MAX(CASE WHEN column_name = 'TAGS' THEN nullable END),
            MAX(CASE WHEN column_name = '{target_col_upper}' THEN nullable END)
-    INTO v_tags_type, v_tags_j_type, v_tags_c_type, v_target_nullable
+    INTO v_tags_type, v_tags_j_type, v_tags_c_type, v_tags_nullable, v_target_nullable
     FROM all_tab_columns
     WHERE owner = v_owner
       AND table_name = '{upper}'
@@ -192,9 +219,18 @@ BEGIN
 
     -- Recover if an earlier run committed DROP COLUMN tags before RENAME COLUMN tags_j/tags_c.
     IF v_tags_type IS NULL THEN
-        IF {target_ready} THEN
+        IF v_tags_j_type IS NOT NULL AND v_tags_c_type IS NOT NULL THEN
+            RAISE_APPLICATION_ERROR(
+                -20001,
+                'Ambiguous tags recovery on {table_name}: both tags_j and tags_c exist while tags is missing'
+            );
+        ELSIF {target_ready} THEN
+            IF v_target_nullable = 'Y' THEN
+                {enforce_recovered_target}
+            END IF;
             EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN {target_col} TO tags';
             v_tags_type := {target_type_var};
+            v_tags_nullable := 'N';
         ELSIF {other_ready} THEN
             EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN {other_col} TO tags';
             v_tags_type := {other_type_var};
@@ -224,22 +260,13 @@ BEGIN
                 RAISE;
         END;
         EXECUTE IMMEDIATE q'!{batch_plsql}!';
-        EXECUTE IMMEDIATE q'!ALTER TABLE {table_name} MODIFY ({target_col} DEFAULT {default_expr})!';
-        FOR v_try IN 1 .. 3 LOOP
-            BEGIN
-                EXECUTE IMMEDIATE 'ALTER TABLE {table_name} MODIFY ({target_col} NOT NULL)';
-                EXIT;
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE = -2296 AND v_try < 3 THEN
-                        EXECUTE IMMEDIATE q'!{drain_plsql}!';
-                    ELSE
-                        RAISE;
-                    END IF;
-            END;
-        END LOOP;
+        {enforce_target}
+        -- Keep sync trigger in place until after DROP/RENAME so concurrent writes never silently lose tags.
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} DROP COLUMN tags';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN {target_col} TO tags';
+        v_tags_nullable := 'N';
+    ELSIF v_tags_type IS NOT NULL AND v_tags_nullable = 'Y' THEN
+        {enforce_recovered_tags}
     END IF;
 
     {drop_trigger_block}

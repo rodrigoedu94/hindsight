@@ -103,14 +103,20 @@ def _verify_recovery_states(cur, mod) -> None:
     cur.execute("SELECT DBMS_LOB.SUBSTR(tags, 4000, 1) FROM tmp_lin508_docs WHERE id = 'shared-doc' AND bank_id = 'b1'")
     assert cur.fetchone()[0] == '["alpha","beta"]'
 
-    # 3. Post-DROP COLUMN crash recovery + post-RENAME leftover trigger cleanup
+    # 3. Post-DROP COLUMN nullable shadow recovery (restores DEFAULT + NOT NULL) + leftover trigger cleanup
     cur.execute("ALTER TABLE tmp_lin508_mu ADD (tags_c CLOB)")
     cur.execute("ALTER TABLE tmp_lin508_mu DROP COLUMN tags")
-    cur.execute("UPDATE tmp_lin508_mu SET tags_c = TO_CLOB('[\"recovered\"]')")
+    cur.execute("UPDATE tmp_lin508_mu SET tags_c = TO_CLOB('[\"recovered\"]') WHERE bank_id = 'b1'")
     cur.connection.commit()
     cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_mu", to_json=False))
+    cur.execute("INSERT INTO tmp_lin508_mu (bank_id) VALUES ('b3')")
+    cur.connection.commit()
     cur.execute("SELECT DBMS_LOB.SUBSTR(tags, 4000, 1) FROM tmp_lin508_mu WHERE bank_id = 'b1'")
     assert cur.fetchone()[0] == '["recovered"]'
+    cur.execute("SELECT DBMS_LOB.SUBSTR(tags, 4000, 1) FROM tmp_lin508_mu WHERE bank_id = 'b3'")
+    assert cur.fetchone()[0] == "[]"
+    cur.execute("SELECT nullable FROM user_tab_columns WHERE table_name = 'TMP_LIN508_MU' AND column_name = 'TAGS'")
+    assert cur.fetchone()[0] == "N"
 
     cur.execute(
         "CREATE OR REPLACE TRIGGER trg_mv_tags_tmp_lin508_mu BEFORE INSERT ON tmp_lin508_mu FOR EACH ROW BEGIN NULL; END;"
@@ -131,15 +137,14 @@ def _verify_recovery_states(cur, mod) -> None:
     cur.execute("SELECT DBMS_LOB.SUBSTR(tags, 4000, 1) FROM tmp_lin508_mu WHERE bank_id = 'b1'")
     assert cur.fetchone()[0] == '["fresh"]'
 
-    # 5. Missing tags with both shadows present still drops opposite shadow after renaming target shadow
+    # 5. Ambiguous recovery: both shadows present while tags is missing must raise ORA-20001
     cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_mu", to_json=True))
     cur.execute("ALTER TABLE tmp_lin508_mu ADD (tags_j JSON, tags_c CLOB)")
     cur.execute("UPDATE tmp_lin508_mu SET tags_j = tags, tags_c = TO_CLOB('[\"stale\"]')")
     cur.execute("ALTER TABLE tmp_lin508_mu DROP COLUMN tags")
     cur.connection.commit()
-    cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_mu", to_json=True))
-    cur.execute("SELECT COUNT(*) FROM user_tab_columns WHERE table_name = 'TMP_LIN508_MU' AND column_name = 'TAGS_C'")
-    assert cur.fetchone()[0] == 0
+    with pytest.raises(Exception, match="ORA-20001"):
+        cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_mu", to_json=True))
 
 
 def test_tags_migration_alembic_operations_dispatches_driver_sql_without_bind_error() -> None:
@@ -189,7 +194,8 @@ def test_tags_migration_batch_keyset_and_online_fallback_contract() -> None:
     assert "id > v_last_id OR (id = v_last_id AND bank_id > v_last_bank)" in docs_up
     assert "AND id > v_last_id" in mu_up
     assert "BEFORE INSERT OR UPDATE ON documents" in docs_up
-    assert "IF INSERTING OR UPDATING('tags') THEN" in docs_up
+    assert "UPDATE OF tags" not in docs_up
+    assert "IF INSERTING OR UPDATING('TAGS') THEN" in docs_up
     assert "DROP TRIGGER trg_mv_tags_documents" in docs_up
     assert docs_up.count("DROP TRIGGER trg_mv_tags_documents") == 3
     assert "WHERE ROWID = v_rids(i) AND tags_j IS NULL;" in docs_up
@@ -197,6 +203,9 @@ def test_tags_migration_batch_keyset_and_online_fallback_contract() -> None:
     assert "IF SQLCODE != -1031" not in docs_up
     assert "DROP COLUMN tags_c" in docs_up
     assert "DROP COLUMN tags_j" in mod._oracle_convert_tags_to_clob_plsql("documents")
+    assert "RAISE_APPLICATION_ERROR" in docs_up
+    assert "ALTER TABLE documents MODIFY (tags_j DEFAULT" in docs_up
+    assert "v_tags_nullable = 'Y'" in docs_up
     assert "RETURN;" not in docs_up
 
     idx_plsql = mod._oracle_create_index_if_missing_plsql(
