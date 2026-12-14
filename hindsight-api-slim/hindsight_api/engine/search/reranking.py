@@ -8,12 +8,14 @@ import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from typing import Any
 
 import numpy as np
 
 from ...config import DEFAULT_RECENCY_ALPHA
-from ..cross_encoder import RerankTimeoutError, _served_provider
+from ..cross_encoder import RerankTimeoutError, _served_member, _served_provider
 from ..decision_model import DecisionEngineFor, decision_engine
+from ..prompt_utils import truncate_context_for_prompt
 from .decision_reranker import PROVIDER_NAME as DECISION_MODEL_RERANKER
 from .decision_reranker import DecisionModelReranker, DecisionRerankOptions, rerank_options, rerank_shared_context
 from .types import MergedCandidate, ScoredResult
@@ -312,6 +314,88 @@ def apply_combined_scoring(
         sr.weight = sr.combined_score
 
 
+def _sigmoid_scaled(x: float, temperature: float = 1.0) -> float:
+    """Numerically stable sigmoid(x / temperature) preserving strict monotonicity."""
+    if math.isnan(x):
+        return float("nan")
+    scaled = x / temperature
+    if scaled >= 0.0:
+        return 1.0 / (1.0 + math.exp(-scaled))
+    exp_val = math.exp(scaled)
+    return exp_val / (1.0 + exp_val)
+
+
+def _valid_temperature(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    if not math.isfinite(val):
+        return None
+    return val if val > 0.0 else None
+
+
+def _oracle_member_temperature(cross_encoder: Any) -> float | None:
+    members = getattr(cross_encoder, "_members", None) or getattr(cross_encoder, "members", None) or ()
+    for member in members:
+        if getattr(member, "provider_name", None) != "oracle":
+            continue
+        member_temp = _valid_temperature(getattr(member, "sigmoid_temperature", None))
+        if member_temp is not None:
+            return member_temp
+    return None
+
+
+def _resolve_sigmoid_temperature(
+    served_provider: str | None,
+    cross_encoder: Any,
+    *,
+    served_member: Any = None,
+) -> float:
+    """Resolve logit temperature scaling for the serving cross-encoder."""
+    served_temp = _valid_temperature(getattr(served_member, "sigmoid_temperature", None))
+    if served_temp is not None:
+        return served_temp
+    explicit = _valid_temperature(getattr(cross_encoder, "sigmoid_temperature", None))
+    if explicit is not None:
+        return explicit
+    if served_provider != "oracle":
+        return 1.0
+    member_temp = _oracle_member_temperature(cross_encoder)
+    if member_temp is not None:
+        return member_temp
+    from ..._oracle_config import DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE
+
+    return DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE
+
+
+def _scores_in_unit_interval(scores: list[float]) -> bool:
+    return min(scores) >= 0.0 and max(scores) <= 1.0
+
+
+def _normalize_cross_encoder_scores(
+    scores: list[float],
+    *,
+    served_provider: str | None,
+    cross_encoder: Any,
+    served_member: Any = None,
+) -> list[float]:
+    """Normalize raw cross-encoder outputs to [0, 1].
+
+    External API rerankers (Cohere, Jina, llama.cpp/Qwen, etc.) return calibrated
+    scores already in [0, 1] and pass through unchanged. Local and Oracle in-DB
+    ONNX models (e.g. ``HS_RERANK_1``) emit raw logits and use temperature-scaled
+    sigmoid normalization so high logits do not saturate near 1.0.
+    """
+    if not scores:
+        return []
+    if served_provider != "oracle" and _scores_in_unit_interval(scores):
+        return list(scores)
+    temperature = _resolve_sigmoid_temperature(served_provider, cross_encoder, served_member=served_member)
+    return [_sigmoid_scaled(float(score), temperature) for score in scores]
+
+
 class CrossEncoderReranker:
     """
     Neural reranking using a cross-encoder model.
@@ -474,7 +558,9 @@ class CrossEncoderReranker:
             # Use text + context for better ranking
             doc_text = retrieval.text
             if retrieval.context and not pooled_context:
-                doc_text = f"{retrieval.context}: {doc_text}"
+                # Capped like every internal prompt: a retain context can be a whole transcript,
+                # and prefixed whole it pushed the memory itself past the reranker's input limit.
+                doc_text = f"{truncate_context_for_prompt(retrieval.context)}: {doc_text}"
 
             # Add formatted date information for temporal awareness. A decision model also
             # gets the date a memory was stored when no event date was extracted: without
@@ -501,6 +587,7 @@ class CrossEncoderReranker:
         # scored ones rather than the recall never returning.
         unscored: set[int] = set()
         token = _served_provider.set(None)
+        member_token = _served_member.set(None)
         shared_context_token = rerank_shared_context.set(shared_context)
         options_token = rerank_options.set(
             DecisionRerankOptions(
@@ -520,36 +607,24 @@ class CrossEncoderReranker:
                 unscored = {i for i, score in enumerate(exc.scores) if score is None}
                 scores = [0.0 if score is None else score for score in exc.scores]
             served_provider = _served_provider.get()
+            served_member = _served_member.get()
         finally:
             rerank_shared_context.reset(shared_context_token)
             rerank_options.reset(options_token)
             if embeddings is not None and not embeddings.done():
                 embeddings.cancel()
+            _served_member.reset(member_token)
             _served_provider.reset(token)
         if served_provider is None:
             # Single-member encoders do not record one. Their provider_name is
             # fixed for the instance, so it is not the shared failover cursor.
             served_provider = getattr(self.cross_encoder, "provider_name", None)
-
-        # Normalize scores to [0, 1] range.
-        # External API rerankers (Cohere, Jina, llama.cpp/Qwen, etc.) return
-        # calibrated relevance_score already in [0, 1]. These are used as-is
-        # so that absolute confidence is preserved — a top candidate scoring
-        # 0.007 stays low rather than being inflated to 1.0 by rank normalization.
-        # Local models return logits (any real number) — sigmoid is appropriate.
-        import numpy as np
-
-        def _sigmoid(x: float) -> float:
-            return 1 / (1 + np.exp(-x))
-
-        if scores and min(scores) >= 0.0 and max(scores) <= 1.0:
-            # Scores already in [0, 1] — pass through to preserve absolute
-            # confidence signal from calibrated rerankers.
-            normalized_scores = list(scores)
-        else:
-            # Scores are logits (e.g. local sentence-transformers models).
-            # Sigmoid maps (-inf, +inf) to (0, 1).
-            normalized_scores = [_sigmoid(score) for score in scores]
+        normalized_scores = _normalize_cross_encoder_scores(
+            scores,
+            served_provider=served_provider,
+            cross_encoder=self.cross_encoder,
+            served_member=served_member or self.cross_encoder,
+        )
 
         # Create ScoredResult objects with cross-encoder scores
         scored_results = []

@@ -11,14 +11,42 @@ from hindsight_api.engine.maintenance import MaintenanceLoop
 from hindsight_api.engine.memory_engine import MemoryEngine
 
 
-def test_start_is_noop_on_oracle(monkeypatch):
-    """The loop is PostgreSQL-only (PG-only tables + routines); it must not start on Oracle."""
+@pytest.mark.asyncio
+async def test_oracle_loop_runs_only_mm_refresh_when_enabled(monkeypatch):
+    """On Oracle, only scheduled mental-model refresh (cron + failed cooldown recovery) runs."""
+    from unittest.mock import AsyncMock
+
     import hindsight_api.engine.maintenance as maintenance_mod
 
     monkeypatch.setattr(maintenance_mod, "_is_oracle", lambda: True)
+    monkeypatch.setattr(maintenance_mod, "get_config", lambda: _tick_cfg(mental_model_refresh_tick_seconds=0))
+    disabled_loop = MaintenanceLoop(engine=None)
+    disabled_loop.start()
+    assert disabled_loop._task is None
+
+    cfg = _tick_cfg(
+        mental_model_refresh_tick_seconds=60,
+        retention_sweep_interval_seconds=60,
+        audit_log_retention_days=7,
+        consolidation_reconcile_interval_seconds=60,
+        operation_cleanup_interval_seconds=60,
+        operation_retention_days=7,
+        attachment_sweep_interval_seconds=60,
+    )
+    monkeypatch.setattr(maintenance_mod, "get_config", lambda: cfg)
     loop = MaintenanceLoop(engine=None)
-    loop.start()
-    assert loop._task is None
+    loop._run_scheduled_mm_refresh = AsyncMock()
+    loop._run_retention = AsyncMock()
+    loop._run_reconcile = AsyncMock()
+    loop._run_operation_cleanup = AsyncMock()
+    loop._run_attachment_sweep = AsyncMock()
+
+    await loop._tick()
+    loop._run_scheduled_mm_refresh.assert_awaited_once()
+    loop._run_retention.assert_not_awaited()
+    loop._run_reconcile.assert_not_awaited()
+    loop._run_operation_cleanup.assert_not_awaited()
+    loop._run_attachment_sweep.assert_not_awaited()
 
 
 def _tick_cfg(**overrides):

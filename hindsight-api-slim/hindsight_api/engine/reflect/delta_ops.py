@@ -609,35 +609,60 @@ async def request_delta_operations(
         else _OPERATION_ADAPTER
     )
     messages = [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}]
+    # On a fallback chain, a reply this would refuse goes to the next member first
+    # (#7313); only when every member's reply is refused does the re-ask below run.
+    call_kwargs["accept_reply"] = (
+        lambda result: _refusal(result.content, document, scope, operation_adapter=op_adapter) is None
+    )
     first = await _call_resampling_a_runaway(llm, messages, scope, **call_kwargs)
+    correction = _refusal(first.content, document, scope, log=True, operation_adapter=op_adapter)
+    if correction is None:
+        return parse_delta_operation_list(first.content, operation_adapter=op_adapter)
+    second = await _call_resampling_a_runaway(
+        llm, reask_messages(messages, first.content, correction), scope, **call_kwargs
+    )
+    return parse_delta_operation_list(second.content, operation_adapter=op_adapter)
+
+
+def _refusal(
+    content: str | None,
+    document: StructuredDocument | None,
+    scope: str,
+    *,
+    log: bool = False,
+    operation_adapter: TypeAdapter[Any] = _OPERATION_ADAPTER,
+) -> str | None:
+    """The correction to send back for a reply that cannot be used, or ``None`` if it can.
+
+    A reply is refused when it misses the schema, or — with ``document`` — when an
+    operation names a section or block the document does not have (see
+    ``request_delta_operations``).
+    """
     try:
-        op_list = parse_delta_operation_list(first.content, operation_adapter=op_adapter)
+        op_list = parse_delta_operation_list(content, operation_adapter=operation_adapter)
     except (ValueError, TypeError) as exc:  # DeltaOperationsInvalidError and JSON errors are ValueErrors
         rejected = exc.rejected if isinstance(exc, DeltaOperationsInvalidError) else []
-        logger.warning("[STRUCTURED_DELTA] %s reply refused (%s); asking again with the errors", scope, exc)
-        correction = _correction_prompt(exc, rejected)
-    else:
-        if document is None or not op_list.operations:
-            return op_list
-        outcome = apply_operations(document, op_list.operations)
-        # With nothing applied, every skip is quoted back; otherwise only the ones a
-        # corrected id can fix — an op skipped for its content would be skipped again.
-        unreachable = (
-            [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
-        )
-        if not unreachable:
-            return op_list
+        if log:
+            logger.warning("[STRUCTURED_DELTA] %s reply refused (%s); asking again with the errors", scope, exc)
+        return _correction_prompt(exc, rejected)
+    if document is None or not op_list.operations:
+        return None
+    outcome = apply_operations(document, op_list.operations)
+    # With nothing applied, every skip is quoted back; otherwise only the ones a
+    # corrected id can fix — an op skipped for its content would be skipped again.
+    unreachable = (
+        [entry for entry in outcome.skipped if _is_bad_reference(entry)] if outcome.applied else outcome.skipped
+    )
+    if not unreachable:
+        return None
+    if log:
         logger.warning(
             "[STRUCTURED_DELTA] %s reply refused (%d of %d op(s) reference missing sections/blocks); asking again",
             scope,
             len(unreachable),
             len(op_list.operations),
         )
-        correction = _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
-    second = await _call_resampling_a_runaway(
-        llm, reask_messages(messages, first.content, correction), scope, **call_kwargs
-    )
-    return parse_delta_operation_list(second.content, operation_adapter=op_adapter)
+    return _unreachable_correction_prompt(unreachable, document, any_applied=bool(outcome.applied))
 
 
 # Application ---------------------------------------------------------------
