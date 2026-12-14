@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from .db.base import DatabaseBackend, DatabaseConnection
+from .db.oracle import OracleLiteralStr
 from .db_utils import acquire_with_retry
 from .schema import _is_oracle, fq_table
 
@@ -37,7 +38,9 @@ async def _internal_id_on_conn(conn: DatabaseConnection, bank_id: str, *, lock: 
     # against a bank row, only deleting it (or FOR UPDATE) waits on it. Oracle has no shared row
     # lock, so there the check is a plain read.
     suffix = " FOR KEY SHARE" if lock and not _is_oracle() else ""
-    value = await conn.fetchval(f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1{suffix}", bank_id)
+    value = await conn.fetchval(
+        f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1{suffix}", OracleLiteralStr(bank_id)
+    )
     return None if value is None else str(value)
 
 

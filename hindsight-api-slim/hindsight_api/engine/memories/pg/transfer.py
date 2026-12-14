@@ -142,7 +142,7 @@ async def load_documents(
 async def _load_oracle_observation_sources(
     conn: Any, fq_table: Callable[[str], str], obs_ids: list[Any]
 ) -> dict[str, list[str]]:
-    """Fallback lookup from Oracle's ``observation_sources`` junction table."""
+    """Load observation-to-source links from Oracle's ``observation_sources`` junction table."""
     if not obs_ids:
         return {}
     sources_by_obs: dict[str, list[str]] = {}
@@ -157,14 +157,24 @@ async def _load_oracle_observation_sources(
     return sources_by_obs
 
 
+def _merge_observation_sources(junction_ids: list[str], json_ids: Any) -> list[str]:
+    """Deduplicated union of Oracle junction rows and JSON ``source_memory_ids``, preserving order."""
+    raw_json = [str(sid) for sid in json_ids] if isinstance(json_ids, (list, tuple)) else []
+    return list(dict.fromkeys([*junction_ids, *raw_json]))
+
+
 async def _resolve_observation_source_ids(
     conn: Any, fq_table: Callable[[str], str], rows: list[Any]
 ) -> list[list[Any]]:
-    """Resolve each observation's source ids, falling back to Oracle's ``observation_sources`` table."""
+    """Resolve each observation's source ids, reconciling Oracle's ``observation_sources`` junction and JSON column."""
     parsed = [_as_jsonb(row["source_memory_ids"]) for row in rows]
-    missing = [row["id"] for row, raw in zip(rows, parsed, strict=True) if not raw]
-    fallback = await _load_oracle_observation_sources(conn, fq_table, missing) if schema._is_oracle() else {}
-    return [list(raw) if raw else fallback.get(str(row["id"]), []) for row, raw in zip(rows, parsed, strict=True)]
+    if not schema._is_oracle():
+        return [list(raw) if raw else [] for raw in parsed]
+    junction_by_obs = await _load_oracle_observation_sources(conn, fq_table, [row["id"] for row in rows])
+    return [
+        _merge_observation_sources(junction_by_obs.get(str(row["id"]), []), raw)
+        for row, raw in zip(rows, parsed, strict=True)
+    ]
 
 
 def _str_unit_index(unit_index: dict[Any, _UnitLocation]) -> dict[str, _UnitLocation]:
@@ -220,7 +230,7 @@ async def load_observations(
                 occurred_end=row["occurred_end"],
                 mentioned_at=row["mentioned_at"],
                 observation_scopes=_as_jsonb(row["observation_scopes"]),
-                proof_count=row["proof_count"] or len(source_ids),
+                proof_count=max(row["proof_count"] or 0, len(source_ids)),
                 sources=[
                     TransferObservationSource(document_id=loc.document_id, fact_index=loc.ordinal)
                     for loc in locations
