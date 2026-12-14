@@ -628,7 +628,10 @@ async def test_import_documents_stops_early_on_check_alive_false(monkeypatch) ->
         return [SimpleNamespace(unit_ids=[str(uuid.uuid4())], original_ordinals=[0]) for _ in prepared]
 
     backend = SimpleNamespace(ops=SimpleNamespace())
-    store = SimpleNamespace(transfer_document_exists=AsyncMock(return_value=False))
+    store = SimpleNamespace(
+        transfer_document_exists=AsyncMock(return_value=False),
+        transfer_documents_existing=AsyncMock(return_value=set()),
+    )
 
     with (
         patch("hindsight_api.engine.memories.get_memories", return_value=store),
@@ -1737,6 +1740,7 @@ async def test_import_documents_retry_skip_recovers_checkpoint_for_observations(
 
     fake_store = SimpleNamespace(
         transfer_document_exists=AsyncMock(side_effect=lambda **kw: kw["document_id"] in existing_docs),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"]) & existing_docs),
         import_transfer_observations=AsyncMock(side_effect=fake_obs_import),
     )
 
@@ -2324,6 +2328,7 @@ def _replay_harness(
 
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(side_effect=lambda **kw: kw["document_id"] in existing_docs),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"]) & existing_docs),
         transfer_document_fact_units=AsyncMock(
             side_effect=lambda **kw: list(persisted_units.get(kw["document_id"], []))
         ),

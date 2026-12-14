@@ -105,13 +105,17 @@ class RetrievalResult:
     activation: float | None = None  # Graph retrieval (spreading activation)
     temporal_score: float | None = None  # Temporal retrieval
     temporal_proximity: float | None = None  # Temporal retrieval
+    # False when a slim retrieval arm returned only id/fact_type/scores (plus optional
+    # tags for pre-fusion filtering) and deferred CLOB payload loading to hydrate_results().
+    hydrated: bool = True
 
     @classmethod
     def from_db_row(cls, row: dict[str, Any]) -> "RetrievalResult":
         """Create from a database row (asyncpg Record converted to dict)."""
+        is_hydrated = "text" in row
         return cls(
             id=str(row["id"]),
-            text=row["text"],
+            text=row["text"] if is_hydrated else "",
             fact_type=row["fact_type"],
             context=row.get("context"),
             event_date=row.get("event_date"),
@@ -128,6 +132,7 @@ class RetrievalResult:
             activation=row.get("activation"),
             temporal_score=row.get("temporal_score"),
             temporal_proximity=row.get("temporal_proximity"),
+            hydrated=is_hydrated,
         )
 
 

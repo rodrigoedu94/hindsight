@@ -14,6 +14,7 @@ from typing import Any, cast
 
 from ...db.ops import LinkExpansionRows, UpdatedWindow, memory_unit_columns
 from ...db.oracle import OracleLiteralStr
+from .slim_recall import PgqExpandedCteSpec, active_pgq_projection, build_pgq_expanded_cte
 
 # GRAPH_TABLE rejects the driver's inferred DATE bind in timestamp predicates.
 _PGQ_TIMESTAMP_BIND = "CAST({} AS TIMESTAMP WITH TIME ZONE)"
@@ -28,6 +29,7 @@ def build_pgq_entity_expansion_cte(
     """Build entity expansion CTE using Oracle 26ai SQL/PGQ GRAPH_TABLE over mentions edges."""
     # As the relational CTEs: a cap of 0 (or less) keeps no entity-linked units.
     safe_limit = int(per_entity_limit)
+    projection = active_pgq_projection()
     return f"""
             entity_units_raw AS (
                 SELECT DISTINCT entity_id, unit_id
@@ -66,13 +68,7 @@ def build_pgq_entity_expansion_cte(
                 ORDER BY es.score DESC
                 FETCH FIRST $3 ROWS ONLY
             ),
-            entity_expanded AS (
-                SELECT /*+ LEADING(et) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
-                       et.score, 'entity' AS source
-                FROM entity_top et
-                JOIN {mu_table} mu ON mu.id = et.unit_id
-                ORDER BY et.score DESC
-            )"""
+            {build_pgq_expanded_cte(PgqExpandedCteSpec("entity_expanded", "entity_top", "et", "unit_id", mu_table, "$2", "entity", projection))}"""
 
 
 def _pgq_semantic_scores_cte(graph_name: str, fact_type_sql: str, window: UpdatedWindow) -> str:
@@ -122,6 +118,7 @@ def build_pgq_semantic_causal_cte(
     observation: bool = False,
 ) -> str:
     """Build semantic and multi-hop causal CTEs using Oracle 26ai SQL/PGQ GRAPH_TABLE."""
+    projection = active_pgq_projection()
     fact_type_sql, budget_bind = ("'observation'", "$2") if observation else ("$2", "$3")
     causal_two_hop = ""
     if max_causal_hops >= 2:
@@ -152,13 +149,7 @@ def build_pgq_semantic_causal_cte(
                 ORDER BY ss.score DESC
                 FETCH FIRST {budget_bind} ROWS ONLY
             ),
-            semantic_expanded AS (
-                SELECT /*+ LEADING(st) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
-                       st.score, 'semantic' AS source
-                FROM sem_top st
-                JOIN {mu_table} mu ON mu.id = st.id
-                ORDER BY st.score DESC
-            ),
+            {build_pgq_expanded_cte(PgqExpandedCteSpec("semantic_expanded", "sem_top", "st", "id", mu_table, fact_type_sql, "semantic", projection))},
             causal_scores AS (
                 SELECT id, MAX(weight) AS score
                 FROM (
@@ -185,13 +176,7 @@ def build_pgq_semantic_causal_cte(
                 ORDER BY cs.score DESC
                 FETCH FIRST {budget_bind} ROWS ONLY
             ),
-            causal_expanded AS (
-                SELECT /*+ LEADING(ct) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
-                       ct.score, 'causal' AS source
-                FROM causal_top ct
-                JOIN {mu_table} mu ON mu.id = ct.id
-                ORDER BY ct.score DESC
-            )"""
+            {build_pgq_expanded_cte(PgqExpandedCteSpec("causal_expanded", "causal_top", "ct", "id", mu_table, fact_type_sql, "causal", projection))}"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,6 +192,7 @@ class _ObsExpansionSpec:
 
 def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
     """Build the SQL/PGQ query string for observation entity, semantic, and causal expansion."""
+    projection = active_pgq_projection()
     return f"""
             WITH seed_sources AS (
                 SELECT DISTINCT source_id
@@ -264,14 +250,7 @@ def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
                 ORDER BY s.score DESC
                 FETCH FIRST $2 ROWS ONLY
             ),
-            observation_entity_expanded AS (
-                SELECT /*+ LEADING(ot) USE_NL(mu) */ {memory_unit_columns("mu", indent=23)},
-                       ot.score,
-                       'entity' AS source
-                FROM obs_top ot
-                JOIN {spec.mu_table} mu ON mu.id = ot.observation_id
-                ORDER BY ot.score DESC
-            ),
+            {build_pgq_expanded_cte(PgqExpandedCteSpec("observation_entity_expanded", "obs_top", "ot", "observation_id", spec.mu_table, "'observation'", "entity", projection))},
             {build_pgq_semantic_causal_cte(spec.graph_name, spec.mu_table, spec.window, max_causal_hops=spec.max_causal_hops, observation=True)}
             SELECT * FROM observation_entity_expanded
             UNION ALL

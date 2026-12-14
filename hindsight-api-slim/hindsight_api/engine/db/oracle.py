@@ -251,7 +251,9 @@ def _convert_arg(value: Any) -> Any:
         if value and isinstance(value[0], str) and _UUID_STR_RE.match(value[0]):
             return json.dumps([str(v) for v in value])
         return json.dumps(value, cls=_OracleJSONEncoder)
-    if isinstance(value, (datetime.datetime, datetime.date)):
+    if isinstance(value, datetime.datetime):
+        return value.astimezone(datetime.timezone.utc) if value.tzinfo is not None else value
+    if isinstance(value, datetime.date):
         return value
     return value
 
@@ -1152,6 +1154,8 @@ class OracleConnection(DatabaseConnection):
             return oracledb.DB_TYPE_VARCHAR
         if _needs_clob_bind(val) and f":{key}" in query:
             return oracledb.DB_TYPE_CLOB
+        if isinstance(val, datetime.datetime) and re.search(rf":{key}\b", query):
+            return getattr(oracledb, "DB_TYPE_TIMESTAMP_TZ", None)
         if val is None:
             return cls._coalesce_timestamp_type(oracledb, query, key)
         return None
@@ -1506,19 +1510,33 @@ class OracleConnection(DatabaseConnection):
         return converted_dicts
 
     @staticmethod
-    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]], query: str = "") -> None:
+    def _batch_typed_keys(rows: list[dict[str, Any]], query: str = "") -> tuple[set[str], set[str]]:
+        clob_keys: set[str] = set()
+        ts_keys: set[str] = set()
+        for row in rows:
+            for key, val in row.items():
+                if _needs_clob_bind(val):
+                    clob_keys.add(key)
+                elif isinstance(val, datetime.datetime):
+                    ts_keys.add(key)
+        ts_keys.update(find_batch_null_timestamp_keys(rows, clob_keys | ts_keys, query))
+        return clob_keys, ts_keys
+
+    @classmethod
+    def _set_batch_clob_inputsizes(cls, cursor: Any, rows: list[dict[str, Any]], query: str = "") -> None:
         # The driver types each column from the first row, so any column holding
-        # a CLOB-sized value in the chunk must be declared CLOB for the whole batch.
-        # All-None timestamp columns inside COALESCE(:N, <ts_col>) likewise need
-        # DB_TYPE_TIMESTAMP_TZ or Oracle rejects the default VARCHAR2 NULL (ORA-00932).
-        clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
-        ts_keys = find_batch_null_timestamp_keys(rows, clob_keys, query)
-        if not clob_keys and not ts_keys:
+        # a CLOB-sized value, datetime, or all-None COALESCE timestamp in the chunk
+        # must be declared for the whole batch.
+        clob_keys, ts_keys = cls._batch_typed_keys(rows, query)
+        if not (clob_keys or ts_keys):
             return
         oracledb = _import_oracledb()
         sizes: dict[str, Any] = dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB)
-        sizes.update(dict.fromkeys(ts_keys, oracledb.DB_TYPE_TIMESTAMP_TZ))
-        cursor.setinputsizes(**sizes)
+        ts_type = getattr(oracledb, "DB_TYPE_TIMESTAMP_TZ", None)
+        if ts_type is not None:
+            sizes.update({key: ts_type for key in ts_keys if key not in sizes})
+        if sizes:
+            cursor.setinputsizes(**sizes)
 
     @staticmethod
     def _is_duplicate_batch_error(err: Any) -> bool:

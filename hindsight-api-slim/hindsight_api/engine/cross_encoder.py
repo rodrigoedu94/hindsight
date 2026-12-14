@@ -88,6 +88,7 @@ logger = logging.getLogger(__name__)
 _served_provider: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "hindsight_rerank_served_provider", default=None
 )
+_served_member: contextvars.ContextVar[Any] = contextvars.ContextVar("hindsight_rerank_served_member", default=None)
 
 # Providers whose score is a candidate's rank position within one pool, not a
 # relevance score for the pair: the top candidate is 1.0 on every recall however
@@ -2297,6 +2298,7 @@ class MultiCrossEncoder(CrossEncoderModel):
             # Record the member for this task before returning. A later read of
             # provider_name follows _active and can name a different request.
             _served_provider.set(member.provider_name)
+            _served_member.set(member)
             return scores
         # All members failed; surface the last error (loop ran at least once).
         assert last_exc is not None
