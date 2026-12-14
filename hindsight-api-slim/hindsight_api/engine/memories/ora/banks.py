@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime
 
+from ...db._oracle_helpers import ensure_utc_datetime
 from ...db.oracle import OracleLiteralStr
 from ...db.result import DictResultRow
 
 
-def _attach_utc_last_fact_at(rows: list) -> list:
+def attach_utc_last_fact_at(rows: list) -> list:
     """Ensure naive UTC ``last_fact_at`` from ``SYS_EXTRACT_UTC`` carries ``tzinfo=timezone.utc``."""
     normalized = []
     for row in rows:
@@ -17,7 +18,7 @@ def _attach_utc_last_fact_at(rows: list) -> list:
             val = row.get("last_fact_at")
             if isinstance(val, datetime) and val.tzinfo is None:
                 updated = dict(row)
-                updated["last_fact_at"] = val.replace(tzinfo=timezone.utc)
+                updated["last_fact_at"] = ensure_utc_datetime(val)
                 normalized.append(DictResultRow(updated) if isinstance(row, DictResultRow) else updated)
                 continue
         normalized.append(row)
@@ -51,7 +52,7 @@ async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: 
             """,
         *params,
     )
-    return _attach_utc_last_fact_at(rows)
+    return attach_utc_last_fact_at(rows)
 
 
 async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list[str], sql_owned: list[str]) -> list:
@@ -86,4 +87,4 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
             """,
         *params,
     )
-    return _attach_utc_last_fact_at(rows)
+    return attach_utc_last_fact_at(rows)
