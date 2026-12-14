@@ -57,6 +57,7 @@ class PgqExpandedCteSpec:
     fact_type_sql: str
     source_label: str
     projection: PgqProjection
+    bank_id_bind: str | None = None
 
 
 def build_pgq_expanded_cte(spec: PgqExpandedCteSpec) -> str:
@@ -69,11 +70,12 @@ def build_pgq_expanded_cte(spec: PgqExpandedCteSpec) -> str:
                 ORDER BY {spec.top_alias}.score DESC
             )"""
     cols = "mu.id, mu.fact_type, mu.tags" if spec.projection.slim else memory_unit_columns("mu", indent=23)
+    bank_where = f"\n                WHERE mu.bank_id = {spec.bank_id_bind}" if spec.bank_id_bind else ""
     return f"""{spec.cte_name} AS (
                 SELECT /*+ LEADING({spec.top_alias}) USE_NL(mu) */ {cols},
                        {spec.top_alias}.score, '{spec.source_label}' AS source
                 FROM {spec.top_cte} {spec.top_alias}
-                JOIN {spec.mu_table} mu ON mu.id = {spec.top_alias}.{spec.id_col}
+                JOIN {spec.mu_table} mu ON mu.id = {spec.top_alias}.{spec.id_col}{bank_where}
                 ORDER BY {spec.top_alias}.score DESC
             )"""
 
