@@ -9,7 +9,7 @@ import logging
 import sys
 import threading
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -40,6 +40,7 @@ class ProviderRefState:
     released: bool = False
     loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
     span_recorder_refs: tuple[weakref.ReferenceType[Any], ...] = ()
+    pending_targets: list[PendingCloseTarget] = field(default_factory=list)
 
 
 def get_running_loop_or_none() -> asyncio.AbstractEventLoop | None:
@@ -146,9 +147,17 @@ def release_provider_refs(state: ProviderRefState) -> list[PendingCloseTarget]:
         return to_close
 
 
-async def close_provider_targets(targets: list[PendingCloseTarget]) -> None:
+async def close_provider_targets(
+    targets: list[PendingCloseTarget],
+    pending_targets: list[PendingCloseTarget] | None = None,
+) -> None:
     """Await ``aclose()`` on unreferenced *targets*, skipping stale or re-acquired transitions."""
     for entry in targets:
+        if pending_targets is not None:
+            try:
+                pending_targets.remove(entry)
+            except ValueError:
+                continue
         aclose_fn = getattr(entry.provider, "aclose", None)
         if not callable(aclose_fn) or not _claim_target_for_close(entry):
             continue
@@ -160,6 +169,25 @@ async def close_provider_targets(targets: list[PendingCloseTarget]) -> None:
             logger.warning("Error closing model provider %s: %s", type(entry.provider).__name__, exc)
         finally:
             _finish_target_close(entry.provider)
+
+
+async def close_engine_provider_refs(
+    state: ProviderRefState,
+    current_providers: list[Any],
+    finalizer: weakref.finalize | None = None,
+) -> bool:
+    """Close replaced and released providers for *state*, detaching *finalizer* once clear."""
+    dropped = sync_provider_refs(state, current_providers)
+    released = release_provider_refs(state)
+    if dropped or released:
+        state.pending_targets.extend(dropped)
+        state.pending_targets.extend(released)
+    if state.pending_targets:
+        await close_provider_targets(list(state.pending_targets), state.pending_targets)
+    all_closed = not state.pending_targets
+    if all_closed and finalizer is not None:
+        finalizer.detach()
+    return all_closed
 
 
 def _close_sync_targets(targets: list[PendingCloseTarget]) -> None:
@@ -222,12 +250,14 @@ def _schedule_on_running_loop(
     if target_loop is None:
         return False
 
+    coro = close_provider_targets(closable)
     try:
         if running_loop is target_loop:
-            _track_task(target_loop.create_task(close_provider_targets(closable)), closable)
+            _track_task(target_loop.create_task(coro), closable)
         else:
-            _track_future(asyncio.run_coroutine_threadsafe(close_provider_targets(closable), target_loop), closable)
+            _track_future(asyncio.run_coroutine_threadsafe(coro, target_loop), closable)
     except RuntimeError:
+        coro.close()
         return False
     return True
 
@@ -277,8 +307,24 @@ async def _close_pool_on_owner_loop(
 ) -> None:
     from ._oracle_indb_perf import _close_pool_safely
 
+    close_lock = threading.Lock()
+    claimed = False
+
+    def _try_claim() -> bool:
+        nonlocal claimed
+        with close_lock:
+            if claimed:
+                return False
+            claimed = True
+            return True
+
+    async def _close_if_unclaimed() -> None:
+        if not _try_claim():
+            return
+        await _close_pool_safely(pool, force=force)
+
     if owner_loop.is_running() and not owner_loop.is_closed():
-        coro = _close_pool_safely(pool, force=force)
+        coro = _close_if_unclaimed()
         try:
             fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
             try:
@@ -288,7 +334,9 @@ async def _close_pool_on_owner_loop(
                 fut.cancel()
         except RuntimeError:
             coro.close()
-    await _close_pool_safely(pool, force=True)
+
+    if _try_claim():
+        await _close_pool_safely(pool, force=True)
 
 
 async def close_oracle_client_loop_pools(
@@ -324,4 +372,7 @@ def finalize_provider_refs(state: ProviderRefState) -> None:
                 unregister_span_recorder(recorder)
         state.span_recorder_refs = ()
 
-    schedule_or_close_provider_targets(release_provider_refs(state), state.loop_ref)
+    pending = list(state.pending_targets)
+    state.pending_targets.clear()
+    targets = [*pending, *release_provider_refs(state)]
+    schedule_or_close_provider_targets(targets, state.loop_ref)

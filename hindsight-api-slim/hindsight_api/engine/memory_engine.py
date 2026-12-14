@@ -118,11 +118,10 @@ from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
 from ..worker.stage import set_stage
 from ._provider_lifecycle import (
     ProviderRefState,
-    close_provider_targets,
+    close_engine_provider_refs,
     current_loop_ref,
     finalize_provider_refs,
     register_provider_refs,
-    release_provider_refs,
     schedule_or_close_provider_targets,
     sync_provider_refs,
 )
@@ -7431,12 +7430,11 @@ class MemoryEngine(MemoryEngineInterface):
         state = getattr(self, "_provider_ref_state", None)
         if state is None:
             return
-        dropped = sync_provider_refs(state, self._collect_model_providers())
-        to_close = release_provider_refs(state)
-        finalizer = getattr(self, "_provider_ref_finalizer", None)
-        if finalizer is not None:
-            finalizer.detach()
-        await close_provider_targets([*dropped, *to_close])
+        await close_engine_provider_refs(
+            state,
+            self._collect_model_providers(),
+            getattr(self, "_provider_ref_finalizer", None),
+        )
 
     async def close(self):
         """Close the connection pool and shutdown background workers."""

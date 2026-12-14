@@ -24,11 +24,12 @@ from hindsight_api.engine.oracle_indb import (
 from hindsight_api.tracing import get_span_recorder
 
 
-def _make_dummy_engine(embeddings: Any) -> MemoryEngine:
+def _make_dummy_engine(embeddings: Any, *, cross_encoder: Any = None) -> MemoryEngine:
     return MemoryEngine(
         db_url="postgresql://localhost/hindsight_test",
         memory_llm_provider="none",
         embeddings=embeddings,
+        cross_encoder=cross_encoder,
         skip_llm_verification=True,
     )
 
@@ -448,3 +449,108 @@ async def test_cross_loop_pool_close_falls_back_on_timeout_without_hanging(
         await asyncio.wait_for(pl._close_pool_on_owner_loop(fake_loop, stale_pool, force=False), timeout=1.0)
     assert hung_fut.cancelled()
     stale_pool.close.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_pool_close_does_not_double_close_when_blocked_owner_unblocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex: unblocking owner loop after timeout must not issue a duplicate pool.close()."""
+    import threading
+
+    from hindsight_api.engine import _provider_lifecycle as pl
+
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+
+    owner_loop = asyncio.new_event_loop()
+    owner_started = threading.Event()
+    release_owner = threading.Event()
+    calls: list[bool] = []
+    stale_pool = Mock()
+
+    async def _record_close(*, force: bool = False) -> None:
+        calls.append(force)
+
+    stale_pool.close = AsyncMock(side_effect=_record_close)
+
+    def _run_owner() -> None:
+        asyncio.set_event_loop(owner_loop)
+        owner_loop.run_forever()
+
+    thread = threading.Thread(target=_run_owner, daemon=True)
+    thread.start()
+    try:
+        owner_loop.call_soon_threadsafe(lambda: (owner_started.set(), release_owner.wait(timeout=3.0)))
+        assert owner_started.wait(timeout=2.0)
+
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(owner_loop, stale_pool, force=False), timeout=2.0)
+        assert calls == [True]
+
+        release_owner.set()
+        # Drain owner loop so the previously scheduled callback executes before assertions.
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.sleep(0), owner_loop))
+        assert calls == [True]
+    finally:
+        release_owner.set()
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+        thread.join(timeout=2.0)
+        owner_loop.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_explicit_close_resumes_remaining_providers_and_clears_tokens() -> None:
+    """LIN-513 Codex: cancelling close() mid-way lets retry or GC close remaining providers cleanly."""
+    from hindsight_api.engine import _provider_lifecycle as pl
+
+    pl._pending_close_tokens.clear()
+
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _slow_first() -> None:
+        entered_first.set()
+        await release_first.wait()
+
+    p1 = Mock(spec=["aclose"], aclose=AsyncMock(side_effect=_slow_first))
+    p2 = Mock(spec=["aclose"], aclose=AsyncMock())
+    eng = _make_dummy_engine(p1, cross_encoder=p2)
+    task = asyncio.create_task(eng.close())
+    await asyncio.wait_for(entered_first.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert p1.aclose.await_count == 1
+    assert p2.aclose.await_count == 0
+
+    await eng.close()
+    assert p1.aclose.await_count == 1
+    assert p2.aclose.await_count == 1
+    assert len(pl._pending_close_tokens) == 0
+
+    # Variant B: GC after cancelled close() (without retry) also closes p4 and clears tokens.
+    p3_entered = asyncio.Event()
+
+    async def _slow_second() -> None:
+        p3_entered.set()
+        await release_first.wait()
+
+    p3 = Mock(spec=["aclose"], aclose=AsyncMock(side_effect=_slow_second))
+    p4 = Mock(spec=["aclose"], aclose=AsyncMock())
+
+    async def _cancel_close_and_drop() -> None:
+        eng2 = _make_dummy_engine(p3, cross_encoder=p4)
+        task2 = asyncio.create_task(eng2.close())
+        await asyncio.wait_for(p3_entered.wait(), timeout=2.0)
+        task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+
+    await _cancel_close_and_drop()
+    # Flush event loop ready callbacks referencing the cancelled task frame before GC.
+    await asyncio.sleep(0)
+    gc.collect()
+    await asyncio.sleep(0)
+    assert p3.aclose.await_count == 1
+    assert p4.aclose.await_count == 1
+    assert len(pl._pending_close_tokens) == 0
