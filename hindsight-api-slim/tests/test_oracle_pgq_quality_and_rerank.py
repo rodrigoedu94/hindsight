@@ -81,3 +81,73 @@ def test_normalize_cross_encoder_scores_honors_explicit_outputs_raw_logits_flag(
     out = _normalize_cross_encoder_scores(unit_logits, served_provider="oracle", cross_encoder=encoder)
     expected = [1.0 / (1.0 + math.exp(-x / 3.5)) for x in unit_logits]
     assert out == pytest.approx(expected, rel=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_oracle_indb_encoder_auto_detects_raw_logits_vs_probabilities_and_keeps_scale_consistent() -> None:
+    from unittest.mock import AsyncMock, MagicMock
+
+    from hindsight_api.engine.oracle_indb import OracleInDbCrossEncoder
+
+    raw_enc = OracleInDbCrossEncoder(database_url=None, sigmoid_temperature=3.5)
+    raw_enc._database_url = "oracle://u:p@host:1521/svc"
+    raw_enc._client = MagicMock()
+    raw_enc._client.verify_mining_model = AsyncMock()
+    raw_enc._client.fetch_single = AsyncMock(return_value=6.25)
+    await raw_enc.initialize()
+    assert raw_enc.outputs_raw_logits is True
+
+    # Identical score 0.2 maps identically whether batch stays in [0, 1] or contains -1.0.
+    unit_batch = _normalize_cross_encoder_scores([0.2, 0.8], served_provider="oracle", cross_encoder=raw_enc)
+    mixed_batch = _normalize_cross_encoder_scores([0.2, -1.0], served_provider="oracle", cross_encoder=raw_enc)
+    assert unit_batch[0] == pytest.approx(mixed_batch[0], rel=1e-9)
+    assert unit_batch[0] == pytest.approx(1.0 / (1.0 + math.exp(-0.2 / 3.5)), rel=1e-6)
+
+    # Probe inside [0, 1] (e.g. 0.7) must NOT falsely latch outputs_raw_logits=False;
+    # subsequent out-of-range inference [-4.0, 6.0] must normalize into (0, 1) and latch True.
+    ambig_enc = OracleInDbCrossEncoder(database_url=None, sigmoid_temperature=3.5)
+    ambig_enc._database_url = "oracle://u:p@host:1521/svc"
+    ambig_enc._client = MagicMock()
+    ambig_enc._client.verify_mining_model = AsyncMock()
+    ambig_enc._client.fetch_single = AsyncMock(return_value=0.7)
+    ambig_enc._client.fetch_json_table_batch = AsyncMock(return_value=[-4.0, 6.0])
+    await ambig_enc.initialize()
+    assert ambig_enc.outputs_raw_logits is None
+
+    # Calibrated [0, 1] batch passes through while semantics remain unset.
+    assert _normalize_cross_encoder_scores(
+        [0.2, 0.8], served_provider="oracle", cross_encoder=ambig_enc
+    ) == pytest.approx([0.2, 0.8], rel=1e-9)
+
+    # Out-of-range raw logits normalize to (0, 1) and latch outputs_raw_logits=True.
+    raw_scores = await ambig_enc._predict([("q", "d1"), ("q", "d2")])
+    assert ambig_enc.outputs_raw_logits is True
+    norm_raw = _normalize_cross_encoder_scores(raw_scores, served_provider="oracle", cross_encoder=ambig_enc)
+    assert all(0.0 < s < 1.0 for s in norm_raw)
+    after_latch = _normalize_cross_encoder_scores([0.2, 0.8], served_provider="oracle", cross_encoder=ambig_enc)
+    assert after_latch[0] == pytest.approx(1.0 / (1.0 + math.exp(-0.2 / 3.5)), rel=1e-6)
+
+    # Even explicit outputs_raw_logits=False still normalizes out-of-range scores defensively.
+    explicit_prob = OracleInDbCrossEncoder(database_url=None, sigmoid_temperature=3.5, outputs_raw_logits=False)
+    assert _normalize_cross_encoder_scores(
+        [0.2, 0.8], served_provider="oracle", cross_encoder=explicit_prob
+    ) == pytest.approx([0.2, 0.8], rel=1e-9)
+    defensive = _normalize_cross_encoder_scores([-4.0, 6.0], served_provider="oracle", cross_encoder=explicit_prob)
+    assert all(0.0 < s < 1.0 for s in defensive)
+
+
+def test_oracle_reranker_config_reads_outputs_raw_logits_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hindsight_api._oracle_config import OracleRerankerConfig
+
+    monkeypatch.delenv("TEST_RR_ORACLE_OUTPUTS_RAW_LOGITS", raising=False)
+    assert OracleRerankerConfig.from_env("TEST_RR_").outputs_raw_logits is None
+
+    monkeypatch.setenv("TEST_RR_ORACLE_OUTPUTS_RAW_LOGITS", "true")
+    assert OracleRerankerConfig.from_env("TEST_RR_").outputs_raw_logits is True
+
+    monkeypatch.setenv("TEST_RR_ORACLE_OUTPUTS_RAW_LOGITS", "false")
+    assert OracleRerankerConfig.from_env("TEST_RR_").outputs_raw_logits is False
+
+    monkeypatch.setenv("TEST_RR_ORACLE_OUTPUTS_RAW_LOGITS", "maybe")
+    with pytest.raises(ValueError, match="ORACLE_OUTPUTS_RAW_LOGITS"):
+        OracleRerankerConfig.from_env("TEST_RR_")

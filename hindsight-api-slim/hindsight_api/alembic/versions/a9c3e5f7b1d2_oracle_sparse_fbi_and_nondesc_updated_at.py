@@ -51,38 +51,93 @@ def _oracle_exec_ignoring(sql: str, *codes: int) -> None:
     )
 
 
-def _oracle_index_has_desc(index_name: str) -> bool:
-    """Return True if ``index_name`` currently has any DESC column."""
-    row = (
+def _oracle_mu_index_columns(index_name: str) -> list[tuple[str, str, str]]:
+    """Return ``(column_name, descend, expression)`` tuples for ``index_name`` on ``MEMORY_UNITS`` in CURRENT_SCHEMA."""
+    rows = (
         op.get_bind()
         .exec_driver_sql(
-            "SELECT COUNT(*) FROM user_ind_columns WHERE index_name = UPPER(:1) AND descend = 'DESC'",
+            "SELECT c.column_name, c.descend, e.column_expression "
+            "FROM all_ind_columns c "
+            "LEFT JOIN all_ind_expressions e "
+            "ON e.index_owner = c.index_owner "
+            "AND e.index_name = c.index_name "
+            "AND e.column_position = c.column_position "
+            "WHERE c.index_owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+            "AND c.table_owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+            "AND c.table_name = 'MEMORY_UNITS' "
+            "AND c.index_name = UPPER(:1) "
+            "ORDER BY c.column_position",
             (index_name,),
         )
-        .fetchone()
+        .fetchall()
     )
-    return bool(row and row[0] > 0)
+    return [(str(col or "").upper(), str(desc or "").upper(), str(expr or "").upper()) for col, desc, expr in rows]
+
+
+def _has_tokens(text: str, tokens: tuple[str, ...]) -> bool:
+    return all(tok in text for tok in tokens)
+
+
+def _is_desc_updated_at_index(cols: list[tuple[str, str, str]]) -> bool:
+    if len(cols) != 2:
+        return False
+    return (cols[0][0], cols[0][1], cols[1][1]) == ("BANK_ID", "ASC", "DESC") and "UPDATED_AT" in (
+        cols[1][2] or cols[1][0]
+    )
+
+
+def _is_nondesc_utc_updated_at_index(cols: list[tuple[str, str, str]]) -> bool:
+    if len(cols) != 2:
+        return False
+    return (cols[0][0], cols[0][1], cols[1][1]) == ("BANK_ID", "ASC", "ASC") and _has_tokens(
+        cols[1][2], ("SYS_EXTRACT_UTC", "UPDATED_AT")
+    )
+
+
+def _is_unconsolidated_sparse_fbi(cols: list[tuple[str, str, str]]) -> bool:
+    if len(cols) != 1:
+        return False
+    return _has_tokens(cols[0][2], ("CONSOLIDATED_AT", "CONSOLIDATION_FAILED_AT", "FACT_TYPE", "BANK_ID"))
 
 
 def _oracle_upgrade() -> None:
-    if _oracle_index_has_desc(_ORACLE_UPDATED_AT_INDEX):
+    updated_cols = _oracle_mu_index_columns(_ORACLE_UPDATED_AT_INDEX)
+    if _is_desc_updated_at_index(updated_cols):
         _oracle_exec_ignoring(f"DROP INDEX {_ORACLE_UPDATED_AT_INDEX}", -1418)
-    _oracle_exec_ignoring(
-        f"CREATE INDEX {_ORACLE_UPDATED_AT_INDEX} ON memory_units (bank_id, SYS_EXTRACT_UTC(updated_at))",
-        -955,
-        -1408,
-    )
-    _oracle_exec_ignoring(_SPARSE_FBI_DDL, -955, -1408)
+        updated_cols = []
+    if not updated_cols:
+        _oracle_exec_ignoring(
+            f"CREATE INDEX {_ORACLE_UPDATED_AT_INDEX} ON memory_units (bank_id, SYS_EXTRACT_UTC(updated_at))",
+            -955,
+            -1408,
+        )
+    elif not _is_nondesc_utc_updated_at_index(updated_cols):
+        raise RuntimeError(f"Unexpected existing definition for {_ORACLE_UPDATED_AT_INDEX}: {updated_cols!r}")
+
+    unconsolidated_cols = _oracle_mu_index_columns(_ORACLE_UNCONSOLIDATED_INDEX)
+    if not unconsolidated_cols:
+        _oracle_exec_ignoring(_SPARSE_FBI_DDL, -955, -1408)
+    elif not _is_unconsolidated_sparse_fbi(unconsolidated_cols):
+        raise RuntimeError(
+            f"Unexpected existing definition for {_ORACLE_UNCONSOLIDATED_INDEX}: {unconsolidated_cols!r}"
+        )
 
 
 def _oracle_downgrade() -> None:
-    _oracle_exec_ignoring(f"DROP INDEX {_ORACLE_UNCONSOLIDATED_INDEX}", -1418)
-    _oracle_exec_ignoring(f"DROP INDEX {_ORACLE_UPDATED_AT_INDEX}", -1418)
-    _oracle_exec_ignoring(
-        f"CREATE INDEX {_ORACLE_UPDATED_AT_INDEX} ON memory_units (bank_id, updated_at DESC)",
-        -955,
-        -1408,
-    )
+    unconsolidated_cols = _oracle_mu_index_columns(_ORACLE_UNCONSOLIDATED_INDEX)
+    if _is_unconsolidated_sparse_fbi(unconsolidated_cols):
+        _oracle_exec_ignoring(f"DROP INDEX {_ORACLE_UNCONSOLIDATED_INDEX}", -1418)
+
+    updated_cols = _oracle_mu_index_columns(_ORACLE_UPDATED_AT_INDEX)
+    if _is_nondesc_utc_updated_at_index(updated_cols):
+        _oracle_exec_ignoring(f"DROP INDEX {_ORACLE_UPDATED_AT_INDEX}", -1418)
+        updated_cols = []
+    if not updated_cols:
+        _oracle_exec_ignoring(
+            f"CREATE INDEX {_ORACLE_UPDATED_AT_INDEX} ON memory_units (bank_id, updated_at DESC)",
+            -955,
+            -1408,
+        )
 
 
 def upgrade() -> None:

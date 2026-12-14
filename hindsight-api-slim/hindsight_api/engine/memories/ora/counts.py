@@ -26,9 +26,16 @@ async def has_pending_consolidation_ora(*, conn: Any, fq_table: Callable[[str], 
     return found is not None
 
 
+def _quote_oracle_identifier(identifier: str) -> str:
+    """Safely double-quote an Oracle schema/object identifier, escaping embedded quotes."""
+    if not identifier or "\x00" in identifier:
+        raise ValueError(f"Invalid Oracle identifier: {identifier!r}")
+    return f'"{identifier.replace(chr(34), chr(34) * 2)}"'
+
+
 async def count_consolidation_backlog_ora(*, conn: Any, schema: str, per_bank: bool) -> dict[str | None, int]:
     """Unconsolidated experience/world counts across ``schema`` via ``idx_mu_unconsolidated``."""
-    table = f'"{schema}".memory_units'
+    table = f"{_quote_oracle_identifier(schema)}.memory_units"
     if per_bank:
         rows = await conn.fetch(
             f"SELECT {ORACLE_UNCONSOLIDATED_FBI_EXPR} AS bank_id, COUNT(*) AS count "
@@ -38,7 +45,7 @@ async def count_consolidation_backlog_ora(*, conn: Any, schema: str, per_bank: b
         )
         return {row["bank_id"]: int(row["count"]) for row in rows}
     total = await conn.fetchval(f"SELECT COUNT(*) FROM {table} WHERE {ORACLE_UNCONSOLIDATED_FBI_EXPR} IS NOT NULL")
-    return {None: int(total or 0)} if total else {}
+    return {None: int(total or 0)}
 
 
 def _tags_list(value: Any) -> list[str]:

@@ -63,3 +63,73 @@ def test_pgq_seed_ids_cte_uses_json_table_hextoraw() -> None:
     assert "JSON_TABLE(" in cte
     assert "HEXTORAW(REPLACE(jt.id_hex, '-', ''))" in cte
     assert "ANY(" not in cte
+
+
+@pytest.mark.asyncio
+async def test_count_consolidation_backlog_ora_returns_zero_gauge_and_escapes_schema() -> None:
+    conn = MagicMock()
+    conn.backend_type = "oracle"
+    conn.fetchval = AsyncMock(return_value=0)
+
+    result = await ora_counts.count_consolidation_backlog_ora(conn=conn, schema='TENANT"A', per_bank=False)
+    assert result == {None: 0}
+    sql = conn.fetchval.await_args.args[0]
+    assert '"TENANT""A".memory_units' in sql
+
+    with pytest.raises(ValueError, match="Invalid Oracle identifier"):
+        await ora_counts.count_consolidation_backlog_ora(conn=conn, schema="", per_bank=False)
+
+
+def test_sparse_fbi_migration_uses_current_schema_all_views() -> None:
+    from pathlib import Path
+
+    mig = (
+        Path(__file__).resolve().parents[1]
+        / "hindsight_api"
+        / "alembic"
+        / "versions"
+        / "a9c3e5f7b1d2_oracle_sparse_fbi_and_nondesc_updated_at.py"
+    ).read_text(encoding="utf-8")
+    assert "FROM all_ind_columns" in mig
+    assert "all_ind_expressions" in mig
+    assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in mig
+    assert "table_owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in mig
+    assert "table_name = 'MEMORY_UNITS'" in mig
+    assert "user_ind_columns" not in mig
+
+
+def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+    from pathlib import Path
+
+    mig_path = (
+        Path(__file__).resolve().parents[1]
+        / "hindsight_api"
+        / "alembic"
+        / "versions"
+        / "a9c3e5f7b1d2_oracle_sparse_fbi_and_nondesc_updated_at.py"
+    )
+    spec = importlib.util.spec_from_file_location("mig_a9c3e5f7b1d2", mig_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    executed: list[str] = []
+    monkeypatch.setattr(mod, "_oracle_exec_ignoring", lambda sql, *codes: executed.append(sql))
+
+    # Interrupted downgrade (index already dropped before retry): must recreate DESC index.
+    monkeypatch.setattr(mod, "_oracle_mu_index_columns", lambda _name: [])
+    mod._oracle_downgrade()
+    assert any("CREATE INDEX idx_mu_bank_updated_at ON memory_units (bank_id, updated_at DESC)" in s for s in executed)
+
+    # Unrelated custom same-name indexes on MEMORY_UNITS must NOT be dropped on downgrade...
+    executed.clear()
+    monkeypatch.setattr(mod, "_oracle_mu_index_columns", lambda _name: [("CUSTOM_COL", "ASC", "")])
+    mod._oracle_downgrade()
+    assert executed == []
+
+    # ...and must fail loudly on upgrade instead of silently accepting a mismatched index.
+    with pytest.raises(RuntimeError, match="Unexpected existing definition"):
+        mod._oracle_upgrade()

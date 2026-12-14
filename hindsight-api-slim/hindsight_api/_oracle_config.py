@@ -104,6 +104,13 @@ def _env_bool(base: str, suffix: str, default: bool) -> bool:
     raise ValueError(f"Invalid {base}{suffix}: expected a boolean, got {raw!r}")
 
 
+def _env_opt_bool(base: str, suffix: str) -> bool | None:
+    raw = os.getenv(f"{base}{suffix}")
+    if not raw or not raw.strip():
+        return None
+    return _env_bool(base, suffix, False)
+
+
 def _env_positive_float(base: str, suffix: str, default: float) -> float:
     val = _env_float(base, suffix, default)
     if not math.isfinite(val) or val <= 0.0:
@@ -124,6 +131,7 @@ class OracleRerankerConfig:
     query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW
     prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS
     sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE
+    outputs_raw_logits: bool | None = None
 
     @classmethod
     def from_env(cls, base: str) -> "OracleRerankerConfig":
@@ -150,4 +158,5 @@ class OracleRerankerConfig:
                 "ORACLE_SIGMOID_TEMPERATURE",
                 DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
             ),
+            outputs_raw_logits=_env_opt_bool(base, "ORACLE_OUTPUTS_RAW_LOGITS"),
         )

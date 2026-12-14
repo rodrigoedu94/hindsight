@@ -374,13 +374,13 @@ def _scores_in_unit_interval(scores: list[float]) -> bool:
     return min(scores) >= 0.0 and max(scores) <= 1.0
 
 
-def _outputs_raw_logits(served_member: Any, cross_encoder: Any) -> bool:
-    """Return True only when the serving cross-encoder explicitly marks outputs as raw logits."""
+def _outputs_raw_logits(served_member: Any, cross_encoder: Any) -> bool | None:
+    """Return explicit raw-logit semantics (True/False) if declared, else None."""
     for candidate in (served_member, cross_encoder):
         flag = getattr(candidate, "outputs_raw_logits", None)
         if isinstance(flag, bool):
             return flag
-    return False
+    return None
 
 
 def _normalize_cross_encoder_scores(
@@ -392,16 +392,20 @@ def _normalize_cross_encoder_scores(
 ) -> list[float]:
     """Normalize raw cross-encoder outputs to [0, 1].
 
-    Calibrated rerankers (Cohere, Jina, llama.cpp/Qwen, and Oracle in-DB ONNX
-    models whose graph already ends in a sigmoid) emit scores in [0, 1] and pass
-    through unchanged so we never double-sigmoid compress [0, 1] into [0.5, 0.57].
-    Unbounded raw logits (or models explicitly setting ``outputs_raw_logits=True``)
-    use temperature-scaled sigmoid normalization so high logits do not saturate.
+    When the serving encoder declares explicit ``outputs_raw_logits`` semantics:
+    - ``False``: scores are already calibrated probabilities in [0, 1] and pass
+      through unchanged (never double-sigmoid compressed).
+    - ``True``: scores are raw logits and are always temperature-scaled with
+      sigmoid, preventing batch-to-batch scale discontinuity when a raw-logit
+      batch happens to fall within [0, 1].
+    When undeclared (``None``), scores within [0, 1] pass through unchanged and
+    unbounded scores use temperature-scaled sigmoid normalization.
     """
     if not scores:
         return []
-    if _scores_in_unit_interval(scores) and not _outputs_raw_logits(served_member, cross_encoder):
-        return list(scores)
+    raw_logits = _outputs_raw_logits(served_member, cross_encoder)
+    if raw_logits is not True and _scores_in_unit_interval(scores):
+        return [float(score) for score in scores]
     temperature = _resolve_sigmoid_temperature(served_provider, cross_encoder, served_member=served_member)
     return [_sigmoid_scaled(float(score), temperature) for score in scores]
 
