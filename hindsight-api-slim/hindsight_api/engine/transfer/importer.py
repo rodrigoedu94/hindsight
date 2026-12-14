@@ -55,6 +55,12 @@ from ..retain.types import (
     pack_embedding,
 )
 from ..schema import fq_table
+from ._merge_knowledge import (
+    RestoredMentalModels,
+    load_existing_bank_knowledge,
+    plan_merge_knowledge,
+    topological_page_order,
+)
 from .schema import (
     HISTORY_TABLES,
     SCHEMA_VERSION,
@@ -152,6 +158,7 @@ class ImportResult:
     # Observations dropped because some source fact was not imported in this run.
     observations_skipped: int = 0
     mental_models_imported: int = 0
+    page_mental_models_imported: int = 0
     knowledge_pages_imported: int = 0
     #: Pages pushed into the STORE's index. Zero when Postgres owns it (the column writes feed it
     #: instead), so a nonzero value is proof the store-owned path ran.
@@ -520,40 +527,22 @@ async def import_documents(
         return result
 
     if mental_models or knowledge_pages:
-        if await _check_cancelled(check_alive):
-            result.cancelled = True
-            return result
-        await assert_job_bank_alive_on_pool(backend, bank_id)
-        # Facts and observations were replayed under fresh ids: point the models'
-        # based_on evidence at them, as the whole-bank restore does (#5298).
-        _remap_mental_model_evidence(mental_models, result.remapped_unit_ids)
-        mm_embeddings = await _regenerate_mental_model_embeddings(embeddings_model, mental_models)
-        try:
-            async with _post_replay_connection(
-                backend, atomic=schema._is_oracle() or check_alive is not None
-            ) as target:
-                await _ensure_restore_active(target, bank_id, check_alive)
-                # Document archives serialize bank-row JSON values directly. Keep
-                # JSON strings as raw JSON here; treating them as decoded values
-                # would encode an object such as trigger_data as a JSON string,
-                # which later makes mental-model listing/tree endpoints fail.
-                result.mental_models_imported = await _restore_mental_models(
-                    target, mental_models, knowledge_pages, bank_rows_json_encoding="serialized"
-                )
-                await _apply_mental_model_derived_state(target, bank_id, mm_embeddings, config)
-                result.knowledge_pages_imported = await _restore_pages(target, bank_id, knowledge_pages)
-                # After the tree AND its mental models exist: the index is derived from rows that
-                # must already be there, and is read back from them rather than from the archive.
-                result.knowledge_pages_indexed = await _index_restored_pages(
-                    target, bank_id, knowledge_pages, mm_embeddings
-                )
-        except _RestoreCancelled:
-            result.cancelled = True
+        merge_ctx = _MergeKnowledgeContext(
+            backend=backend,
+            embeddings_model=embeddings_model,
+            config=config,
+            bank_id=bank_id,
+            mental_models=mental_models,
+            knowledge_pages=knowledge_pages,
+            check_alive=check_alive,
+        )
+        await _merge_imported_knowledge(merge_ctx, result)
+        if result.cancelled:
             return result
 
     logger.info(
         "[transfer] Imported %d document(s), %d fact(s), %d observation(s) into bank %s "
-        "(%d docs skipped, %d observations skipped, %d mental model(s), %d page(s))",
+        "(%d docs skipped, %d observations skipped, %d mental model(s), %d page backing model(s), %d page(s))",
         result.documents_imported,
         result.facts_imported,
         result.observations_imported,
@@ -561,9 +550,81 @@ async def import_documents(
         result.documents_skipped,
         result.observations_skipped,
         result.mental_models_imported,
+        result.page_mental_models_imported,
         result.knowledge_pages_imported,
     )
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class _MergeKnowledgeContext:
+    """Inputs for deduplicating and writing merged pages and mental models."""
+
+    backend: Any
+    embeddings_model: Any
+    config: Any
+    bank_id: str
+    mental_models: list[dict]
+    knowledge_pages: list[TransferPage]
+    check_alive: Callable[[], Awaitable[bool]] | None
+
+
+async def _merge_imported_knowledge(ctx: _MergeKnowledgeContext, result: ImportResult) -> None:
+    """Deduplicate archive pages/models against the target bank before embedding and writing."""
+    if await _check_cancelled(ctx.check_alive):
+        result.cancelled = True
+        return
+    await assert_job_bank_alive_on_pool(ctx.backend, ctx.bank_id)
+    existing = await load_existing_bank_knowledge(ctx.backend, ctx.bank_id)
+    plan = plan_merge_knowledge(ctx.mental_models, ctx.knowledge_pages, existing)
+    if plan.is_empty:
+        return
+    # Facts and observations were replayed under fresh ids: point the models'
+    # based_on evidence at them, as the whole-bank restore does (#5298).
+    _remap_mental_model_evidence(plan.mental_models, result.remapped_unit_ids)
+    mm_embeddings = await _regenerate_mental_model_embeddings(ctx.embeddings_model, plan.mental_models)
+    try:
+        async with _post_replay_connection(
+            ctx.backend, atomic=schema._is_oracle() or ctx.check_alive is not None
+        ) as target:
+            await _ensure_restore_active(target, ctx.bank_id, ctx.check_alive)
+            existing_tx = await load_existing_bank_knowledge(target, ctx.bank_id)
+            tx_plan = plan_merge_knowledge(
+                plan.mental_models,
+                plan.knowledge_pages,
+                existing_tx,
+                initial_parent_map=plan.reused_node_ids,
+            )
+            if tx_plan.is_empty:
+                return
+            applied_embeddings = {
+                str(row["id"]): mm_embeddings[str(row["id"])]
+                for row in tx_plan.mental_models
+                if str(row["id"]) in mm_embeddings
+            }
+            # Document archives serialize bank-row JSON values directly. Keep
+            # JSON strings as raw JSON here; treating them as decoded values
+            # would encode an object such as trigger_data as a JSON string,
+            # which later makes mental-model listing/tree endpoints fail.
+            restored_mm = await _restore_mental_models(
+                target, tx_plan.mental_models, tx_plan.knowledge_pages, bank_rows_json_encoding="serialized"
+            )
+            result.mental_models_imported = restored_mm.standalone
+            result.page_mental_models_imported = restored_mm.page_backing
+            await _apply_mental_model_derived_state(target, ctx.bank_id, applied_embeddings, ctx.config)
+            result.knowledge_pages_imported = await _restore_pages(
+                target,
+                ctx.bank_id,
+                tx_plan.knowledge_pages,
+                parent_id_map=tx_plan.reused_node_ids,
+            )
+            # After the tree AND its mental models exist: the index is derived from rows that
+            # must already be there, and is read back from them rather than from the archive.
+            result.knowledge_pages_indexed = await _index_restored_pages(
+                target, ctx.bank_id, tx_plan.knowledge_pages, applied_embeddings
+            )
+    except _RestoreCancelled:
+        result.cancelled = True
 
 
 @dataclass
@@ -838,6 +899,7 @@ class BankImportResult:
     facts_imported: int = 0
     observations_imported: int = 0
     mental_models_imported: int = 0
+    page_mental_models_imported: int = 0
     mental_model_history_imported: int = 0
     knowledge_pages_imported: int = 0
     #: Pages pushed into the STORE's index. Zero when Postgres owns it (the column writes feed it
@@ -922,23 +984,25 @@ async def _restore_mental_models(
     knowledge_pages: list[TransferPage],
     *,
     bank_rows_json_encoding: BankRowsJSONEncoding,
-) -> int:
-    """Restore every mental_models row; return how many standalone models were imported.
+) -> RestoredMentalModels:
+    """Restore every mental_models row; return exact standalone and page-backing counts.
 
     Rows backing a page are restored too (the pages need them) but are
-    counted under ``knowledge_pages_imported``, not as mental models.
+    counted under ``knowledge_pages_imported`` / ``page_mental_models_imported``,
+    not under ``mental_models_imported`` (#5665).
     """
     standalone = standalone_mental_models(rows, knowledge_pages)
     standalone_ids = {str(row["id"]) for row in standalone}
-    await _restore_rows(
+    page_backing = await _restore_rows(
         conn_or_backend,
         "mental_models",
         [row for row in rows if str(row["id"]) not in standalone_ids],
         bank_rows_json_encoding=bank_rows_json_encoding,
     )
-    return await _restore_rows(
+    standalone_count = await _restore_rows(
         conn_or_backend, "mental_models", standalone, bank_rows_json_encoding=bank_rows_json_encoding
     )
+    return RestoredMentalModels(standalone=standalone_count, page_backing=page_backing)
 
 
 #: Oracle text/CLOB data types whose UUID-shaped string values must stay literal VARCHAR2/CLOB
@@ -1134,22 +1198,7 @@ def _topological_page_order(pages: list[TransferPage]) -> list[TransferPage]:
     always resolves on insert. A node whose parent is absent from the archive (only
     possible in a corrupt export) or part of a cycle is emitted last so the FK, not
     a silent drop, surfaces it."""
-    by_id = {p.id: p for p in pages}
-    ordered: list[TransferPage] = []
-    placed: set[str] = set()
-    remaining = list(pages)
-    while remaining:
-        ready = [p for p in remaining if p.parent_id is None or p.parent_id not in by_id or p.parent_id in placed]
-        if not ready:
-            # Unresolvable parents (cycle / dangling) — emit the rest as-is.
-            ordered.extend(remaining)
-            break
-        for p in ready:
-            ordered.append(p)
-            placed.add(p.id)
-        ready_ids = {p.id for p in ready}
-        remaining = [p for p in remaining if p.id not in ready_ids]
-    return ordered
+    return topological_page_order(pages)
 
 
 async def _index_restored_pages(
@@ -1204,7 +1253,13 @@ async def _index_restored_pages(
     return len(entries)
 
 
-async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[TransferPage]) -> int:
+async def _restore_pages(
+    conn_or_backend: Any,
+    bank_id: str,
+    pages: list[TransferPage],
+    *,
+    parent_id_map: dict[str, str] | None = None,
+) -> int:
     """Restore the page tree into ``bank_id`` parents-first.
 
     IDs, ``parent_id``, ``mental_model_id``, ``managed``, ``sort_order``, name and
@@ -1218,7 +1273,7 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
     lit_bank_id = OracleLiteralStr(bank_id)
     async with as_connection(conn_or_backend) as conn:
         inserted = 0
-        id_map: dict[str, str] = {}
+        id_map: dict[str, str] = dict(parent_id_map or {})
         for page in pages:
             # Page ids are globally unique within a schema, unlike the
             # bank-scoped mental-model ids. A document transfer is a merge, so a
@@ -1868,9 +1923,11 @@ async def _restore_bank(
                         # Synthesized knowledge rides with the memories: the evidence remapped
                         # just above points at the facts the replay has now written, so these
                         # rows are only coherent alongside them.
-                        result.mental_models_imported = await _restore_mental_models(
+                        restored_mm = await _restore_mental_models(
                             target, mm_rows, parsed.knowledge_pages, bank_rows_json_encoding=bank_rows_json_encoding
                         )
+                        result.mental_models_imported = restored_mm.standalone
+                        result.page_mental_models_imported = restored_mm.page_backing
                         # Apply the regenerated embedding + backend-specific lexical state onto the
                         # restored rows (native search_vector already repopulated on insert).
                         await _apply_mental_model_derived_state(target, bank_id, mm_embeddings, config)
