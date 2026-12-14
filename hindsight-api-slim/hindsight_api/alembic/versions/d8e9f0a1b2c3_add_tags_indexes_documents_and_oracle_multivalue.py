@@ -225,9 +225,7 @@ BEGIN
                 EXIT;
             EXCEPTION
                 WHEN OTHERS THEN
-                    IF SQLCODE = -1442 THEN
-                        EXIT;
-                    ELSIF SQLCODE = -2296 AND v_try < 3 THEN
+                    IF SQLCODE = -2296 AND v_try < 3 THEN
                         EXECUTE IMMEDIATE q'!{drain_plsql}!';
                     ELSE
                         RAISE;

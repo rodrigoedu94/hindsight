@@ -150,7 +150,6 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
         assert f"ALTER TABLE {table} MODIFY (tags_j DEFAULT JSON('[]'))" in stmt
         assert f"ALTER TABLE {table} MODIFY (tags_j NOT NULL)" in stmt
         assert "IF SQLCODE != -1430 THEN RAISE; END IF;" in stmt
-        assert "SQLCODE = -1442" in stmt
         assert "SQLCODE = -2296" in stmt
         assert "BULK COLLECT INTO" in stmt
         assert "FORALL i IN 1 .. v_rids.COUNT" in stmt
