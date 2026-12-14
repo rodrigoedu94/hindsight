@@ -37,11 +37,11 @@ from ._oracle_helpers import (
     _EQ_TRUE_RE as _EQ_TRUE_RE,
 )
 from ._oracle_helpers import (
+    OracleLiteralList,
     OracleScalarVarchar,
     apply_call_timeout,
     close_cursor_safely,
     coerce_uuid_value,
-    decode_any_list_value,
     execute_ignoring_dup,
     expand_tag_array_predicates,
     fetch_rows_within_deadline,
@@ -54,6 +54,7 @@ from ._oracle_helpers import (
     serialize_oracle_list_arg,
     session_outcome,
 )
+from ._oracle_query_helpers import decode_expand_list, find_batch_null_timestamp_keys, rewrite_cte_clauses
 from .pool_instrumentation import PoolStats, acquire_conn
 
 
@@ -188,7 +189,6 @@ _ARRAY_OVERLAP_RE = re.compile(r"(\w+(?:\.\w+)?)\s*&&\s*(:\w+)")
 _ARRAY_CONTAINED_BY_RE = re.compile(r"(\w+(?:\.\w+)?)\s*<@\s*(:\w+)")
 _ARRAY_CONTAINS_FIX_RE = re.compile(r"JSON_EXISTS\((\w+(?:\.\w+)?),\s*'\$'\s*PASSING\s*(:\w+)\s*AS\s*cond\)")
 _ILIKE_RE = re.compile(r"(\w+(?:\.\w+)?)\s+ILIKE\s+(:\w+)", re.IGNORECASE)
-_MATERIALIZED_CTE_RE = re.compile(r"\bAS\s+MATERIALIZED\s*\(", re.IGNORECASE)
 _COALESCE_NUM_RE = re.compile(r"COALESCE\(\s*(:\w+)\s*,\s*(\d+(?:\.\d+)?)\s*\)", re.IGNORECASE)
 _LATERAL_RE = re.compile(r"\bCROSS\s+JOIN\s+LATERAL\b", re.IGNORECASE)
 _DML_START_RE = re.compile(r"\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
@@ -252,7 +252,9 @@ def _convert_arg(value: Any) -> Any:
         return json.dumps(value, cls=_OracleJSONEncoder)
     if isinstance(value, list):
         return serialize_oracle_list_arg(value, literal_str_type=OracleLiteralStr, json_encoder=_OracleJSONEncoder)
-    if isinstance(value, (datetime.datetime, datetime.date)):
+    if isinstance(value, datetime.datetime):
+        return value.astimezone(datetime.timezone.utc) if value.tzinfo is not None else value
+    if isinstance(value, datetime.date):
         return value
     return value
 
@@ -319,6 +321,7 @@ _JSON_COL_NAMES = {
     "config",
     "observation_scopes",
     "source_memory_ids",
+    "entity_ids",
     "causal_links",
     "trigger",
     "http_config",
@@ -768,8 +771,7 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     query = _NOT_LIKE_ALL_RE.sub(r"\1 /*NOT_LIKE_ALL:\2:\1*/", query)
     query = _ARRAY_POSITION_RE.sub(r"/*ARRAY_POSITION:\1:\2*/", query)
 
-    # CTE AS MATERIALIZED (...) → AS (...)
-    query = _MATERIALIZED_CTE_RE.sub("AS (", query)
+    query = rewrite_cte_clauses(query)
 
     # COALESCE(:N, <numeric_literal>) → COALESCE(TO_NUMBER(:N), <numeric_literal>)
     query = _COALESCE_NUM_RE.sub(r"COALESCE(TO_NUMBER(\1), \2)", query)
@@ -1152,6 +1154,8 @@ class OracleConnection(DatabaseConnection):
             return oracledb.DB_TYPE_VARCHAR
         if _needs_clob_bind(val) and f":{key}" in query:
             return oracledb.DB_TYPE_CLOB
+        if isinstance(val, datetime.datetime) and re.search(rf":{key}\b", query):
+            return getattr(oracledb, "DB_TYPE_TIMESTAMP_TZ", None)
         if val is None:
             return cls._coalesce_timestamp_type(oracledb, query, key)
         return None
@@ -1186,7 +1190,12 @@ class OracleConnection(DatabaseConnection):
         return None
 
     @staticmethod
-    def _expand_any_lists(query: str, params: dict[str, Any] | None) -> tuple[str, dict[str, Any] | None]:
+    def _expand_any_lists(
+        query: str,
+        params: dict[str, Any] | None,
+        *,
+        literal_list_keys: frozenset[str] = frozenset(),
+    ) -> tuple[str, dict[str, Any] | None]:
         """Expand /*EXPAND:N*/, /*LIKE_ANY:N:col*/, /*NOT_LIKE_ALL:N:col*/, /*ARRAY_POSITION:N:col*/ markers.
 
         Converts: IN (/*EXPAND:1*/) with params["1"] = [a, b, c]
@@ -1224,8 +1233,14 @@ class OracleConnection(DatabaseConnection):
             param_key = m.group(3)
             close_paren = m.group(4) or ""
             head = f"{col} {'NOT ' if not_kw else ''}IN (" if col else ""
-            val = decode_any_list_value(params.get(param_key))
-            if val is None:
+            val = params.get(param_key)
+            # Handle JSON string lists (from _convert_arg serialization). A list carrying
+            # OracleLiteralStr items stays literal whether it arrived as a positional arg
+            # (literal_list_keys) or was serialized as an OracleLiteralList.
+            if isinstance(val, str):
+                literal = param_key in literal_list_keys or isinstance(val, OracleLiteralList)
+                val = decode_expand_list(val, literal=literal)
+            if val is None or not isinstance(val, (list, tuple)):
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
                 return f"{head}NULL{close_paren}"
@@ -1406,7 +1421,12 @@ class OracleConnection(DatabaseConnection):
     ) -> tuple[str, dict[str, Any]]:
         """Bind positional parameters, expand ANY lists, convert vectors, and stage temporary LOBs."""
         params = self._make_bind_params(cursor, args, ret_cols)
-        query, params = self._expand_any_lists(query, params)
+        literal_list_keys = frozenset(
+            str(i + 1)
+            for i, arg in enumerate(args)
+            if isinstance(arg, (list, tuple)) and any(isinstance(item, OracleLiteralStr) for item in arg)
+        )
+        query, params = self._expand_any_lists(query, params, literal_list_keys=literal_list_keys)
         query, params = expand_tag_array_predicates(query, params)
         # Vectors first: an embedding literal past 32 767 bytes must become a VECTOR,
         # not a temporary CLOB.
@@ -1493,13 +1513,33 @@ class OracleConnection(DatabaseConnection):
         return converted_dicts
 
     @staticmethod
-    def _set_batch_clob_inputsizes(cursor: Any, rows: list[dict[str, Any]]) -> None:
+    def _batch_typed_keys(rows: list[dict[str, Any]], query: str = "") -> tuple[set[str], set[str]]:
+        clob_keys: set[str] = set()
+        ts_keys: set[str] = set()
+        for row in rows:
+            for key, val in row.items():
+                if _needs_clob_bind(val):
+                    clob_keys.add(key)
+                elif isinstance(val, datetime.datetime):
+                    ts_keys.add(key)
+        ts_keys.update(find_batch_null_timestamp_keys(rows, clob_keys | ts_keys, query))
+        return clob_keys, ts_keys
+
+    @classmethod
+    def _set_batch_clob_inputsizes(cls, cursor: Any, rows: list[dict[str, Any]], query: str = "") -> None:
         # The driver types each column from the first row, so any column holding
-        # a CLOB-sized value in the chunk must be declared CLOB for the whole batch.
-        clob_keys = {k for row in rows for k, v in row.items() if _needs_clob_bind(v)}
-        if clob_keys:
-            oracledb = _import_oracledb()
-            cursor.setinputsizes(**dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB))
+        # a CLOB-sized value, datetime, or all-None COALESCE timestamp in the chunk
+        # must be declared for the whole batch.
+        clob_keys, ts_keys = cls._batch_typed_keys(rows, query)
+        if not (clob_keys or ts_keys):
+            return
+        oracledb = _import_oracledb()
+        sizes: dict[str, Any] = dict.fromkeys(clob_keys, oracledb.DB_TYPE_CLOB)
+        ts_type = getattr(oracledb, "DB_TYPE_TIMESTAMP_TZ", None)
+        if ts_type is not None:
+            sizes.update({key: ts_type for key in ts_keys if key not in sizes})
+        if sizes:
+            cursor.setinputsizes(**sizes)
 
     @staticmethod
     def _is_duplicate_batch_error(err: Any) -> bool:
@@ -1558,7 +1598,7 @@ class OracleConnection(DatabaseConnection):
         async def _flush_batch(batch_rows: list[dict[str, Any]]) -> None:
             if not batch_rows:
                 return
-            self._set_batch_clob_inputsizes(cursor, batch_rows)
+            self._set_batch_clob_inputsizes(cursor, batch_rows, query)
             await cursor.executemany(query, batch_rows, batcherrors=True)
             self._raise_unexpected_batch_errors(cursor, query, True)
 
@@ -1589,7 +1629,7 @@ class OracleConnection(DatabaseConnection):
                 if ignore_dup:
                     await self._executemany_ignore_dup(cursor, query, converted_dicts)
                     return
-                self._set_batch_clob_inputsizes(cursor, converted_dicts)
+                self._set_batch_clob_inputsizes(cursor, converted_dicts, query)
                 try:
                     await cursor.executemany(query, converted_dicts)
                 except Exception as e:
@@ -1624,7 +1664,7 @@ class OracleConnection(DatabaseConnection):
             cursor = self._conn.cursor()
             try:
                 async with self._call_scope():
-                    self._set_batch_clob_inputsizes(cursor, converted_dicts)
+                    self._set_batch_clob_inputsizes(cursor, converted_dicts, query)
                     await cursor.executemany(query, converted_dicts, batcherrors=True)
                     self._raise_unexpected_batch_errors(cursor, query, ignore_dup, is_ignored_error)
             finally:

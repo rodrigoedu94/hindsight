@@ -32,6 +32,12 @@ def append_sdata_bank_filter(query_expr: str, bank_id: str) -> str:
     return f"({query_expr}) AND SDATA(bank_key = '{escaped_bank}')"
 
 
+def _is_slim_semantic_cols(cols: str) -> bool:
+    """Return True when ``cols`` projects only non-CLOB key columns already in the window scan."""
+    names = {col.strip().lower() for col in cols.split(",") if col.strip()}
+    return bool(names) and names <= {"id", "fact_type"}
+
+
 def _qualify_columns(cols: str, alias: str) -> str:
     """Prefix bare column names in a comma-separated projection with ``<alias>.``."""
     qualified: list[str] = []
@@ -297,6 +303,25 @@ class OracleDialect(SQLDialect):
             )
         ft_list = ", ".join(f"'{ft}'" for ft in fact_types)
         distance = f"VECTOR_DISTANCE(embedding, {embedding_param}, COSINE)"
+        if _is_slim_semantic_cols(cols):
+            # Slim recall needs only (id, fact_type, similarity) before RRF/trim; skip
+            # the PK self-join and defer CLOB payload fetches to post-trim hydrate_results().
+            return [
+                f"SELECT * FROM (SELECT {cols}, similarity, NULL AS bm25_score, 'semantic' AS source"
+                f" FROM (SELECT {cols},"
+                f"        1 - {distance} AS similarity,"
+                f"        ROW_NUMBER() OVER (PARTITION BY fact_type ORDER BY {distance}) AS rn_"
+                f" FROM {table}"
+                f" WHERE bank_id = {bank_id_param}"
+                f"   AND fact_type IN ({ft_list})"
+                f"   AND embedding IS NOT NULL"
+                f"   AND (1 - {distance}) >= {min_similarity}"
+                f"   {tags_clause}"
+                f"   {groups_clause}"
+                f"   {extra_where})"
+                f" WHERE rn_ <= {fetch_limit}"
+                f" ORDER BY fact_type, rn_) t_sem"
+            ]
         m_cols = _qualify_columns(cols, "m")
         # Late-materialize CLOB columns (text, context, metadata) only for the winning
         # top ``fetch_limit`` rows per fact type via PK nested-loop lookup: ranking only

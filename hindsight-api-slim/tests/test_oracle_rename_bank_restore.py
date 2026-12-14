@@ -15,6 +15,7 @@ from hindsight_api.admin.rename_oracle import (
     OracleRenameRequest,
     OracleSchemaRestoreError,
     OracleSessionTaintedError,
+    fetch_rigid_bank_id_fks,
     rename_bank_oracle,
     run_rename_bank_oracle,
 )
@@ -215,3 +216,44 @@ def test_pg_param_rewrite_skips_quoted_identifiers_and_literals():
     assert _rewrite_pg_to_oracle(commented, supports_for_update_row_limit=True).query == (
         "-- the owner's table\nSELECT \"A$1\" FROM t WHERE b = '\"' AND c = :1"
     )
+
+
+def test_pg_param_rewrite_leaves_dollar_digits_inside_string_literals():
+    query = "SELECT 'cost is $1', 'it''s $2' FROM t WHERE name NOT LIKE 'BIN$0%' AND id = $1"
+    assert _rewrite_pg_to_oracle(query, supports_for_update_row_limit=True).query == (
+        "SELECT 'cost is $1', 'it''s $2' FROM t WHERE name NOT LIKE 'BIN$0%' AND id = :1"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner", [None, "TENANT_A"])
+async def test_fk_discovery_skips_recycle_bin_tables(owner: str | None):
+    seen: list[str] = []
+
+    class _RecordingConn:
+        async def fetch(self, query: str, *_args: Any) -> list[dict[str, Any]]:
+            seen.append(_rewrite_pg_to_oracle(query, supports_for_update_row_limit=True).query)
+            return []
+
+    await fetch_rigid_bank_id_fks(_RecordingConn(), owner=owner)
+    await rename_oracle._current_bank_id_fks(_RecordingConn(), owner)
+
+    assert len(seen) == 2
+    assert all("AND c.table_name NOT LIKE 'BIN$%'" in sql for sql in seen)
+
+
+@pytest.mark.asyncio
+async def test_row_movement_table_missing_from_catalog_is_not_proven_restored():
+    harness = _make_rename_harness()
+    hidden: dict[str, dict[str, Any]] = {}
+
+    async def _hide_table_then_fail(upper: str) -> None:
+        if "DISABLE ROW MOVEMENT" in upper and "MEMORY_UNITS" in harness.tables:
+            hidden["MEMORY_UNITS"] = harness.tables.pop("MEMORY_UNITS")
+
+    harness.before_execute = _hide_table_then_fail
+    harness.failures = [("DISABLE ROW MOVEMENT", RuntimeError("ORA-00054: resource busy"))]
+
+    with pytest.raises(OracleSchemaRestoreError, match="MEMORY_UNITS ROW MOVEMENT"):
+        await rename_bank_oracle(harness, _ctx(harness, UUID_BANK_A, UUID_BANK_B, dry_run=True))
+    assert hidden["MEMORY_UNITS"]["row_movement"] is True

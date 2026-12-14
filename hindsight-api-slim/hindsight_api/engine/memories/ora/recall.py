@@ -20,6 +20,7 @@ from ...search.types import RetrievalResult
 from ...sql import create_sql_dialect
 from ...sql.oracle import ORACLE_MU_SDATA_MARKER, append_sdata_bank_filter
 from ..base import GRAPH_SEED_LIMIT, SemanticBm25Result
+from .slim_recall import SLIM_RECALL_COLS as _SLIM_RECALL_COLS
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +190,7 @@ async def retrieve_semantic_bm25_combined_sql(
     min_keyword: float | None = None,
     graph_seed_min_similarity: float | None = None,
     enable_text_search: bool = True,
+    slim: bool = False,
 ) -> dict[str, SemanticBm25Result]:
     """Oracle dense + Oracle Text BM25 retrieval with single-pass exact scan and DRG fallback."""
     config = get_config()
@@ -204,10 +206,7 @@ async def retrieve_semantic_bm25_combined_sql(
     )
     semantic_fetch = max(limit, GRAPH_SEED_LIMIT if graph_seed_threshold is not None else 0)
 
-    cols = (
-        "id, text, context, event_date, occurred_start, occurred_end, mentioned_at, "
-        "fact_type, document_id, chunk_id, tags, metadata, proof_count"
-    )
+    cols = _SLIM_RECALL_COLS if slim else _RECALL_COLS
     table = fq_table("memory_units")
     dialect = create_sql_dialect(getattr(conn, "backend_type", "oracle"))
 
@@ -417,6 +416,7 @@ class OracleParallelRecallRequest:
     min_keyword: float | None = None
     graph_seed_min_similarity: float | None = None
     enable_text_search: bool = True
+    slim: bool = False
 
     def filter_spec(self) -> _RecallFilterSpec:
         """Build the shared filter specification for this parallel recall request."""
@@ -451,7 +451,7 @@ async def _fetch_semantic_arm_ora(
         _SemanticArmSpec(
             config=config,
             table=fq_table("memory_units"),
-            cols=_RECALL_COLS,
+            cols=_SLIM_RECALL_COLS if req.slim else _RECALL_COLS,
             fact_types=req.fact_types,
             fetch_limit=semantic_fetch,
             min_similarity=sem_min,
@@ -529,7 +529,7 @@ async def _fetch_bm25_arm_ora(
         effective_bm25_text = await _maybe_apply_mu_sdata_filter(conn, ops, bm25_text, req.bank_id)
         arms = dialect.build_bm25_arms(
             table=fq_table("memory_units"),
-            cols=_RECALL_COLS,
+            cols=_SLIM_RECALL_COLS if req.slim else _RECALL_COLS,
             fact_types=req.fact_types,
             bank_id_param="$1",
             limit_param="$2",

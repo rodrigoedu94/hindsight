@@ -14,6 +14,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ....config import get_config
+from ...search.tags import build_tags_where_clause
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...consolidation.consolidator import _TemporalBounds
@@ -147,6 +148,18 @@ async def count_observations_with_tags(*, conn, fq_table: Callable[[str], str], 
     )
 
 
+def _exact_tags_guard(
+    expected_tags: list[str] | None,
+    *,
+    param_offset: int,
+    table_alias: str = "",
+) -> tuple[str, list]:
+    if expected_tags is None:
+        return "", []
+    built = build_tags_where_clause(expected_tags, param_offset=param_offset, table_alias=table_alias, match="exact")
+    return (f" {built.sql}" if built.sql else ""), built.params
+
+
 async def fold_sources_into_observation(
     *,
     conn,
@@ -156,16 +169,18 @@ async def fold_sources_into_observation(
     merged_text: str,
     source_memory_ids: list[uuid.UUID],
     bounds: _TemporalBounds,
+    expected_tags: list[str] | None = None,
 ) -> bool:
     """Fold ``source_memory_ids`` and ``merged_text`` into the observation, widening its dates.
 
     Keeps the observation's existing embedding (the merged text is >= threshold similar, so it
     stays representative and avoids a re-embed + a dialect-specific vector UPDATE). False when
-    the row vanished or was rewritten since ``expected_text`` was read.
+    the row vanished, was rewritten since ``expected_text`` was read, or left ``expected_tags``.
     """
     # RETURNING-gate on the twin's probe-time text so a concurrent
     # survivor rewrite during the connection-free LLM window can't be clobbered.
     search_vector_clause = _search_vector_clause("$1")
+    tags_sql, extra_params = _exact_tags_guard(expected_tags, param_offset=9)
     folded = await conn.fetchval(
         f"""
             UPDATE {fq_table("memory_units")}
@@ -177,7 +192,7 @@ async def fold_sources_into_observation(
                 occurred_end = GREATEST(occurred_end, COALESCE($7, occurred_end)),
                 mentioned_at = GREATEST(mentioned_at, COALESCE($8, mentioned_at)),
                 updated_at = now(){search_vector_clause}
-            WHERE id = $3::uuid AND text = $4
+            WHERE id = $3::uuid AND text = $4{tags_sql}
             RETURNING id
             """,
         merged_text,
@@ -188,6 +203,7 @@ async def fold_sources_into_observation(
         bounds.occurred_start,
         bounds.occurred_end,
         bounds.mentioned_at,
+        *extra_params,
     )
     return folded is not None
 
@@ -202,6 +218,7 @@ async def fold_observation_into_twin(
     twin_id: str,
     twin_text: str,
     merged_text: str,
+    expected_tags: list[str] | None = None,
 ) -> bool:
     """Fold the observation's live sources and dates into its twin, with ``merged_text``.
 
@@ -232,9 +249,10 @@ async def fold_observation_into_twin(
     live_u_sources = [mid for mid in sources if str(mid) in live]
     if not live_u_sources:
         return False
-    # RETURNING-gate on both rows' probe-time text so a survivor/updated rewrite during
-    # the connection-free LLM window can't be clobbered or fold a stale row.
+    # RETURNING-gate on both rows' probe-time text and exact tag scope so a survivor/updated
+    # rewrite or retag during the connection-free LLM window can't be clobbered or cross scopes.
     search_vector_clause = _search_vector_clause("$1")
+    tags_sql, extra_params = _exact_tags_guard(expected_tags, param_offset=7, table_alias="t.")
     folded = await conn.fetchval(
         f"""
             UPDATE {fq_table("memory_units")} t
@@ -252,6 +270,8 @@ async def fold_observation_into_twin(
                 updated_at = now(){search_vector_clause}
             FROM {fq_table("memory_units")} u
             WHERE t.id = $2::uuid AND u.id = $3::uuid AND t.text = $4 AND u.text = $5
+              AND COALESCE(t.tags, '{{}}') @> COALESCE(u.tags, '{{}}')
+              AND COALESCE(t.tags, '{{}}') <@ COALESCE(u.tags, '{{}}'){tags_sql}
             RETURNING t.id
             """,
         merged_text,
@@ -260,6 +280,7 @@ async def fold_observation_into_twin(
         twin_text,
         observation_text,
         live_u_sources,
+        *extra_params,
     )
     # None: twin or updated row vanished during the LLM window — the caller keeps the
     # updated row as a distinct observation instead of deleting it unfolded.

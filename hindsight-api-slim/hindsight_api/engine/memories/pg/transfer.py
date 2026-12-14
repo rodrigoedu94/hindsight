@@ -17,8 +17,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from ... import schema
 from ...causal_links import CAUSAL_LINK_TYPES
 from ...chunk_ids import build_chunk_id, parse_chunk_id
+from ...db.oracle import OracleLiteralStr
 from ...db_utils import as_connection, iter_keyset_pages
 from ...metadata_utils import as_string_metadata
 from ...transfer.export import (
@@ -68,7 +70,8 @@ async def iter_documents(
     into the archive holds none.
     """
     doc_filter = "AND id = ANY($2)" if document_ids else ""
-    params: list[Any] = [bank_id, document_ids] if document_ids else [bank_id]
+    lit_bank_id = OracleLiteralStr(bank_id)
+    params: list[Any] = [lit_bank_id, [OracleLiteralStr(d) for d in document_ids]] if document_ids else [lit_bank_id]
     async with as_connection(backend) as conn:
         id_rows = await conn.fetch(
             f"SELECT id FROM {fq_table('documents')} WHERE bank_id = $1 {doc_filter} ORDER BY created_at, id",
@@ -97,9 +100,9 @@ async def load_documents(
 ) -> _LoadedExport:
     """Load and assemble TransferDocument payloads for the requested documents."""
     doc_filter = "AND id = ANY($2)" if document_ids else ""
-    params: list[Any] = [bank_id]
+    params: list[Any] = [OracleLiteralStr(bank_id)]
     if document_ids:
-        params.append(document_ids)
+        params.append([OracleLiteralStr(d) for d in document_ids])
     doc_rows = await conn.fetch(
         f"""
         SELECT id, original_text, retain_params, tags, created_at
@@ -136,6 +139,49 @@ async def load_documents(
     return _LoadedExport(documents=documents, unit_index=loaded.unit_index)
 
 
+async def _load_oracle_observation_sources(
+    conn: Any, fq_table: Callable[[str], str], obs_ids: list[Any]
+) -> dict[str, list[str]]:
+    """Load observation-to-source links from Oracle's ``observation_sources`` junction table."""
+    if not obs_ids:
+        return {}
+    sources_by_obs: dict[str, list[str]] = {}
+    for batch in _iter_id_batches(obs_ids):
+        rows = await conn.fetch(
+            f"SELECT observation_id, source_id FROM {fq_table('observation_sources')} "
+            f"WHERE observation_id = ANY($1) ORDER BY observation_id, source_id",
+            batch,
+        )
+        for row in rows:
+            sources_by_obs.setdefault(str(row["observation_id"]), []).append(str(row["source_id"]))
+    return sources_by_obs
+
+
+def _merge_observation_sources(junction_ids: list[str], json_ids: Any) -> list[str]:
+    """Deduplicated union of Oracle junction rows and JSON ``source_memory_ids``, preserving order."""
+    raw_json = [str(sid) for sid in json_ids] if isinstance(json_ids, (list, tuple)) else []
+    return list(dict.fromkeys([*junction_ids, *raw_json]))
+
+
+async def _resolve_observation_source_ids(
+    conn: Any, fq_table: Callable[[str], str], rows: list[Any]
+) -> list[list[Any]]:
+    """Resolve each observation's source ids, reconciling Oracle's ``observation_sources`` junction and JSON column."""
+    parsed = [_as_jsonb(row["source_memory_ids"]) for row in rows]
+    if not schema._is_oracle():
+        return [list(raw) if raw else [] for raw in parsed]
+    junction_by_obs = await _load_oracle_observation_sources(conn, fq_table, [row["id"] for row in rows])
+    return [
+        _merge_observation_sources(junction_by_obs.get(str(row["id"]), []), raw)
+        for row, raw in zip(rows, parsed, strict=True)
+    ]
+
+
+def _str_unit_index(unit_index: dict[Any, _UnitLocation]) -> dict[str, _UnitLocation]:
+    """Key ``unit_index`` by string so PG ``uuid.UUID`` and Oracle JSON ``str`` ids both match."""
+    return {str(k): v for k, v in unit_index.items()}
+
+
 async def load_observations(
     *,
     conn: Any,
@@ -158,14 +204,16 @@ async def load_observations(
         WHERE bank_id = $1 AND fact_type = 'observation'
         ORDER BY created_at, id
         """,
-        bank_id,
+        OracleLiteralStr(bank_id),
     )
+
+    str_unit_index = _str_unit_index(unit_index)
+    source_id_lists = await _resolve_observation_source_ids(conn, fq_table, rows)
 
     observations: list[TransferObservation] = []
     skipped = 0
-    for row in rows:
-        source_ids = list(row["source_memory_ids"] or [])
-        locations = [unit_index.get(sid) for sid in source_ids]
+    for row, source_ids in zip(rows, source_id_lists, strict=True):
+        locations = [str_unit_index.get(str(sid)) for sid in source_ids]
         if not source_ids or any(loc is None for loc in locations):
             # An observation with sources outside the exported documents would be
             # incoherent on import — skip it rather than emit dangling refs.
@@ -182,7 +230,7 @@ async def load_observations(
                 occurred_end=row["occurred_end"],
                 mentioned_at=row["mentioned_at"],
                 observation_scopes=_as_jsonb(row["observation_scopes"]),
-                proof_count=row["proof_count"] or len(source_ids),
+                proof_count=max(row["proof_count"] or 0, len(source_ids)),
                 sources=[
                     TransferObservationSource(document_id=loc.document_id, fact_index=loc.ordinal)
                     for loc in locations
@@ -205,8 +253,8 @@ async def _load_chunks(
         WHERE bank_id = $1 AND document_id = ANY($2)
         ORDER BY document_id, chunk_index
         """,
-        bank_id,
-        doc_ids,
+        OracleLiteralStr(bank_id),
+        [OracleLiteralStr(d) for d in doc_ids],
     )
     chunks_by_doc: dict[str, list[TransferChunk]] = {}
     for row in rows:
@@ -240,8 +288,8 @@ async def _load_facts(
           AND fact_type = ANY($3)
         ORDER BY document_id, created_at, id
         """,
-        bank_id,
-        doc_ids,
+        OracleLiteralStr(bank_id),
+        [OracleLiteralStr(d) for d in doc_ids],
         list(_EXPORTED_FACT_TYPES),
     )
 
@@ -354,7 +402,7 @@ async def iter_entity_maintenance_queue(
         LEFT JOIN {fq_table("entities")} e ON e.id = q.entity_id
         WHERE q.bank_id = $1
         """,
-        [bank_id],
+        [OracleLiteralStr(bank_id)],
         key="q.entity_id",
         page_size=page_size,
     ):
@@ -376,27 +424,28 @@ async def iter_archived_memories(
     async for rows in iter_keyset_pages(
         backend,
         f"SELECT * FROM {fq_table('invalidated_memory_units')} WHERE bank_id = $1",
-        [bank_id],
+        [OracleLiteralStr(bank_id)],
         key="id",
         page_size=page_size,
     ):
-        every_entity = {e for row in rows for e in (row["entity_ids"] or [])}
-        names: dict[Any, str] = {}
+        row_entity_ids = [_as_jsonb(row["entity_ids"]) or [] for row in rows]
+        every_entity = {e for entity_ids in row_entity_ids for e in entity_ids}
+        names: dict[str, str] = {}
         if every_entity:
             async with as_connection(backend) as conn:
                 name_rows = await conn.fetch(
                     f"SELECT id, canonical_name FROM {fq_table('entities')} WHERE id = ANY($1)", list(every_entity)
                 )
-            names = {r["id"]: r["canonical_name"] for r in name_rows}
+            names = {str(r["id"]): r["canonical_name"] for r in name_rows}
         dumped: list[dict] = []
-        for row in rows:
+        for row, entity_ids in zip(rows, row_entity_ids, strict=True):
             record = {k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS and k not in ("id", "entity_ids")}
             # parse_chunk_id, not a naive rsplit: ids written since #4244 escape the
             # separator inside the bank and document components, so splitting on the
             # last underscore recovers the wrong ordinal for an escaped id.
             parsed_chunk = parse_chunk_id(record.pop("chunk_id", None))
             record["chunk_index"] = parsed_chunk.chunk_index if parsed_chunk else None
-            record["entity_names"] = sorted(n for n in (names.get(e) for e in (row["entity_ids"] or [])) if n)
+            record["entity_names"] = sorted(n for n in (names.get(str(e)) for e in entity_ids) if n)
             dumped.append(record)
         yield dumped
 
@@ -411,8 +460,8 @@ async def document_exists(*, backend: Any, fq_table: Callable[[str], str], bank_
     async with acquire_with_retry(backend) as conn:
         exists = await conn.fetchval(
             f"SELECT 1 FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            OracleLiteralStr(document_id),
+            OracleLiteralStr(bank_id),
         )
     return bool(exists)
 
@@ -435,8 +484,8 @@ async def restore_document_created_at(
     await conn.execute(
         f"UPDATE {fq_table('documents')} SET created_at = $1 WHERE id = $2 AND bank_id = $3",
         created_at,
-        document_id,
-        bank_id,
+        OracleLiteralStr(document_id),
+        OracleLiteralStr(bank_id),
     )
 
 
@@ -449,13 +498,14 @@ async def restore_fact_lifecycle(
     ``consolidation_failed_at``. ``banks_needing_consolidation()`` counts failed facts against
     unconsolidated ones and relies on that.
     """
+    lit_bank_id = OracleLiteralStr(bank_id)
     await conn.executemany(
         f"UPDATE {fq_table('memory_units')} "
         f"SET created_at = COALESCE($2, created_at), consolidated_at = $3::timestamptz, "
         f"consolidation_failed_at = CASE WHEN $3::timestamptz IS NULL THEN $4::timestamptz END "
         f"WHERE id = $1 AND bank_id = $5",
         [
-            (uuid.UUID(row.unit_id), row.created_at, row.consolidated_at, row.consolidation_failed_at, bank_id)
+            (uuid.UUID(row.unit_id), row.created_at, row.consolidated_at, row.consolidation_failed_at, lit_bank_id)
             for row in rows
         ],
     )
@@ -473,8 +523,8 @@ async def resolve_entity_ids_by_name(
         return {}
     rows = await conn.fetch(
         f"SELECT id, canonical_name FROM {fq_table('entities')} WHERE bank_id = $1 AND canonical_name = ANY($2::text[])",
-        bank_id,
-        sorted(names),
+        OracleLiteralStr(bank_id),
+        [OracleLiteralStr(name) for name in sorted(names)],
     )
     return {row["canonical_name"]: row["id"] for row in rows}
 
@@ -560,7 +610,7 @@ async def import_observations(
                 r["id"]
                 for r in await conn.fetch(
                     f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND id = ANY($2)",
-                    bank_id,
+                    OracleLiteralStr(bank_id),
                     [uuid.UUID(s) for _obs, sources in resolved for s in sources],
                 )
             }
@@ -594,11 +644,11 @@ async def import_observations(
             for (obs, sources), obs_unit_id in zip(resolved, obs_unit_ids):
                 observation_uuid = uuid.UUID(obs_unit_id)
                 if obs.created_at is not None:
-                    created_at.append((obs.created_at, observation_uuid, bank_id))
+                    created_at.append((obs.created_at, observation_uuid, OracleLiteralStr(bank_id)))
                 if obs.event_date is not None:
                     # insert_facts_batch derives event_date for normal writes;
                     # transfer restores the source value carried by the archive.
-                    event_date.append((obs.event_date, observation_uuid, bank_id))
+                    event_date.append((obs.event_date, observation_uuid, OracleLiteralStr(bank_id)))
                 source_uuids = [uuid.UUID(s) for s in sources]
                 all_source_ids.update(source_uuids)
                 links.append(_ObservationLinks(observation_uuid, source_uuids, obs.proof_count))
@@ -625,7 +675,7 @@ async def import_observations(
                 await conn.execute(
                     f"UPDATE {fq_table('memory_units')} SET consolidated_at = COALESCE(consolidated_at, now()) "
                     f"WHERE bank_id = $1 AND id = ANY($2)",
-                    bank_id,
+                    OracleLiteralStr(bank_id),
                     list(all_source_ids),
                 )
 
@@ -642,6 +692,26 @@ class _ObservationLinks:
     proof_count: int
 
 
+async def _link_oracle_observation_sources(
+    conn: Any, fq_table: Callable[[str], str], bank_id: OracleLiteralStr, links: list[_ObservationLinks]
+) -> None:
+    """Write Oracle's ``observation_sources`` junction rows plus ``source_memory_ids`` / ``proof_count``."""
+    junction_rows = [(link.observation_id, sid) for link in links for sid in dict.fromkeys(link.source_ids)]
+    await conn.executemany(
+        f"INSERT INTO {fq_table('observation_sources')} (observation_id, source_id) "
+        f"VALUES ($1, $2) ON CONFLICT (observation_id, source_id) DO NOTHING",
+        junction_rows,
+    )
+    unit_rows = [
+        ([str(sid) for sid in link.source_ids], link.proof_count, link.observation_id, bank_id) for link in links
+    ]
+    await conn.executemany(
+        f"UPDATE {fq_table('memory_units')} SET source_memory_ids = $1, proof_count = $2 "
+        f"WHERE id = $3 AND bank_id = $4",
+        unit_rows,
+    )
+
+
 async def _link_observation_sources(
     conn: Any,
     ops: Any,
@@ -656,19 +726,12 @@ async def _link_observation_sources(
     """
     if not links:
         return
+    lit_bank_id = OracleLiteralStr(bank_id)
     if ops.uses_observation_sources_table:
-        await conn.executemany(
-            f"INSERT INTO {fq_table('observation_sources')} (observation_id, source_id) "
-            f"VALUES ($1, $2) ON CONFLICT (observation_id, source_id) DO NOTHING",
-            [(link.observation_id, sid) for link in links for sid in dict.fromkeys(link.source_ids)],
-        )
-        await conn.executemany(
-            f"UPDATE {fq_table('memory_units')} SET proof_count = $1 WHERE id = $2 AND bank_id = $3",
-            [(link.proof_count, link.observation_id, bank_id) for link in links],
-        )
-    else:
-        await conn.executemany(
-            f"UPDATE {fq_table('memory_units')} SET source_memory_ids = $1, proof_count = $2 "
-            f"WHERE id = $3 AND bank_id = $4",
-            [(link.source_ids, link.proof_count, link.observation_id, bank_id) for link in links],
-        )
+        await _link_oracle_observation_sources(conn, fq_table, lit_bank_id, links)
+        return
+    await conn.executemany(
+        f"UPDATE {fq_table('memory_units')} SET source_memory_ids = $1, proof_count = $2 "
+        f"WHERE id = $3 AND bank_id = $4",
+        [(link.source_ids, link.proof_count, link.observation_id, lit_bank_id) for link in links],
+    )

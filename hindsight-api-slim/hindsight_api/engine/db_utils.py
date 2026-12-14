@@ -6,7 +6,7 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
@@ -56,8 +56,8 @@ def _is_oracle_deadlock(exc: BaseException) -> bool:
     return False
 
 
-def is_deadlock_error(exc: BaseException) -> bool:
-    """Return True only for PostgreSQL 40P01 or Oracle ORA-00060 deadlocks."""
+def is_deadlock(exc: BaseException) -> bool:
+    """Whether the database aborted this transaction as a deadlock victim (PG or Oracle)."""
     return type(exc).__name__ == "DeadlockDetectedError" or _is_oracle_deadlock(exc)
 
 
@@ -75,8 +75,7 @@ async def retry_with_backoff(
     max_retries: int = DEFAULT_MAX_RETRIES,
     base_delay: float = DEFAULT_BASE_DELAY,
     max_delay: float = DEFAULT_MAX_DELAY,
-    *,
-    retry_predicate=None,
+    retry_if: Callable[[BaseException], bool] = _is_retryable,
 ):
     """
     Execute an async function with exponential backoff retry.
@@ -86,6 +85,7 @@ async def retry_with_backoff(
         max_retries: Maximum number of retry attempts
         base_delay: Initial delay between retries (seconds)
         max_delay: Maximum delay between retries (seconds)
+        retry_if: Which exceptions to retry (default: transient connection errors and deadlocks)
 
     Returns:
         Result of the function
@@ -93,18 +93,17 @@ async def retry_with_backoff(
     Raises:
         The last exception if all retries fail
     """
-    should_retry = _is_retryable if retry_predicate is None else retry_predicate
     last_exception = None
     for attempt in range(max_retries + 1):
         try:
             return await func()
         except Exception as e:
-            if not should_retry(e):
+            if not retry_if(e):
                 raise
             last_exception = e
             if attempt < max_retries:
                 delay = _backoff_delay(attempt, base_delay, max_delay)
-                if type(e).__name__ == "DeadlockDetectedError" or _is_oracle_deadlock(e):
+                if is_deadlock(e):
                     logger.warning(
                         "Deadlock detected during parallel document processing — "
                         "this is expected and will resolve automatically "

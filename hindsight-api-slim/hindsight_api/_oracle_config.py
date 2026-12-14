@@ -7,6 +7,7 @@ top-level config module for backward compatibility.
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass
 
@@ -26,6 +27,7 @@ ENV_RERANKER_ORACLE_TIMEOUT = "HINDSIGHT_API_RERANKER_ORACLE_TIMEOUT"
 ENV_RERANKER_ORACLE_DATABASE_URL = "HINDSIGHT_API_RERANKER_ORACLE_DATABASE_URL"
 ENV_RERANKER_ORACLE_QUERY_FOCUS_WINDOW = "HINDSIGHT_API_RERANKER_ORACLE_QUERY_FOCUS_WINDOW"
 ENV_RERANKER_ORACLE_PREWARM_SESSIONS = "HINDSIGHT_API_RERANKER_ORACLE_PREWARM_SESSIONS"
+ENV_RERANKER_ORACLE_SIGMOID_TEMPERATURE = "HINDSIGHT_API_RERANKER_ORACLE_SIGMOID_TEMPERATURE"
 
 ENV_ORACLE_VECTOR_SEARCH = "HINDSIGHT_API_ORACLE_VECTOR_SEARCH"
 ENV_ORACLE_VECTOR_TARGET_ACCURACY = "HINDSIGHT_API_ORACLE_VECTOR_TARGET_ACCURACY"
@@ -47,6 +49,10 @@ DEFAULT_RERANKER_ORACLE_MAX_CHARS = 4000
 DEFAULT_RERANKER_ORACLE_TIMEOUT = 60.0
 DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW = True
 DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS = 0
+# Temperature scaling for Oracle in-DB cross-encoder logits (e.g. HS_RERANK_1):
+# T=3.5 prevents +3.5..+7.0 logits from saturating at 0.97..0.999 where recency
+# boosts can override semantic ranking while keeping strict monotonicity.
+DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE = 3.5
 
 VALID_ORACLE_VECTOR_SEARCH = ("exact", "approx")
 DEFAULT_ORACLE_VECTOR_SEARCH = "exact"
@@ -98,6 +104,13 @@ def _env_bool(base: str, suffix: str, default: bool) -> bool:
     raise ValueError(f"Invalid {base}{suffix}: expected a boolean, got {raw!r}")
 
 
+def _env_positive_float(base: str, suffix: str, default: float) -> float:
+    val = _env_float(base, suffix, default)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"Invalid {base}{suffix}: expected a finite number > 0, got {val!r}")
+    return val
+
+
 @dataclass(frozen=True)
 class OracleRerankerConfig:
     """Settings for an Oracle 26ai in-database ONNX reranker member."""
@@ -110,6 +123,7 @@ class OracleRerankerConfig:
     database_url: str | None
     query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW
     prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS
+    sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE
 
     @classmethod
     def from_env(cls, base: str) -> "OracleRerankerConfig":
@@ -130,5 +144,10 @@ class OracleRerankerConfig:
                 base,
                 "ORACLE_PREWARM_SESSIONS",
                 DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
+            ),
+            sigmoid_temperature=_env_positive_float(
+                base,
+                "ORACLE_SIGMOID_TEMPERATURE",
+                DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
             ),
         )

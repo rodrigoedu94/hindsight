@@ -254,7 +254,10 @@ async def bank_exists_on_conn(conn: "DatabaseConnection", bank_id: str) -> bool:
     the lazy-create hot path only need to know whether the row is there, so this
     selects a constant instead of reading and JSON-decoding the disposition.
     """
-    return await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", bank_id) is not None
+    return (
+        await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", OracleLiteralStr(bank_id))
+        is not None
+    )
 
 
 async def bank_kind_on_conn(conn: "DatabaseConnection", bank_id: str) -> str | None:
@@ -301,7 +304,7 @@ async def get_bank_profile_if_exists_on_conn(conn: "DatabaseConnection", bank_id
         SELECT name, disposition, mission
         FROM {fq_table("banks")} WHERE bank_id = $1
         """,
-        bank_id,
+        OracleLiteralStr(bank_id),
     )
     if not row:
         return None
@@ -398,6 +401,7 @@ async def create_bank_row_on_conn(conn: "DatabaseConnection", bank_id: str, *, o
     await bank_aliases.refuse_alias_as_bank_id_on_conn(conn, bank_id)
 
     internal_id = uuid.uuid4()
+    lit_bank_id = OracleLiteralStr(bank_id)
     inserted = await conn.fetchval(
         f"""
         INSERT INTO {fq_table("banks")} (bank_id, name, disposition, mission, internal_id)
@@ -405,8 +409,8 @@ async def create_bank_row_on_conn(conn: "DatabaseConnection", bank_id: str, *, o
         ON CONFLICT (bank_id) DO NOTHING
         RETURNING bank_id
         """,
-        bank_id,
-        bank_id,  # Default name is the bank_id
+        lit_bank_id,
+        lit_bank_id,  # Default name is the bank_id
         json.dumps(DEFAULT_DISPOSITION),
         "",
         internal_id,
@@ -523,7 +527,7 @@ async def update_bank_disposition(pool, bank_id: str, disposition: dict[str, int
                 updated_at = NOW()
             WHERE bank_id = $1
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             json.dumps(disposition),
         )
 
@@ -553,7 +557,7 @@ async def set_bank_mission(pool, bank_id: str, mission: str) -> None:
                 updated_at = NOW()
             WHERE bank_id = $1
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             mission,
         )
 
@@ -940,7 +944,7 @@ async def _memory_kind_ids(pool, bank_ids: list[str]) -> set[str]:
     async with acquire_with_retry(pool) as conn:
         rows = await conn.fetch(
             f"SELECT bank_id FROM {banks_table} WHERE bank_id = ANY($1::text[]) AND kind = 'memory'",
-            bank_ids,
+            [OracleLiteralStr(b) for b in bank_ids],
         )
     return {row["bank_id"] for row in rows}
 

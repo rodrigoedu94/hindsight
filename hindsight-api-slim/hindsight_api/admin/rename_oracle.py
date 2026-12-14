@@ -262,6 +262,7 @@ _USER_BANK_ID_FKS_SQL = """
      AND rcc.constraint_name = r.constraint_name
      AND rcc.position = cc.position
     WHERE c.constraint_type = 'R'
+      AND c.table_name NOT LIKE 'BIN$%'
       AND EXISTS (
           SELECT 1
           FROM user_cons_columns bc
@@ -297,6 +298,7 @@ _ALL_BANK_ID_FKS_SQL = """
      AND rcc.position = cc.position
     WHERE c.owner = $1
       AND c.constraint_type = 'R'
+      AND c.table_name NOT LIKE 'BIN$%'
       AND EXISTS (
           SELECT 1
           FROM all_cons_columns bc
@@ -491,9 +493,10 @@ async def _unrestored_labels(conn: Any, plan: _SchemaRestorePlan) -> set[str]:
     """Read the catalog and name every recorded change it does not show undone."""
     current_fks = await _current_bank_id_fks(conn, plan.owner)
     tables = await fetch_bank_id_tables(conn, owner=plan.owner)
-    still_moving = {tbl.table_name for tbl in tables if tbl.row_movement_enabled}
+    # Positive proof: a table the catalog no longer lists is not proven restored.
+    disabled = {tbl.table_name for tbl in tables if not tbl.row_movement_enabled}
     broken = {fk.label for fk in plan.fks if current_fks.get(fk.key) != fk}
-    return broken | {tbl.row_movement_label for tbl in plan.row_movement if tbl.table_name in still_moving}
+    return broken | {tbl.row_movement_label for tbl in plan.row_movement if tbl.table_name not in disabled}
 
 
 def _restore_failure_message(plan: _SchemaRestorePlan, unrestored: set[str], errors: dict[str, str]) -> str:

@@ -32,7 +32,6 @@ _SQL_PROTECTED_SPAN_RE = re.compile(
 )
 # $N placeholders, or one protected span: group 2 is the placeholder number.
 _PG_PARAM_OR_SPAN_RE = re.compile(_SQL_PROTECTED_SPAN_RE.pattern + r"|\$(\d+)", re.DOTALL)
-_PG_PARAM_RE = re.compile(r"\$(\d+)")
 
 __all__ = ["OracleScalarVarchar", "expand_tag_array_predicates"]
 
@@ -63,17 +62,15 @@ def rewrite_boolean_eq_literals(query: str) -> str:
 def _pg_param_or_span(match: re.Match[str]) -> str:
     if match.group(2) is not None:
         return f":{match.group(2)}"
-    span = match.group(0)
-    # Literals and comments keep the historical $N rewrite, so only quoted identifiers change behaviour.
-    return span if span.startswith('"') else _PG_PARAM_RE.sub(r":\1", span)
+    return match.group(0)
 
 
 def rewrite_pg_params(query: str) -> str:
-    """Rewrite ``$N`` placeholders to ``:N``, leaving double-quoted identifiers untouched.
+    """Rewrite ``$N`` placeholders to ``:N`` outside literals, quoted identifiers and comments.
 
-    ``"OTHER$1"`` is a valid Oracle owner name, and a blind ``$N`` rewrite turned it into
-    ``"OTHER:1"``. Literals and comments are scanned as spans too, so a double quote or
-    apostrophe inside one never opens a fake identifier.
+    A blind ``$N`` rewrite turned the valid owner ``"OTHER$1"`` into ``"OTHER:1"`` and the
+    literal ``'cost is $1'`` into ``'cost is :1'``. Scanning every protected span in one
+    left-to-right pass also keeps an apostrophe in a comment from opening a fake literal.
     """
     return _PG_PARAM_OR_SPAN_RE.sub(_pg_param_or_span, query) if "$" in query else query
 
@@ -87,25 +84,6 @@ def serialize_oracle_list_arg(
     if value and (isinstance(value[0], _uuid_mod.UUID) or (isinstance(value[0], str) and _UUID_STR_RE.match(value[0]))):
         return json.dumps([str(v) for v in value])
     return json.dumps(value, cls=json_encoder)
-
-
-def decode_any_list_value(val: Any) -> list[Any] | None:
-    """Decode a JSON-serialized list bind for ``/*EXPAND:N*/``, honoring ``OracleLiteralList``."""
-    if isinstance(val, (list, tuple)):
-        return list(val)
-    if not isinstance(val, str):
-        return None
-    try:
-        parsed = json.loads(val)
-    except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(parsed, list):
-        return None
-    if isinstance(val, OracleLiteralList):
-        return parsed
-    return [
-        _uuid_mod.UUID(item).bytes if isinstance(item, str) and _UUID_STR_RE.match(item) else item for item in parsed
-    ]
 
 
 def is_oracle_timeout(exc: BaseException) -> bool:

@@ -109,6 +109,7 @@ async def test_import_retry_skip_reconcile_and_checkpoint_restore_have_parity(mo
     persisted = [importer.TransferFact(source_id=u1, text="Kept fact", fact_type="world")]
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
         transfer_document_fact_units=AsyncMock(return_value=persisted),
     )
     env = _ReplayEnv(store=store, keep_unit_ids={"src-0"})
@@ -137,6 +138,7 @@ async def test_import_retry_skip_checkpoint_restore_counts_match_legacy_shape(wi
     )
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
         # The checkpoint already carries the mappings; the store must not be consulted.
         transfer_document_fact_units=AsyncMock(side_effect=AssertionError("unexpected unit lookup")),
     )
@@ -169,7 +171,10 @@ async def test_import_retry_skip_with_unsupported_fact_lookup_keeps_pending_reco
     )
     checkpoint = importer.ImportCheckpoint(pending_document_ids={"doc-1"})
 
-    unsupported_store = SimpleNamespace(transfer_document_exists=AsyncMock(return_value=True))
+    unsupported_store = SimpleNamespace(
+        transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
+    )
 
     async def default_fact_units(**kw):
         return await MemoriesExtension.transfer_document_fact_units(unsupported_store, **kw)
@@ -191,6 +196,7 @@ async def test_import_retry_skip_with_unsupported_fact_lookup_keeps_pending_reco
 
     supported_store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
         transfer_document_fact_units=AsyncMock(
             return_value=[importer.TransferFact(source_id=u1, text="Fact for doc-1", fact_type="world")]
         ),
@@ -214,6 +220,7 @@ async def test_import_retry_skip_zero_fact_pending_document_reconciles_cleanly(m
     archive = _build_archive("doc-empty", facts=[], observations=[])
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
         transfer_document_fact_units=AsyncMock(side_effect=AssertionError("unexpected unit lookup")),
     )
     env = _ReplayEnv(store=store)
@@ -241,6 +248,7 @@ async def test_import_retry_skip_supported_empty_lookup_on_fact_doc_reconciles(m
     )
     store = SimpleNamespace(
         transfer_document_exists=AsyncMock(return_value=True),
+        transfer_documents_existing=AsyncMock(side_effect=lambda **kw: set(kw["document_ids"])),
         transfer_document_fact_units=AsyncMock(return_value=[]),
     )
     env = _ReplayEnv(store=store)

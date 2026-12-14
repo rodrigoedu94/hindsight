@@ -36,6 +36,7 @@ from .. import bank_aliases, schema
 from ..bank_life import assert_job_bank_alive, assert_job_bank_alive_on_pool, bind_job_bank_internal_id
 from ..causal_links import CANONICAL_CAUSAL_LINK_TYPE, LEGACY_CAUSAL_LINK_TYPES
 from ..db.ops_postgresql import pg_search_vector_expr
+from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, as_connection
 from ..retain import (
     bank_utils,
@@ -733,6 +734,7 @@ async def _replay_documents(
 
         to_import: list[tuple[TransferDocument, str]] = []
         dirty = False
+        pending_documents: list[TransferDocument] = []
         for document in batch:
             written_as = progress.document_targets.get(document.id)
             if written_as is not None:
@@ -741,7 +743,16 @@ async def _replay_documents(
                 # import it a second time under yet another id).
                 _restore_checkpointed_document(state, document, written_as)
                 continue
-            target_id = await _resolve_target_id(backend, bank_id, document.id, on_conflict)
+            pending_documents.append(document)
+        # One existence check for the whole batch: a store whose reads are round trips answers a
+        # batch in one, where asking per document paid one each.
+        existing = (
+            await _existing_document_ids(backend, bank_id, [d.id for d in pending_documents])
+            if pending_documents
+            else set()
+        )
+        for document in pending_documents:
+            target_id = _target_id_given(document.id, document.id in existing, on_conflict)
             if target_id is None:
                 if await _reconcile_or_skip_document(backend, bank_id, document, state):
                     dirty = True
@@ -930,6 +941,46 @@ async def _restore_mental_models(
     )
 
 
+#: Oracle text/CLOB data types whose UUID-shaped string values must stay literal VARCHAR2/CLOB
+#: rather than being auto-converted to RAW(16) by ``OracleConnection``.
+_ORACLE_TEXT_DATA_TYPES = frozenset({"varchar2", "nvarchar2", "char", "nchar", "clob", "nclob"})
+
+
+def _coerce_string_value(value: str, data_type: str, *, oracle: bool) -> Any:
+    """Coerce a JSON-decoded string to its target column's Python bind type."""
+    # Oracle reports e.g. "timestamp(6) with time zone".
+    if data_type.startswith("timestamp"):
+        return datetime.fromisoformat(value)
+    if data_type == "date":
+        return date.fromisoformat(value)
+    if data_type == "uuid":
+        return uuid.UUID(value)
+    if oracle and data_type in _ORACLE_TEXT_DATA_TYPES:
+        return OracleLiteralStr(value)
+    return value
+
+
+def _coerce_restored_value(
+    value: Any,
+    data_type: str,
+    position: int,
+    *,
+    oracle: bool,
+    bank_rows_json_encoding: BankRowsJSONEncoding,
+) -> tuple[str, Any]:
+    """Return ``(placeholder, coerced_value)`` for one column in ``_restore_rows``."""
+    if data_type in ("jsonb", "json"):
+        # asyncpg has no JSON codec on these raw connections; pass JSON text and cast.
+        # Provenance is required because a decoded JSON scalar containing JSON text is
+        # indistinguishable from a raw serialized object after the outer archive JSON is parsed.
+        if value is not None and (bank_rows_json_encoding == "decoded" or not isinstance(value, str)):
+            value = json.dumps(value)
+        return f"${position}::jsonb", value
+    if isinstance(value, str):
+        value = _coerce_string_value(value, data_type, oracle=oracle)
+    return f"${position}", value
+
+
 async def _restore_rows(
     conn_or_backend: Any,
     table: str,
@@ -958,8 +1009,10 @@ async def _restore_rows(
     async with as_connection(conn_or_backend) as conn:
         if oracle:
             # No information_schema on Oracle; the backend sets CURRENT_SCHEMA per session.
+            # Keep the actual column_name casing (e.g. lowercase quoted "trigger" on mental_models).
             col_rows = await conn.fetch(
-                "SELECT LOWER(column_name) AS column_name, LOWER(data_type) AS data_type FROM all_tab_columns "
+                "SELECT LOWER(column_name) AS column_name, column_name AS db_column_name, LOWER(data_type) AS data_type "
+                "FROM all_tab_columns "
                 "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER($1)",
                 table,
             )
@@ -971,6 +1024,14 @@ async def _restore_rows(
                 table,
             )
     col_types = {r["column_name"]: r["data_type"] for r in col_rows}
+    col_names = {
+        r["column_name"]: (
+            r["db_column_name"]
+            if oracle and "db_column_name" in r
+            else (r["column_name"].upper() if oracle else r["column_name"])
+        )
+        for r in col_rows
+    }
     inserted = 0
     pending_sql: str | None = None
     pending: list[tuple[Any, ...]] = []
@@ -979,30 +1040,16 @@ async def _restore_rows(
         placeholders: list[str] = []
         values: list[Any] = []
         for position, col in enumerate(cols, start=1):
-            data_type = col_types[col]
-            value = row[col]
-            if data_type in ("jsonb", "json"):
-                # asyncpg has no JSON codec on these raw connections; pass JSON
-                # text and cast. Provenance is required because a decoded JSON
-                # scalar containing JSON text is indistinguishable from a raw
-                # serialized object after the outer archive JSON is parsed.
-                if value is not None and (bank_rows_json_encoding == "decoded" or not isinstance(value, str)):
-                    value = json.dumps(value)
-                values.append(value)
-                placeholders.append(f"${position}::jsonb")
-                continue
-            if value is not None and isinstance(value, str):
-                # Oracle reports e.g. "timestamp(6) with time zone".
-                if data_type.startswith("timestamp"):
-                    value = datetime.fromisoformat(value)
-                elif data_type == "date":
-                    value = date.fromisoformat(value)
-                elif data_type == "uuid":
-                    value = uuid.UUID(value)
-            placeholders.append(f"${position}")
-            values.append(value)
-        # Oracle folds unquoted DDL identifiers to upper case; quoted lower case would not match.
-        col_list = ", ".join(f'"{c.upper()}"' if oracle else f'"{c}"' for c in cols)
+            placeholder, coerced = _coerce_restored_value(
+                row[col],
+                col_types[col],
+                position,
+                oracle=oracle,
+                bank_rows_json_encoding=bank_rows_json_encoding,
+            )
+            placeholders.append(placeholder)
+            values.append(coerced)
+        col_list = ", ".join(f'"{col_names[c]}"' for c in cols)
         sql = f"INSERT INTO {fq(table)} ({col_list}) VALUES ({', '.join(placeholders)}) ON CONFLICT DO NOTHING"
         if pending and (sql != pending_sql or len(pending) >= _RESTORE_BATCH_SIZE):
             async with as_connection(conn_or_backend) as conn:
@@ -1062,17 +1109,22 @@ async def _apply_mental_model_derived_state(
     """
     if not mm_embeddings:
         return
-    sv_expr = pg_search_vector_expr(
-        config, text_col="name", context_col="content", signals_col=None, native_inline=False
+    sv_expr = (
+        None
+        if schema._is_oracle()
+        else pg_search_vector_expr(
+            config, text_col="name", context_col="content", signals_col=None, native_inline=False
+        )
     )
     sv_clause = f", search_vector = {sv_expr}" if sv_expr else ""
+    lit_bank_id = OracleLiteralStr(bank_id)
     async with as_connection(conn_or_backend) as conn:
         for mm_id, vector in mm_embeddings.items():
             await conn.execute(
                 f"UPDATE {fq_table('mental_models')} SET embedding = $3::vector{sv_clause} "
                 f"WHERE bank_id = $1 AND id = $2",
-                bank_id,
-                mm_id,
+                lit_bank_id,
+                OracleLiteralStr(mm_id),
                 str(vector),
             )
 
@@ -1123,7 +1175,7 @@ async def _index_restored_pages(
     store = get_memories()
     if not store.store_owned_for(bank_id):
         return 0
-    mm_ids = [p.mental_model_id for p in pages if p.kind == "page" and p.mental_model_id]
+    mm_ids = [OracleLiteralStr(p.mental_model_id) for p in pages if p.kind == "page" and p.mental_model_id]
     if not mm_ids:
         return 0
 
@@ -1131,7 +1183,7 @@ async def _index_restored_pages(
         rows = await conn.fetch(
             f"SELECT id, name, content, tags, last_refreshed_at FROM {fq_table('mental_models')} "
             f"WHERE bank_id = $1 AND id = ANY($2::text[])",
-            bank_id,
+            OracleLiteralStr(bank_id),
             mm_ids,
         )
     # The store round trip below runs with the connection released.
@@ -1163,6 +1215,7 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
     """
     if not pages:
         return 0
+    lit_bank_id = OracleLiteralStr(bank_id)
     async with as_connection(conn_or_backend) as conn:
         inserted = 0
         id_map: dict[str, str] = {}
@@ -1173,11 +1226,14 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
             # collisions and rewrite parent links below.
             page_id = page.id
             if await conn.fetchval(
-                f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2", page_id, bank_id
+                f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2",
+                OracleLiteralStr(page_id),
+                lit_bank_id,
             ):
                 page_id = str(uuid.uuid4())
             id_map[page.id] = page_id
         for page in _topological_page_order(pages):
+            parent_id = id_map.get(page.parent_id) if page.parent_id else None
             await conn.execute(
                 f"""
                 INSERT INTO {fq_table("knowledge_pages")}
@@ -1185,12 +1241,12 @@ async def _restore_pages(conn_or_backend: Any, bank_id: str, pages: list[Transfe
                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9, now()), COALESCE($10, now()))
                 ON CONFLICT DO NOTHING
                 """,
-                id_map[page.id],
-                bank_id,
-                id_map.get(page.parent_id) if page.parent_id else None,
+                OracleLiteralStr(id_map[page.id]),
+                lit_bank_id,
+                OracleLiteralStr(parent_id) if parent_id is not None else None,
                 page.kind,
-                page.name,
-                page.mental_model_id,
+                OracleLiteralStr(page.name),
+                OracleLiteralStr(page.mental_model_id) if page.mental_model_id is not None else None,
                 page.sort_order,
                 page.managed,
                 page.created_at,
@@ -1344,15 +1400,15 @@ async def _restore_attachments(
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, COALESCE($10, now()))
             ON CONFLICT DO NOTHING
             """,
-                bank_id,
-                document_id,
+                OracleLiteralStr(bank_id),
+                OracleLiteralStr(document_id),
                 attachment.attachment_hash,
                 attachment.short_id,
                 attachment.media_type,
                 attachment.byte_size,
                 key,
                 attachment.kind,
-                attachment.filename,
+                OracleLiteralStr(attachment.filename) if attachment.filename is not None else None,
                 attachment.created_at,
             )
         restored += 1
@@ -1642,7 +1698,7 @@ async def _restore_bank(
             # does not merge. Merging would silently mix the archive's config/mental
             # models/webhooks with whatever is already there (and global-unique ids
             # like webhooks/directives would collide).
-            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", bank_id):
+            if await conn.fetchval(f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1", OracleLiteralStr(bank_id)):
                 raise BankRestoreRefusedError(
                     f"Target bank '{bank_id}' already exists; import-bank restores into a fresh bank "
                     f"(it is not a merge). Delete the bank first, or pass a different target bank id."
@@ -1663,7 +1719,7 @@ async def _restore_bank(
             else:
                 created = await bank_utils.create_bank_row_on_conn(conn, bank_id, ops=ops)
             internal_id = await conn.fetchval(
-                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", bank_id
+                f"SELECT internal_id FROM {fq_table('banks')} WHERE bank_id = $1", OracleLiteralStr(bank_id)
             )
             if internal_id is None:
                 raise BankRestoreRefusedError("The archive's bank config carries no bank row to restore.")
@@ -1940,23 +1996,8 @@ async def _reconcile_skipped_document(
     return _align_fact_unit_ids(document.facts, persisted)
 
 
-async def _resolve_target_id(backend: Any, bank_id: str, document_id: str, on_conflict: OnConflict) -> str | None:
-    """Decide the document id to write under, or ``None`` to skip.
-
-    Returns the original id when there is no conflict, a fresh id under
-    ``new-id``, the original id under ``replace`` (the insert path cascades the
-    old data away), or ``None`` under ``skip`` when the document already exists.
-    """
-    # Ask whichever store actually holds the document. A bank whose document store is external
-    # leaves the SQL `documents` table empty, so a query there would find nothing and EVERY conflict
-    # mode would go inert: `skip` re-importing the document it was asked to leave alone, `new-id`
-    # keeping the original id instead of duplicating under a fresh one, and `replace` degenerating
-    # to a plain insert — silently, the import reporting success either way.
-    from ..memories import get_memories
-
-    exists = await get_memories().transfer_document_exists(
-        backend=backend, fq_table=fq_table, bank_id=bank_id, document_id=document_id
-    )
+def _target_id_given(document_id: str, exists: bool, on_conflict: OnConflict) -> str | None:
+    """The document id to write under given whether it already exists, or ``None`` to skip."""
     if not exists:
         return document_id
     if on_conflict == "skip":
@@ -1964,6 +2005,20 @@ async def _resolve_target_id(backend: Any, bank_id: str, document_id: str, on_co
     if on_conflict == "new-id":
         return str(uuid.uuid4())
     return document_id  # replace
+
+
+async def _existing_document_ids(backend: Any, bank_id: str, document_ids: list[str]) -> set[str]:
+    """Which of a batch's document ids the bank already holds, asked of the store once per batch."""
+    # Ask whichever store actually holds the documents. A bank whose document store is external
+    # leaves the SQL `documents` table empty, so a query there would find nothing and EVERY conflict
+    # mode would go inert: `skip` re-importing the document it was asked to leave alone, `new-id`
+    # keeping the original id instead of duplicating under a fresh one, and `replace` degenerating
+    # to a plain insert — silently, the import reporting success either way.
+    from ..memories import get_memories
+
+    return await get_memories().transfer_documents_existing(
+        backend=backend, fq_table=fq_table, bank_id=bank_id, document_ids=document_ids
+    )
 
 
 @dataclass
@@ -2039,41 +2094,49 @@ async def _import_document_batch(
 
     store = get_memories()
     if store.store_owned_for(bank_id):
-        # A store's retain session is per document, so a store-owned bank keeps one write each.
-        imported: list[_ImportedFactBatch] = []
-        for doc in prepared:
-            await assert_job_bank_alive_on_pool(backend, bank_id)
-            # Fire the same retain.completed webhook retain emits. Factory returns None when no
-            # webhook manager exists.
-            outbox_callback = (
-                outbox_callback_factory([{"document_id": doc.target_id, "tags": list(doc.document.tags)}])
-                if outbox_callback_factory
-                else None
+        # The whole batch goes through ONE retain session: the store buffers every document's body
+        # and facts and commits them as a single write, where a session per document paid one commit
+        # per document — and a store that paces each bank's writes (about one per second, to stay under
+        # its object store's per-object overwrite limit) turned that into days for a large restore. Unit ids
+        # are minted locally, so each document still gets its own.
+        ids_per_doc = await _write_documents_to_store(
+            backend=backend,
+            store=store,
+            entity_resolver=entity_resolver,
+            config=config,
+            bank_id=bank_id,
+            prepared=prepared,
+            log_buffer=log_buffer,
+        )
+        # Creation times and consolidation markers for the whole batch, one call each, where a call
+        # per document (and, for markers, per distinct timestamp within it) was a write each.
+        created = {doc.target_id: doc.document.created_at for doc in prepared if doc.document.created_at}
+        if created:
+            await _restore_created_at(store, bank_id, created)
+        rows = [
+            row
+            for doc, result_unit_ids in zip(prepared, ids_per_doc, strict=True)
+            if result_unit_ids
+            for row in _fact_lifecycle_rows(doc.document.facts, doc.retained_index_by_original, result_unit_ids[0])
+        ]
+        if rows:
+            await store.restore_fact_lifecycle(conn=None, fq_table=fq_table, bank_id=bank_id, rows=rows)
+        if outbox_callback_factory:
+            # The retain.completed webhook for the whole batch in one transaction, after the store's
+            # commit — the same deferral retain makes (#4189): the outbox is SQL and cannot share a
+            # transaction with the store's commit. Factory returns None when no webhook manager exists.
+            outbox_callback = outbox_callback_factory(
+                [{"document_id": doc.target_id, "tags": list(doc.document.tags)} for doc in prepared]
             )
-            result_unit_ids = await _write_document_to_store(
-                store=store,
-                backend=backend,
-                entity_resolver=entity_resolver,
-                config=config,
-                bank_id=bank_id,
-                document=doc.document,
-                target_id=doc.target_id,
-                contents=[RetainContent(content=doc.document.original_text or "")],
-                extracted_facts=doc.extracted_facts,
-                processed_facts=doc.processed_facts,
-                chunk_meta=doc.chunk_meta,
-                legacy_causal_relations=doc.legacy_causal_relations,
-                log_buffer=log_buffer,
-                outbox_callback=outbox_callback,
-            )
-            if result_unit_ids:
-                await store.restore_fact_lifecycle(
-                    conn=None,
-                    fq_table=fq_table,
-                    bank_id=bank_id,
-                    rows=_fact_lifecycle_rows(doc.document.facts, doc.retained_index_by_original, result_unit_ids[0]),
-                )
-            imported.append(_imported_fact_batch(result_unit_ids, doc.retained_index_by_original))
+            if outbox_callback is not None:
+                async with acquire_with_retry(backend) as conn:
+                    async with conn.transaction():
+                        await outbox_callback(conn)
+
+        imported = [
+            _imported_fact_batch(result_unit_ids, doc.retained_index_by_original)
+            for doc, result_unit_ids in zip(prepared, ids_per_doc, strict=True)
+        ]
         logger.debug("[transfer] Imported %d document(s):\n%s", len(prepared), "\n".join(log_buffer))
         return imported
 
@@ -2237,80 +2300,84 @@ def _imported_fact_batch(
     )
 
 
-async def _write_document_to_store(
+async def _write_documents_to_store(
     *,
-    store: MemoriesExtension,
     backend: Any,
+    store: MemoriesExtension,
     entity_resolver: Any,
     config: Any,
     bank_id: str,
-    document: TransferDocument,
-    target_id: str,
-    contents: list[RetainContent],
-    extracted_facts: list[ExtractedFact],
-    processed_facts: list[ProcessedFact],
-    chunk_meta: list[ChunkMetadata],
-    legacy_causal_relations: list[list[CausalRelation]],
+    prepared: list[_PreparedDocument],
     log_buffer: list[str],
-    outbox_callback: Any,
-) -> list[list[str]]:
-    """Write one imported document into a store that owns the bank's memories, the way retain does.
+) -> list[list[list[str]]]:
+    """Write a batch of imported documents into a store-owned bank through ONE retain session.
 
-    One retain session, one part: the store replaces any prior version of the document, resolves
-    the facts' entity NAMES against its own registry and writes the memories with their causal
-    edges inline. Nothing is written to Postgres. The Postgres steps this replaced left a stray
-    `documents` row (with the carried `created_at` on it), stray `chunks` rows and `entities` rows
-    minted by Postgres and handed to the store as ids, and wrote the archive's legacy causal edges
-    to `memory_links`, where the store never reads them (#4969).
+    Each document goes in the way retain hands one over — its body part (sent even when the archive
+    has no chunks for it: the empty part is what says it has none), then its facts — and every
+    document shares the session, so the store commits the batch as one write rather than one per
+    document. A failure aborts the whole batch; nothing of it is written.
+    Returns each document's unit ids, in ``prepared`` order.
+
+    The store replaces any prior version of each document, resolves the facts' entity NAMES against
+    its own registry and writes the memories with their causal edges inline. Nothing is written to
+    Postgres. The Postgres steps this replaced left a stray `documents` row (with the carried
+    `created_at` on it), stray `chunks` rows and `entities` rows minted by Postgres and handed to the
+    store as ids, and wrote the archive's legacy causal edges to `memory_links`, where the store
+    never reads them (#4969). Before batching, each document had a session of its own, which cost the
+    store one commit per document.
     """
-    # The archive's legacy edge types ride the facts' own causal relations: a store keeps causal
-    # edges on the memory, and `build_fact_records` carries any relation type through.
-    for processed, legacy in zip(processed_facts, legacy_causal_relations):
-        if legacy:
-            processed.causal_relations = [*processed.causal_relations, *legacy]
-
     from ..memories.base import RetainDocumentPart, document_record_metadata
 
-    text = document.original_text or ""
-    content_hash = hashlib.sha256((fact_extraction._sanitize_text(text) or "").encode()).hexdigest()
+    out: list[list[list[str]]] = []
     session = await store.begin_retain(bank_id=bank_id, config=config)
     try:
-        # The document body rides the session, as it does on retain: a session owns the body and
-        # commits it in the same entry as the facts. A store may write facts only once it holds
-        # their document's chunks, so a session handed facts alone can drop them. Sent even when the
-        # archive has no chunks for the document: the empty part is what says it has none (see
-        # `RetainDocumentPart.chunk_texts`).
-        await session.add(
-            RetainDocumentPart(
-                document_id=target_id,
-                document_body=text,
-                content_hash=content_hash,
-                chunk_offset=0,
-                chunk_texts=[c.chunk_text for c in sorted(document.chunks, key=lambda c: c.chunk_index)],
-                facts=[],
-                tags=list(document.tags or []),
-                metadata=document_record_metadata(document.retain_params, None),
+        for doc in prepared:
+            document = doc.document
+            # The archive's legacy edge types ride the facts' own causal relations: a store keeps
+            # causal edges on the memory, and `build_fact_records` carries any relation type through.
+            for processed, legacy in zip(doc.processed_facts, doc.legacy_causal_relations):
+                if legacy:
+                    processed.causal_relations = [*processed.causal_relations, *legacy]
+            text = document.original_text or ""
+            content_hash = hashlib.sha256((fact_extraction._sanitize_text(text) or "").encode()).hexdigest()
+            # The document body rides the session, as it does on retain: a session owns the body and
+            # commits it in the same entry as the facts. A store may write facts only once it holds
+            # their document's chunks, so a session handed facts alone can drop them. Sent even when the
+            # archive has no chunks for the document: the empty part is what says it has none (see
+            # `RetainDocumentPart.chunk_texts`).
+            await session.add(
+                RetainDocumentPart(
+                    document_id=doc.target_id,
+                    document_body=text,
+                    content_hash=content_hash,
+                    chunk_offset=0,
+                    chunk_texts=[c.chunk_text for c in sorted(document.chunks, key=lambda c: c.chunk_index)],
+                    facts=[],
+                    tags=list(document.tags or []),
+                    metadata=document_record_metadata(document.retain_params, None),
+                )
             )
-        )
-        result_unit_ids = await orchestrator._streaming_session_retain(
-            session=session,
-            bank_id=bank_id,
-            batch_contents=contents,
-            batch_extracted=extracted_facts,
-            batch_processed=processed_facts,
-            batch_chunk_meta=chunk_meta,
-            chunk_index_offset=0,
-            effective_doc_id=target_id,
-            combined_content=text,
-            content_hash=content_hash,
-            merged_tags=list(document.tags or []),
-            retain_params=document.retain_params,
-            is_first_batch=True,
-            doc_tracking_done=[False],
-            doc_replace_done=[False],
-            entity_resolver=entity_resolver,
-            log_buffer=log_buffer,
-        )
+            out.append(
+                await orchestrator._streaming_session_retain(
+                    session=session,
+                    bank_id=bank_id,
+                    batch_contents=[RetainContent(content=text)],
+                    batch_extracted=doc.extracted_facts,
+                    batch_processed=doc.processed_facts,
+                    batch_chunk_meta=doc.chunk_meta,
+                    chunk_index_offset=0,
+                    effective_doc_id=doc.target_id,
+                    combined_content=text,
+                    content_hash=content_hash,
+                    merged_tags=list(document.tags or []),
+                    retain_params=document.retain_params,
+                    is_first_batch=True,
+                    doc_tracking_done=[False],
+                    doc_replace_done=[False],
+                    entity_resolver=entity_resolver,
+                    log_buffer=log_buffer,
+                )
+            )
         # Revalidate bank identity right before committing to an external store so a concurrent
         # delete+recreate during retention/extraction never lands in a replacement bank.
         await assert_job_bank_alive_on_pool(backend, bank_id)
@@ -2318,25 +2385,20 @@ async def _write_document_to_store(
     except BaseException:
         await session.abort()
         raise
+    return out
 
-    if document.created_at is not None:
-        try:
-            await store.restore_document_created_at(
-                conn=None, fq_table=fq_table, bank_id=bank_id, document_id=target_id, created_at=document.created_at
-            )
-        except NotImplementedError:
-            logger.info(
-                "[transfer] The memories store keeps no document creation time; document %s shows its import time",
-                target_id,
-            )
 
-    # The retain.completed webhook, after the store has committed — the same deferral retain
-    # makes (#4189): the outbox is SQL and cannot share a transaction with the store's commit.
-    if outbox_callback is not None:
-        async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                await outbox_callback(conn)
-    return result_unit_ids
+async def _restore_created_at(store: MemoriesExtension, bank_id: str, created: dict[str, datetime]) -> None:
+    """Put the archive's creation times back on imported documents, if the store keeps one."""
+    try:
+        await store.restore_documents_created_at(
+            conn=None, fq_table=fq_table, bank_id=bank_id, created_at_by_document=created
+        )
+    except NotImplementedError:
+        logger.info(
+            "[transfer] The memories store keeps no document creation time; %d document(s) show their import time",
+            len(created),
+        )
 
 
 def _fact_lifecycle_rows(
