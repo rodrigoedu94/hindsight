@@ -10,6 +10,7 @@ from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+
 from hindsight_api._oracle_config import OracleRerankerConfig
 from hindsight_api.engine import oracle_indb
 from hindsight_api.engine.memory_engine import MemoryEngine
@@ -21,6 +22,15 @@ from hindsight_api.engine.oracle_indb import (
     close_pools_for_loop,
 )
 from hindsight_api.tracing import get_span_recorder
+
+
+def _make_dummy_engine(embeddings: Any) -> MemoryEngine:
+    return MemoryEngine(
+        db_url="postgresql://localhost/hindsight_test",
+        memory_llm_provider="none",
+        embeddings=embeddings,
+        skip_llm_verification=True,
+    )
 
 
 def _bounded_mock_pool(max_size: int) -> types.SimpleNamespace:
@@ -217,19 +227,10 @@ def test_memory_engine_finalizer_closes_providers_outside_event_loop() -> None:
 async def test_finalizer_skips_close_if_provider_reacquired_before_task_runs() -> None:
     """LIN-513 adversarial #1: re-acquiring a provider before the scheduled finalizer task runs keeps it open."""
     provider = Mock(spec=["aclose"], aclose=AsyncMock())
-
-    def make_engine() -> MemoryEngine:
-        return MemoryEngine(
-            db_url="postgresql://localhost/hindsight_test",
-            memory_llm_provider="none",
-            embeddings=provider,
-            skip_llm_verification=True,
-        )
-
-    e1 = make_engine()
+    e1 = _make_dummy_engine(provider)
     del e1
     gc.collect()
-    e2 = make_engine()
+    e2 = _make_dummy_engine(provider)
     await asyncio.sleep(0)
     assert e2.embeddings is provider
     assert provider.aclose.await_count == 0
@@ -323,24 +324,21 @@ def test_finalizer_works_with_model_call_extension_enabled(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_consecutive_gc_before_tick_closes_shared_provider_once() -> None:
-    """LIN-513 adversarial: discarding two consecutive engines before loop yield calls aclose() once."""
+@pytest.mark.parametrize("close_second_explicitly", [False, True])
+async def test_reacquired_provider_closes_once_regardless_of_gc_or_explicit_close(
+    close_second_explicitly: bool,
+) -> None:
+    """LIN-513 adversarial: stale GC task from e1 never double-closes after e2 GC or e2.close()."""
     provider = Mock(spec=["aclose"], aclose=AsyncMock())
-
-    def make_engine() -> MemoryEngine:
-        return MemoryEngine(
-            db_url="postgresql://localhost/hindsight_test",
-            memory_llm_provider="none",
-            embeddings=provider,
-            skip_llm_verification=True,
-        )
-
-    e1 = make_engine()
+    e1 = _make_dummy_engine(provider)
     del e1
     gc.collect()
-    e2 = make_engine()
-    del e2
-    gc.collect()
+    e2 = _make_dummy_engine(provider)
+    if close_second_explicitly:
+        await e2.close()
+    else:
+        del e2
+        gc.collect()
     await asyncio.sleep(0)
     assert provider.aclose.await_count == 1
 
