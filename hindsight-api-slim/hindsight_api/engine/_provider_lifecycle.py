@@ -54,10 +54,20 @@ def current_loop_ref() -> weakref.ReferenceType[asyncio.AbstractEventLoop] | Non
     return weakref.ref(loop) if loop is not None else None
 
 
-def _new_close_target(pid: int, provider: Any) -> PendingCloseTarget:
+def _maybe_new_close_target(pid: int, provider: Any) -> PendingCloseTarget | None:
+    if not callable(getattr(provider, "aclose", None)):
+        return None
     token = object()
     _pending_close_tokens[pid] = token
     return PendingCloseTarget(provider=provider, token=token)
+
+
+def _release_unclaimed_tokens(targets: list[PendingCloseTarget]) -> None:
+    with _provider_refcounts_lock:
+        for entry in targets:
+            pid = id(entry.provider)
+            if _pending_close_tokens.get(pid) is entry.token:
+                _pending_close_tokens.pop(pid, None)
 
 
 def _claim_target_for_close(entry: PendingCloseTarget) -> bool:
@@ -78,54 +88,60 @@ def _finish_target_close(provider: Any) -> None:
         _closing_provider_ids.discard(pid)
 
 
+def _increment_provider_ref(pid: int) -> None:
+    _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
+    _pending_close_tokens.pop(pid, None)
+
+
+def _decrement_provider_ref(pid: int, provider: Any) -> PendingCloseTarget | None:
+    remaining = _provider_refcounts.get(pid, 0) - 1
+    if remaining > 0:
+        _provider_refcounts[pid] = remaining
+        return None
+    _provider_refcounts.pop(pid, None)
+    return _maybe_new_close_target(pid, provider)
+
+
 def register_provider_refs(providers: list[Any]) -> ProviderRefState:
     """Increment reference counts for *providers* and return tracked state."""
     ids = [id(p) for p in providers]
     with _provider_refcounts_lock:
         for pid in ids:
-            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
-            _pending_close_tokens.pop(pid, None)
+            _increment_provider_ref(pid)
     return ProviderRefState(ids=ids, providers=providers, released=False, loop_ref=current_loop_ref())
 
 
 def sync_provider_refs(state: ProviderRefState, providers: list[Any]) -> list[PendingCloseTarget]:
-    """Reconcile *state* and return replaced providers whose refcount reached zero."""
+    """Reconcile *state* and return replaced closable providers whose refcount reached zero."""
     new_ids = [id(p) for p in providers]
     with _provider_refcounts_lock:
         if state.released or state.ids == new_ids:
             return []
         old_by_id = dict(zip(state.ids, state.providers, strict=True))
         new_set = set(new_ids)
-        dropped: list[PendingCloseTarget] = []
-        for pid in set(state.ids) - new_set:
-            remaining = _provider_refcounts.get(pid, 0) - 1
-            if remaining <= 0:
-                _provider_refcounts.pop(pid, None)
-                dropped.append(_new_close_target(pid, old_by_id[pid]))
-            else:
-                _provider_refcounts[pid] = remaining
+        dropped = [
+            entry
+            for pid in set(state.ids) - new_set
+            if (entry := _decrement_provider_ref(pid, old_by_id[pid])) is not None
+        ]
         for pid in new_set - set(state.ids):
-            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
-            _pending_close_tokens.pop(pid, None)
+            _increment_provider_ref(pid)
         state.ids = new_ids
         state.providers = providers
         return dropped
 
 
 def release_provider_refs(state: ProviderRefState) -> list[PendingCloseTarget]:
-    """Decrement reference counts and return providers whose count reached zero."""
+    """Decrement reference counts and return closable providers whose count reached zero."""
     with _provider_refcounts_lock:
         if state.released:
             return []
         state.released = True
-        to_close: list[PendingCloseTarget] = []
-        for pid, provider in zip(state.ids, state.providers, strict=True):
-            remaining = _provider_refcounts.get(pid, 0) - 1
-            if remaining <= 0:
-                _provider_refcounts.pop(pid, None)
-                to_close.append(_new_close_target(pid, provider))
-            else:
-                _provider_refcounts[pid] = remaining
+        to_close = [
+            entry
+            for pid, provider in zip(state.ids, state.providers, strict=True)
+            if (entry := _decrement_provider_ref(pid, provider)) is not None
+        ]
         state.providers = []
         return to_close
 
@@ -147,38 +163,42 @@ async def close_provider_targets(targets: list[PendingCloseTarget]) -> None:
 
 
 def _close_sync_targets(targets: list[PendingCloseTarget]) -> None:
-    for entry in targets:
-        aclose_fn = getattr(entry.provider, "aclose", None)
-        if not callable(aclose_fn) or inspect.iscoroutinefunction(aclose_fn):
-            continue
-        if not _claim_target_for_close(entry):
-            continue
-        try:
-            result = aclose_fn()
-            if inspect.iscoroutine(result):
-                result.close()
-        except Exception as exc:
-            logger.warning("Error closing model provider %s: %s", type(entry.provider).__name__, exc)
-        finally:
-            _finish_target_close(entry.provider)
+    try:
+        for entry in targets:
+            aclose_fn = getattr(entry.provider, "aclose", None)
+            if not callable(aclose_fn) or inspect.iscoroutinefunction(aclose_fn):
+                continue
+            if not _claim_target_for_close(entry):
+                continue
+            try:
+                result = aclose_fn()
+                if inspect.iscoroutine(result):
+                    result.close()
+            except Exception as exc:
+                logger.warning("Error closing model provider %s: %s", type(entry.provider).__name__, exc)
+            finally:
+                _finish_target_close(entry.provider)
+    finally:
+        _release_unclaimed_tokens(targets)
 
 
-def _track_task(task: asyncio.Task[Any]) -> None:
+def _track_task(task: asyncio.Task[Any], targets: list[PendingCloseTarget]) -> None:
     with _pending_close_lock:
         _pending_close_tasks.add(task)
-    task.add_done_callback(_on_pending_done(_pending_close_tasks, "task"))
+    task.add_done_callback(_on_pending_done(_pending_close_tasks, "task", targets))
 
 
-def _track_future(fut: concurrent.futures.Future[Any]) -> None:
+def _track_future(fut: concurrent.futures.Future[Any], targets: list[PendingCloseTarget]) -> None:
     with _pending_close_lock:
         _pending_close_futures.add(fut)
-    fut.add_done_callback(_on_pending_done(_pending_close_futures, "future"))
+    fut.add_done_callback(_on_pending_done(_pending_close_futures, "future", targets))
 
 
-def _on_pending_done(bucket: set[Any], kind: str) -> Any:
+def _on_pending_done(bucket: set[Any], kind: str, targets: list[PendingCloseTarget]) -> Any:
     def _callback(done: Any) -> None:
         with _pending_close_lock:
             bucket.discard(done)
+        _release_unclaimed_tokens(targets)
         if not done.cancelled():
             exc = done.exception()
             if exc is not None:
@@ -202,10 +222,13 @@ def _schedule_on_running_loop(
     if target_loop is None:
         return False
 
-    if running_loop is target_loop:
-        _track_task(target_loop.create_task(close_provider_targets(closable)))
-    else:
-        _track_future(asyncio.run_coroutine_threadsafe(close_provider_targets(closable), target_loop))
+    try:
+        if running_loop is target_loop:
+            _track_task(target_loop.create_task(close_provider_targets(closable)), closable)
+        else:
+            _track_future(asyncio.run_coroutine_threadsafe(close_provider_targets(closable), target_loop), closable)
+    except RuntimeError:
+        return False
     return True
 
 
@@ -220,6 +243,8 @@ def _close_with_ephemeral_or_idle_loop(
         asyncio.run(close_provider_targets(closable))
     except Exception as exc:
         logger.warning("Error closing model providers during GC: %s", exc)
+    finally:
+        _release_unclaimed_tokens(closable)
 
 
 def schedule_or_close_provider_targets(
@@ -239,6 +264,53 @@ def schedule_or_close_provider_targets(
     if _schedule_on_running_loop(closable, owner_loop, running_loop):
         return
     _close_with_ephemeral_or_idle_loop(closable, owner_loop)
+
+
+_CROSS_LOOP_CLOSE_TIMEOUT = 5.0
+
+
+async def _close_pool_on_owner_loop(
+    owner_loop: asyncio.AbstractEventLoop,
+    pool: Any,
+    *,
+    force: bool,
+) -> None:
+    from ._oracle_indb_perf import _close_pool_safely
+
+    if owner_loop.is_running() and not owner_loop.is_closed():
+        coro = _close_pool_safely(pool, force=force)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
+            try:
+                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=_CROSS_LOOP_CLOSE_TIMEOUT)
+                return
+            except TimeoutError:
+                fut.cancel()
+        except RuntimeError:
+            coro.close()
+    await _close_pool_safely(pool, force=True)
+
+
+async def close_oracle_client_loop_pools(
+    running_loop: asyncio.AbstractEventLoop,
+    client: Any,
+    *,
+    force: bool = False,
+) -> None:
+    """Close *client*'s pool on *running_loop* and any other tracked loops."""
+    from ._oracle_indb_perf import _close_pool_safely, _pop_loop_pool
+
+    pool_loops = client._pool_loops
+    pool_cache_key = client._pool_cache_key
+    pool_loops.discard(running_loop)
+    pool = _pop_loop_pool(running_loop, pool_cache_key, client)
+    if pool is not None:
+        await _close_pool_safely(pool, force=force)
+    for other_loop in [lp for lp in list(pool_loops) if lp is not running_loop]:
+        pool_loops.discard(other_loop)
+        stale_pool = _pop_loop_pool(other_loop, pool_cache_key, client)
+        if stale_pool is not None:
+            await _close_pool_on_owner_loop(other_loop, stale_pool, force=force)
 
 
 def finalize_provider_refs(state: ProviderRefState) -> None:

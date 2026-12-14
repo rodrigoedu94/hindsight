@@ -392,3 +392,59 @@ async def test_finalizer_closes_oracle_pool_created_on_other_running_loop() -> N
     finally:
         other_loop.call_soon_threadsafe(other_loop.stop)
         thread.join(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_no_pending_tokens_retained_for_non_closable_or_cancelled_targets() -> None:
+    """LIN-513 Kilo+Codex: non-closable providers and cancelled tasks must not leak pending-close tokens."""
+    from hindsight_api.engine import _provider_lifecycle as pl
+
+    pl._pending_close_tokens.clear()
+
+    class _NoCloseProvider:
+        pass
+
+    for _ in range(10):
+        eng = _make_dummy_engine(_NoCloseProvider())
+        await eng.close()
+        del eng
+    gc.collect()
+    assert len(pl._pending_close_tokens) == 0
+
+    provider = Mock(spec=["aclose"], aclose=AsyncMock())
+    eng2 = _make_dummy_engine(provider)
+    del eng2
+    gc.collect()
+    pending = list(pl._pending_close_tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert len(pl._pending_close_tokens) == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_pool_close_falls_back_on_timeout_without_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Kilo: _close_pool_on_owner_loop falls back to force-close when remote loop times out."""
+    import concurrent.futures
+
+    from hindsight_api.engine import _provider_lifecycle as pl
+
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.02)
+    fake_loop = Mock()
+    fake_loop.is_running.return_value = True
+    fake_loop.is_closed.return_value = False
+    stale_pool = Mock(close=AsyncMock())
+
+    hung_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    def fake_submit(coro: Any, _loop: Any) -> concurrent.futures.Future[Any]:
+        coro.close()
+        return hung_fut
+
+    with patch.object(pl.asyncio, "run_coroutine_threadsafe", side_effect=fake_submit):
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(fake_loop, stale_pool, force=False), timeout=1.0)
+    assert hung_fut.cancelled()
+    stale_pool.close.assert_awaited_once_with(force=True)

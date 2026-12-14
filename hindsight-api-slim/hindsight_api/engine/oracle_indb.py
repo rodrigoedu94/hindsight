@@ -30,7 +30,6 @@ from ._oracle_indb_perf import (
     QueryEmbeddingCache,
     _call_if_present,
     _cap_prewarm_target,
-    _close_client_loop_pools,
     _loop_pools,
     _pool_init_locks,
     _pool_prewarm_locks,
@@ -46,6 +45,7 @@ from ._oracle_indb_perf import (
 from ._oracle_indb_perf import (
     close_pools_for_loop as close_pools_for_loop,
 )
+from ._provider_lifecycle import close_oracle_client_loop_pools
 from .aiohttp_session import LoopLocal
 from .cross_encoder import CrossEncoderModel
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
@@ -150,7 +150,7 @@ class OracleInDbClient:
 
     async def aclose(self, *, force: bool = False) -> None:
         """Close and deregister this client's pool on the running loop and any tracked owner loops."""
-        await _close_client_loop_pools(asyncio.get_running_loop(), self, force=force)
+        await close_oracle_client_loop_pools(asyncio.get_running_loop(), self, force=force)
 
     async def _resolve_default_schema(self, conn: Any) -> str:
         if self._default_schema is None:
