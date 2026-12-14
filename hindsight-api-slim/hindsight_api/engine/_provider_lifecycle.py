@@ -9,6 +9,7 @@ import logging
 import sys
 import threading
 import weakref
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -17,7 +18,7 @@ logger = logging.getLogger(__name__)
 _provider_refcounts_lock = threading.Lock()
 _provider_refcounts: dict[int, int] = {}
 _pending_close_tokens: dict[int, object] = {}
-_closing_provider_ids: set[int] = set()
+_closing_waiters: dict[int, list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]]] = {}
 _pending_close_lock = threading.Lock()
 _pending_close_tasks: set[asyncio.Task[Any]] = set()
 _pending_close_futures: set[concurrent.futures.Future[Any]] = set()
@@ -71,22 +72,78 @@ def _release_unclaimed_tokens(targets: list[PendingCloseTarget]) -> None:
                 _pending_close_tokens.pop(pid, None)
 
 
-def _claim_target_for_close(entry: PendingCloseTarget) -> bool:
+def _try_claim_target(
+    entry: PendingCloseTarget,
+    waiter_loop: asyncio.AbstractEventLoop | None,
+) -> tuple[str, asyncio.Future[None] | None]:
     pid = id(entry.provider)
     with _provider_refcounts_lock:
-        if _provider_refcounts.get(pid, 0) > 0 or pid in _closing_provider_ids:
-            return False
+        if _provider_refcounts.get(pid, 0) > 0:
+            return "skip", None
         if _pending_close_tokens.get(pid) is not entry.token:
-            return False
+            return "skip", None
+        if pid in _closing_waiters:
+            if waiter_loop is None or waiter_loop.is_closed():
+                return "skip", None
+            wait_fut: asyncio.Future[None] = waiter_loop.create_future()
+            _closing_waiters[pid].append((waiter_loop, wait_fut))
+            return "wait", wait_fut
         _pending_close_tokens.pop(pid, None)
-        _closing_provider_ids.add(pid)
-        return True
+        _closing_waiters[pid] = []
+        return "claim", None
+
+
+def _discard_close_waiter(provider: Any, wait_fut: asyncio.Future[None]) -> None:
+    pid = id(provider)
+    with _provider_refcounts_lock:
+        waiters = _closing_waiters.get(pid)
+        if not waiters:
+            return
+        _closing_waiters[pid] = [(lp, f) for lp, f in waiters if f is not wait_fut]
+
+
+def _signal_close_waiter(waiter_loop: asyncio.AbstractEventLoop, wait_fut: asyncio.Future[None]) -> None:
+    def _resolve() -> None:
+        if not wait_fut.done():
+            wait_fut.set_result(None)
+
+    with suppress(RuntimeError):
+        if not waiter_loop.is_closed():
+            waiter_loop.call_soon_threadsafe(_resolve)
 
 
 def _finish_target_close(provider: Any) -> None:
     pid = id(provider)
     with _provider_refcounts_lock:
-        _closing_provider_ids.discard(pid)
+        waiters = _closing_waiters.pop(pid, [])
+    for waiter_loop, wait_fut in waiters:
+        _signal_close_waiter(waiter_loop, wait_fut)
+
+
+def _requeue_cancelled_target(
+    entry: PendingCloseTarget,
+    pending_targets: list[PendingCloseTarget] | None,
+) -> None:
+    if pending_targets is None:
+        return
+    pid = id(entry.provider)
+    with _provider_refcounts_lock:
+        try:
+            idx = pending_targets.index(entry)
+        except ValueError:
+            return
+        if _provider_refcounts.get(pid, 0) == 0 and pid not in _pending_close_tokens:
+            requeued = _maybe_new_close_target(pid, entry.provider)
+            if requeued is not None:
+                pending_targets[idx] = requeued
+                return
+        pending_targets.pop(idx)
+
+
+def _remove_pending_target(entry: PendingCloseTarget, pending_targets: list[PendingCloseTarget] | None) -> None:
+    if pending_targets is not None:
+        with suppress(ValueError):
+            pending_targets.remove(entry)
 
 
 def _increment_provider_ref(pid: int) -> None:
@@ -147,28 +204,53 @@ def release_provider_refs(state: ProviderRefState) -> list[PendingCloseTarget]:
         return to_close
 
 
+async def _acquire_claim_or_wait(entry: PendingCloseTarget) -> bool:
+    running_loop = asyncio.get_running_loop()
+    while True:
+        status, wait_fut = _try_claim_target(entry, running_loop)
+        if status == "claim":
+            return True
+        if status == "skip" or wait_fut is None:
+            return False
+        try:
+            await wait_fut
+        except asyncio.CancelledError:
+            _discard_close_waiter(entry.provider, wait_fut)
+            raise
+
+
+async def _close_single_claimed_target(
+    entry: PendingCloseTarget,
+    aclose_fn: Any,
+    pending_targets: list[PendingCloseTarget] | None,
+) -> None:
+    try:
+        result = aclose_fn()
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        _requeue_cancelled_target(entry, pending_targets)
+        raise
+    except Exception as exc:
+        logger.warning("Error closing model provider %s: %s", type(entry.provider).__name__, exc)
+    finally:
+        _finish_target_close(entry.provider)
+
+
 async def close_provider_targets(
     targets: list[PendingCloseTarget],
     pending_targets: list[PendingCloseTarget] | None = None,
 ) -> None:
     """Await ``aclose()`` on unreferenced *targets*, skipping stale or re-acquired transitions."""
     for entry in targets:
-        if pending_targets is not None:
-            try:
-                pending_targets.remove(entry)
-            except ValueError:
-                continue
-        aclose_fn = getattr(entry.provider, "aclose", None)
-        if not callable(aclose_fn) or not _claim_target_for_close(entry):
+        if pending_targets is not None and entry not in pending_targets:
             continue
-        try:
-            result = aclose_fn()
-            if inspect.isawaitable(result):
-                await result
-        except Exception as exc:
-            logger.warning("Error closing model provider %s: %s", type(entry.provider).__name__, exc)
-        finally:
-            _finish_target_close(entry.provider)
+        aclose_fn = getattr(entry.provider, "aclose", None)
+        if not callable(aclose_fn) or not await _acquire_claim_or_wait(entry):
+            _remove_pending_target(entry, pending_targets)
+            continue
+        await _close_single_claimed_target(entry, aclose_fn, pending_targets)
+        _remove_pending_target(entry, pending_targets)
 
 
 async def close_engine_provider_refs(
@@ -196,7 +278,8 @@ def _close_sync_targets(targets: list[PendingCloseTarget]) -> None:
             aclose_fn = getattr(entry.provider, "aclose", None)
             if not callable(aclose_fn) or inspect.iscoroutinefunction(aclose_fn):
                 continue
-            if not _claim_target_for_close(entry):
+            status, _ = _try_claim_target(entry, None)
+            if status != "claim":
                 continue
             try:
                 result = aclose_fn()
@@ -299,6 +382,72 @@ def schedule_or_close_provider_targets(
 _CROSS_LOOP_CLOSE_TIMEOUT = 5.0
 
 
+def _consume_future_exception(fut: asyncio.Future[Any]) -> None:
+    if not fut.cancelled():
+        with suppress(BaseException):
+            fut.exception()
+
+
+@dataclass
+class _CrossLoopCloseClaim:
+    """Coordinates owner-loop vs timeout-fallback pool closing without duplicate closes."""
+
+    pool: Any
+    force: bool
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    started_on_owner: bool = False
+    fallback_claimed: bool = False
+    completed_on_owner: bool = False
+
+    def begin_owner(self) -> bool:
+        with self.lock:
+            if self.fallback_claimed:
+                return False
+            self.started_on_owner = True
+            return True
+
+    def claim_fallback(self) -> bool:
+        with self.lock:
+            if self.started_on_owner or self.fallback_claimed:
+                return False
+            self.fallback_claimed = True
+            return True
+
+    async def run_on_owner(self) -> None:
+        from ._oracle_indb_perf import _close_pool_safely
+
+        if self.begin_owner():
+            await _close_pool_safely(self.pool, force=self.force)
+            self.completed_on_owner = True
+
+    async def fallback_if_needed(
+        self,
+        owner_loop: asyncio.AbstractEventLoop,
+        fut: concurrent.futures.Future[Any],
+        *,
+        on_owner_cancel: bool = False,
+    ) -> None:
+        from ._oracle_indb_perf import _close_pool_safely
+
+        if on_owner_cancel:
+            if not self.completed_on_owner:
+                await _close_pool_safely(self.pool, force=True)
+            return
+        if not (self.claim_fallback() or _loop_unusable(owner_loop)):
+            return
+        fut.cancel()
+        await _close_pool_safely(self.pool, force=True)
+
+
+def _loop_unusable(loop: asyncio.AbstractEventLoop) -> bool:
+    return not loop.is_running() or loop.is_closed()
+
+
+def _is_external_cancel() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
 async def _close_pool_on_owner_loop(
     owner_loop: asyncio.AbstractEventLoop,
     pool: Any,
@@ -307,36 +456,51 @@ async def _close_pool_on_owner_loop(
 ) -> None:
     from ._oracle_indb_perf import _close_pool_safely
 
-    close_lock = threading.Lock()
-    claimed = False
-
-    def _try_claim() -> bool:
-        nonlocal claimed
-        with close_lock:
-            if claimed:
-                return False
-            claimed = True
-            return True
-
-    async def _close_if_unclaimed() -> None:
-        if not _try_claim():
-            return
-        await _close_pool_safely(pool, force=force)
-
-    if owner_loop.is_running() and not owner_loop.is_closed():
-        coro = _close_if_unclaimed()
-        try:
-            fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
-            try:
-                await asyncio.wait_for(asyncio.wrap_future(fut), timeout=_CROSS_LOOP_CLOSE_TIMEOUT)
-                return
-            except TimeoutError:
-                fut.cancel()
-        except RuntimeError:
-            coro.close()
-
-    if _try_claim():
+    claim = _CrossLoopCloseClaim(pool=pool, force=force)
+    if _loop_unusable(owner_loop):
         await _close_pool_safely(pool, force=True)
+        return
+
+    coro = claim.run_on_owner()
+    try:
+        fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
+    except RuntimeError:
+        coro.close()
+        await _close_pool_safely(pool, force=True)
+        return
+
+    wrapped = asyncio.wrap_future(fut)
+    wrapped.add_done_callback(_consume_future_exception)
+    try:
+        await asyncio.wait_for(asyncio.shield(wrapped), timeout=_CROSS_LOOP_CLOSE_TIMEOUT)
+    except TimeoutError:
+        await claim.fallback_if_needed(owner_loop, fut)
+    except asyncio.CancelledError:
+        if _is_external_cancel():
+            raise
+        await claim.fallback_if_needed(owner_loop, fut, on_owner_cancel=True)
+
+
+def _collect_client_pending_pools(
+    client: Any,
+    running_loop: asyncio.AbstractEventLoop,
+) -> list[tuple[asyncio.AbstractEventLoop, Any]]:
+    from ._oracle_indb_perf import _pop_loop_pool
+
+    pending_pools: list[tuple[asyncio.AbstractEventLoop, Any]] | None = getattr(client, "_pending_close_pools", None)
+    if pending_pools is None:
+        pending_pools = []
+        client._pending_close_pools = pending_pools
+
+    pool_loops = client._pool_loops
+    pool_cache_key = client._pool_cache_key
+    tracked = [running_loop, *(lp for lp in list(pool_loops) if lp is not running_loop)]
+    for tracked_loop in tracked:
+        pool_loops.discard(tracked_loop)
+        popped = _pop_loop_pool(tracked_loop, pool_cache_key, client)
+        if popped is not None:
+            pending_pools.append((tracked_loop, popped))
+    return pending_pools
 
 
 async def close_oracle_client_loop_pools(
@@ -346,19 +510,16 @@ async def close_oracle_client_loop_pools(
     force: bool = False,
 ) -> None:
     """Close *client*'s pool on *running_loop* and any other tracked loops."""
-    from ._oracle_indb_perf import _close_pool_safely, _pop_loop_pool
+    from ._oracle_indb_perf import _close_pool_safely
 
-    pool_loops = client._pool_loops
-    pool_cache_key = client._pool_cache_key
-    pool_loops.discard(running_loop)
-    pool = _pop_loop_pool(running_loop, pool_cache_key, client)
-    if pool is not None:
-        await _close_pool_safely(pool, force=force)
-    for other_loop in [lp for lp in list(pool_loops) if lp is not running_loop]:
-        pool_loops.discard(other_loop)
-        stale_pool = _pop_loop_pool(other_loop, pool_cache_key, client)
-        if stale_pool is not None:
-            await _close_pool_on_owner_loop(other_loop, stale_pool, force=force)
+    pending_pools = _collect_client_pending_pools(client, running_loop)
+    for owner_loop, pool in list(pending_pools):
+        if owner_loop is running_loop:
+            await _close_pool_safely(pool, force=force)
+        else:
+            await _close_pool_on_owner_loop(owner_loop, pool, force=force)
+        with suppress(ValueError):
+            pending_pools.remove((owner_loop, pool))
 
 
 def finalize_provider_refs(state: ProviderRefState) -> None:

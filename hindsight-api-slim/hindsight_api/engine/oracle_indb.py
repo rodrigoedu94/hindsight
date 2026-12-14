@@ -114,6 +114,7 @@ class OracleInDbClient:
         self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
         self._default_schema: str | None = None
         self._pool_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+        self._pending_close_pools: list[tuple[asyncio.AbstractEventLoop, Any]] = []
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()

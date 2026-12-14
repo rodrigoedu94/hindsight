@@ -1,0 +1,361 @@
+"""Cross-loop, cancellation, and token-cleanup regression tests for LIN-513 provider lifecycle."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import threading
+from typing import Any
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from hindsight_api.engine import _provider_lifecycle as pl
+from hindsight_api.engine import oracle_indb
+from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine.oracle_indb import OracleInDbEmbeddings
+
+
+def _make_engine(embeddings: Any, *, cross_encoder: Any = None) -> MemoryEngine:
+    return MemoryEngine(
+        db_url="postgresql://localhost/hindsight_test",
+        memory_llm_provider="none",
+        embeddings=embeddings,
+        cross_encoder=cross_encoder,
+        skip_llm_verification=True,
+    )
+
+
+def _run_loop_until_stopped(loop: asyncio.AbstractEventLoop, ready: threading.Event | None = None) -> None:
+    asyncio.set_event_loop(loop)
+    if ready is not None:
+        ready.set()
+    try:
+        loop.run_forever()
+    finally:
+        pending = asyncio.all_tasks(loop)
+        if pending:
+            for task in pending:
+                task.cancel()
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+
+
+def _start_loop_thread(loop: asyncio.AbstractEventLoop, ready: threading.Event | None = None) -> threading.Thread:
+    thread = threading.Thread(target=_run_loop_until_stopped, args=(loop, ready), daemon=True)
+    thread.start()
+    return thread
+
+
+def _shutdown_stopped_loop(loop: asyncio.AbstractEventLoop, thread: threading.Thread) -> None:
+    if loop.is_running():
+        loop.call_soon_threadsafe(loop.stop)
+    thread.join(timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_finalizer_closes_oracle_pool_created_on_other_running_loop() -> None:
+    """LIN-513 adversarial: pool acquired on another thread's active loop is closed when engine is GC'd."""
+    pool_closed = threading.Event()
+
+    async def close_pool(*, force: bool = False) -> None:
+        pool_closed.set()
+
+    pool = Mock(close=AsyncMock(side_effect=close_pool))
+    ready = threading.Event()
+    other_loop_holder: list[asyncio.AbstractEventLoop] = []
+
+    def run_other_loop() -> None:
+        lp = asyncio.new_event_loop()
+        other_loop_holder.append(lp)
+        ready.set()
+        lp.run_forever()
+
+    thread = threading.Thread(target=run_other_loop, daemon=True)
+    thread.start()
+    ready.wait(timeout=2.0)
+    other_loop = other_loop_holder[0]
+    try:
+        emb = OracleInDbEmbeddings(
+            database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_EMBED_OTHER_LOOP"
+        )
+        with patch.object(oracle_indb, "_import_oracledb") as mock_oracle:
+            mock_oracle.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), other_loop))
+
+        engine = _make_engine(emb)
+        del engine
+        gc.collect()
+        await asyncio.wait_for(asyncio.to_thread(pool_closed.wait, 2.0), timeout=3.0)
+        await asyncio.sleep(0)
+        assert pool.close.await_count == 1
+        assert other_loop not in oracle_indb._loop_pools
+    finally:
+        _shutdown_stopped_loop(other_loop, thread)
+
+
+@pytest.mark.asyncio
+async def test_no_pending_tokens_retained_for_non_closable_or_cancelled_targets() -> None:
+    """LIN-513 Kilo+Codex: non-closable providers and cancelled tasks must not leak pending-close tokens."""
+    pl._pending_close_tokens.clear()
+
+    class _NoCloseProvider:
+        pass
+
+    for _ in range(10):
+        eng = _make_engine(_NoCloseProvider())
+        await eng.close()
+        del eng
+    gc.collect()
+    assert len(pl._pending_close_tokens) == 0
+
+    provider = Mock(spec=["aclose"], aclose=AsyncMock())
+    eng2 = _make_engine(provider)
+    del eng2
+    gc.collect()
+    pending = list(pl._pending_close_tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+    await asyncio.sleep(0)
+    assert len(pl._pending_close_tokens) == 0
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_pool_close_falls_back_on_timeout_without_hanging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Kilo: _close_pool_on_owner_loop falls back to force-close when remote loop times out."""
+    import concurrent.futures
+
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.02)
+    fake_loop = Mock()
+    fake_loop.is_running.return_value = True
+    fake_loop.is_closed.return_value = False
+    stale_pool = Mock(close=AsyncMock())
+
+    hung_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+
+    def fake_submit(coro: Any, _loop: Any) -> concurrent.futures.Future[Any]:
+        coro.close()
+        return hung_fut
+
+    with patch.object(pl.asyncio, "run_coroutine_threadsafe", side_effect=fake_submit):
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(fake_loop, stale_pool, force=False), timeout=1.0)
+    assert hung_fut.cancelled()
+    stale_pool.close.assert_awaited_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_pool_close_does_not_double_close_when_blocked_owner_unblocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex: unblocking owner loop after timeout must not issue a duplicate pool.close()."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+
+    owner_loop = asyncio.new_event_loop()
+    owner_started = threading.Event()
+    release_owner = threading.Event()
+    calls: list[bool] = []
+
+    async def _record_close(*, force: bool = False) -> None:
+        calls.append(force)
+
+    stale_pool = Mock(close=AsyncMock(side_effect=_record_close))
+    thread = _start_loop_thread(owner_loop)
+    try:
+        owner_loop.call_soon_threadsafe(lambda: (owner_started.set(), release_owner.wait(timeout=3.0)))
+        assert owner_started.wait(timeout=2.0)
+
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(owner_loop, stale_pool, force=False), timeout=2.0)
+        assert calls == [True]
+
+        release_owner.set()
+        await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.sleep(0), owner_loop))
+        assert calls == [True]
+    finally:
+        release_owner.set()
+        _shutdown_stopped_loop(owner_loop, thread)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_explicit_close_resumes_remaining_providers_and_clears_tokens() -> None:
+    """LIN-513 Codex: cancelling close() mid-way lets retry or GC complete all providers cleanly."""
+    pl._pending_close_tokens.clear()
+
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+
+    async def _slow_first() -> None:
+        entered_first.set()
+        await release_first.wait()
+
+    p1 = Mock(spec=["aclose"], aclose=AsyncMock(side_effect=_slow_first))
+    p2 = Mock(spec=["aclose"], aclose=AsyncMock())
+    eng = _make_engine(p1, cross_encoder=p2)
+    task = asyncio.create_task(eng.close())
+    await asyncio.wait_for(entered_first.wait(), timeout=2.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert p1.aclose.await_count == 1
+    assert p2.aclose.await_count == 0
+
+    release_first.set()
+    await eng.close()
+    assert p1.aclose.await_count == 2
+    assert p2.aclose.await_count == 1
+    assert len(pl._pending_close_tokens) == 0
+
+    p3_entered = asyncio.Event()
+    p3_release = asyncio.Event()
+
+    async def _slow_second() -> None:
+        p3_entered.set()
+        await p3_release.wait()
+
+    p3 = Mock(spec=["aclose"], aclose=AsyncMock(side_effect=_slow_second))
+    p4 = Mock(spec=["aclose"], aclose=AsyncMock())
+
+    async def _cancel_close_and_drop() -> None:
+        eng2 = _make_engine(p3, cross_encoder=p4)
+        task2 = asyncio.create_task(eng2.close())
+        await asyncio.wait_for(p3_entered.wait(), timeout=2.0)
+        task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task2
+
+    await _cancel_close_and_drop()
+    p3_release.set()
+    await asyncio.sleep(0)
+    gc.collect()
+    await asyncio.sleep(0)
+    assert p3.aclose.await_count == 2
+    assert p4.aclose.await_count == 1
+    assert len(pl._pending_close_tokens) == 0
+
+
+@pytest.mark.asyncio
+async def test_cancelled_oracle_pool_close_recovers_on_retry_and_reacquire_waits_for_inflight_close() -> None:
+    """LIN-513 Codex+Kilo: cancelled Oracle pool close retries cleanly; reacquire waits for in-flight close."""
+    pl._pending_close_tokens.clear()
+    loop = asyncio.get_running_loop()
+    emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_EMBED_RETRY")
+
+    first_entered = asyncio.Event()
+    release_first = asyncio.Event()
+    first_completed = False
+
+    async def _close_pool1(*, force: bool = False) -> None:
+        nonlocal first_completed
+        first_entered.set()
+        await release_first.wait()
+        first_completed = True
+
+    pool1 = Mock(close=AsyncMock(side_effect=_close_pool1))
+    pool2 = Mock(close=AsyncMock())
+
+    with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+        mock_odb.return_value.create_pool_async.return_value = pool1
+        assert emb._client is not None
+        await emb._client._get_pool()
+
+    eng1 = _make_engine(emb)
+    t1 = asyncio.create_task(eng1.close())
+    await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+    assert not first_completed
+    assert pool1.close.await_count == 1
+    assert len(emb._client._pending_close_pools) == 1
+
+    release_first.set()
+    await eng1.close()
+    assert first_completed
+    assert pool1.close.await_count == 2
+    assert len(emb._client._pending_close_pools) == 0
+    assert len(pl._pending_close_tokens) == 0
+
+    first_entered.clear()
+    release_first.clear()
+    with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+        mock_odb.return_value.create_pool_async.return_value = pool1
+        await emb._client._get_pool()
+
+    pool1.close.reset_mock()
+    eng2 = _make_engine(emb)
+    close_task1 = asyncio.create_task(eng2.close())
+    await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+    with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+        mock_odb.return_value.create_pool_async.return_value = pool2
+        await emb._client._get_pool()
+
+    eng3 = _make_engine(emb)
+    close_task2 = asyncio.create_task(eng3.close())
+    await asyncio.sleep(0)
+    assert pool2.close.await_count == 0
+
+    release_first.set()
+    await asyncio.gather(close_task1, close_task2)
+    assert pool1.close.await_count == 1
+    assert pool2.close.await_count == 1
+    assert emb._client._pool_cache_key not in oracle_indb._loop_pools.get(loop, {})
+    assert len(pl._pending_close_tokens) == 0
+
+
+@pytest.mark.asyncio
+async def test_slow_active_owner_pool_close_not_cancelled_and_stopped_owner_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex+Kilo: active slow close on live owner finishes uncancelled; stopped owner force-closes."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+
+    owner_loop = asyncio.new_event_loop()
+    pool_calls: list[bool] = []
+    pool_cancelled = False
+    pool_done = threading.Event()
+
+    async def _slow_close(*, force: bool = False) -> None:
+        nonlocal pool_cancelled
+        pool_calls.append(force)
+        try:
+            await asyncio.sleep(0.15)
+        except asyncio.CancelledError:
+            pool_cancelled = True
+            raise
+        finally:
+            pool_done.set()
+
+    slow_pool = Mock(close=AsyncMock(side_effect=_slow_close))
+    thread = _start_loop_thread(owner_loop)
+    try:
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(owner_loop, slow_pool, force=False), timeout=1.0)
+        assert await asyncio.to_thread(pool_done.wait, 2.0)
+        assert not pool_cancelled
+        assert pool_calls == [False]
+    finally:
+        _shutdown_stopped_loop(owner_loop, thread)
+
+    stopped_loop = asyncio.new_event_loop()
+    entered_mid = threading.Event()
+    stopped_calls: list[bool] = []
+
+    async def _close_then_stop(*, force: bool = False) -> None:
+        stopped_calls.append(force)
+        if not force:
+            entered_mid.set()
+            stopped_loop.call_soon(stopped_loop.stop)
+            await asyncio.sleep(10.0)
+
+    mid_pool = Mock(close=AsyncMock(side_effect=_close_then_stop))
+    t2 = _start_loop_thread(stopped_loop)
+    try:
+        await asyncio.wait_for(pl._close_pool_on_owner_loop(stopped_loop, mid_pool, force=False), timeout=2.0)
+        assert entered_mid.is_set()
+        assert stopped_calls == [False, True]
+    finally:
+        _shutdown_stopped_loop(stopped_loop, t2)
