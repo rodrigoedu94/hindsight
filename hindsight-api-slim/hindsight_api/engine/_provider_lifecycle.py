@@ -490,13 +490,16 @@ class _PoolCloseHandle:
         try:
             await _close_pool_safely(self.pool, force=True)
             ok = True
+        except Exception as exc:
+            logger.warning("Error force-closing Oracle connection pool: %s", exc)
         finally:
             self.finish(completed=ok)
 
     def _run_fallback_ephemeral(self) -> None:
         try:
             asyncio.run(self.run_fallback_async())
-        except Exception:
+        except Exception as exc:
+            logger.warning("Error in ephemeral fallback pool close: %s", exc)
             self.finish(completed=False)
 
     def dispatch_fallback(self) -> None:
@@ -522,15 +525,27 @@ class _PoolCloseHandle:
             self.watchdog_started = True
         threading.Thread(target=self._watch_owner_loop, args=(weakref.ref(owner_loop),), daemon=True).start()
 
-    def on_owner_future_done(self, done_fut: concurrent.futures.Future[Any]) -> None:
-        if done_fut.cancelled():
-            if self.claim_on_cancel():
-                self.dispatch_fallback()
-            return
-        succeeded = False
+    @staticmethod
+    def _read_future_exception(done_fut: concurrent.futures.Future[Any]) -> BaseException | None:
         with suppress(BaseException):
-            succeeded = done_fut.exception() is None
-        self.finish(completed=succeeded)
+            return done_fut.exception()
+        return None
+
+    def _should_escalate_on_done(self, done_fut: concurrent.futures.Future[Any]) -> bool:
+        if done_fut.cancelled():
+            return self.claim_on_cancel()
+        exc = self._read_future_exception(done_fut)
+        if exc is None:
+            return False
+        logger.warning("Error closing Oracle connection pool on owner loop: %s", exc)
+        return self.claim_on_cancel()
+
+    def on_owner_future_done(self, done_fut: concurrent.futures.Future[Any]) -> None:
+        if self._should_escalate_on_done(done_fut):
+            self.dispatch_fallback()
+            return
+        exc = None if done_fut.cancelled() else self._read_future_exception(done_fut)
+        self.finish(completed=exc is None and not done_fut.cancelled())
 
     def _should_force_close_now(self, owner_loop: asyncio.AbstractEventLoop) -> bool:
         if self.claim_on_timeout():
@@ -539,13 +554,17 @@ class _PoolCloseHandle:
             return self.claim_on_cancel()
         return False
 
-    async def handle_timeout(self, owner_loop: asyncio.AbstractEventLoop) -> None:
+    async def handle_timeout(self, owner_loop: asyncio.AbstractEventLoop) -> bool:
         if self._should_force_close_now(owner_loop):
             if self.fut is not None:
                 self.fut.cancel()
             await self.run_fallback_async()
-            return
+            return self.completed
         self._ensure_watchdog(owner_loop)
+        return True
+
+    def is_resolved_or_watched(self) -> bool:
+        return self.completed or self.watchdog_started
 
 
 def _register_pool_handle(client: Any, pool: Any, handle: _PoolCloseHandle) -> None:
@@ -584,8 +603,8 @@ async def _await_existing_pool_handle(
     finished = await handle.wait_async(timeout=timeout, owner_loop=owner_loop)
     if not finished and owner_loop is not None:
         await handle.handle_timeout(owner_loop)
-        return True
-    return finished
+        return handle.is_resolved_or_watched()
+    return handle.completed
 
 
 async def _close_pool_same_loop(
@@ -593,12 +612,12 @@ async def _close_pool_same_loop(
     *,
     force: bool,
     client: Any = None,
-) -> None:
+) -> bool:
     from ._oracle_indb_perf import _close_pool_safely
 
     existing_handle = _get_existing_pool_handle(client, pool)
     if existing_handle is not None and await _await_existing_pool_handle(existing_handle, None, timeout=None):
-        return
+        return True
 
     handle = _PoolCloseHandle(pool=pool, force=force, caller_loop_ref=current_loop_ref())
     with _inflight_pool_closes_lock:
@@ -609,6 +628,26 @@ async def _close_pool_same_loop(
         completed = True
     finally:
         handle.finish(completed=completed)
+    return completed
+
+
+def _submit_owner_loop_handle(
+    owner_loop: asyncio.AbstractEventLoop,
+    pool: Any,
+    handle: _PoolCloseHandle,
+    client: Any,
+) -> concurrent.futures.Future[Any] | None:
+    coro = handle.run_on_owner()
+    with _inflight_pool_closes_lock:
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
+        except RuntimeError:
+            coro.close()
+            _register_pool_handle(client, pool, handle)
+            return None
+        handle.fut = fut
+        _register_pool_handle(client, pool, handle)
+    return fut
 
 
 async def _close_pool_on_owner_loop(
@@ -617,40 +656,29 @@ async def _close_pool_on_owner_loop(
     *,
     force: bool,
     client: Any = None,
-) -> None:
+) -> bool:
     existing_handle = _get_existing_pool_handle(client, pool)
     if existing_handle is not None and await _await_existing_pool_handle(
         existing_handle, owner_loop, timeout=_CROSS_LOOP_CLOSE_TIMEOUT
     ):
-        return
+        return True
 
     handle = _PoolCloseHandle(pool=pool, force=force, caller_loop_ref=current_loop_ref())
     if _loop_unusable(owner_loop):
         with _inflight_pool_closes_lock:
             _register_pool_handle(client, pool, handle)
         await handle.run_fallback_async()
-        return
+        return handle.completed
 
-    coro = handle.run_on_owner()
-    with _inflight_pool_closes_lock:
-        try:
-            fut = asyncio.run_coroutine_threadsafe(coro, owner_loop)
-        except RuntimeError:
-            coro.close()
-            fut = None
-        if fut is not None:
-            handle.fut = fut
-            _register_pool_handle(client, pool, handle)
-
+    fut = _submit_owner_loop_handle(owner_loop, pool, handle, client)
     if fut is None:
-        with _inflight_pool_closes_lock:
-            _register_pool_handle(client, pool, handle)
         await handle.run_fallback_async()
-        return
+        return handle.completed
 
     fut.add_done_callback(handle.on_owner_future_done)
     if not await handle.wait_async(timeout=_CROSS_LOOP_CLOSE_TIMEOUT, owner_loop=owner_loop):
-        await handle.handle_timeout(owner_loop)
+        return await handle.handle_timeout(owner_loop)
+    return handle.completed
 
 
 def _collect_client_pending_pools(
@@ -698,10 +726,11 @@ async def close_oracle_client_loop_pools(
     pending_pools = _collect_client_pending_pools(client, running_loop)
     for owner_loop, pool in list(pending_pools):
         if owner_loop is running_loop:
-            await _close_pool_same_loop(pool, force=force, client=client)
+            closed = await _close_pool_same_loop(pool, force=force, client=client)
         else:
-            await _close_pool_on_owner_loop(owner_loop, pool, force=force, client=client)
-        _clear_client_pool_record(client, pending_pools, owner_loop, pool)
+            closed = await _close_pool_on_owner_loop(owner_loop, pool, force=force, client=client)
+        if closed:
+            _clear_client_pool_record(client, pending_pools, owner_loop, pool)
 
 
 def finalize_provider_refs(state: ProviderRefState) -> None:

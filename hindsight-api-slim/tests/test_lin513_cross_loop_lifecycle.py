@@ -604,3 +604,42 @@ async def test_retry_during_blocked_fallback_deduplicates_force_close(
     finally:
         fb_release.set()
         _shutdown_stopped_loop(owner_b, thread_b)
+
+
+@pytest.mark.asyncio
+async def test_owner_loop_close_failure_escalates_and_retains_pending_on_total_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """LIN-513 Kilo: owner close failure logs, escalates to force-close, and retains pending if all fail."""
+    pl._pending_close_tokens.clear()
+    owner_loop = asyncio.new_event_loop()
+    thread = _start_loop_thread(owner_loop)
+    calls: list[bool] = []
+    fail_force = True
+
+    async def _failing_close(*, force: bool = False) -> None:
+        calls.append(force)
+        if not force or fail_force:
+            raise RuntimeError(f"boom force={force}")
+
+    pool = Mock(close=AsyncMock(side_effect=_failing_close))
+    try:
+        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_FAIL_ESCALATE")
+        with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+            mock_odb.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), owner_loop))
+
+        eng = _make_engine(emb)
+        with caplog.at_level("WARNING"):
+            await eng.close()
+        assert calls == [False, True]
+        assert len(emb._client._pending_close_pools) == 1
+        assert "boom force=False" in caplog.text
+
+        fail_force = False
+        await emb._client.aclose()
+        assert calls == [False, True, False, True]
+        assert len(emb._client._pending_close_pools) == 0
+    finally:
+        _shutdown_stopped_loop(owner_loop, thread)
