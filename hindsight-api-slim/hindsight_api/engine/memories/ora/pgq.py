@@ -61,8 +61,6 @@ def build_pgq_entity_expansion_cte(
     mu_table: str,
     per_entity_limit: int,
     window: UpdatedWindow,
-    *,
-    entities_table: str | None = None,
 ) -> str:
     """Build entity expansion CTE using Oracle 26ai SQL/PGQ GRAPH_TABLE over mentions edges.
 
@@ -74,7 +72,7 @@ def build_pgq_entity_expansion_cte(
     # As the relational CTEs: a cap of 0 (or less) keeps no entity-linked units.
     safe_limit = int(per_entity_limit)
     projection = active_pgq_projection()
-    ent_table = entities_table or _sibling_table(mu_table, "entities")
+    ent_table = _sibling_table(mu_table, "entities")
     return f"""
             entity_units_raw AS (
                 SELECT DISTINCT g.entity_id, g.unit_id, g.sort_ts

@@ -477,6 +477,16 @@ async def _oracle_missing_history_tables(conn_or_backend: Any, tables: tuple[str
     return {table for table in tables if table.lower() not in present}
 
 
+async def _exportable_history_tables(conn_or_backend: Any, tables: tuple[str, ...]) -> tuple[str, ...]:
+    """Return ``tables`` present in the current schema (filtering PG-only tables on Oracle)."""
+    missing = await _oracle_missing_history_tables(conn_or_backend, tables)
+    if not missing:
+        return tables
+    for table in missing:
+        logger.debug("[transfer] Skipping history table %s absent in Oracle schema", table)
+    return tuple(table for table in tables if table not in missing)
+
+
 async def _iter_bank_row_pages(conn_or_backend: Any, table: str, bank_id: str) -> AsyncIterator[list[dict]]:
     """A paged table's rows, derived columns stripped, ``_ROW_PAGE`` at a time in key order."""
     async for rows in iter_keyset_pages(
@@ -703,11 +713,7 @@ async def stream_export_bank(
             yield chunk
 
     if scope.history:
-        missing_history = await _oracle_missing_history_tables(conn_or_backend, HISTORY_TABLES)
-        for table in HISTORY_TABLES:
-            if table in missing_history:
-                logger.debug("[transfer] Skipping history table %s absent in Oracle schema", table)
-                continue
+        for table in await _exportable_history_tables(conn_or_backend, HISTORY_TABLES):
             async for chunk in write_row_pages(
                 f"history/{table}.json", _iter_bank_row_pages(conn_or_backend, table, bank_id)
             ):

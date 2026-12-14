@@ -37,9 +37,7 @@ async def count_consolidation_backlog_ora(*, conn: Any, schema: str, per_bank: b
             f"GROUP BY {ORACLE_UNCONSOLIDATED_FBI_EXPR}"
         )
         return {row["bank_id"]: int(row["count"]) for row in rows}
-    total = await conn.fetchval(
-        f"SELECT COUNT(*) FROM {table} WHERE {ORACLE_UNCONSOLIDATED_FBI_EXPR} IS NOT NULL"
-    )
+    total = await conn.fetchval(f"SELECT COUNT(*) FROM {table} WHERE {ORACLE_UNCONSOLIDATED_FBI_EXPR} IS NOT NULL")
     return {None: int(total or 0)} if total else {}
 
 
