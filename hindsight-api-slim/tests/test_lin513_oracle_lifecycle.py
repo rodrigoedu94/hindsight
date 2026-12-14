@@ -211,3 +211,101 @@ def test_memory_engine_finalizer_closes_providers_outside_event_loop() -> None:
     gc.collect()
     assert closed_flags == ["closed"]
     assert recorder not in get_span_recorder()._recorders
+
+
+@pytest.mark.asyncio
+async def test_finalizer_skips_close_if_provider_reacquired_before_task_runs() -> None:
+    """LIN-513 adversarial #1: re-acquiring a provider before the scheduled finalizer task runs keeps it open."""
+    provider = Mock(spec=["aclose"], aclose=AsyncMock())
+
+    def make_engine() -> MemoryEngine:
+        return MemoryEngine(
+            db_url="postgresql://localhost/hindsight_test",
+            memory_llm_provider="none",
+            embeddings=provider,
+            skip_llm_verification=True,
+        )
+
+    e1 = make_engine()
+    del e1
+    gc.collect()
+    e2 = make_engine()
+    await asyncio.sleep(0)
+    assert e2.embeddings is provider
+    assert provider.aclose.await_count == 0
+    await e2.close()
+    assert provider.aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_replacing_provider_closes_previous_unreferenced_provider() -> None:
+    """LIN-513 adversarial #2: replacing engine.embeddings closes the previous provider when refcount hits zero."""
+    old_provider = Mock(spec=["aclose"], aclose=AsyncMock())
+    new_provider = Mock(spec=["aclose"], aclose=AsyncMock())
+    engine = MemoryEngine(
+        db_url="postgresql://localhost/hindsight_test",
+        memory_llm_provider="none",
+        embeddings=old_provider,
+        skip_llm_verification=True,
+    )
+    engine.embeddings = new_provider
+    engine._ensure_model_providers_registered()
+    await asyncio.sleep(0)
+    assert old_provider.aclose.await_count == 1
+    assert new_provider.aclose.await_count == 0
+
+    await engine.close()
+    assert new_provider.aclose.await_count == 1
+
+
+def test_finalizer_closes_oracle_pool_after_owner_loop_closed() -> None:
+    """LIN-513 adversarial #3: GC after asyncio.run() closes owner loop still closes and removes its Oracle pool."""
+    pool = Mock(close=AsyncMock())
+
+    async def build_in_ephemeral_loop() -> types.SimpleNamespace:
+        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_EMBED_CLOSED")
+        with patch.object(oracle_indb, "_import_oracledb") as mock_oracle:
+            mock_oracle.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await emb._client._get_pool()
+        engine = MemoryEngine(
+            db_url="postgresql://localhost/hindsight_test",
+            memory_llm_provider="none",
+            embeddings=emb,
+            skip_llm_verification=True,
+        )
+        return types.SimpleNamespace(loop=asyncio.get_running_loop(), engine=engine)
+
+    state = asyncio.run(build_in_ephemeral_loop())
+    owner_loop = state.loop
+    assert owner_loop.is_closed()
+    del state
+    gc.collect()
+    assert pool.close.await_count == 1
+    assert owner_loop not in oracle_indb._loop_pools
+
+
+def test_finalizer_works_with_model_call_extension_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LIN-513 Kilo warning: MODEL_CALL extension + DefaultExtensionContext must not pin unclosed MemoryEngine."""
+    from hindsight_api.extensions.model_call import ModelCall, ModelCallExtension
+
+    class _DummyModelCallExt(ModelCallExtension):
+        def record(self, call: ModelCall) -> None:
+            pass
+
+    provider = Mock(spec=["aclose"], aclose=AsyncMock())
+    monkeypatch.setenv("HINDSIGHT_API_MODEL_CALL_EXTENSION", f"{__name__}:_DummyModelCallExt")
+    with patch("hindsight_api.engine.memory_engine.load_extension", side_effect=[None, _DummyModelCallExt({}), None]):
+        engine = MemoryEngine(
+            db_url="postgresql://localhost/hindsight_test",
+            memory_llm_provider="none",
+            embeddings=provider,
+            skip_llm_verification=True,
+        )
+    mc_rec = engine._model_call_recorder
+    assert mc_rec is not None and mc_rec in get_span_recorder()._recorders
+
+    del engine
+    gc.collect()
+    assert provider.aclose.await_count == 1
+    assert mc_rec not in get_span_recorder()._recorders

@@ -123,6 +123,7 @@ from ._provider_lifecycle import (
     finalize_provider_refs,
     register_provider_refs,
     release_provider_refs,
+    schedule_or_close_provider_targets,
     sync_provider_refs,
 )
 from .audit import AuditLogger, audit_context
@@ -3926,7 +3927,7 @@ class MemoryEngine(MemoryEngineInterface):
         state = register_provider_refs(self._collect_model_providers())
         llm_rec = getattr(self, "_llm_recorder", None)
         mc_rec = getattr(self, "_model_call_recorder", None)
-        state.span_recorders = tuple(r for r in (llm_rec, mc_rec) if r is not None)
+        state.span_recorder_refs = tuple(weakref.ref(r) for r in (llm_rec, mc_rec) if r is not None)
         self._provider_ref_state = state
         self._provider_ref_finalizer = weakref.finalize(self, finalize_provider_refs, state)
 
@@ -3953,10 +3954,12 @@ class MemoryEngine(MemoryEngineInterface):
         state: ProviderRefState | None = getattr(self, "_provider_ref_state", None)
         if state is None or state.released:
             self._init_provider_lifecycle()
-        else:
-            if state.loop_ref is None or state.loop_ref() is None:
-                state.loop_ref = current_loop_ref()
-            sync_provider_refs(state, self._collect_model_providers())
+            return
+        if state.loop_ref is None or state.loop_ref() is None:
+            state.loop_ref = current_loop_ref()
+        dropped = sync_provider_refs(state, self._collect_model_providers())
+        if dropped:
+            schedule_or_close_provider_targets(dropped, state.loop_ref)
 
     @property
     def audit_logger(self) -> AuditLogger:
@@ -7428,12 +7431,12 @@ class MemoryEngine(MemoryEngineInterface):
         state = getattr(self, "_provider_ref_state", None)
         if state is None:
             return
-        sync_provider_refs(state, self._collect_model_providers())
+        dropped = sync_provider_refs(state, self._collect_model_providers())
         to_close = release_provider_refs(state)
         finalizer = getattr(self, "_provider_ref_finalizer", None)
         if finalizer is not None:
             finalizer.detach()
-        await close_provider_targets(to_close)
+        await close_provider_targets([*dropped, *to_close])
 
     async def close(self):
         """Close the connection pool and shutdown background workers."""

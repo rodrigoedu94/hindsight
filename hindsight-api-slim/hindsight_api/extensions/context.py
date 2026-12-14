@@ -1,7 +1,8 @@
 """Extension context providing a controlled API for extensions to interact with the system."""
 
+import weakref
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from hindsight_api.engine.interface import MemoryEngineInterface
@@ -99,8 +100,27 @@ class DefaultExtensionContext(ExtensionContext):
             webhook_manager: Optional WebhookManager for firing webhooks.
         """
         self._database_url = database_url
+        self._memory_engine_ref: weakref.ReferenceType[MemoryEngineInterface] | None = None
+        self._memory_engine_strong: MemoryEngineInterface | None = None
         self._memory_engine = memory_engine
         self.webhook_manager = webhook_manager
+
+    @property
+    def _memory_engine(self) -> "MemoryEngineInterface | None":
+        if self._memory_engine_ref is not None:
+            return self._memory_engine_ref()
+        return self._memory_engine_strong
+
+    @_memory_engine.setter
+    def _memory_engine(self, value: "MemoryEngineInterface | None") -> None:
+        self._memory_engine_ref = None
+        self._memory_engine_strong = None
+        if value is None:
+            return
+        try:
+            self._memory_engine_ref = weakref.ref(value)
+        except TypeError:
+            self._memory_engine_strong = value
 
     async def run_migration(self, schema: str) -> None:
         """Run migrations for a specific schema."""

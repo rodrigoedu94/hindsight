@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -33,9 +34,9 @@ from ._oracle_indb_perf import (
     _loop_pools,
     _pool_init_locks,
     _pool_prewarm_locks,
+    _pop_loop_pool,
     _PrewarmProbe,
     _raise_prewarm_release_outcome,
-    _release_loop_pool_user,
     _track_loop_pool_user,
     dedupe_pairs,
     extract_query_focused_window,
@@ -113,17 +114,20 @@ class OracleInDbClient:
         self._pool_cache_key = resolved.pool_cache_key
         self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
         self._default_schema: str | None = None
+        self._pool_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
         pools = _loop_pools.setdefault(loop, {})
         if self._pool_cache_key in pools:
+            self._pool_loops.add(loop)
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             return pools[self._pool_cache_key]
 
         lock = _pool_init_locks.setdefault(loop, asyncio.Lock())
         async with lock:
             if self._pool_cache_key in pools:
+                self._pool_loops.add(loop)
                 _track_loop_pool_user(loop, self._pool_cache_key, self)
                 return pools[self._pool_cache_key]
             oracledb = _import_oracledb()
@@ -135,6 +139,7 @@ class OracleInDbClient:
                 stmtcachesize=_resolve_indb_statement_cache_size(),
             )
             pools[self._pool_cache_key] = pool
+            self._pool_loops.add(loop)
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             logger.info(
                 "OracleInDbClient: created async pool (key=%s, min=%d, max=%d)",
@@ -145,21 +150,17 @@ class OracleInDbClient:
             return pool
 
     async def aclose(self, *, force: bool = False) -> None:
-        """Close and deregister this client's pool on the running event loop if no other client owns it."""
-        loop = asyncio.get_running_loop()
-        if not _release_loop_pool_user(loop, self._pool_cache_key, self):
-            return
-        pools = _loop_pools.get(loop)
-        pool = pools.pop(self._pool_cache_key, None) if pools is not None else None
-        if pools is not None and not pools:
-            _loop_pools.pop(loop, None)
-        prewarm_locks = _pool_prewarm_locks.get(loop)
-        if prewarm_locks is not None:
-            prewarm_locks.pop(self._pool_cache_key, None)
-            if not prewarm_locks:
-                _pool_prewarm_locks.pop(loop, None)
+        """Close and deregister this client's pool on the running loop and any closed owner loops."""
+        running_loop = asyncio.get_running_loop()
+        self._pool_loops.discard(running_loop)
+        pool = _pop_loop_pool(running_loop, self._pool_cache_key, self)
         if pool is not None:
             await _close_pool_safely(pool, force=force)
+        for closed_loop in [lp for lp in list(self._pool_loops) if lp is not running_loop and lp.is_closed()]:
+            self._pool_loops.discard(closed_loop)
+            stale_pool = _pop_loop_pool(closed_loop, self._pool_cache_key, self)
+            if stale_pool is not None:
+                await _close_pool_safely(stale_pool, force=True)
 
     async def _resolve_default_schema(self, conn: Any) -> str:
         if self._default_schema is None:

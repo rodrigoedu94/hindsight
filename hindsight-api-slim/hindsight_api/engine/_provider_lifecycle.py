@@ -29,7 +29,7 @@ class ProviderRefState:
     providers: list[Any]
     released: bool = False
     loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None = None
-    span_recorders: tuple[Any, ...] = ()
+    span_recorder_refs: tuple[weakref.ReferenceType[Any], ...] = ()
 
 
 def get_running_loop_or_none() -> asyncio.AbstractEventLoop | None:
@@ -44,6 +44,11 @@ def current_loop_ref() -> weakref.ReferenceType[asyncio.AbstractEventLoop] | Non
     return weakref.ref(loop) if loop is not None else None
 
 
+def _is_provider_referenced(provider: Any) -> bool:
+    with _provider_refcounts_lock:
+        return _provider_refcounts.get(id(provider), 0) > 0
+
+
 def register_provider_refs(providers: list[Any]) -> ProviderRefState:
     """Increment reference counts for *providers* and return tracked state."""
     ids = [id(p) for p in providers]
@@ -53,24 +58,27 @@ def register_provider_refs(providers: list[Any]) -> ProviderRefState:
     return ProviderRefState(ids=ids, providers=providers, released=False, loop_ref=current_loop_ref())
 
 
-def sync_provider_refs(state: ProviderRefState, providers: list[Any]) -> None:
-    """Reconcile *state* after providers on a MemoryEngine are replaced or initialized."""
+def sync_provider_refs(state: ProviderRefState, providers: list[Any]) -> list[Any]:
+    """Reconcile *state* and return replaced providers whose refcount reached zero."""
     new_ids = [id(p) for p in providers]
     with _provider_refcounts_lock:
         if state.released or state.ids == new_ids:
-            return
-        old_set = set(state.ids)
+            return []
+        old_by_id = dict(zip(state.ids, state.providers, strict=True))
         new_set = set(new_ids)
-        for pid in old_set - new_set:
+        dropped: list[Any] = []
+        for pid in set(state.ids) - new_set:
             remaining = _provider_refcounts.get(pid, 0) - 1
             if remaining <= 0:
                 _provider_refcounts.pop(pid, None)
+                dropped.append(old_by_id[pid])
             else:
                 _provider_refcounts[pid] = remaining
-        for pid in new_set - old_set:
+        for pid in new_set - set(state.ids):
             _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
         state.ids = new_ids
         state.providers = providers
+        return dropped
 
 
 def release_provider_refs(state: ProviderRefState) -> list[Any]:
@@ -92,8 +100,10 @@ def release_provider_refs(state: ProviderRefState) -> list[Any]:
 
 
 async def close_provider_targets(targets: list[Any]) -> None:
-    """Await ``aclose()`` on each provider in *targets*, logging failures without raising."""
+    """Await ``aclose()`` on unreferenced *targets*, skipping any re-acquired provider."""
     for target in targets:
+        if _is_provider_referenced(target):
+            continue
         aclose_fn = getattr(target, "aclose", None)
         if not callable(aclose_fn):
             continue
@@ -107,6 +117,8 @@ async def close_provider_targets(targets: list[Any]) -> None:
 
 def _close_sync_targets(targets: list[Any]) -> None:
     for target in targets:
+        if _is_provider_referenced(target):
+            continue
         aclose_fn = getattr(target, "aclose", None)
         if not callable(aclose_fn) or inspect.iscoroutinefunction(aclose_fn):
             continue
@@ -178,24 +190,34 @@ def _close_with_ephemeral_or_idle_loop(
         logger.warning("Error closing model providers during GC: %s", exc)
 
 
-def finalize_provider_refs(state: ProviderRefState) -> None:
-    """Release refcounts on GC, unregister engine span recorders, and close unreferenced providers."""
-    if state.span_recorders:
-        from ..tracing import unregister_span_recorder
-
-        for recorder in state.span_recorders:
-            unregister_span_recorder(recorder)
-        state.span_recorders = ()
-
-    closable = [t for t in release_provider_refs(state) if callable(getattr(t, "aclose", None))]
+def schedule_or_close_provider_targets(
+    targets: list[Any],
+    loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop] | None,
+) -> None:
+    """Close *targets* synchronously or on an event loop, skipping any re-referenced provider."""
+    closable = [t for t in targets if callable(getattr(t, "aclose", None))]
     if not closable:
         return
     if sys.is_finalizing():
         _close_sync_targets(closable)
         return
 
-    owner_loop = state.loop_ref() if state.loop_ref is not None else None
+    owner_loop = loop_ref() if loop_ref is not None else None
     running_loop = get_running_loop_or_none()
     if _schedule_on_running_loop(closable, owner_loop, running_loop):
         return
     _close_with_ephemeral_or_idle_loop(closable, owner_loop)
+
+
+def finalize_provider_refs(state: ProviderRefState) -> None:
+    """Release refcounts on GC, unregister engine span recorders, and close unreferenced providers."""
+    if state.span_recorder_refs:
+        from ..tracing import unregister_span_recorder
+
+        for recorder_ref in state.span_recorder_refs:
+            recorder = recorder_ref()
+            if recorder is not None:
+                unregister_span_recorder(recorder)
+        state.span_recorder_refs = ()
+
+    schedule_or_close_provider_targets(release_provider_refs(state), state.loop_ref)
