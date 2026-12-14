@@ -610,24 +610,16 @@ async def test_oracle_connection_timeouts_in_probe_and_relational_expansion_pres
 async def test_pgq_index_only_isolation_and_post_topk_bank_defense(monkeypatch):
     """Covering-index inline views stay bank_id-free while post-Top-K hydration enforces bank_id without DPY-4008."""
     from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr, _rewrite_pg_to_oracle
-    from hindsight_api.engine.memories.ora.slim_recall import (
-        configure_oracle_slim_recall,
-        enter_oracle_slim_recall,
-        exit_oracle_slim_recall,
-    )
 
     monkeypatch.setattr(ora_le, "fq_table", lambda t: t)
     ops = OracleOps()
     monkeypatch.setattr(ops, "has_property_graph", AsyncMock(return_value=True))
-    conn = MagicMock()
-    conn.backend_type = "oracle"
-    conn.fetch = AsyncMock(return_value=[])
+    conn = MagicMock(backend_type="oracle", fetch=AsyncMock(return_value=[]))
     retriever = OracleLinkExpansionRetriever()
     uuid_bank = "11111111-2222-3333-4444-555555555555"
     t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
     t1 = datetime(2026, 2, 1, tzinfo=timezone.utc)
 
-    # Full mode: bank_id is bound via retrieve()'s context on post-Top-K hydration, never inside mu_idx.
     bank_tok = ora_le._PGQ_ACTIVE_BANK_ID.set(uuid_bank)
     try:
         await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops, created_after=t0, created_before=t1)
@@ -635,56 +627,69 @@ async def test_pgq_index_only_isolation_and_post_topk_bank_defense(monkeypatch):
         assert obs_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
         assert obs_sql.count("WHERE mu.bank_id = $5") == 3
         assert isinstance(obs_args[-1], OracleLiteralStr) and str(obs_args[-1]) == uuid_bank
-        # Ensure Oracle rewrite + ANY() expansion leaves zero unreferenced binds (DPY-4008 guard).
         rewritten, _, _ = _rewrite_pg_to_oracle(obs_sql)
         params = {str(i + 1): arg for i, arg in enumerate(obs_args)}
         rewritten, expanded_params = OracleConnection._expand_any_lists(rewritten, params)
         assert expanded_params is not None
-        for key in expanded_params:
-            assert re.search(rf":{key}\b", rewritten), f"Unreferenced bind :{key} would raise DPY-4008"
+        assert all(re.search(rf":{key}\b", rewritten) for key in expanded_params)
 
-        # Combined mode with full projection enforces bank_id on all 3 post-Top-K hydration arms.
         await retriever._expand_combined(conn, [uuid.uuid4()], "world", 15, ops=ops, created_after=t0)
         comb_sql, *comb_args = conn.fetch.await_args.args
         assert comb_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
         assert comb_sql.count("WHERE mu.bank_id = $5") == 3
         assert isinstance(comb_args[-1], OracleLiteralStr)
-
-        # Slim id-only mode: no memory_units hydration join, so no dangling bank_id bind (hydrate_results_ora checks bank_id).
-        dummy_pool = MagicMock(backend_type="oracle")
-        tok = enter_oracle_slim_recall(dummy_pool)
-        try:
-            configure_oracle_slim_recall(dummy_pool, tags=None, tag_groups=None, tags_match="any")
-            await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops, created_after=t0, created_before=t1)
-            slim_sql, *slim_args = conn.fetch.await_args.args
-            assert slim_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
-            assert "WHERE mu.bank_id" not in slim_sql
-            assert len(slim_args) == 4  # seeds, budget, after, before (no unused $5)
-
-            # Slim with tags: joins memory_units for tags, so bank_id defense IS applied on that join.
-            configure_oracle_slim_recall(dummy_pool, tags=["project:ai"], tag_groups=None, tags_match="any")
-            await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops)
-            tagged_sql, *tagged_args = conn.fetch.await_args.args
-            assert tagged_sql.count("WHERE mu.bank_id = $3") == 3
-            assert isinstance(tagged_args[-1], OracleLiteralStr)
-        finally:
-            exit_oracle_slim_recall(tok)
     finally:
         ora_le._PGQ_ACTIVE_BANK_ID.reset(bank_tok)
 
-    # End-to-end retrieve() binds bank_id for the expansion query and resets the ContextVar on exit.
+
+@pytest.mark.asyncio
+async def test_pgq_slim_recall_bank_defense_and_retrieve_context_reset(monkeypatch):
+    """Slim id-only skips unused bank_id binds; slim+tags and retrieve() bind and reset bank_id cleanly."""
     from contextlib import asynccontextmanager
 
+    from hindsight_api.engine.db.oracle import OracleLiteralStr
+    from hindsight_api.engine.memories.ora.slim_recall import (
+        configure_oracle_slim_recall,
+        enter_oracle_slim_recall,
+        exit_oracle_slim_recall,
+    )
     from hindsight_api.engine.search.types import RetrievalResult
+
+    monkeypatch.setattr(ora_le, "fq_table", lambda t: t)
+    ops = OracleOps()
+    monkeypatch.setattr(ops, "has_property_graph", AsyncMock(return_value=True))
+    conn = MagicMock(backend_type="oracle", fetch=AsyncMock(return_value=[]))
+    retriever = OracleLinkExpansionRetriever()
+    uuid_bank = "11111111-2222-3333-4444-555555555555"
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    t1 = datetime(2026, 2, 1, tzinfo=timezone.utc)
+
+    dummy_pool = MagicMock(backend_type="oracle")
+    bank_tok = ora_le._PGQ_ACTIVE_BANK_ID.set(uuid_bank)
+    slim_tok = enter_oracle_slim_recall(dummy_pool)
+    try:
+        configure_oracle_slim_recall(dummy_pool, tags=None, tag_groups=None, tags_match="any")
+        await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops, created_after=t0, created_before=t1)
+        slim_sql, *slim_args = conn.fetch.await_args.args
+        assert slim_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
+        assert "WHERE mu.bank_id" not in slim_sql
+        assert len(slim_args) == 4
+
+        configure_oracle_slim_recall(dummy_pool, tags=["project:ai"], tag_groups=None, tags_match="any")
+        await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops)
+        tagged_sql, *tagged_args = conn.fetch.await_args.args
+        assert tagged_sql.count("WHERE mu.bank_id = $3") == 3
+        assert isinstance(tagged_args[-1], OracleLiteralStr)
+    finally:
+        exit_oracle_slim_recall(slim_tok)
+        ora_le._PGQ_ACTIVE_BANK_ID.reset(bank_tok)
 
     @asynccontextmanager
     async def _acquire():
         yield conn
 
-    fake_pool = MagicMock(backend_type="oracle", ops=ops)
-    fake_pool.acquire = _acquire
-    seed_id = str(uuid.uuid4())
-    seed = RetrievalResult(id=seed_id, text="seed", fact_type="observation")
+    fake_pool = MagicMock(backend_type="oracle", ops=ops, acquire=_acquire)
+    seed = RetrievalResult(id=str(uuid.uuid4()), text="seed", fact_type="observation")
     assert ora_le._PGQ_ACTIVE_BANK_ID.get() is None
     await retriever.retrieve(
         fake_pool,
