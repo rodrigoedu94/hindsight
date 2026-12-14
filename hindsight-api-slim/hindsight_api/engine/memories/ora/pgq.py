@@ -361,6 +361,42 @@ async def expand_observations_pgq(
     )
 
 
+_NEIGHBORHOOD_HOP_DEFS = (
+    (0, "MATCH (e1 IS entity) <-[m IS mentions]- (u IS memory_unit)", "e1", ""),
+    (
+        1,
+        "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
+        "e2",
+        " AND e2.id != e1.id",
+    ),
+    (
+        2,
+        "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e_mid IS entity) -[co2 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
+        "e2",
+        " AND e_mid.id != e1.id AND e2.id != e1.id AND e2.id != e_mid.id",
+    ),
+)
+
+
+def _build_neighborhood_hop_arms(graph_name: str, hops: int, *, has_temporal: bool) -> str:
+    """Build 0..``hops`` UNION ALL arms for :func:`query_entity_neighborhood_pgq`."""
+    extra_select = ", occurred_start, occurred_end, mentioned_at" if has_temporal else ""
+    extra_cols = (
+        ", u.occurred_start AS occurred_start, u.occurred_end AS occurred_end, u.mentioned_at AS mentioned_at"
+        if has_temporal
+        else ""
+    )
+    return "\n                        UNION ALL\n".join(
+        f"""SELECT gt.unit_id, gt.neighbor_entity_id, gt.neighbor_entity_name, gt.event_date{extra_select}, {dist} AS hop_distance
+            FROM seed_ids s
+            JOIN GRAPH_TABLE ({graph_name} {match}
+                WHERE u.bank_id = $2{extra_pred}
+                COLUMNS (e1.id AS seed_entity_id, u.id AS unit_id, {alias}.id AS neighbor_entity_id, {alias}.canonical_name AS neighbor_entity_name, u.event_date AS event_date{extra_cols})) gt
+            ON gt.seed_entity_id = s.id"""
+        for dist, match, alias, extra_pred in _NEIGHBORHOOD_HOP_DEFS[: hops + 1]
+    )
+
+
 async def query_entity_neighborhood_pgq(
     conn: Any,
     *,
@@ -395,42 +431,12 @@ async def query_entity_neighborhood_pgq(
     params.append(limit)
     limit_param = f"${len(params)}"
     temporal_where = f"WHERE 1 = 1 {' '.join(temporal_clauses)}" if temporal_clauses else ""
-
-    extra_select = ", occurred_start, occurred_end, mentioned_at" if has_temporal else ""
-    extra_cols = (
-        ", u.occurred_start AS occurred_start, u.occurred_end AS occurred_end, u.mentioned_at AS mentioned_at"
-        if has_temporal
-        else ""
-    )
     extra_agg = (
         ", MAX(occurred_start) AS occurred_start, MAX(occurred_end) AS occurred_end, MAX(mentioned_at) AS mentioned_at"
         if has_temporal
         else ""
     )
-    hop_defs = [
-        (0, "MATCH (e1 IS entity) <-[m IS mentions]- (u IS memory_unit)", "e1", ""),
-        (
-            1,
-            "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
-            "e2",
-            " AND e2.id != e1.id",
-        ),
-        (
-            2,
-            "MATCH (e1 IS entity) -[co1 IS cooccurs_with]- (e_mid IS entity) -[co2 IS cooccurs_with]- (e2 IS entity) <-[m IS mentions]- (u IS memory_unit)",
-            "e2",
-            " AND e_mid.id != e1.id AND e2.id != e1.id AND e2.id != e_mid.id",
-        ),
-    ]
-    hop_arms = "\n                        UNION ALL\n".join(
-        f"""SELECT gt.unit_id, gt.neighbor_entity_id, gt.neighbor_entity_name, gt.event_date{extra_select}, {dist} AS hop_distance
-            FROM seed_ids s
-            JOIN GRAPH_TABLE ({graph_name} {match}
-                WHERE u.bank_id = $2{extra_pred}
-                COLUMNS (e1.id AS seed_entity_id, u.id AS unit_id, {alias}.id AS neighbor_entity_id, {alias}.canonical_name AS neighbor_entity_name, u.event_date AS event_date{extra_cols})) gt
-            ON gt.seed_entity_id = s.id"""
-        for dist, match, alias, extra_pred in hop_defs[: hops + 1]
-    )
+    hop_arms = _build_neighborhood_hop_arms(graph_name, hops, has_temporal=has_temporal)
     return cast(
         "list[Any]",
         await conn.fetch(

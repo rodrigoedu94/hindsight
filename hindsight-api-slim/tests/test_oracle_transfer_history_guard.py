@@ -34,9 +34,7 @@ class _StubConn:
         return []
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
-        if "FROM banks" in sql or 'FROM "public".banks' in sql or "banks" in sql:
-            return 1
-        return None
+        return 1 if "banks" in sql else None
 
 
 @pytest.mark.asyncio

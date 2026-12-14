@@ -459,8 +459,7 @@ async def test_pgq_expansion_matches_relational_on_oracle(oracle_memory, request
                     10,
                 )
                 pgq_rows = await conn.fetch(
-                    f"""WITH {build_pgq_seed_ids_cte()},
-                    {build_pgq_entity_expansion_cte(graph, mu, cap, window)},
+                    f"""WITH {build_pgq_seed_ids_cte()}, {build_pgq_entity_expansion_cte(graph, mu, cap, window)},
                     {build_pgq_semantic_causal_cte(graph, mu, window, max_causal_hops=2)}
                     SELECT * FROM entity_expanded UNION ALL SELECT * FROM semantic_expanded
                     UNION ALL SELECT * FROM causal_expanded""",
