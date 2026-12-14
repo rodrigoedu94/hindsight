@@ -540,6 +540,22 @@ def _release_loop_pool_user(loop: asyncio.AbstractEventLoop, pool_cache_key: str
     return True
 
 
+def _pop_loop_pool(loop: asyncio.AbstractEventLoop, pool_cache_key: str, client: Any) -> Any | None:
+    """Deregister *client* on *loop* and pop the pool when no other user remains."""
+    if not _release_loop_pool_user(loop, pool_cache_key, client):
+        return None
+    pools = _loop_pools.get(loop)
+    pool = pools.pop(pool_cache_key, None) if pools is not None else None
+    if pools is not None and not pools:
+        _loop_pools.pop(loop, None)
+    prewarm_locks = _pool_prewarm_locks.get(loop)
+    if prewarm_locks is not None:
+        prewarm_locks.pop(pool_cache_key, None)
+        if not prewarm_locks:
+            _pool_prewarm_locks.pop(loop, None)
+    return pool
+
+
 def _raise_prewarm_release_outcome(
     outcomes: list[tuple[asyncio.CancelledError | None, Exception | None]],
     *,
@@ -609,11 +625,32 @@ def _cap_prewarm_target(requested: int, pool: Any) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolvedOraclePool:
+    """Resolved pool sizing and cache key for one :class:`OracleInDbClient`."""
+
+    min_sessions: int
+    max_sessions: int
+    pool_cache_key: str
+
+
+@dataclass(frozen=True, slots=True)
 class OraclePoolSpec:
     """Pool isolation and sizing parameters for an :class:`OracleInDbClient`."""
 
     pool_key: str | None = None
     min_sessions: int = 1
+
+    def resolve(self, database_url: str, max_concurrent: int) -> ResolvedOraclePool:
+        """Compute bounded pool sizing and a sizing-aware cache key."""
+        min_sess = max(1, self.min_sessions)
+        max_sess = max(min_sess, max_concurrent) if self.pool_key else max(4, max_concurrent)
+        bounded_min = min(min_sess, max_sess)
+        base_key = f"{database_url}\0{self.pool_key}" if self.pool_key else database_url
+        return ResolvedOraclePool(
+            min_sessions=bounded_min,
+            max_sessions=max_sess,
+            pool_cache_key=f"{base_key}\0{bounded_min}:{max_sess}",
+        )
 
 
 @dataclass(frozen=True, slots=True)

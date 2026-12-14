@@ -1,5 +1,6 @@
 """Extension context providing a controlled API for extensions to interact with the system."""
 
+import weakref
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
@@ -99,8 +100,27 @@ class DefaultExtensionContext(ExtensionContext):
             webhook_manager: Optional WebhookManager for firing webhooks.
         """
         self._database_url = database_url
+        self._memory_engine_ref: weakref.ReferenceType[MemoryEngineInterface] | None = None
+        self._memory_engine_strong: MemoryEngineInterface | None = None
         self._memory_engine = memory_engine
         self.webhook_manager = webhook_manager
+
+    @property
+    def _memory_engine(self) -> "MemoryEngineInterface | None":
+        if self._memory_engine_ref is not None:
+            return self._memory_engine_ref()
+        return self._memory_engine_strong
+
+    @_memory_engine.setter
+    def _memory_engine(self, value: "MemoryEngineInterface | None") -> None:
+        self._memory_engine_ref = None
+        self._memory_engine_strong = None
+        if value is None:
+            return
+        try:
+            self._memory_engine_ref = weakref.ref(value)
+        except TypeError:
+            self._memory_engine_strong = value
 
     async def run_migration(self, schema: str) -> None:
         """Run migrations for a specific schema."""
@@ -112,16 +132,17 @@ class DefaultExtensionContext(ExtensionContext):
 
         # Prefer getting URL from memory engine (handles pg0 case where URL is set after init)
         db_url = self._database_url
-        if self._memory_engine is not None:
-            engine_url = getattr(self._memory_engine, "db_url", None)
+        engine = self._memory_engine
+        if engine is not None:
+            engine_url = getattr(engine, "db_url", None)
             if engine_url:
                 db_url = engine_url
 
         # Ensure the embedding column dimension matches the model's dimension: migrations
         # create the columns with a default dimension.
         embedding_dimension: int | None = None
-        if self._memory_engine is not None:
-            embeddings = getattr(self._memory_engine, "embeddings", None)
+        if engine is not None:
+            embeddings = getattr(engine, "embeddings", None)
             if embeddings is not None:
                 embedding_dimension = getattr(embeddings, "dimension", None)
 
@@ -160,9 +181,10 @@ class DefaultExtensionContext(ExtensionContext):
 
     def get_memory_engine(self) -> "MemoryEngineInterface":
         """Get the memory engine interface."""
-        if self._memory_engine is None:
+        engine = self._memory_engine
+        if engine is None:
             raise RuntimeError(
                 "Memory engine not configured in ExtensionContext. "
                 "Ensure the context was created with a memory_engine parameter."
             )
-        return self._memory_engine
+        return engine
