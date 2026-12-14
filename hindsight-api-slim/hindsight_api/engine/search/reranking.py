@@ -374,6 +374,15 @@ def _scores_in_unit_interval(scores: list[float]) -> bool:
     return min(scores) >= 0.0 and max(scores) <= 1.0
 
 
+def _outputs_raw_logits(served_member: Any, cross_encoder: Any) -> bool:
+    """Return True only when the serving cross-encoder explicitly marks outputs as raw logits."""
+    for candidate in (served_member, cross_encoder):
+        flag = getattr(candidate, "outputs_raw_logits", None)
+        if isinstance(flag, bool):
+            return flag
+    return False
+
+
 def _normalize_cross_encoder_scores(
     scores: list[float],
     *,
@@ -383,14 +392,15 @@ def _normalize_cross_encoder_scores(
 ) -> list[float]:
     """Normalize raw cross-encoder outputs to [0, 1].
 
-    External API rerankers (Cohere, Jina, llama.cpp/Qwen, etc.) return calibrated
-    scores already in [0, 1] and pass through unchanged. Local and Oracle in-DB
-    ONNX models (e.g. ``HS_RERANK_1``) emit raw logits and use temperature-scaled
-    sigmoid normalization so high logits do not saturate near 1.0.
+    Calibrated rerankers (Cohere, Jina, llama.cpp/Qwen, and Oracle in-DB ONNX
+    models whose graph already ends in a sigmoid) emit scores in [0, 1] and pass
+    through unchanged so we never double-sigmoid compress [0, 1] into [0.5, 0.57].
+    Unbounded raw logits (or models explicitly setting ``outputs_raw_logits=True``)
+    use temperature-scaled sigmoid normalization so high logits do not saturate.
     """
     if not scores:
         return []
-    if served_provider != "oracle" and _scores_in_unit_interval(scores):
+    if _scores_in_unit_interval(scores) and not _outputs_raw_logits(served_member, cross_encoder):
         return list(scores)
     temperature = _resolve_sigmoid_temperature(served_provider, cross_encoder, served_member=served_member)
     return [_sigmoid_scaled(float(score), temperature) for score in scores]

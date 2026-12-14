@@ -19,6 +19,26 @@ from .slim_recall import PgqExpandedCteSpec, active_pgq_projection, build_pgq_ex
 # GRAPH_TABLE rejects the driver's inferred DATE bind in timestamp predicates.
 _PGQ_TIMESTAMP_BIND = "CAST({} AS TIMESTAMP WITH TIME ZONE)"
 
+# Generic conversational super-hubs that connect hundreds/thousands of unrelated facts.
+# Filtered inline inside GRAPH_TABLE MATCH predicates to prevent hub domination (0-DDL).
+_PGQ_STOP_ENTITY_NAMES_SQL = "('user', 'usuário', 'usuario', 'assistant', 'system')"
+
+
+def _sibling_table(mu_table: str, table_name: str) -> str:
+    """Resolve a sibling table in the same schema qualifier as ``mu_table``."""
+    if "." in mu_table:
+        schema_prefix, _ = mu_table.rsplit(".", 1)
+        return f"{schema_prefix}.{table_name}"
+    return table_name
+
+
+def _pgq_entity_signal_filter(alias: str = "e") -> str:
+    """Inline GRAPH_TABLE predicate pruning generic super-hubs and ``knowledge:*`` entities."""
+    return (
+        f"LOWER({alias}.canonical_name) NOT IN {_PGQ_STOP_ENTITY_NAMES_SQL} "
+        f"AND LOWER({alias}.canonical_name) NOT LIKE 'knowledge:%'"
+    )
+
 
 def build_pgq_seed_ids_cte(param: str = "$1") -> str:
     """Materialize UUID seed strings from a single JSON bind via ``JSON_TABLE``.
@@ -41,35 +61,50 @@ def build_pgq_entity_expansion_cte(
     mu_table: str,
     per_entity_limit: int,
     window: UpdatedWindow,
+    *,
+    entities_table: str | None = None,
 ) -> str:
-    """Build entity expansion CTE using Oracle 26ai SQL/PGQ GRAPH_TABLE over mentions edges."""
+    """Build entity expansion CTE using Oracle 26ai SQL/PGQ GRAPH_TABLE over mentions edges.
+
+    Prunes generic super-hubs (``user``, ``usuário``, ``knowledge:*``) inline in
+    ``GRAPH_TABLE`` and excludes ``entity_kind = 'label'`` rows, then ranks candidate
+    units per entity deterministically by recency (``event_date``/``updated_at``) instead
+    of random UUIDv4 ``unit_id`` order.
+    """
     # As the relational CTEs: a cap of 0 (or less) keeps no entity-linked units.
     safe_limit = int(per_entity_limit)
     projection = active_pgq_projection()
+    ent_table = entities_table or _sibling_table(mu_table, "entities")
     return f"""
             entity_units_raw AS (
-                SELECT DISTINCT g.entity_id, g.unit_id
+                SELECT DISTINCT g.entity_id, g.unit_id, g.sort_ts
                 FROM seed_ids s
                 JOIN GRAPH_TABLE (
                     {graph_name}
                     MATCH (src IS memory_unit) -[m1 IS mentions]-> (e IS entity)
                           <-[m2 IS mentions]- (dst IS memory_unit)
                     WHERE dst.fact_type = $2
+                      AND {_pgq_entity_signal_filter("e")}
                       {window.clause("dst", bind_template=_PGQ_TIMESTAMP_BIND)}
                     COLUMNS (
                         src.id AS src_id,
                         e.id AS entity_id,
-                        dst.id AS unit_id
+                        dst.id AS unit_id,
+                        SYS_EXTRACT_UTC(COALESCE(dst.event_date, dst.updated_at)) AS sort_ts
                     )
                 ) g ON g.src_id = s.id
                 WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = g.unit_id)
+                  AND NOT EXISTS (
+                      SELECT 1 FROM {ent_table} ent
+                      WHERE ent.id = g.entity_id AND ent.entity_kind = 'label'
+                  )
             ),
             entity_units_ranked AS (
                 SELECT entity_id,
                        unit_id,
                        ROW_NUMBER() OVER (
                            PARTITION BY entity_id
-                           ORDER BY unit_id DESC
+                           ORDER BY sort_ts DESC NULLS LAST, unit_id DESC
                        ) AS rn
                 FROM entity_units_raw
             ),
@@ -213,6 +248,7 @@ class _ObsExpansionSpec:
 def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
     """Build the SQL/PGQ query string for observation entity, semantic, and causal expansion."""
     projection = active_pgq_projection()
+    ent_table = _sibling_table(spec.mu_table, "entities")
     return f"""
             WITH {build_pgq_seed_ids_cte()},
             seed_sources AS (
@@ -228,20 +264,26 @@ def _build_observation_expansion_sql(spec: _ObsExpansionSpec) -> str:
                     {spec.graph_name}
                     MATCH (obs IS memory_unit) -[d IS derived_from]-> (src IS memory_unit)
                           -[m1 IS mentions]-> (e IS entity)
+                    WHERE {_pgq_entity_signal_filter("e")}
                     COLUMNS (
                         obs.id AS obs_id,
                         e.id AS entity_id
                     )
                 ) g ON g.obs_id = s.id
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM {ent_table} ent
+                    WHERE ent.id = g.entity_id AND ent.entity_kind = 'label'
+                )
             ),
             entity_units_ranked AS (
                 SELECT ue.unit_id,
                        ROW_NUMBER() OVER (
                            PARTITION BY ue.entity_id
-                           ORDER BY ue.unit_id DESC
+                           ORDER BY SYS_EXTRACT_UTC(mu_src.updated_at) DESC NULLS LAST, ue.unit_id DESC
                        ) AS rn
                 FROM source_entities se
                 JOIN {spec.ue_table} ue ON ue.entity_id = se.entity_id
+                JOIN {spec.mu_table} mu_src ON mu_src.id = ue.unit_id
             ),
             connected_sources AS (
                 SELECT DISTINCT eur.unit_id AS source_id

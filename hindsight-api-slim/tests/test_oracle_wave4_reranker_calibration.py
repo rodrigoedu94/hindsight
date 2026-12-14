@@ -60,7 +60,7 @@ def test_wave4c_oracle_reranker_config_reads_and_validates_sigmoid_temperature(m
 
 @pytest.mark.asyncio
 async def test_wave4c_oracle_sigmoid_calibration_preserves_order_and_separation() -> None:
-    """T=3.5 calibration preserves monotonicity, avoids saturation, and calibrates [0, 1] logits."""
+    """T=3.5 calibration scales raw logits while passing [0, 1] probabilities through without double-sigmoid."""
     raw_logits = [7.0, 5.0, 3.5, 0.8, 0.2, -3.5]
     norms = await _normalized_scores(
         StubCrossEncoder("oracle", scores=raw_logits, sigmoid_temperature=3.5), len(raw_logits)
@@ -70,9 +70,16 @@ async def test_wave4c_oracle_sigmoid_calibration_preserves_order_and_separation(
     assert norms[0] - norms[2] > 0.14
     assert norms[2] * 1.10 < norms[0]
 
-    unit_logits = [0.8, 0.2]
-    unit_norms = await _normalized_scores(StubCrossEncoder("oracle", scores=unit_logits, sigmoid_temperature=3.5), 2)
-    assert unit_norms == pytest.approx(_sigmoid(unit_logits, 3.5), rel=1e-6)
+    # Calibrated ONNX models returning probabilities in [0, 1] must NOT be double-sigmoid compressed.
+    unit_probs = [0.8, 0.2]
+    unit_norms = await _normalized_scores(StubCrossEncoder("oracle", scores=unit_probs, sigmoid_temperature=3.5), 2)
+    assert unit_norms == pytest.approx(unit_probs, rel=1e-6)
+
+    # Models explicitly flagging raw logits still apply temperature-scaled sigmoid even on [0, 1] values.
+    explicit_logit_encoder = StubCrossEncoder("oracle", scores=unit_probs, sigmoid_temperature=3.5)
+    explicit_logit_encoder.outputs_raw_logits = True  # type: ignore[attr-defined]
+    explicit_norms = await _normalized_scores(explicit_logit_encoder, 2)
+    assert explicit_norms == pytest.approx(_sigmoid(unit_probs, 3.5), rel=1e-6)
 
 
 @pytest.mark.asyncio
