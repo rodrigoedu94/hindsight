@@ -259,6 +259,18 @@ def _convert_arg(value: Any) -> Any:
     return value
 
 
+def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...] | None:
+    """Return the items of a ``/*EXPAND:N*/`` bind, or None when it is not a list.
+
+    Lists arrive JSON-serialized from ``_convert_arg``. One carrying ``OracleLiteralStr``
+    items stays literal whether the caller flagged its key (``literal_list_keys``) or it
+    was serialized as an ``OracleLiteralList``.
+    """
+    if isinstance(val, str):
+        return decode_expand_list(val, literal=literal or isinstance(val, OracleLiteralList))
+    return val if isinstance(val, (list, tuple)) else None
+
+
 def _convert_args(args: tuple[Any, ...]) -> tuple[Any, ...]:
     """Convert a tuple of Python values to Oracle-compatible bind values."""
     return tuple(_convert_arg(a) for a in args)
@@ -1233,14 +1245,8 @@ class OracleConnection(DatabaseConnection):
             param_key = m.group(3)
             close_paren = m.group(4) or ""
             head = f"{col} {'NOT ' if not_kw else ''}IN (" if col else ""
-            val = params.get(param_key)
-            # Handle JSON string lists (from _convert_arg serialization). A list carrying
-            # OracleLiteralStr items stays literal whether it arrived as a positional arg
-            # (literal_list_keys) or was serialized as an OracleLiteralList.
-            if isinstance(val, str):
-                literal = param_key in literal_list_keys or isinstance(val, OracleLiteralList)
-                val = decode_expand_list(val, literal=literal)
-            if val is None or not isinstance(val, (list, tuple)):
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys)
+            if val is None:
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
                 return f"{head}NULL{close_paren}"
