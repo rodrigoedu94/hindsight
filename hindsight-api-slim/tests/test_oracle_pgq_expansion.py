@@ -16,6 +16,7 @@ from hindsight_api.engine.memories.ora import link_expansion as ora_le
 from hindsight_api.engine.memories.ora.link_expansion import OracleLinkExpansionRetriever
 from hindsight_api.engine.memories.ora.pgq import (
     build_pgq_entity_expansion_cte,
+    build_pgq_seed_ids_cte,
     build_pgq_semantic_causal_cte,
     expand_observations_pgq,
     query_entity_neighborhood_pgq,
@@ -56,7 +57,9 @@ def test_pgq_semantic_causal_cte_excludes_seeds_and_preserves_projection(max_hop
     assert "WHERE eur.rn <= 7" in cte
     # entity + semantic (outgoing, incoming) + 1-hop causal (+ optional 2-hop causal)
     expected_exclusions = 5 if max_hops == 2 else 4
-    assert cte.count("dst.id != ALL($1::uuid[])") == expected_exclusions
+    assert cte.count("WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id =") == expected_exclusions
+    assert "ANY($1::uuid[])" not in cte
+    assert "ALL($1::uuid[])" not in cte
     # Semantic links are matched one direction per GRAPH_TABLE, never undirected.
     assert "-[l IS memory_link]- (" not in cte
     assert "MATCH (src IS memory_unit) -[l IS memory_link]-> (dst IS memory_unit)" in cte
@@ -112,8 +115,12 @@ async def test_expand_observations_pgq_uses_derived_from_and_guards_empty(max_ho
     assert "-[d IS derived_from]->" in sql
     assert "-[m1 IS mentions]-> (e IS entity)" in sql
     # The last hop back to observations reads observation_sources by source_id.
+    assert "JSON_TABLE(" in sql
+    assert "INDEX(os PK_OBSERVATION_SOURCES)" in sql
     assert "JOIN observation_sources os ON os.source_id = cs.source_id" in sql
-    assert "os.observation_id != ALL($1::uuid[])" in sql
+    assert "WHERE NOT EXISTS (SELECT 1 FROM seed_ids sx WHERE sx.id = os.observation_id)" in sql
+    assert "ANY($1::uuid[])" not in sql
+    assert "ALL($1::uuid[])" not in sql
     assert "-[l IS memory_link]- (" not in sql
     assert "MATCH (dst IS memory_unit) -[l IS memory_link]-> (src IS memory_unit)" in sql
     assert "WHERE eur.rn <= 5" in sql
@@ -457,7 +464,7 @@ async def test_pgq_expansion_matches_relational_on_oracle(oracle_memory, request
                     10,
                 )
                 pgq_rows = await conn.fetch(
-                    f"""WITH {build_pgq_entity_expansion_cte(graph, mu, cap, window)},
+                    f"""WITH {build_pgq_seed_ids_cte()}, {build_pgq_entity_expansion_cte(graph, mu, cap, window)},
                     {build_pgq_semantic_causal_cte(graph, mu, window, max_causal_hops=2)}
                     SELECT * FROM entity_expanded UNION ALL SELECT * FROM semantic_expanded
                     UNION ALL SELECT * FROM causal_expanded""",
@@ -652,11 +659,11 @@ async def test_pgq_index_only_isolation_and_post_topk_bank_defense(monkeypatch):
         assert comb_sql.count("WHERE mu.bank_id = $5") == 3
         assert isinstance(comb_args[-1], OracleLiteralStr)
 
-        # Unbounded window omits SYS_EXTRACT_UTC predicates completely.
+        # Unbounded window omits SYS_EXTRACT_UTC(m.updated_at) predicates completely.
         await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops)
         unbounded_sql, *_ = conn.fetch.await_args.args
         assert unbounded_sql.count("SELECT m.id") == 1
-        assert "SYS_EXTRACT_UTC" not in unbounded_sql
+        assert "SYS_EXTRACT_UTC(m.updated_at)" not in unbounded_sql
     finally:
         ora_le._PGQ_ACTIVE_BANK_ID.reset(bank_tok)
 

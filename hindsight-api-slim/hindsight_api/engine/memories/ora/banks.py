@@ -3,8 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 from ...db.oracle import OracleLiteralStr
+from ...db.result import DictResultRow
+
+
+def _attach_utc_last_fact_at(rows: list) -> list:
+    """Ensure naive UTC ``last_fact_at`` from ``SYS_EXTRACT_UTC`` carries ``tzinfo=timezone.utc``."""
+    normalized = []
+    for row in rows:
+        if isinstance(row, dict) or hasattr(row, "get"):
+            val = row.get("last_fact_at")
+            if isinstance(val, datetime) and val.tzinfo is None:
+                updated = dict(row)
+                updated["last_fact_at"] = val.replace(tzinfo=timezone.utc)
+                normalized.append(DictResultRow(updated) if isinstance(row, DictResultRow) else updated)
+                continue
+        normalized.append(row)
+    return normalized
 
 
 async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: str, params: list[str]) -> list:
@@ -12,11 +29,8 @@ async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: 
     banks_table = fq_table("banks")
     docs_table = fq_table("documents")
     mu_table = fq_table("memory_units")
-    last_fact_expr = (
-        f"(SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ m.updated_at FROM {mu_table} m "
-        f"WHERE m.bank_id = b.bank_id ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY)"
-    )
-    return await conn.fetch(
+    last_fact_expr = f"(SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {mu_table} m WHERE m.bank_id = b.bank_id)"
+    rows = await conn.fetch(
         f"""
             SELECT
                 b.bank_id, b.name, b.disposition, b.mission,
@@ -37,6 +51,7 @@ async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: 
             """,
         *params,
     )
+    return _attach_utc_last_fact_at(rows)
 
 
 async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list[str], sql_owned: list[str]) -> list:
@@ -48,15 +63,14 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
         mu_table = fq_table("memory_units")
         fact_select = (
             f"CASE WHEN b.bank_id = ANY($2::text[]) THEN "
-            f"(SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ m.updated_at FROM {mu_table} m "
-            f"WHERE m.bank_id = b.bank_id ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY) "
+            f"(SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {mu_table} m WHERE m.bank_id = b.bank_id) "
             f"END AS last_fact_at"
         )
         params: tuple = (lit_bank_ids, [OracleLiteralStr(b) for b in sql_owned])
     else:
         fact_select = "NULL::timestamptz AS last_fact_at"
         params = (lit_bank_ids,)
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
             SELECT b.bank_id, b.name, b.disposition, b.mission, b.created_at, b.updated_at,
                    d.last_document_at, d.last_document_write_at,
@@ -72,3 +86,4 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
             """,
         *params,
     )
+    return _attach_utc_last_fact_at(rows)

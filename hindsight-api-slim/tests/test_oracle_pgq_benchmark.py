@@ -20,6 +20,24 @@ def benchmark(monkeypatch):
     return importlib.import_module(SCRIPT.stem)
 
 
+def _assert_dry_run_workload(workload: dict) -> None:
+    assert "p50_ms" not in workload and "p95_ms" not in workload
+    (statement,) = workload["statements"]
+    sql = statement["sql"]
+    assert ("GRAPH_TABLE (" in sql) is (workload["mode"] != "relational")
+    assert statement["explain_plan_sql"] == f"EXPLAIN PLAN FOR {sql}"
+    assert "$1" not in sql and "/*EXPAND:" not in sql
+    assert set(re.findall(r":(\w+)\b", sql)) == set(statement["binds"])
+    expected_bytes = [index.to_bytes(16, "big") for index in range(1, 4)]
+    if workload["mode"] == "pgq":
+        assert "JSON_TABLE(" in sql
+        seed_json = json.loads(statement["binds"]["1"])
+        assert [bytes.fromhex(s.replace("-", "")) for s in seed_json] == expected_bytes
+    else:
+        raw_values = {bytes.fromhex(statement["binds"][key]) for key in statement["raw_bind_names"]}
+        assert raw_values == set(expected_bytes)
+
+
 def test_dry_run_exports_explain_plans_and_matching_oracle_binds(tmp_path):
     output = tmp_path / "dry-run.json"
     env = {key: value for key, value in os.environ.items() if key != "HINDSIGHT_API_DATABASE_URL"}
@@ -37,15 +55,7 @@ def test_dry_run_exports_explain_plans_and_matching_oracle_binds(tmp_path):
     assert [w["mode"] for w in report["workloads"]] == ["relational", "hybrid", "pgq", "pgq", "relational", "pgq"]
 
     for workload in report["workloads"]:
-        assert "p50_ms" not in workload and "p95_ms" not in workload
-        (statement,) = workload["statements"]
-        sql = statement["sql"]
-        assert ("GRAPH_TABLE (" in sql) is (workload["mode"] != "relational")
-        assert statement["explain_plan_sql"] == f"EXPLAIN PLAN FOR {sql}"
-        assert "$1" not in sql and "/*EXPAND:" not in sql
-        assert set(re.findall(r":(\w+)\b", sql)) == set(statement["binds"])
-        raw_values = {bytes.fromhex(statement["binds"][key]) for key in statement["raw_bind_names"]}
-        assert raw_values == {index.to_bytes(16, "big") for index in range(1, 4)}
+        _assert_dry_run_workload(workload)
 
     one_hop = report["workloads"][2]["statements"][0]["sql"]
     two_hops = report["workloads"][3]["statements"][0]["sql"]

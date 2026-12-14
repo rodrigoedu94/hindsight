@@ -432,6 +432,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
         prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
         sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
+        outputs_raw_logits: bool | None = None,
     ) -> None:
         if not math.isfinite(sigmoid_temperature) or sigmoid_temperature <= 0.0:
             raise ValueError(f"sigmoid_temperature must be finite and > 0, got {sigmoid_temperature!r}")
@@ -443,6 +444,8 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self.query_focus_window = query_focus_window
         self.prewarm_sessions = max(0, prewarm_sessions)
         self.sigmoid_temperature = float(sigmoid_temperature)
+        # Output semantics: True=raw logits, False=[0,1] probs, None=latch True on finite out-of-range.
+        self.outputs_raw_logits: bool | None = outputs_raw_logits
         self._database_url = database_url
         self._schema = schema
         self._client: OracleInDbClient | None = (
@@ -482,6 +485,12 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
             return 1
         return await self._client.prewarm_sessions(target, probe_sql, probe_params, timeout=self.timeout)
 
+    def _observe_raw_scores(self, scores: Sequence[float]) -> None:
+        if self.outputs_raw_logits is not None:
+            return
+        if any(s < 0.0 or s > 1.0 for s in scores if math.isfinite(s)):
+            self.outputs_raw_logits = True
+
     async def initialize(self) -> None:
         if self._initialized:
             return
@@ -496,14 +505,12 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         probe = await self._client.fetch_single(probe_sql, probe_params)
         if probe is None:
             raise RuntimeError(f"Oracle PREDICTION({self.model_name}) probe returned NULL")
+        probe_value = float(probe)
+        self._observe_raw_scores((probe_value,))
         warmed = await self._maybe_prewarm(probe_sql, probe_params)
         self._initialized = True
-        logger.info(
-            "Reranker: Oracle in-DB model %s initialized (probe=%.4f, warmed_sessions=%d)",
-            self.model_name,
-            float(probe),
-            warmed,
-        )
+        msg = "Reranker: Oracle in-DB model %s initialized (probe=%.4f, raw_logits=%s, warmed_sessions=%d)"
+        logger.info(msg, self.model_name, probe_value, self.outputs_raw_logits, warmed)
 
     async def aclose(self, *, force: bool = False) -> None:
         """Close this reranker's dedicated Oracle connection pool on the active event loop."""
@@ -572,7 +579,9 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         unique_pairs, index_map = dedupe_pairs(clipped)
         batches = partition_balanced_batches(unique_pairs, self.batch_size, self.max_concurrent)
         results = list(await asyncio.gather(*(self._score_clipped_batch(batch) for batch in batches)))
-        return self._scatter_scores(results, index_map)
+        scores = self._scatter_scores(results, index_map)
+        self._observe_raw_scores(scores)
+        return scores
 
 
 class OracleInDbEmbeddings(Embeddings):
@@ -715,6 +724,7 @@ def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCross
         query_focus_window=oracle_cfg.query_focus_window,
         prewarm_sessions=oracle_cfg.prewarm_sessions,
         sigmoid_temperature=oracle_cfg.sigmoid_temperature,
+        outputs_raw_logits=oracle_cfg.outputs_raw_logits,
     )
 
 

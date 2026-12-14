@@ -683,14 +683,13 @@ async def newest_memory_updated_at(
     is_oracle = getattr(conn, "backend_type", None) == "oracle"
     scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups, is_oracle=is_oracle)
     if is_oracle:
-        # Oracle's DESC index key is SYS_EXTRACT_UTC(updated_at), so MAX(timestamp
-        # with time zone) cannot use it while preserving the original zone. The hint
-        # stops a peeked bind from settling on IDX_MU_BANK_ID plus a sort (#6771).
-        return await conn.fetchval(
-            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
-            f"WHERE {scope.sql} ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+        # Index-only MAX(SYS_EXTRACT_UTC(updated_at)) avoids table rowid fetches and
+        # unlocks INDEX RANGE SCAN (MIN/MAX) once idx_mu_bank_updated_at drops DESC.
+        val = await conn.fetchval(
+            f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE {scope.sql}",
             *scope.params,
         )
+        return val.replace(tzinfo=timezone.utc) if isinstance(val, datetime) and val.tzinfo is None else val
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE {scope.sql}",
         *scope.params,
@@ -786,13 +785,13 @@ async def latest_memory_write_at(
     writes have not moved since.
     """
     if getattr(conn, "backend_type", None) == "oracle":
-        # Selecting the row, rather than MAX(timestamp with time zone), lets Oracle
-        # walk its SYS_EXTRACT_UTC-based index and still return the original timestamp.
-        return await conn.fetchval(
-            f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM {fq_table('memory_units')} m "
-            "WHERE bank_id = $1 ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY",
+        # Index-only MAX(SYS_EXTRACT_UTC(updated_at)) avoids table rowid fetches and
+        # unlocks INDEX RANGE SCAN (MIN/MAX) once idx_mu_bank_updated_at drops DESC.
+        val = await conn.fetchval(
+            f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE m.bank_id = $1",
             bank_id,
         )
+        return val.replace(tzinfo=timezone.utc) if isinstance(val, datetime) and val.tzinfo is None else val
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE bank_id = $1",
         bank_id,

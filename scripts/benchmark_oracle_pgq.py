@@ -245,8 +245,9 @@ def _combined_workloads(
             if hops is None
             else pgq.build_pgq_semantic_causal_cte(PROPERTY_GRAPH, MEMORY_UNITS, window, max_causal_hops=hops)
         )
+        seed_cte = f"{pgq.build_pgq_seed_ids_cte()},\n            " if mode != "relational" else ""
         sql = f"""
-            WITH {entity}, {causal}
+            WITH {seed_cte}{entity}, {causal}
             SELECT * FROM entity_expanded UNION ALL SELECT * FROM semantic_expanded UNION ALL SELECT * FROM causal_expanded
         """
         marker = f"BENCH_LIN273_COMBINED_{suffix} {run}"

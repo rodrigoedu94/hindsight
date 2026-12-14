@@ -32,16 +32,8 @@ async def create_bank_vector_indexes(
 
 
 def _oracle_last_fact_at(mu_table: str) -> str:
-    """Bank ``b``'s newest ``updated_at``, read off Oracle's ``idx_mu_bank_updated_at``.
-
-    That index is keyed on ``SYS_EXTRACT_UTC(updated_at) DESC``, so ``MAX(updated_at)``
-    cannot use it; ordering by the key and taking one row can, and still returns the
-    stored timestamp. The hint stops a peeked bind from settling on a full scan (#6771).
-    """
-    return (
-        f"(SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ m.updated_at FROM {mu_table} m "
-        f"WHERE m.bank_id = b.bank_id ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY)"
-    )
+    """Bank ``b``'s newest ``updated_at`` (UTC) via index-only ``MAX(SYS_EXTRACT_UTC(...))``."""
+    return f"(SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {mu_table} m WHERE m.bank_id = b.bank_id)"
 
 
 async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: str, params: list[str]) -> list:
