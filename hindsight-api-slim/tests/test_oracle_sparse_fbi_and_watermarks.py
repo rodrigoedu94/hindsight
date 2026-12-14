@@ -98,9 +98,7 @@ def test_sparse_fbi_migration_uses_current_schema_all_views() -> None:
     assert "user_ind_columns" not in mig
 
 
-def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downgrade(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _load_sparse_fbi_migration():
     import importlib.util
     from pathlib import Path
 
@@ -115,7 +113,13 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    return mod
 
+
+def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downgrade(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_sparse_fbi_migration()
     executed: list[str] = []
     state: dict[str, tuple[tuple[str, str, str, str, str, str], ...]] = {}
 
@@ -134,11 +138,9 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
     monkeypatch.setattr(mod, "_oracle_exec_ignoring", fake_exec)
     monkeypatch.setattr(mod, "_oracle_index_def", lambda name: state.get(name, ()))
 
-    # 1. Interrupted downgrade (index already dropped before retry): must recreate DESC index and verify it.
     mod._oracle_downgrade()
     assert any("CREATE INDEX idx_mu_bank_updated_at ON memory_units (bank_id, updated_at DESC)" in s for s in executed)
 
-    # 2. Custom TRUNC(SYS_EXTRACT_UTC(UPDATED_AT)) DESC must NOT be dropped on upgrade; must fail loudly.
     executed.clear()
     state["idx_mu_bank_updated_at"] = (
         ("TENANT", "TENANT", "MEMORY_UNITS", "BANK_ID", "ASC", ""),
@@ -148,8 +150,6 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
         mod._oracle_upgrade()
     assert executed == []
 
-    # 3. Inverted sparse FBI predicate must NOT be dropped on downgrade.
-    executed.clear()
     state["idx_mu_unconsolidated"] = (
         (
             "TENANT",
@@ -157,7 +157,10 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
             "MEMORY_UNITS",
             "SYS_NC00032$",
             "ASC",
-            "CASE WHEN (CONSOLIDATED_AT IS NOT NULL AND CONSOLIDATION_FAILED_AT IS NOT NULL AND (FACT_TYPE='EXPERIENCE' OR FACT_TYPE='WORLD')) THEN BANK_ID END",
+            mod._canon_expr(
+                'CASE WHEN ("CONSOLIDATED_AT" IS NOT NULL AND "CONSOLIDATION_FAILED_AT" IS NOT NULL '
+                'AND ("FACT_TYPE"=\'experience\' OR "FACT_TYPE"=\'world\')) THEN "BANK_ID" END'
+            ),
         ),
     )
     state["idx_mu_bank_updated_at"] = (
@@ -167,14 +170,51 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
     mod._oracle_downgrade()
     assert executed == []
 
-    # 4. Same-name index on another table must be detected and fail upgrade (no silent ORA-00955 swallow).
     state["idx_mu_bank_updated_at"] = (("TENANT", "TENANT", "OTHER_TABLE", "BANK_ID", "ASC", ""),)
     with pytest.raises(RuntimeError, match="Unexpected definition"):
         mod._oracle_upgrade()
     assert executed == []
 
-    # 5. If CREATE swallows ORA-01408/ORA-00955 and fails to materialize the expected index, post-CREATE check fails.
     state.clear()
     monkeypatch.setattr(mod, "_oracle_exec_ignoring", lambda sql, *_codes: executed.append(sql))
     with pytest.raises(RuntimeError, match="Unexpected definition"):
         mod._oracle_upgrade()
+
+
+def test_sparse_fbi_migration_preserves_literal_and_identifier_case() -> None:
+    mod = _load_sparse_fbi_migration()
+
+    for bad_expr in (
+        'CASE WHEN ("CONSOLIDATED_AT" IS NULL AND "CONSOLIDATION_FAILED_AT" IS NULL AND ("FACT_TYPE"=\'experience\' OR "FACT_TYPE"=\'WORLD\')) THEN "BANK_ID" END',
+        'CASE WHEN ("CONSOLIDATED_AT" IS NULL AND "CONSOLIDATION_FAILED_AT" IS NULL AND ("FACT_TYPE"=\'experience\' OR "FACT_TYPE"=\'w"orld\')) THEN "BANK_ID" END',
+    ):
+        assert not mod._is_unconsolidated_sparse_fbi(
+            (("TENANT", "TENANT", "MEMORY_UNITS", "SYS_NC00032$", "ASC", mod._canon_expr(bad_expr)),)
+        )
+
+    assert not mod._is_desc_updated_at_index(
+        (
+            ("TENANT", "TENANT", "memory_units", "BANK_ID", "ASC", ""),
+            (
+                "TENANT",
+                "TENANT",
+                "memory_units",
+                "SYS_NC00032$",
+                "DESC",
+                mod._canon_expr('SYS_EXTRACT_UTC("UPDATED_AT")'),
+            ),
+        )
+    )
+    assert not mod._is_desc_updated_at_index(
+        (
+            ("TENANT", "TENANT", "MEMORY_UNITS", "BANK_ID", "ASC", ""),
+            (
+                "TENANT",
+                "TENANT",
+                "MEMORY_UNITS",
+                "SYS_NC00032$",
+                "DESC",
+                mod._canon_expr('SYS_EXTRACT_UTC("updated_at")'),
+            ),
+        )
+    )

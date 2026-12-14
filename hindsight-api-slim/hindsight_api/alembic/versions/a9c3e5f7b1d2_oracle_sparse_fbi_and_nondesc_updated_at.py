@@ -50,9 +50,22 @@ _IndexEntry = tuple[str, str, str, str, str, str]
 _IndexDef = tuple[_IndexEntry, ...]
 
 
-def _canon_expr(expr: str) -> str:
-    collapsed = re.sub(r"\s+", " ", expr.replace('"', "").strip().upper())
+_SQL_QUOTED_SPLIT_RE = re.compile(r"('(?:''|[^'])*'|\"(?:[^\"]|\"\")*\")")
+_ORACLE_SIMPLE_UPPER_IDENT_RE = re.compile(r"[A-Z][A-Z0-9_$#]*")
+
+
+def _canon_chunk(chunk: str) -> str:
+    if chunk.startswith("'"):
+        return chunk
+    if chunk.startswith('"'):
+        inner = chunk[1:-1]
+        return inner if _ORACLE_SIMPLE_UPPER_IDENT_RE.fullmatch(inner) else chunk
+    collapsed = re.sub(r"\s+", " ", chunk.upper())
     return re.sub(r"\s*([(),=])\s*", r"\1", collapsed)
+
+
+def _canon_expr(expr: str) -> str:
+    return "".join(_canon_chunk(part) for part in _SQL_QUOTED_SPLIT_RE.split(expr.strip())).strip()
 
 
 _CANON_DESC_UPDATED_AT_EXPRS = frozenset(_canon_expr(e) for e in ("UPDATED_AT", "SYS_EXTRACT_UTC(UPDATED_AT)"))
@@ -60,10 +73,10 @@ _CANON_NONDESC_UPDATED_AT_EXPR = _canon_expr("SYS_EXTRACT_UTC(UPDATED_AT)")
 _CANON_SPARSE_FBI_EXPRS = frozenset(
     _canon_expr(e)
     for e in (
-        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND (FACT_TYPE='EXPERIENCE' OR FACT_TYPE='WORLD')) THEN BANK_ID END",
-        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND (FACT_TYPE='WORLD' OR FACT_TYPE='EXPERIENCE')) THEN BANK_ID END",
-        "CASE WHEN CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND FACT_TYPE IN ('EXPERIENCE','WORLD') THEN BANK_ID END",
-        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND FACT_TYPE IN ('EXPERIENCE','WORLD')) THEN BANK_ID END",
+        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND (FACT_TYPE='experience' OR FACT_TYPE='world')) THEN BANK_ID END",
+        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND (FACT_TYPE='world' OR FACT_TYPE='experience')) THEN BANK_ID END",
+        "CASE WHEN CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND FACT_TYPE IN ('experience','world') THEN BANK_ID END",
+        "CASE WHEN (CONSOLIDATED_AT IS NULL AND CONSOLIDATION_FAILED_AT IS NULL AND FACT_TYPE IN ('experience','world')) THEN BANK_ID END",
     )
 )
 
@@ -97,11 +110,11 @@ def _oracle_index_def(index_name: str) -> _IndexDef:
     )
     return tuple(
         (
-            str(idx_owner or "").upper(),
-            str(tbl_owner or "").upper(),
-            str(tbl_name or "").upper(),
-            str(col or "").upper(),
-            str(desc or "").upper(),
+            str(idx_owner or ""),
+            str(tbl_owner or ""),
+            str(tbl_name or ""),
+            str(col or ""),
+            str(desc or ""),
             _canon_expr(str(expr or "")),
         )
         for idx_owner, tbl_owner, tbl_name, col, desc, expr in rows
