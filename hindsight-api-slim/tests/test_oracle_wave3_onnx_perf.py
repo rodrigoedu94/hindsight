@@ -161,6 +161,81 @@ def test_per_model_pool_isolation_and_always_free_defaults() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pool_cache_isolates_distinct_client_sizing_without_deadlock() -> None:
+    """LIN-513 #1: clients sharing (url, pool_key) with different sizing must get distinct pools."""
+    loop = asyncio.get_running_loop()
+    await close_pools_for_loop(loop)
+    created: list[tuple[int, int, types.SimpleNamespace]] = []
+
+    def fake_create_pool_async(**kwargs: Any) -> types.SimpleNamespace:
+        pool = _bounded_mock_pool(max_size=int(kwargs["max"]))
+        created.append((int(kwargs["min"]), int(kwargs["max"]), pool))
+        return pool
+
+    fake_oracledb = Mock(create_pool_async=fake_create_pool_async)
+    dsn = "oracle://u:p@localhost:1521/FREEPDB1"
+
+    small_client = OracleInDbClient(
+        dsn,
+        max_concurrent=1,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=1),
+    )
+    large_client = OracleInDbClient(
+        dsn,
+        max_concurrent=4,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=2),
+    )
+    same_as_large = OracleInDbClient(
+        dsn,
+        max_concurrent=4,
+        pool_spec=OraclePoolSpec(pool_key="rerank:HS_RERANK_1", min_sessions=2),
+    )
+
+    with patch("hindsight_api.engine.oracle_indb._import_oracledb", return_value=fake_oracledb):
+        pool_small = await small_client._get_pool()
+        pool_large = await large_client._get_pool()
+        pool_large_again = await same_as_large._get_pool()
+
+        assert pool_small is not pool_large
+        assert pool_large is pool_large_again
+        assert [(c[0], c[1]) for c in created] == [(1, 1), (2, 4)]
+
+        # Large client can hold 2 concurrent sessions (while small holds its 1) without blocking.
+        async with small_client.acquire(), large_client.acquire(), large_client.acquire():
+            warmed = await asyncio.wait_for(
+                large_client.prewarm_sessions(2, "SELECT 1 FROM DUAL", {}, timeout=0.5),
+                timeout=1.0,
+            )
+        assert warmed == 2
+    await close_pools_for_loop(loop)
+
+
+@pytest.mark.asyncio
+async def test_prewarm_sessions_zero_disables_prewarming_while_default_auto_warms() -> None:
+    """LIN-513 #2: explicit prewarm_sessions=0 must warm 0 extra sessions; default/auto warms up to 2."""
+    dsn = "oracle://u:p@localhost:1521/FREEPDB1"
+    ce_disabled = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_1", max_concurrent=4, prewarm_sessions=0)
+    assert ce_disabled._target_prewarm_sessions() == 0
+    assert ce_disabled._client is not None
+    assert ce_disabled._client.min_sessions == 1
+
+    with (
+        patch.object(ce_disabled._client, "verify_mining_model", AsyncMock()),
+        patch.object(ce_disabled._client, "fetch_single", AsyncMock(return_value=0.5)),
+        patch.object(ce_disabled._client, "prewarm_sessions", AsyncMock()) as prewarm_mock,
+    ):
+        await ce_disabled.initialize()
+        prewarm_mock.assert_not_awaited()
+
+    ce_default = OracleInDbCrossEncoder(database_url=dsn, model_name="HS_RERANK_1", max_concurrent=4)
+    assert ce_default._target_prewarm_sessions() == 2
+    ce_negative = OracleInDbCrossEncoder(
+        database_url=dsn, model_name="HS_RERANK_1", max_concurrent=4, prewarm_sessions=-1
+    )
+    assert ce_negative._target_prewarm_sessions() == 2
+
+
+@pytest.mark.asyncio
 async def test_prewarm_concurrent_calls_and_pool_max_cap_never_deadlock() -> None:
     """Finding #1: concurrent prewarms serialize per pool and cap to pool.max."""
     pool = _bounded_mock_pool(max_size=2)
@@ -418,6 +493,30 @@ async def test_memory_engine_close_distinct_oracle_providers_preserves_other_eng
 
 
 @pytest.mark.asyncio
+async def test_memory_engine_finalizer_closes_providers_on_gc_when_ref_hits_zero() -> None:
+    """LIN-513 #4: GC'd MemoryEngine without close() must still close providers when refcount reaches zero."""
+    import gc
+
+    loop = asyncio.get_running_loop()
+    created, [(emb, ce)], make_engine = await _setup_oracle_providers(loop, [("HS_EMBED_GC", "HS_RERANK_GC")])
+    engine1 = make_engine(emb, ce)
+    engine2 = make_engine(emb, ce)
+
+    # Collecting engine1 leaves refcount=1, so engine2's pools stay open.
+    del engine1
+    gc.collect()
+    await asyncio.sleep(0)
+    assert created[0].closed is False and created[1].closed is False
+
+    # Collecting engine2 drops refcount to 0, so finalizer must schedule aclose() and close pools.
+    del engine2
+    gc.collect()
+    await asyncio.sleep(0)
+    assert created[0].closed is True and created[1].closed is True
+    assert loop not in oracle_indb._loop_pools
+
+
+@pytest.mark.asyncio
 async def test_query_embedding_cache_exact_whitespace_and_namespace_isolation() -> None:
     """Finding #4: cache keys preserve exact whitespace (no .strip()) and isolate by model namespace."""
     now = [100.0]
@@ -652,3 +751,11 @@ def test_wave3_oracle_config_env_parsing(monkeypatch: pytest.MonkeyPatch) -> Non
     rerank_cfg = OracleRerankerConfig.from_env("HINDSIGHT_API_RERANKER_")
     assert rerank_cfg.query_focus_window is False
     assert rerank_cfg.prewarm_sessions == 2
+
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_ORACLE_PREWARM_SESSIONS", "0")
+    disabled_cfg = OracleRerankerConfig.from_env("HINDSIGHT_API_RERANKER_")
+    assert disabled_cfg.prewarm_sessions == 0
+
+    monkeypatch.delenv("HINDSIGHT_API_RERANKER_ORACLE_PREWARM_SESSIONS")
+    default_cfg = OracleRerankerConfig.from_env("HINDSIGHT_API_RERANKER_")
+    assert default_cfg.prewarm_sessions < 0

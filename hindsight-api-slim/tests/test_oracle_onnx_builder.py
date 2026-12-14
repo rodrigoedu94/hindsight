@@ -31,11 +31,21 @@ class _FakeUploadDbError(Exception):
 
 
 class _FakeStagedCursor:
-    def __init__(self, *, fail_staging_probe: bool, fail_target_load: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        fail_staging_probe: bool,
+        fail_target_load: bool = False,
+        fail_target_probe: bool = False,
+        fail_staging_drop: bool = False,
+    ) -> None:
         self.fail_staging_probe = fail_staging_probe
         self.fail_target_load = fail_target_load
+        self.fail_target_probe = fail_target_probe
+        self.fail_staging_drop = fail_staging_drop
         self.ops: list[tuple[str, str]] = []
         self._last_op = ""
+        self._last_model = ""
 
     def setinputsizes(self, **_kwargs: object) -> None:
         pass
@@ -45,18 +55,26 @@ class _FakeStagedCursor:
             model = str(params["m"])
             self.ops.append(("LOAD", model))
             self._last_op = "LOAD"
+            self._last_model = model
             if self.fail_target_load and not model.startswith("HS_RERANK_1_STG_"):
                 raise _FakeUploadDbError("ORA-40222 target load failure")
         elif "DROP_ONNX_MODEL" in sql:
-            self.ops.append(("DROP", str(params["m"])))
+            model = str(params["m"])
+            self.ops.append(("DROP", model))
             self._last_op = "DROP"
+            self._last_model = model
+            if self.fail_staging_drop and "_STG_" in model:
+                raise _FakeUploadDbError("ORA-40299 staging drop failure")
         elif "PREDICTION(" in sql:
             model = sql.split("PREDICTION(", 1)[1].split(" ", 1)[0]
             self.ops.append(("PROBE", model))
             self._last_op = "PROBE"
+            self._last_model = model
 
     def fetchone(self) -> tuple[float]:
-        if self.fail_staging_probe and self._last_op == "PROBE":
+        if self.fail_staging_probe and self._last_op == "PROBE" and "_STG_" in self._last_model:
+            return (float("nan"),)
+        if self.fail_target_probe and self._last_op == "PROBE" and "_STG_" not in self._last_model:
             return (float("nan"),)
         return (1.25,)
 
@@ -70,8 +88,15 @@ def _run_staged_upload(
     *,
     fail_staging_probe: bool,
     fail_target_load: bool = False,
+    fail_target_probe: bool = False,
+    fail_staging_drop: bool = False,
 ) -> list[tuple[str, str]]:
-    cur = _FakeStagedCursor(fail_staging_probe=fail_staging_probe, fail_target_load=fail_target_load)
+    cur = _FakeStagedCursor(
+        fail_staging_probe=fail_staging_probe,
+        fail_target_load=fail_target_load,
+        fail_target_probe=fail_target_probe,
+        fail_staging_drop=fail_staging_drop,
+    )
     conn = Mock(cursor=Mock(return_value=cur), close=Mock())
     fake_oracledb = types.SimpleNamespace(
         DB_TYPE_BLOB="BLOB",
@@ -84,7 +109,7 @@ def _run_staged_upload(
         database_url="oracle://u:p@localhost:1521/FREEPDB1",
     )
     with patch.dict(sys.modules, {"oracledb": fake_oracledb}):
-        if fail_staging_probe:
+        if fail_staging_probe or fail_target_probe:
             with pytest.raises(RuntimeError, match="non-finite"):
                 mod.load_into_oracle(onnx_file, upload)
         elif fail_target_load:
@@ -169,6 +194,7 @@ def test_staged_upload_preserves_target_on_failure_and_promotes_on_success(tmp_p
         ("PROBE", stg_rollback),
         ("DROP", "HS_RERANK_1"),
         ("LOAD", "HS_RERANK_1"),
+        ("DROP", stg_rollback),
     ]
 
     ok_ops = _run_staged_upload(mod, onnx_file, fail_staging_probe=False)
@@ -182,6 +208,43 @@ def test_staged_upload_preserves_target_on_failure_and_promotes_on_success(tmp_p
         ("PROBE", "HS_RERANK_1"),
         ("DROP", stg),
     ]
+
+
+def test_promotion_failure_drops_and_logs_staging_model(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """LIN-513 #3: promotion failure (load or probe) drops staging and logs staging name on error."""
+    import logging
+
+    mod = _load_builder_module()
+    onnx_file = tmp_path / "model.onnx"
+    onnx_file.write_bytes(b"fake-onnx-blob")
+
+    with caplog.at_level(logging.WARNING):
+        probe_fail_ops = _run_staged_upload(mod, onnx_file, fail_staging_probe=False, fail_target_probe=True)
+    stg = probe_fail_ops[0][1]
+    assert probe_fail_ops == [
+        ("LOAD", stg),
+        ("PROBE", stg),
+        ("DROP", "HS_RERANK_1"),
+        ("LOAD", "HS_RERANK_1"),
+        ("PROBE", "HS_RERANK_1"),
+        ("DROP", stg),
+    ]
+    assert stg in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        drop_fail_ops = _run_staged_upload(
+            mod,
+            onnx_file,
+            fail_staging_probe=False,
+            fail_target_load=True,
+            fail_staging_drop=True,
+        )
+    stg_drop_fail = drop_fail_ops[0][1]
+    assert ("DROP", stg_drop_fail) in drop_fail_ops
+    assert stg_drop_fail in caplog.text
 
 
 def test_builder_script_helpers_and_cli_defaults(tmp_path: Path) -> None:
