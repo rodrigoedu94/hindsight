@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ...db._oracle_helpers import ensure_utc_datetime
 from ...search.tags import (
     TagGroup,
     TagsMatch,
@@ -689,7 +690,7 @@ async def newest_memory_updated_at(
             f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE {scope.sql}",
             *scope.params,
         )
-        return val.replace(tzinfo=timezone.utc) if isinstance(val, datetime) and val.tzinfo is None else val
+        return ensure_utc_datetime(val)
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE {scope.sql}",
         *scope.params,
@@ -791,7 +792,7 @@ async def latest_memory_write_at(
             f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE m.bank_id = $1",
             bank_id,
         )
-        return val.replace(tzinfo=timezone.utc) if isinstance(val, datetime) and val.tzinfo is None else val
+        return ensure_utc_datetime(val)
     return await conn.fetchval(
         f"SELECT MAX(updated_at) FROM {fq_table('memory_units')} WHERE bank_id = $1",
         bank_id,

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from ...db._oracle_helpers import ensure_utc_datetime
 from ...db.oracle import OracleLiteralStr
 from ...search.tags import TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
 from ..base import StoredMemory
@@ -50,13 +51,6 @@ def _refresh_scope_where(
     return _ScopeWhere(sql=" AND ".join(where), params=params)
 
 
-def _ensure_utc(value: datetime | None) -> datetime | None:
-    """Attach UTC tzinfo to naive UTC timestamps returned by ``SYS_EXTRACT_UTC``."""
-    if value is None:
-        return None
-    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
-
-
 async def newest_memory_updated_at(
     *,
     conn,
@@ -80,7 +74,7 @@ async def newest_memory_updated_at(
         f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE {scope.sql}",
         *scope.params,
     )
-    return _ensure_utc(result)
+    return ensure_utc_datetime(result)
 
 
 async def memories_updated_between(
@@ -118,4 +112,4 @@ async def latest_memory_write_at(
         f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE m.bank_id = $1",
         OracleLiteralStr(bank_id),
     )
-    return _ensure_utc(result)
+    return ensure_utc_datetime(result)

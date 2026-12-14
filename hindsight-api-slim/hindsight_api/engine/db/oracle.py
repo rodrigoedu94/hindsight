@@ -41,7 +41,8 @@ from ._oracle_helpers import (
     OracleScalarVarchar,
     apply_call_timeout,
     close_cursor_safely,
-    coerce_uuid_value,
+    coerce_oracle_scalar,
+    ensure_utc_datetime,
     execute_ignoring_dup,
     expand_tag_array_predicates,
     fetch_rows_within_deadline,
@@ -390,7 +391,7 @@ def _convert_row_from_oracle(columns: list[str], row: tuple) -> tuple:
                 val = json.loads(val)
             except (json.JSONDecodeError, TypeError):
                 pass
-        result.append(val)
+        result.append(ensure_utc_datetime(val))
     return tuple(result)
 
 
@@ -1389,11 +1390,9 @@ class OracleConnection(DatabaseConnection):
         ):
             try:
                 val = datetime.datetime.fromisoformat(val)
-                if val.tzinfo is None:
-                    val = val.replace(tzinfo=datetime.timezone.utc)
             except (ValueError, TypeError):
                 pass
-        return val
+        return ensure_utc_datetime(val)
 
     async def _read_returning_values(
         self, returning_cols: tuple[str, ...], params: dict[str, Any]
@@ -1808,10 +1807,10 @@ class OracleConnection(DatabaseConnection):
                     if row_dict is None:
                         return None
                     vals = list(row_dict.values())
-                    return coerce_uuid_value(vals[column] if column < len(vals) else None)
+                    return coerce_oracle_scalar(vals[column] if column < len(vals) else None)
 
                 row = await cursor.fetchone()
-                return None if row is None else coerce_uuid_value(row[column])
+                return None if row is None else coerce_oracle_scalar(row[column])
         finally:
             close_cursor_safely(self, cursor)
 

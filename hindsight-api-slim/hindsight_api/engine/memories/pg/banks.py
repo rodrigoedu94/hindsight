@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
+from ..ora.banks import attach_utc_last_fact_at
+
 
 async def create_bank_vector_indexes(
     *,
@@ -41,12 +43,13 @@ async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: 
     banks_table = fq_table("banks")
     docs_table = fq_table("documents")
     mu_table = fq_table("memory_units")
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
     last_fact_expr = (
         _oracle_last_fact_at(mu_table)
-        if getattr(conn, "backend_type", None) == "oracle"
+        if is_oracle
         else f"(SELECT MAX(m.updated_at) FROM {mu_table} m WHERE m.bank_id = b.bank_id)"
     )
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
             SELECT
                 b.bank_id, b.name, b.disposition, b.mission,
@@ -75,6 +78,7 @@ async def list_bank_rows(*, conn, fq_table: Callable[[str], str], where_clause: 
             """,
         *params,
     )
+    return attach_utc_last_fact_at(rows) if is_oracle else rows
 
 
 async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list[str], sql_owned: list[str]) -> list:
@@ -86,9 +90,10 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
     """
     banks_table = fq_table("banks")
     docs_table = fq_table("documents")
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
     if sql_owned:
         mu_table = fq_table("memory_units")
-        if getattr(conn, "backend_type", None) == "oracle":
+        if is_oracle:
             fact_select = (
                 f"CASE WHEN b.bank_id = ANY($2::text[]) THEN {_oracle_last_fact_at(mu_table)} END AS last_fact_at"
             )
@@ -108,7 +113,7 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
         fact_select = "NULL::timestamptz AS last_fact_at"
         fact_join = ""
         params = (bank_ids,)
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
             SELECT b.bank_id, b.name, b.disposition, b.mission, b.created_at, b.updated_at,
                    d.last_document_at, d.last_document_write_at,
@@ -126,6 +131,7 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
             """,
         *params,
     )
+    return attach_utc_last_fact_at(rows) if is_oracle else rows
 
 
 async def bank_fact_counts(*, conn, fq_table: Callable[[str], str], bank_ids: list[str]) -> dict[str, int]:
