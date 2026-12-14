@@ -227,6 +227,8 @@ BEGIN
         ELSIF {target_ready} THEN
             IF v_target_nullable = 'Y' THEN
                 {enforce_recovered_target}
+            ELSE
+                EXECUTE IMMEDIATE q'!ALTER TABLE {table_name} MODIFY ({target_col} DEFAULT {default_expr})!';
             END IF;
             EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN {target_col} TO tags';
             v_tags_type := {target_type_var};
@@ -239,19 +241,18 @@ BEGIN
     END IF;
 
     IF {needs_convert} THEN
-        IF {target_type_var} IS NOT NULL AND v_target_nullable = 'N' THEN
+        -- Always rebuild an existing shadow column so interrupted or out-of-sync retries cannot promote stale values.
+        IF {target_type_var} IS NOT NULL THEN
             {drop_trigger_block}
             EXECUTE IMMEDIATE 'ALTER TABLE {table_name} DROP COLUMN {target_col}';
             {target_type_var} := NULL;
         END IF;
-        IF {target_type_var} IS NULL THEN
-            BEGIN
-                EXECUTE IMMEDIATE 'ALTER TABLE {table_name} ADD ({target_col} {target_type})';
-            EXCEPTION
-                WHEN OTHERS THEN
-                    IF SQLCODE != -1430 THEN RAISE; END IF;
-            END;
-        END IF;
+        BEGIN
+            EXECUTE IMMEDIATE 'ALTER TABLE {table_name} ADD ({target_col} {target_type})';
+        EXCEPTION
+            WHEN OTHERS THEN
+                IF SQLCODE != -1430 THEN RAISE; END IF;
+        END;
         BEGIN
             EXECUTE IMMEDIATE q'!{trigger_ddl}!';
         EXCEPTION
@@ -265,8 +266,12 @@ BEGIN
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} DROP COLUMN tags';
         EXECUTE IMMEDIATE 'ALTER TABLE {table_name} RENAME COLUMN {target_col} TO tags';
         v_tags_nullable := 'N';
-    ELSIF v_tags_type IS NOT NULL AND v_tags_nullable = 'Y' THEN
-        {enforce_recovered_tags}
+    ELSIF v_tags_type IS NOT NULL THEN
+        IF NVL(v_tags_nullable, 'Y') = 'Y' THEN
+            {enforce_recovered_tags}
+        ELSE
+            EXECUTE IMMEDIATE q'!ALTER TABLE {table_name} MODIFY (tags DEFAULT {default_expr})!';
+        END IF;
     END IF;
 
     {drop_trigger_block}

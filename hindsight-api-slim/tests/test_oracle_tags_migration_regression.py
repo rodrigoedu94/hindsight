@@ -86,11 +86,21 @@ def _verify_upgraded_state(cur) -> None:
 
 
 def _verify_recovery_states(cur, mod) -> None:
-    # 1. Partial nullable backfill crash recovery
+    # 1. Partial nullable shadow (even with valid enabled trigger) rebuilds cleanly from authoritative tags
     cur.execute("ALTER TABLE tmp_lin508_docs ADD (tags_j JSON)")
-    cur.execute("UPDATE tmp_lin508_docs SET tags_j = JSON(tags) WHERE bank_id = 'b1' AND id = 'shared-doc'")
+    cur.execute(
+        "CREATE OR REPLACE TRIGGER trg_mv_tags_tmp_lin508_docs BEFORE INSERT OR UPDATE ON tmp_lin508_docs "
+        "FOR EACH ROW BEGIN IF INSERTING OR UPDATING('TAGS') THEN :NEW.tags_j := JSON(:NEW.tags); END IF; END;"
+    )
+    cur.execute("ALTER TRIGGER trg_mv_tags_tmp_lin508_docs DISABLE")
+    cur.execute("UPDATE tmp_lin508_docs SET tags_j = JSON('[\"stale\"]') WHERE bank_id = 'b1' AND id = 'shared-doc'")
+    cur.execute("ALTER TRIGGER trg_mv_tags_tmp_lin508_docs ENABLE")
     cur.connection.commit()
     cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_docs", to_json=True))
+    cur.execute(
+        "SELECT JSON_VALUE(tags, '$.size()' RETURNING NUMBER) FROM tmp_lin508_docs WHERE id = 'shared-doc' AND bank_id = 'b1'"
+    )
+    assert cur.fetchone()[0] == 2
     cur.execute(
         "SELECT JSON_VALUE(tags, '$.size()' RETURNING NUMBER) FROM tmp_lin508_docs WHERE id = 'shared-doc' AND bank_id = 'b2'"
     )
@@ -103,10 +113,12 @@ def _verify_recovery_states(cur, mod) -> None:
     cur.execute("SELECT DBMS_LOB.SUBSTR(tags, 4000, 1) FROM tmp_lin508_docs WHERE id = 'shared-doc' AND bank_id = 'b1'")
     assert cur.fetchone()[0] == '["alpha","beta"]'
 
-    # 3. Post-DROP COLUMN nullable shadow recovery (restores DEFAULT + NOT NULL) + leftover trigger cleanup
+    # 3. Post-DROP COLUMN shadow recovery restores expected DEFAULT even if NOT NULL had a wrong default
     cur.execute("ALTER TABLE tmp_lin508_mu ADD (tags_c CLOB)")
     cur.execute("ALTER TABLE tmp_lin508_mu DROP COLUMN tags")
     cur.execute("UPDATE tmp_lin508_mu SET tags_c = TO_CLOB('[\"recovered\"]') WHERE bank_id = 'b1'")
+    cur.execute("UPDATE tmp_lin508_mu SET tags_c = TO_CLOB('[]') WHERE tags_c IS NULL")
+    cur.execute("ALTER TABLE tmp_lin508_mu MODIFY (tags_c DEFAULT '[\"stale\"]' NOT NULL)")
     cur.connection.commit()
     cur.execute(_plsql_for_tmp_table(mod, "tmp_lin508_mu", to_json=False))
     cur.execute("INSERT INTO tmp_lin508_mu (bank_id) VALUES ('b3')")
@@ -199,13 +211,15 @@ def test_tags_migration_batch_keyset_and_online_fallback_contract() -> None:
     assert "DROP TRIGGER trg_mv_tags_documents" in docs_up
     assert docs_up.count("DROP TRIGGER trg_mv_tags_documents") == 3
     assert "WHERE ROWID = v_rids(i) AND tags_j IS NULL;" in docs_up
-    assert "v_target_nullable = 'N'" in docs_up
+    assert "IF v_tags_j_type IS NOT NULL THEN" in docs_up
     assert "IF SQLCODE != -1031" not in docs_up
     assert "DROP COLUMN tags_c" in docs_up
     assert "DROP COLUMN tags_j" in mod._oracle_convert_tags_to_clob_plsql("documents")
     assert "RAISE_APPLICATION_ERROR" in docs_up
     assert "ALTER TABLE documents MODIFY (tags_j DEFAULT" in docs_up
-    assert "v_tags_nullable = 'Y'" in docs_up
+    assert "MODIFY (tags DEFAULT" in docs_up
+    assert "NVL(v_tags_nullable, 'Y') = 'Y'" in docs_up
+    assert "default_length" not in docs_up
     assert "RETURN;" not in docs_up
 
     idx_plsql = mod._oracle_create_index_if_missing_plsql(
