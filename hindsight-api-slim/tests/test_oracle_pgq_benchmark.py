@@ -44,8 +44,15 @@ def test_dry_run_exports_explain_plans_and_matching_oracle_binds(tmp_path):
         assert statement["explain_plan_sql"] == f"EXPLAIN PLAN FOR {sql}"
         assert "$1" not in sql and "/*EXPAND:" not in sql
         assert set(re.findall(r":(\w+)\b", sql)) == set(statement["binds"])
-        raw_values = {bytes.fromhex(statement["binds"][key]) for key in statement["raw_bind_names"]}
-        assert raw_values == {index.to_bytes(16, "big") for index in range(1, 4)}
+        if workload["mode"] == "pgq":
+            assert "JSON_TABLE(" in sql
+            seed_json = json.loads(statement["binds"]["1"])
+            assert [bytes.fromhex(s.replace("-", "")) for s in seed_json] == [
+                index.to_bytes(16, "big") for index in range(1, 4)
+            ]
+        else:
+            raw_values = {bytes.fromhex(statement["binds"][key]) for key in statement["raw_bind_names"]}
+            assert raw_values == {index.to_bytes(16, "big") for index in range(1, 4)}
 
     one_hop = report["workloads"][2]["statements"][0]["sql"]
     two_hops = report["workloads"][3]["statements"][0]["sql"]
