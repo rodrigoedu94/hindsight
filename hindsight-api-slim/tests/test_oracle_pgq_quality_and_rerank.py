@@ -120,6 +120,19 @@ async def test_oracle_indb_encoder_auto_detects_raw_logits_vs_probabilities_and_
     ) == pytest.approx([0.2, 0.8], rel=1e-9)
 
     # Out-of-range raw logits normalize to (0, 1) and latch outputs_raw_logits=True.
+    # Non-finite NaN alone must NOT latch outputs_raw_logits=True.
+    ambig_enc._client.fetch_single = AsyncMock(return_value=float("nan"))
+    await ambig_enc._predict([("q", "d_nan")])
+    assert ambig_enc.outputs_raw_logits is None
+    assert _normalize_cross_encoder_scores(
+        [0.2, 0.8], served_provider="oracle", cross_encoder=ambig_enc
+    ) == pytest.approx([0.2, 0.8], rel=1e-9)
+
+    # Leading or trailing NaN in a batch must not depend on element order.
+    nan_first = _normalize_cross_encoder_scores([float("nan"), 0.2], served_provider="oracle", cross_encoder=ambig_enc)
+    nan_second = _normalize_cross_encoder_scores([0.2, float("nan")], served_provider="oracle", cross_encoder=ambig_enc)
+    assert nan_first[1] == pytest.approx(nan_second[0], rel=1e-9)
+
     raw_scores = await ambig_enc._predict([("q", "d1"), ("q", "d2")])
     assert ambig_enc.outputs_raw_logits is True
     norm_raw = _normalize_cross_encoder_scores(raw_scores, served_provider="oracle", cross_encoder=ambig_enc)

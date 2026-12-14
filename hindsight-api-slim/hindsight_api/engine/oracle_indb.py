@@ -444,10 +444,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self.query_focus_window = query_focus_window
         self.prewarm_sessions = max(0, prewarm_sessions)
         self.sigmoid_temperature = float(sigmoid_temperature)
-        # Explicit model output semantics (via HINDSIGHT_API_RERANKER_ORACLE_OUTPUTS_RAW_LOGITS):
-        # True = unbounded raw logits (always sigmoid-scale),
-        # False = calibrated [0, 1] probabilities (pass through when in [0, 1]),
-        # None = unset; latches True if the startup probe or any inference leaves [0, 1].
+        # Output semantics: True=raw logits, False=[0,1] probs, None=latch True on finite out-of-range.
         self.outputs_raw_logits: bool | None = outputs_raw_logits
         self._database_url = database_url
         self._schema = schema
@@ -489,7 +486,9 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         return await self._client.prewarm_sessions(target, probe_sql, probe_params, timeout=self.timeout)
 
     def _observe_raw_scores(self, scores: Sequence[float]) -> None:
-        if self.outputs_raw_logits is None and any(not (0.0 <= s <= 1.0) for s in scores):
+        if self.outputs_raw_logits is not None:
+            return
+        if any(s < 0.0 or s > 1.0 for s in scores if math.isfinite(s)):
             self.outputs_raw_logits = True
 
     async def initialize(self) -> None:
@@ -510,13 +509,8 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self._observe_raw_scores((probe_value,))
         warmed = await self._maybe_prewarm(probe_sql, probe_params)
         self._initialized = True
-        logger.info(
-            "Reranker: Oracle in-DB model %s initialized (probe=%.4f, raw_logits=%s, warmed_sessions=%d)",
-            self.model_name,
-            probe_value,
-            self.outputs_raw_logits,
-            warmed,
-        )
+        msg = "Reranker: Oracle in-DB model %s initialized (probe=%.4f, raw_logits=%s, warmed_sessions=%d)"
+        logger.info(msg, self.model_name, probe_value, self.outputs_raw_logits, warmed)
 
     async def aclose(self, *, force: bool = False) -> None:
         """Close this reranker's dedicated Oracle connection pool on the active event loop."""

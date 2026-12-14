@@ -371,7 +371,7 @@ def _resolve_sigmoid_temperature(
 
 
 def _scores_in_unit_interval(scores: list[float]) -> bool:
-    return min(scores) >= 0.0 and max(scores) <= 1.0
+    return all(math.isfinite(score) and 0.0 <= score <= 1.0 for score in scores)
 
 
 def _outputs_raw_logits(served_member: Any, cross_encoder: Any) -> bool | None:

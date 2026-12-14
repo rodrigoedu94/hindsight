@@ -93,8 +93,8 @@ def test_sparse_fbi_migration_uses_current_schema_all_views() -> None:
     assert "FROM all_ind_columns" in mig
     assert "all_ind_expressions" in mig
     assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in mig
-    assert "table_owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in mig
-    assert "table_name = 'MEMORY_UNITS'" in mig
+    assert "c.table_owner" in mig
+    assert "c.table_name" in mig
     assert "user_ind_columns" not in mig
 
 
@@ -117,19 +117,64 @@ def test_sparse_fbi_migration_verifies_definitions_and_handles_interrupted_downg
     spec.loader.exec_module(mod)
 
     executed: list[str] = []
-    monkeypatch.setattr(mod, "_oracle_exec_ignoring", lambda sql, *codes: executed.append(sql))
+    state: dict[str, tuple[tuple[str, str, str, str, str, str], ...]] = {}
 
-    # Interrupted downgrade (index already dropped before retry): must recreate DESC index.
-    monkeypatch.setattr(mod, "_oracle_mu_index_columns", lambda _name: [])
+    def fake_exec(sql: str, *_codes: int) -> None:
+        executed.append(sql)
+        if sql.startswith("DROP INDEX idx_mu_unconsolidated"):
+            state.pop("idx_mu_unconsolidated", None)
+        elif sql.startswith("DROP INDEX idx_mu_bank_updated_at"):
+            state.pop("idx_mu_bank_updated_at", None)
+        elif "ON memory_units (bank_id, updated_at DESC)" in sql:
+            state["idx_mu_bank_updated_at"] = (
+                ("TENANT", "TENANT", "MEMORY_UNITS", "BANK_ID", "ASC", ""),
+                ("TENANT", "TENANT", "MEMORY_UNITS", "SYS_NC00032$", "DESC", "SYS_EXTRACT_UTC(UPDATED_AT)"),
+            )
+
+    monkeypatch.setattr(mod, "_oracle_exec_ignoring", fake_exec)
+    monkeypatch.setattr(mod, "_oracle_index_def", lambda name: state.get(name, ()))
+
+    # 1. Interrupted downgrade (index already dropped before retry): must recreate DESC index and verify it.
     mod._oracle_downgrade()
     assert any("CREATE INDEX idx_mu_bank_updated_at ON memory_units (bank_id, updated_at DESC)" in s for s in executed)
 
-    # Unrelated custom same-name indexes on MEMORY_UNITS must NOT be dropped on downgrade...
+    # 2. Custom TRUNC(SYS_EXTRACT_UTC(UPDATED_AT)) DESC must NOT be dropped on upgrade; must fail loudly.
     executed.clear()
-    monkeypatch.setattr(mod, "_oracle_mu_index_columns", lambda _name: [("CUSTOM_COL", "ASC", "")])
+    state["idx_mu_bank_updated_at"] = (
+        ("TENANT", "TENANT", "MEMORY_UNITS", "BANK_ID", "ASC", ""),
+        ("TENANT", "TENANT", "MEMORY_UNITS", "SYS_NC00032$", "DESC", "TRUNC(SYS_EXTRACT_UTC(UPDATED_AT))"),
+    )
+    with pytest.raises(RuntimeError, match="Unexpected definition"):
+        mod._oracle_upgrade()
+    assert executed == []
+
+    # 3. Inverted sparse FBI predicate must NOT be dropped on downgrade.
+    executed.clear()
+    state["idx_mu_unconsolidated"] = (
+        (
+            "TENANT",
+            "TENANT",
+            "MEMORY_UNITS",
+            "SYS_NC00032$",
+            "ASC",
+            "CASE WHEN (CONSOLIDATED_AT IS NOT NULL AND CONSOLIDATION_FAILED_AT IS NOT NULL AND (FACT_TYPE='EXPERIENCE' OR FACT_TYPE='WORLD')) THEN BANK_ID END",
+        ),
+    )
+    state["idx_mu_bank_updated_at"] = (
+        ("TENANT", "TENANT", "MEMORY_UNITS", "BANK_ID", "ASC", ""),
+        ("TENANT", "TENANT", "MEMORY_UNITS", "SYS_NC00032$", "DESC", "SYS_EXTRACT_UTC(UPDATED_AT)"),
+    )
     mod._oracle_downgrade()
     assert executed == []
 
-    # ...and must fail loudly on upgrade instead of silently accepting a mismatched index.
-    with pytest.raises(RuntimeError, match="Unexpected existing definition"):
+    # 4. Same-name index on another table must be detected and fail upgrade (no silent ORA-00955 swallow).
+    state["idx_mu_bank_updated_at"] = (("TENANT", "TENANT", "OTHER_TABLE", "BANK_ID", "ASC", ""),)
+    with pytest.raises(RuntimeError, match="Unexpected definition"):
+        mod._oracle_upgrade()
+    assert executed == []
+
+    # 5. If CREATE swallows ORA-01408/ORA-00955 and fails to materialize the expected index, post-CREATE check fails.
+    state.clear()
+    monkeypatch.setattr(mod, "_oracle_exec_ignoring", lambda sql, *_codes: executed.append(sql))
+    with pytest.raises(RuntimeError, match="Unexpected definition"):
         mod._oracle_upgrade()
