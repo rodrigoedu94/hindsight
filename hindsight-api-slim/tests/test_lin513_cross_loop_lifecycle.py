@@ -643,3 +643,46 @@ async def test_owner_loop_close_failure_escalates_and_retains_pending_on_total_f
         assert len(emb._client._pending_close_pools) == 0
     finally:
         _shutdown_stopped_loop(owner_loop, thread)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_timeout_fallbacks_on_blocked_owner_deduplicate_force_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex: two concurrent closes on a blocked owner loop run fallback force=True once."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+
+    owner_loop = asyncio.new_event_loop()
+    owner_blocked = threading.Event()
+    release_owner = threading.Event()
+    fb_entered = asyncio.Event()
+    fb_release = asyncio.Event()
+    calls: list[bool] = []
+
+    async def _close_pool(*, force: bool = False) -> None:
+        calls.append(force)
+        if force:
+            fb_entered.set()
+            await fb_release.wait()
+
+    pool = Mock(close=AsyncMock(side_effect=_close_pool))
+    client = Mock(_pool_close_handles={})
+    thread = _start_loop_thread(owner_loop)
+    try:
+        owner_loop.call_soon_threadsafe(lambda: (owner_blocked.set(), release_owner.wait(timeout=3.0)))
+        assert await asyncio.to_thread(owner_blocked.wait, 2.0)
+
+        t1 = asyncio.create_task(pl._close_pool_on_owner_loop(owner_loop, pool, force=False, client=client))
+        t2 = asyncio.create_task(pl._close_pool_on_owner_loop(owner_loop, pool, force=False, client=client))
+        await asyncio.wait_for(fb_entered.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+        assert calls == [True]
+
+        fb_release.set()
+        results = await asyncio.gather(t1, t2)
+        assert results == [True, True]
+        assert calls == [True]
+    finally:
+        release_owner.set()
+        fb_release.set()
+        _shutdown_stopped_loop(owner_loop, thread)

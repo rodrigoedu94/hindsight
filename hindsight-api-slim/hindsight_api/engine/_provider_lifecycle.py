@@ -531,21 +531,21 @@ class _PoolCloseHandle:
             return done_fut.exception()
         return None
 
-    def _should_escalate_on_done(self, done_fut: concurrent.futures.Future[Any]) -> bool:
-        if done_fut.cancelled():
-            return self.claim_on_cancel()
-        exc = self._read_future_exception(done_fut)
-        if exc is None:
-            return False
-        logger.warning("Error closing Oracle connection pool on owner loop: %s", exc)
-        return self.claim_on_cancel()
+    def _handle_failed_owner_future(self, exc: BaseException | None) -> None:
+        if exc is not None:
+            logger.warning("Error closing Oracle connection pool on owner loop: %s", exc)
+        if self.claim_on_cancel():
+            self.dispatch_fallback()
 
     def on_owner_future_done(self, done_fut: concurrent.futures.Future[Any]) -> None:
-        if self._should_escalate_on_done(done_fut):
-            self.dispatch_fallback()
+        if done_fut.cancelled():
+            self._handle_failed_owner_future(None)
             return
-        exc = None if done_fut.cancelled() else self._read_future_exception(done_fut)
-        self.finish(completed=exc is None and not done_fut.cancelled())
+        exc = self._read_future_exception(done_fut)
+        if exc is not None:
+            self._handle_failed_owner_future(exc)
+            return
+        self.finish(completed=True)
 
     def _should_force_close_now(self, owner_loop: asyncio.AbstractEventLoop) -> bool:
         if self.claim_on_timeout():
