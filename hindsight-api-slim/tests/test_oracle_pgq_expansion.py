@@ -100,10 +100,15 @@ async def test_expand_observations_pgq_uses_derived_from_and_guards_empty(max_ho
     assert len(rows.entity) == 1 and len(rows.semantic) == 1 and len(rows.causal) == 1
     sql, seeds, budget, *bounds = conn.fetch.await_args.args
     assert (seeds, budget, bounds) == (["seed-obs-1"], 15, window.params)
-    # obs_top + sem_scores + causal_scores each isolate memory_units through IDX_MU_ID_FT_UPD.
-    assert sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
-    assert sql.count("mu.updated_at > CAST($3 AS TIMESTAMP WITH TIME ZONE)") == 3
-    assert sql.count("mu.updated_at < CAST($4 AS TIMESTAMP WITH TIME ZONE)") == 3
+    # obs_top isolates memory_units through FBI IDX_MU_ID_FT_UPD (unhinted SYS_EXTRACT_UTC inline view),
+    # while sem_scores / causal_scores keep dst.updated_at inside GRAPH_TABLE.
+    assert "INDEX_FFS(" not in sql
+    assert "NO_MERGE" not in sql
+    assert sql.count("SELECT m.id") == 1
+    assert sql.count("SYS_EXTRACT_UTC(m.updated_at) > SYS_EXTRACT_UTC(CAST($3 AS TIMESTAMP WITH TIME ZONE))") == 1
+    assert sql.count("SYS_EXTRACT_UTC(m.updated_at) < SYS_EXTRACT_UTC(CAST($4 AS TIMESTAMP WITH TIME ZONE))") == 1
+    assert "dst.updated_at > CAST($3 AS TIMESTAMP WITH TIME ZONE)" in sql
+    assert "dst.updated_at < CAST($4 AS TIMESTAMP WITH TIME ZONE)" in sql
     assert "-[d IS derived_from]->" in sql
     assert "-[m1 IS mentions]-> (e IS entity)" in sql
     # The last hop back to observations reads observation_sources by source_id.
@@ -624,7 +629,14 @@ async def test_pgq_index_only_isolation_and_post_topk_bank_defense(monkeypatch):
     try:
         await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops, created_after=t0, created_before=t1)
         obs_sql, *obs_args = conn.fetch.await_args.args
-        assert obs_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
+        assert "INDEX_FFS(" not in obs_sql and "NO_MERGE" not in obs_sql
+        assert obs_sql.count("SELECT m.id") == 1
+        assert (
+            obs_sql.count("SYS_EXTRACT_UTC(m.updated_at) > SYS_EXTRACT_UTC(CAST($3 AS TIMESTAMP WITH TIME ZONE))") == 1
+        )
+        assert (
+            obs_sql.count("SYS_EXTRACT_UTC(m.updated_at) < SYS_EXTRACT_UTC(CAST($4 AS TIMESTAMP WITH TIME ZONE))") == 1
+        )
         assert obs_sql.count("WHERE mu.bank_id = $5") == 3
         assert isinstance(obs_args[-1], OracleLiteralStr) and str(obs_args[-1]) == uuid_bank
         rewritten, _, _ = _rewrite_pg_to_oracle(obs_sql)
@@ -635,9 +647,16 @@ async def test_pgq_index_only_isolation_and_post_topk_bank_defense(monkeypatch):
 
         await retriever._expand_combined(conn, [uuid.uuid4()], "world", 15, ops=ops, created_after=t0)
         comb_sql, *comb_args = conn.fetch.await_args.args
-        assert comb_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
+        assert "INDEX_FFS(" not in comb_sql and "NO_MERGE" not in comb_sql
+        assert "dst.updated_at > CAST($4 AS TIMESTAMP WITH TIME ZONE)" in comb_sql
         assert comb_sql.count("WHERE mu.bank_id = $5") == 3
         assert isinstance(comb_args[-1], OracleLiteralStr)
+
+        # Unbounded window omits SYS_EXTRACT_UTC predicates completely.
+        await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops)
+        unbounded_sql, *_ = conn.fetch.await_args.args
+        assert unbounded_sql.count("SELECT m.id") == 1
+        assert "SYS_EXTRACT_UTC" not in unbounded_sql
     finally:
         ora_le._PGQ_ACTIVE_BANK_ID.reset(bank_tok)
 
@@ -671,7 +690,8 @@ async def test_pgq_slim_recall_bank_defense_and_retrieve_context_reset(monkeypat
         configure_oracle_slim_recall(dummy_pool, tags=None, tag_groups=None, tags_match="any")
         await retriever._expand_observations(conn, [uuid.uuid4()], 20, ops=ops, created_after=t0, created_before=t1)
         slim_sql, *slim_args = conn.fetch.await_args.args
-        assert slim_sql.count("/*+ NO_MERGE INDEX_FFS(mu IDX_MU_ID_FT_UPD) */") == 3
+        assert slim_sql.count("SELECT m.id") == 1
+        assert "INDEX_FFS(" not in slim_sql and "NO_MERGE" not in slim_sql
         assert "WHERE mu.bank_id" not in slim_sql
         assert len(slim_args) == 4
 

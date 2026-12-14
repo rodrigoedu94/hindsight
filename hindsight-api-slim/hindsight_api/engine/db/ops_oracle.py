@@ -597,9 +597,10 @@ class OracleOps(DataAccessOps):
         # swept as orphans while the memory sat archived — and only what is
         # actually posted may be credited, so the surviving set is read first
         # and drives both writes.
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows = await conn.fetch(
             f"SELECT id FROM {entities_table} WHERE bank_id = $1 AND id = ANY($2::uuid[])",
-            bank_id,
+            lit_bank_id,
             entity_ids,
         )
         survivors = sorted(str(row["id"]) for row in rows)
@@ -616,7 +617,7 @@ class OracleOps(DataAccessOps):
         )
         await conn.executemany(
             f"UPDATE {entities_table} SET mention_count = mention_count + 1 WHERE id = $1 AND bank_id = $2",
-            [(eid, bank_id) for eid in survivors],
+            [(eid, lit_bank_id) for eid in survivors],
         )
         return len(survivors)
 
@@ -629,6 +630,7 @@ class OracleOps(DataAccessOps):
     ) -> list:
         # Two-step claim, same as claim_graph_maintenance_batch: Oracle's
         # DELETE ... RETURNING doesn't accept a multi-row subquery.
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows = await conn.fetch(
             f"""
             SELECT entity_id FROM {table}
@@ -636,14 +638,14 @@ class OracleOps(DataAccessOps):
             ORDER BY enqueued_at
             FETCH FIRST $2 ROWS ONLY
             """,
-            bank_id,
+            lit_bank_id,
             limit,
         )
         claimed = sorted(str(row["entity_id"]) for row in rows)
         if claimed:
             await conn.executemany(
                 f"DELETE FROM {table} WHERE bank_id = $1 AND entity_id = $2",
-                [(bank_id, eid) for eid in claimed],
+                [(lit_bank_id, eid) for eid in claimed],
             )
         return claimed
 
@@ -667,7 +669,7 @@ class OracleOps(DataAccessOps):
               AND id = ANY($2::uuid[])
               AND id NOT IN (SELECT DISTINCT entity_id FROM {ue_table})
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             entity_ids,
         )
         return int(deleted.split()[-1]) if isinstance(deleted, str) and deleted.startswith("DELETE") else 0

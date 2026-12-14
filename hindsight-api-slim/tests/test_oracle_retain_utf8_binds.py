@@ -215,3 +215,27 @@ async def test_links_queue_and_worker_ops_keep_bank_and_keys_literal() -> None:
 
     await ops.fetch_foldable_retain_peers(conn, "async_operations", _UUID_BANK, _UUID_NON_UTF8, 5)
     assert conn.single_calls[-1][1][:2] == (_UUID_BANK, _UUID_NON_UTF8)
+
+
+@pytest.mark.asyncio
+async def test_entity_maintenance_ops_keep_uuid_bank_id_literal() -> None:
+    """Posting restoration, recount claiming, and orphan pruning bind UUID-shaped bank_id as str."""
+    conn = _RecordingOracleConn(fetch_rows=[{"id": _UUID_ENTITY, "entity_id": _UUID_ENTITY}])
+    ops = OracleOps()
+
+    restored = await ops.restore_entity_postings(
+        conn, "unit_entities", "entities", _UUID_BANK, _UUID_UNIT_A, [_UUID_ENTITY]
+    )
+    assert restored == 1
+    assert conn.single_calls[-1][1][0] == _UUID_BANK
+    assert conn.batch_calls[-1][1][0]["1"] == uuid.UUID(_UUID_ENTITY).bytes
+    assert conn.batch_calls[-1][1][0]["2"] == _UUID_BANK
+
+    claimed = await ops.claim_entity_maintenance_batch(conn, "entity_recount_queue", _UUID_BANK, 10)
+    assert claimed == [_UUID_ENTITY]
+    assert conn.single_calls[-1][1][0] == _UUID_BANK
+    assert conn.batch_calls[-1][1][0]["1"] == _UUID_BANK
+    assert conn.batch_calls[-1][1][0]["2"] == uuid.UUID(_UUID_ENTITY).bytes
+
+    await ops.prune_orphan_entities(conn, "entities", "unit_entities", _UUID_BANK, [_UUID_ENTITY])
+    assert conn.single_calls[-1][1][0] == _UUID_BANK

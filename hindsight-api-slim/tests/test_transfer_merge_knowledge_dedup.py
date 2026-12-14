@@ -51,6 +51,7 @@ class _MergeRunSpec:
     archive: bytes
     oracle: bool
     embed_mock: AsyncMock
+    preserve_refresh_cron: bool = False
 
 
 @dataclass
@@ -60,6 +61,7 @@ class _InMemoryKnowledgeDB:
     pages: list[dict[str, Any]] = field(default_factory=list)
     mental_models: list[dict[str, Any]] = field(default_factory=list)
     updated_embeddings: list[tuple[str, str]] = field(default_factory=list)
+    locked_banks: list[str] = field(default_factory=list)
 
     def seed_page(self, spec: _PageSeed) -> dict[str, Any]:
         pid = spec.page_id or f"kp-{uuid.uuid4().hex[:12]}"
@@ -151,12 +153,26 @@ class _FakeConn:
     def _exists_in_other_bank(self, page_id: str, bank_id: str) -> bool:
         return any(p["id"] == page_id and p["bank_id"] != bank_id for p in self._db.pages)
 
+    async def fetchrow(self, sql: str, *args: Any) -> dict[str, Any] | None:
+        low = sql.lower()
+        if "banks" in low and "for no key update" in low:
+            self._db.locked_banks.append(str(args[0]))
+            return {"bank_id": str(args[0])}
+        raise AssertionError(f"Unexpected fetchrow SQL: {sql}")
+
+    def _execute_insert_model(self, sql: str, args: tuple[Any, ...]) -> str:
+        cols_part = sql.split("(", 1)[1].split(")", 1)[0]
+        cols = [c.strip().strip('"').lower() for c in cols_part.split(",")]
+        return "INSERT 0 1" if self._insert_model(dict(zip(cols, args, strict=True))) else "INSERT 0 0"
+
     async def execute(self, sql: str, *args: Any) -> str:
         low = sql.lower()
         if "update" in low and "mental_models" in low:
             self._db.updated_embeddings.append((str(args[0]), str(args[1])))
             return "UPDATE 1"
-        if "insert into" in low and "knowledge_pages" in low:
+        if "mental_models" in low:
+            return self._execute_insert_model(sql, args)
+        if "knowledge_pages" in low:
             return self._insert_page(args)
         raise AssertionError(f"Unexpected execute SQL: {sql}")
 
@@ -168,11 +184,12 @@ class _FakeConn:
         for values in rows:
             self._insert_model(dict(zip(cols, values, strict=True)))
 
-    def _insert_model(self, record: dict[str, Any]) -> None:
+    def _insert_model(self, record: dict[str, Any]) -> bool:
         key = (str(record["bank_id"]), str(record["id"]))
         if any((str(m["bank_id"]), str(m["id"])) == key for m in self._db.mental_models):
-            return
+            return False
         self._db.mental_models.append({k: str(v) if v is not None else None for k, v in record.items()})
+        return True
 
     def _conflicts_pg_unique_page(self, bank_id: str, parent_id: str | None, name: str) -> bool:
         canon = (bank_id, parent_id or "", name.lower())
@@ -397,6 +414,7 @@ async def _run_merge(db: _InMemoryKnowledgeDB, spec: _MergeRunSpec) -> importer.
             format_date_fn=lambda _d: "",
             bank_id=spec.bank_id,
             archive=spec.archive,
+            preserve_refresh_cron=spec.preserve_refresh_cron,
         )
 
 
@@ -464,7 +482,8 @@ async def test_merge_preserves_custom_pages_folders_and_standalone_models_and_is
     assert deploy_node["id"] != "kp-src-deploy"
     assert len(dst_pages) == 8
     assert len(db.models_for("ecossistema-ia")) == 8
-    assert len(db.crons_for("ecossistema-ia")) == 6
+    # Default preserve_refresh_cron=False strips cloned source crons on mode=merge.
+    assert len(db.crons_for("ecossistema-ia")) == 5
 
     embed_mock.reset_mock()
     second = await _run_merge(
@@ -477,7 +496,7 @@ async def test_merge_preserves_custom_pages_folders_and_standalone_models_and_is
     )
     assert len(db.pages_for("ecossistema-ia")) == 8
     assert len(db.models_for("ecossistema-ia")) == 8
-    assert len(db.crons_for("ecossistema-ia")) == 6
+    assert len(db.crons_for("ecossistema-ia")) == 5
     embed_mock.assert_not_awaited()
 
 
@@ -566,6 +585,6 @@ async def test_merge_into_empty_target_reports_standalone_and_page_backing_count
     )
     assert len(db.pages_for("fresh")) == 1
     assert len(db.models_for("fresh")) == 2
-    assert len(db.crons_for("fresh")) == 1
+    assert len(db.crons_for("fresh")) == 0
     assert embed_mock.await_count == 1
     assert len(embed_mock.await_args.args[1]) == 2
