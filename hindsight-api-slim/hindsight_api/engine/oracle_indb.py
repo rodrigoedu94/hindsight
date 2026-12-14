@@ -68,6 +68,7 @@ ORACLE_EMBED_MAX_BYTES = 32000
 # Conservative default (2 rerank + 1 embed = 3 warmed sessions) fits comfortably
 # within Oracle Always Free's 30-session limit alongside the primary DB pool.
 _MAX_AUTO_PREWARM_SESSIONS = 2
+_AUTO_PREWARM_SENTINEL = -1
 _DEFAULT_PREWARM_ACQUIRE_TIMEOUT = 30.0
 
 
@@ -86,11 +87,7 @@ def _resolve_indb_statement_cache_size() -> int:
     from ..config import get_config
 
     configured = getattr(get_config(), "oracle_statement_cache_size", None)
-    if isinstance(configured, bool):
-        return 50
-    if not isinstance(configured, int):
-        return 50
-    return configured if configured > 0 else 50
+    return configured if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0 else 50
 
 
 class OracleInDbClient:
@@ -109,8 +106,11 @@ class OracleInDbClient:
         self.schema = schema if schema and schema.lower() != "public" else None
         self.max_concurrent = max(1, max_concurrent)
         self.pool_key = spec.pool_key
-        self.min_sessions = max(1, spec.min_sessions)
-        self._pool_cache_key = f"{database_url}\0{spec.pool_key}" if spec.pool_key else database_url
+        resolved = spec.resolve(database_url, self.max_concurrent)
+        self.min_sessions = resolved.min_sessions
+        self._pool_min = resolved.min_sessions
+        self._pool_max = resolved.max_sessions
+        self._pool_cache_key = resolved.pool_cache_key
         self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
         self._default_schema: str | None = None
 
@@ -128,22 +128,19 @@ class OracleInDbClient:
                 return pools[self._pool_cache_key]
             oracledb = _import_oracledb()
             kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
-            stmtcachesize = _resolve_indb_statement_cache_size()
-            pool_max = max(self.min_sessions, self.max_concurrent) if self.pool_key else max(4, self.max_concurrent)
-            pool_min = min(self.min_sessions, pool_max)
             pool = oracledb.create_pool_async(
                 **kwargs,
-                min=pool_min,
-                max=pool_max,
-                stmtcachesize=stmtcachesize,
+                min=self._pool_min,
+                max=self._pool_max,
+                stmtcachesize=_resolve_indb_statement_cache_size(),
             )
             pools[self._pool_cache_key] = pool
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             logger.info(
                 "OracleInDbClient: created async pool (key=%s, min=%d, max=%d)",
                 self.pool_key or "default",
-                pool_min,
-                pool_max,
+                self._pool_min,
+                self._pool_max,
             )
             return pool
 
@@ -430,7 +427,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         max_chars: int = 4000,
         timeout: float = 60.0,
         query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
-        prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
+        prewarm_sessions: int | None = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
         sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
         outputs_raw_logits: bool | None = None,
     ) -> None:
@@ -442,7 +439,11 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self.max_chars = max(1, max_chars)
         self.timeout = timeout
         self.query_focus_window = query_focus_window
-        self.prewarm_sessions = max(0, prewarm_sessions)
+        # Sentinel -1 (or None / any negative value) means automatic prewarm sizing;
+        # explicit 0 disables prewarming instead of falling back to auto.
+        self.prewarm_sessions = (
+            _AUTO_PREWARM_SENTINEL if prewarm_sessions is None or prewarm_sessions < 0 else prewarm_sessions
+        )
         self.sigmoid_temperature = float(sigmoid_temperature)
         # Output semantics: True=raw logits, False=[0,1] probs, None=latch True on finite out-of-range.
         self.outputs_raw_logits: bool | None = outputs_raw_logits
@@ -454,8 +455,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
                 schema=schema,
                 max_concurrent=self.max_concurrent,
                 pool_spec=OraclePoolSpec(
-                    pool_key=f"rerank:{self.model_name}",
-                    min_sessions=self._target_prewarm_sessions(),
+                    pool_key=f"rerank:{self.model_name}", min_sessions=self._target_prewarm_sessions()
                 ),
             )
             if database_url
@@ -465,6 +465,8 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self._initialized = False
 
     def _target_prewarm_sessions(self) -> int:
+        if self.prewarm_sessions == 0:
+            return 0
         if self.prewarm_sessions > 0:
             return min(self.prewarm_sessions, self.max_concurrent)
         return min(self.max_concurrent, _MAX_AUTO_PREWARM_SESSIONS)
@@ -481,7 +483,9 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
 
     async def _maybe_prewarm(self, probe_sql: str, probe_params: dict[str, Any]) -> int:
         target = self._target_prewarm_sessions()
-        if target <= 1 or not isinstance(self._client, OracleInDbClient):
+        if target <= 0 or not isinstance(self._client, OracleInDbClient):
+            return 0
+        if target == 1:
             return 1
         return await self._client.prewarm_sessions(target, probe_sql, probe_params, timeout=self.timeout)
 

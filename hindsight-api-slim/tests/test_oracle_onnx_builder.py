@@ -210,9 +210,7 @@ def test_staged_upload_preserves_target_on_failure_and_promotes_on_success(tmp_p
     ]
 
 
-def test_promotion_failure_drops_and_logs_staging_model(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_promotion_failure_drops_and_logs_staging_model(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """LIN-513 #3: promotion failure (load or probe) drops staging and logs staging name on error."""
     import logging
 

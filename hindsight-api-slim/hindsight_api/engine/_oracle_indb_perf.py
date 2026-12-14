@@ -609,11 +609,32 @@ def _cap_prewarm_target(requested: int, pool: Any) -> int:
 
 
 @dataclass(frozen=True, slots=True)
+class ResolvedOraclePool:
+    """Resolved pool sizing and cache key for one :class:`OracleInDbClient`."""
+
+    min_sessions: int
+    max_sessions: int
+    pool_cache_key: str
+
+
+@dataclass(frozen=True, slots=True)
 class OraclePoolSpec:
     """Pool isolation and sizing parameters for an :class:`OracleInDbClient`."""
 
     pool_key: str | None = None
     min_sessions: int = 1
+
+    def resolve(self, database_url: str, max_concurrent: int) -> ResolvedOraclePool:
+        """Compute bounded pool sizing and a sizing-aware cache key."""
+        min_sess = max(1, self.min_sessions)
+        max_sess = max(min_sess, max_concurrent) if self.pool_key else max(4, max_concurrent)
+        bounded_min = min(min_sess, max_sess)
+        base_key = f"{database_url}\0{self.pool_key}" if self.pool_key else database_url
+        return ResolvedOraclePool(
+            min_sessions=bounded_min,
+            max_sessions=max_sess,
+            pool_cache_key=f"{base_key}\0{bounded_min}:{max_sess}",
+        )
 
 
 @dataclass(frozen=True, slots=True)

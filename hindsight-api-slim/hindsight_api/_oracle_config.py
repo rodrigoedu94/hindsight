@@ -48,7 +48,8 @@ DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT = 4
 DEFAULT_RERANKER_ORACLE_MAX_CHARS = 4000
 DEFAULT_RERANKER_ORACLE_TIMEOUT = 60.0
 DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW = True
-DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS = 0
+# -1 selects automatic prewarm (min(max_concurrent, 2)); explicit 0 disables prewarming.
+DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS = -1
 # Temperature scaling for Oracle in-DB cross-encoder logits (e.g. HS_RERANK_1):
 # T=3.5 prevents +3.5..+7.0 logits from saturating at 0.97..0.999 where recency
 # boosts can override semantic ranking while keeping strict monotonicity.
