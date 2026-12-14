@@ -286,26 +286,111 @@ def test_finalizer_closes_oracle_pool_after_owner_loop_closed() -> None:
 
 
 def test_finalizer_works_with_model_call_extension_enabled(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LIN-513 Kilo warning: MODEL_CALL extension + DefaultExtensionContext must not pin unclosed MemoryEngine."""
+    """LIN-513 Kilo warning: real load_extension(MODEL_CALL) sets _ext_ctx without pinning MemoryEngine."""
+    import sys
+
     from hindsight_api.extensions.model_call import ModelCall, ModelCallExtension
 
     class _DummyModelCallExt(ModelCallExtension):
         def record(self, call: ModelCall) -> None:
             pass
 
+    mod_name = "_lin513_dummy_model_call_ext"
+    dummy_mod = types.ModuleType(mod_name)
+    dummy_mod._DummyModelCallExt = _DummyModelCallExt  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod_name, dummy_mod)
+    monkeypatch.setenv("HINDSIGHT_API_MODEL_CALL_EXTENSION", f"{mod_name}:_DummyModelCallExt")
+
     provider = Mock(spec=["aclose"], aclose=AsyncMock())
-    monkeypatch.setenv("HINDSIGHT_API_MODEL_CALL_EXTENSION", f"{__name__}:_DummyModelCallExt")
-    with patch("hindsight_api.engine.memory_engine.load_extension", side_effect=[None, _DummyModelCallExt({}), None]):
-        engine = MemoryEngine(
-            db_url="postgresql://localhost/hindsight_test",
-            memory_llm_provider="none",
-            embeddings=provider,
-            skip_llm_verification=True,
-        )
+    engine = MemoryEngine(
+        db_url="postgresql://localhost/hindsight_test",
+        memory_llm_provider="none",
+        embeddings=provider,
+        skip_llm_verification=True,
+    )
     mc_rec = engine._model_call_recorder
     assert mc_rec is not None and mc_rec in get_span_recorder()._recorders
+    assert engine._model_call_extension is not None
+    assert engine._model_call_extension.context.get_memory_engine() is engine
+    ext_ctx = engine._ext_ctx
 
     del engine
     gc.collect()
     assert provider.aclose.await_count == 1
     assert mc_rec not in get_span_recorder()._recorders
+    with pytest.raises(RuntimeError, match="Memory engine not configured"):
+        ext_ctx.get_memory_engine()
+
+
+@pytest.mark.asyncio
+async def test_consecutive_gc_before_tick_closes_shared_provider_once() -> None:
+    """LIN-513 adversarial: discarding two consecutive engines before loop yield calls aclose() once."""
+    provider = Mock(spec=["aclose"], aclose=AsyncMock())
+
+    def make_engine() -> MemoryEngine:
+        return MemoryEngine(
+            db_url="postgresql://localhost/hindsight_test",
+            memory_llm_provider="none",
+            embeddings=provider,
+            skip_llm_verification=True,
+        )
+
+    e1 = make_engine()
+    del e1
+    gc.collect()
+    e2 = make_engine()
+    del e2
+    gc.collect()
+    await asyncio.sleep(0)
+    assert provider.aclose.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_finalizer_closes_oracle_pool_created_on_other_running_loop() -> None:
+    """LIN-513 adversarial: pool acquired on another thread's active loop is closed when engine is GC'd."""
+    import threading
+
+    pool_closed = threading.Event()
+
+    async def close_pool(*, force: bool = False) -> None:
+        pool_closed.set()
+
+    pool = Mock(close=AsyncMock(side_effect=close_pool))
+    ready = threading.Event()
+    other_loop_holder: list[asyncio.AbstractEventLoop] = []
+
+    def run_other_loop() -> None:
+        lp = asyncio.new_event_loop()
+        other_loop_holder.append(lp)
+        ready.set()
+        lp.run_forever()
+        lp.close()
+
+    thread = threading.Thread(target=run_other_loop, daemon=True)
+    thread.start()
+    ready.wait(timeout=2.0)
+    other_loop = other_loop_holder[0]
+    try:
+        emb = OracleInDbEmbeddings(
+            database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_EMBED_OTHER_LOOP"
+        )
+        with patch.object(oracle_indb, "_import_oracledb") as mock_oracle:
+            mock_oracle.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), other_loop))
+
+        engine = MemoryEngine(
+            db_url="postgresql://localhost/hindsight_test",
+            memory_llm_provider="none",
+            embeddings=emb,
+            skip_llm_verification=True,
+        )
+        del engine
+        gc.collect()
+        await asyncio.wait_for(asyncio.to_thread(pool_closed.wait, 2.0), timeout=3.0)
+        await asyncio.sleep(0)
+        assert pool.close.await_count == 1
+        assert other_loop not in oracle_indb._loop_pools
+    finally:
+        other_loop.call_soon_threadsafe(other_loop.stop)
+        thread.join(timeout=2.0)

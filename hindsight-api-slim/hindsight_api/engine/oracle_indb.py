@@ -30,11 +30,10 @@ from ._oracle_indb_perf import (
     QueryEmbeddingCache,
     _call_if_present,
     _cap_prewarm_target,
-    _close_pool_safely,
+    _close_client_loop_pools,
     _loop_pools,
     _pool_init_locks,
     _pool_prewarm_locks,
-    _pop_loop_pool,
     _PrewarmProbe,
     _raise_prewarm_release_outcome,
     _track_loop_pool_user,
@@ -150,17 +149,8 @@ class OracleInDbClient:
             return pool
 
     async def aclose(self, *, force: bool = False) -> None:
-        """Close and deregister this client's pool on the running loop and any closed owner loops."""
-        running_loop = asyncio.get_running_loop()
-        self._pool_loops.discard(running_loop)
-        pool = _pop_loop_pool(running_loop, self._pool_cache_key, self)
-        if pool is not None:
-            await _close_pool_safely(pool, force=force)
-        for closed_loop in [lp for lp in list(self._pool_loops) if lp is not running_loop and lp.is_closed()]:
-            self._pool_loops.discard(closed_loop)
-            stale_pool = _pop_loop_pool(closed_loop, self._pool_cache_key, self)
-            if stale_pool is not None:
-                await _close_pool_safely(stale_pool, force=True)
+        """Close and deregister this client's pool on the running loop and any tracked owner loops."""
+        await _close_client_loop_pools(asyncio.get_running_loop(), self, force=force)
 
     async def _resolve_default_schema(self, conn: Any) -> str:
         if self._default_schema is None:

@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 _provider_refcounts_lock = threading.Lock()
 _provider_refcounts: dict[int, int] = {}
+_scheduled_close_ids: set[int] = set()
+_closing_provider_ids: set[int] = set()
 _pending_close_lock = threading.Lock()
 _pending_close_tasks: set[asyncio.Task[Any]] = set()
 _pending_close_futures: set[concurrent.futures.Future[Any]] = set()
@@ -44,9 +46,34 @@ def current_loop_ref() -> weakref.ReferenceType[asyncio.AbstractEventLoop] | Non
     return weakref.ref(loop) if loop is not None else None
 
 
-def _is_provider_referenced(provider: Any) -> bool:
+def _reserve_scheduled_close(targets: list[Any]) -> list[Any]:
+    claimed: list[Any] = []
     with _provider_refcounts_lock:
-        return _provider_refcounts.get(id(provider), 0) > 0
+        for target in targets:
+            pid = id(target)
+            if _provider_refcounts.get(pid, 0) > 0:
+                continue
+            if pid in _scheduled_close_ids or pid in _closing_provider_ids:
+                continue
+            _scheduled_close_ids.add(pid)
+            claimed.append(target)
+    return claimed
+
+
+def _claim_target_for_close(target: Any) -> bool:
+    pid = id(target)
+    with _provider_refcounts_lock:
+        _scheduled_close_ids.discard(pid)
+        if _provider_refcounts.get(pid, 0) > 0 or pid in _closing_provider_ids:
+            return False
+        _closing_provider_ids.add(pid)
+        return True
+
+
+def _finish_target_close(target: Any) -> None:
+    pid = id(target)
+    with _provider_refcounts_lock:
+        _closing_provider_ids.discard(pid)
 
 
 def register_provider_refs(providers: list[Any]) -> ProviderRefState:
@@ -100,12 +127,10 @@ def release_provider_refs(state: ProviderRefState) -> list[Any]:
 
 
 async def close_provider_targets(targets: list[Any]) -> None:
-    """Await ``aclose()`` on unreferenced *targets*, skipping any re-acquired provider."""
+    """Await ``aclose()`` on unreferenced *targets*, skipping any re-acquired or already-closing provider."""
     for target in targets:
-        if _is_provider_referenced(target):
-            continue
         aclose_fn = getattr(target, "aclose", None)
-        if not callable(aclose_fn):
+        if not callable(aclose_fn) or not _claim_target_for_close(target):
             continue
         try:
             result = aclose_fn()
@@ -113,14 +138,16 @@ async def close_provider_targets(targets: list[Any]) -> None:
                 await result
         except Exception as exc:
             logger.warning("Error closing model provider %s: %s", type(target).__name__, exc)
+        finally:
+            _finish_target_close(target)
 
 
 def _close_sync_targets(targets: list[Any]) -> None:
     for target in targets:
-        if _is_provider_referenced(target):
-            continue
         aclose_fn = getattr(target, "aclose", None)
         if not callable(aclose_fn) or inspect.iscoroutinefunction(aclose_fn):
+            continue
+        if not _claim_target_for_close(target):
             continue
         try:
             result = aclose_fn()
@@ -128,6 +155,8 @@ def _close_sync_targets(targets: list[Any]) -> None:
                 result.close()
         except Exception as exc:
             logger.warning("Error closing model provider %s: %s", type(target).__name__, exc)
+        finally:
+            _finish_target_close(target)
 
 
 def _track_task(task: asyncio.Task[Any]) -> None:
@@ -163,18 +192,20 @@ def _schedule_on_running_loop(
     owner_loop: asyncio.AbstractEventLoop | None,
     running_loop: asyncio.AbstractEventLoop | None,
 ) -> bool:
-    if _is_usable_running_loop(owner_loop):
-        assert owner_loop is not None
-        if running_loop is owner_loop:
-            _track_task(owner_loop.create_task(close_provider_targets(closable)))
-        else:
-            _track_future(asyncio.run_coroutine_threadsafe(close_provider_targets(closable), owner_loop))
+    target_loop = owner_loop if _is_usable_running_loop(owner_loop) else None
+    if target_loop is None and _is_usable_running_loop(running_loop):
+        target_loop = running_loop
+    if target_loop is None:
+        return False
+
+    reserved = _reserve_scheduled_close(closable)
+    if not reserved:
         return True
-    if _is_usable_running_loop(running_loop):
-        assert running_loop is not None
-        _track_task(running_loop.create_task(close_provider_targets(closable)))
-        return True
-    return False
+    if running_loop is target_loop:
+        _track_task(target_loop.create_task(close_provider_targets(reserved)))
+    else:
+        _track_future(asyncio.run_coroutine_threadsafe(close_provider_targets(reserved), target_loop))
+    return True
 
 
 def _close_with_ephemeral_or_idle_loop(

@@ -591,6 +591,32 @@ async def _close_pool_safely(pool: Any, *, force: bool = False) -> None:
         await close_fn()
 
 
+async def _close_client_loop_pools(
+    running_loop: asyncio.AbstractEventLoop,
+    client: Any,
+    *,
+    force: bool = False,
+) -> None:
+    """Close *client*'s pool on *running_loop* and any other tracked loops."""
+    pool_loops = client._pool_loops
+    pool_cache_key = client._pool_cache_key
+    pool_loops.discard(running_loop)
+    pool = _pop_loop_pool(running_loop, pool_cache_key, client)
+    if pool is not None:
+        await _close_pool_safely(pool, force=force)
+    for other_loop in [lp for lp in list(pool_loops) if lp is not running_loop]:
+        pool_loops.discard(other_loop)
+        stale_pool = _pop_loop_pool(other_loop, pool_cache_key, client)
+        if stale_pool is None:
+            continue
+        if other_loop.is_running() and not other_loop.is_closed():
+            await asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(_close_pool_safely(stale_pool, force=force), other_loop)
+            )
+        else:
+            await _close_pool_safely(stale_pool, force=True)
+
+
 async def close_pools_for_loop(
     loop: asyncio.AbstractEventLoop | None = None,
     *,

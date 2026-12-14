@@ -2,7 +2,7 @@
 
 import weakref
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from hindsight_api.engine.interface import MemoryEngineInterface
@@ -132,16 +132,17 @@ class DefaultExtensionContext(ExtensionContext):
 
         # Prefer getting URL from memory engine (handles pg0 case where URL is set after init)
         db_url = self._database_url
-        if self._memory_engine is not None:
-            engine_url = getattr(self._memory_engine, "db_url", None)
+        engine = self._memory_engine
+        if engine is not None:
+            engine_url = getattr(engine, "db_url", None)
             if engine_url:
                 db_url = engine_url
 
         # Ensure the embedding column dimension matches the model's dimension: migrations
         # create the columns with a default dimension.
         embedding_dimension: int | None = None
-        if self._memory_engine is not None:
-            embeddings = getattr(self._memory_engine, "embeddings", None)
+        if engine is not None:
+            embeddings = getattr(engine, "embeddings", None)
             if embeddings is not None:
                 embedding_dimension = getattr(embeddings, "dimension", None)
 
@@ -180,9 +181,10 @@ class DefaultExtensionContext(ExtensionContext):
 
     def get_memory_engine(self) -> "MemoryEngineInterface":
         """Get the memory engine interface."""
-        if self._memory_engine is None:
+        engine = self._memory_engine
+        if engine is None:
             raise RuntimeError(
                 "Memory engine not configured in ExtensionContext. "
                 "Ensure the context was created with a memory_engine parameter."
             )
-        return self._memory_engine
+        return engine
