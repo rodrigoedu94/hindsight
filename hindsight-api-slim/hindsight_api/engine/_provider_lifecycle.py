@@ -607,14 +607,30 @@ async def _await_existing_pool_handle(
     return handle.completed
 
 
+async def _close_pool_with_escalation(pool: Any, *, force: bool) -> bool:
+    from ._oracle_indb_perf import _close_pool_safely
+
+    try:
+        await _close_pool_safely(pool, force=force)
+        return True
+    except Exception as exc:
+        logger.warning("Error closing Oracle connection pool on current loop: %s", exc)
+        if force:
+            return False
+    try:
+        await _close_pool_safely(pool, force=True)
+        return True
+    except Exception as exc:
+        logger.warning("Error force-closing Oracle connection pool on current loop: %s", exc)
+        return False
+
+
 async def _close_pool_same_loop(
     pool: Any,
     *,
     force: bool,
     client: Any = None,
 ) -> bool:
-    from ._oracle_indb_perf import _close_pool_safely
-
     existing_handle = _get_existing_pool_handle(client, pool)
     if existing_handle is not None and await _await_existing_pool_handle(existing_handle, None, timeout=None):
         return True
@@ -624,8 +640,7 @@ async def _close_pool_same_loop(
         _register_pool_handle(client, pool, handle)
     completed = False
     try:
-        await _close_pool_safely(pool, force=force)
-        completed = True
+        completed = await _close_pool_with_escalation(pool, force=force)
     finally:
         handle.finish(completed=completed)
     return completed

@@ -607,13 +607,15 @@ async def test_retry_during_blocked_fallback_deduplicates_force_close(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("same_loop", [False, True])
 async def test_owner_loop_close_failure_escalates_and_retains_pending_on_total_failure(
     caplog: pytest.LogCaptureFixture,
+    same_loop: bool,
 ) -> None:
-    """LIN-513 Kilo: owner close failure logs, escalates to force-close, and retains pending if all fail."""
+    """LIN-513 Kilo: owner/same-loop close failure logs, escalates to force-close, and retains pending on failure."""
     pl._pending_close_tokens.clear()
-    owner_loop = asyncio.new_event_loop()
-    thread = _start_loop_thread(owner_loop)
+    other_loop = asyncio.new_event_loop()
+    thread = _start_loop_thread(other_loop)
     calls: list[bool] = []
     fail_force = True
 
@@ -623,12 +625,18 @@ async def test_owner_loop_close_failure_escalates_and_retains_pending_on_total_f
             raise RuntimeError(f"boom force={force}")
 
     pool = Mock(close=AsyncMock(side_effect=_failing_close))
+    healthy_pool = Mock(close=AsyncMock())
     try:
         emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_FAIL_ESCALATE")
         with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
             mock_odb.return_value.create_pool_async.return_value = pool
             assert emb._client is not None
-            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), owner_loop))
+            if same_loop:
+                await emb._client._get_pool()
+                mock_odb.return_value.create_pool_async.return_value = healthy_pool
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), other_loop))
+            else:
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), other_loop))
 
         eng = _make_engine(emb)
         with caplog.at_level("WARNING"):
@@ -636,13 +644,15 @@ async def test_owner_loop_close_failure_escalates_and_retains_pending_on_total_f
         assert calls == [False, True]
         assert len(emb._client._pending_close_pools) == 1
         assert "boom force=False" in caplog.text
+        if same_loop:
+            healthy_pool.close.assert_awaited_once_with(force=False)
 
         fail_force = False
         await emb._client.aclose()
         assert calls == [False, True, False, True]
         assert len(emb._client._pending_close_pools) == 0
     finally:
-        _shutdown_stopped_loop(owner_loop, thread)
+        _shutdown_stopped_loop(other_loop, thread)
 
 
 @pytest.mark.asyncio
