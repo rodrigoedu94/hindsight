@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import pytest
 from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from sqlalchemy import create_engine
+from sqlalchemy.dialects import oracle
 
 _MIGRATION_PATH = (
     Path(__file__).resolve().parent.parent
@@ -157,6 +159,25 @@ def test_tags_migration_alembic_operations_dispatches_driver_sql_without_bind_er
     assert len(executed) == 10
     assert any(":NEW.tags_j" in s for s in executed)
     assert any(":NEW.tags_c" in s for s in executed)
+
+
+def test_tags_migration_alembic_offline_sql_mode_succeeds() -> None:
+    mod = _load_tags_migration()
+    buf = io.StringIO()
+    ctx = MigrationContext.configure(
+        dialect=oracle.dialect(),
+        opts={"as_sql": True, "literal_binds": True, "output_buffer": buf},
+    )
+    with Operations.context(ctx):
+        mod.upgrade()
+        mod.downgrade()
+    rendered = buf.getvalue()
+    assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv" in rendered
+    assert "DROP INDEX idx_mu_tags_mv" in rendered
+    assert ":NEW.tags_j" in rendered
+    assert ":NEW.tags_c" in rendered
+    assert "NULL.tags_j" not in rendered
+    assert "NULL.tags_c" not in rendered
 
 
 def test_tags_migration_batch_keyset_and_online_fallback_contract() -> None:

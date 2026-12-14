@@ -133,10 +133,13 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
     up_sql: list[str] = []
     down_sql: list[str] = []
 
-    with patch.object(mod, "op", SimpleNamespace(get_bind=lambda: SimpleNamespace(exec_driver_sql=up_sql.append))):
-        mod._oracle_upgrade()
-    with patch.object(mod, "op", SimpleNamespace(get_bind=lambda: SimpleNamespace(exec_driver_sql=down_sql.append))):
-        mod._oracle_downgrade()
+    fake_ctx = SimpleNamespace(as_sql=False)
+    for fn, sink in ((mod._oracle_upgrade, up_sql), (mod._oracle_downgrade, down_sql)):
+        fake_op = SimpleNamespace(
+            get_context=lambda: fake_ctx, get_bind=lambda s=sink: SimpleNamespace(exec_driver_sql=s.append)
+        )
+        with patch.object(mod, "op", fake_op):
+            fn()
 
     assert len(up_sql) == 5
     for idx, table in enumerate(("documents", "memory_units", "invalidated_memory_units")):

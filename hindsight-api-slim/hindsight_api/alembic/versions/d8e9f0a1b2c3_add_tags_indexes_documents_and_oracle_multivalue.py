@@ -328,17 +328,25 @@ def _pg_downgrade() -> None:
         op.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {schema}{_PG_INDEX_NAME}")
 
 
+def _exec_oracle_sql(sql: str) -> None:
+    ctx = op.get_context()
+    if ctx.as_sql:
+        sep = getattr(ctx.impl, "batch_separator", "/") or "/"
+        ctx.impl.static_output(f"{sql.strip()}\n{sep}")
+    else:
+        op.get_bind().exec_driver_sql(sql)
+
+
 def _oracle_upgrade() -> None:
-    bind = op.get_bind()
     for table_name in _ORACLE_TAG_TABLES:
-        bind.exec_driver_sql(_oracle_convert_tags_to_json_plsql(table_name))
-    bind.exec_driver_sql(
+        _exec_oracle_sql(_oracle_convert_tags_to_json_plsql(table_name))
+    _exec_oracle_sql(
         _oracle_create_index_if_missing_plsql(
             "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string()) ONLINE",
             fallback_ddl="CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string())",
         )
     )
-    bind.exec_driver_sql(
+    _exec_oracle_sql(
         _oracle_create_index_if_missing_plsql(
             "CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL ONLINE",
             fallback_ddl="CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL",
@@ -347,11 +355,10 @@ def _oracle_upgrade() -> None:
 
 
 def _oracle_downgrade() -> None:
-    bind = op.get_bind()
-    bind.exec_driver_sql(_oracle_drop_index_if_exists_plsql("idx_mu_tags_mv"))
-    bind.exec_driver_sql(_oracle_drop_index_if_exists_plsql("idx_docs_tags_mv"))
+    _exec_oracle_sql(_oracle_drop_index_if_exists_plsql("idx_mu_tags_mv"))
+    _exec_oracle_sql(_oracle_drop_index_if_exists_plsql("idx_docs_tags_mv"))
     for table_name in _ORACLE_TAG_TABLES:
-        bind.exec_driver_sql(_oracle_convert_tags_to_clob_plsql(table_name))
+        _exec_oracle_sql(_oracle_convert_tags_to_clob_plsql(table_name))
 
 
 def upgrade() -> None:
