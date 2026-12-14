@@ -359,3 +359,133 @@ async def test_slow_active_owner_pool_close_not_cancelled_and_stopped_owner_fall
         assert stopped_calls == [False, True]
     finally:
         _shutdown_stopped_loop(stopped_loop, t2)
+
+
+@pytest.mark.asyncio
+async def test_cross_loop_cancel_and_retry_closes_pool_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """LIN-513 Codex: cancelling cross-loop close() and retrying reuses in-flight owner close."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 1.0)
+    pl._pending_close_tokens.clear()
+
+    owner_loop = asyncio.new_event_loop()
+    entered = threading.Event()
+    calls: list[bool] = []
+    completed: list[bool] = []
+    thread = _start_loop_thread(owner_loop)
+    try:
+        release = await asyncio.wrap_future(
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0, asyncio.Event()), owner_loop)
+        )
+
+        async def _slow_close(*, force: bool = False) -> None:
+            calls.append(force)
+            entered.set()
+            await release.wait()
+            completed.append(force)
+
+        pool = Mock(close=AsyncMock(side_effect=_slow_close))
+        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_RETRY_XLOOP")
+        with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+            mock_odb.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), owner_loop))
+
+        eng = _make_engine(emb)
+        t1 = asyncio.create_task(eng.close())
+        assert await asyncio.to_thread(entered.wait, 2.0)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        retry_task = asyncio.create_task(eng.close())
+        await asyncio.sleep(0.02)
+        owner_loop.call_soon_threadsafe(release.set)
+        await asyncio.wait_for(retry_task, timeout=2.0)
+        assert calls == [False]
+        assert completed == [False]
+        assert len(pl._pending_close_tokens) == 0
+    finally:
+        _shutdown_stopped_loop(owner_loop, thread)
+
+
+@pytest.mark.asyncio
+async def test_owner_loop_stopped_after_timeout_triggers_force_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex+Kilo: stopping owner loop after timeout return still force-closes the pool."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 0.05)
+    pl._pending_close_tokens.clear()
+
+    owner_loop = asyncio.new_event_loop()
+    calls: list[bool] = []
+    completed: list[bool] = []
+    entered = threading.Event()
+    force_done = asyncio.Event()
+
+    async def _slow_or_force_close(*, force: bool = False) -> None:
+        calls.append(force)
+        if not force:
+            entered.set()
+            await asyncio.sleep(10.0)
+        completed.append(force)
+        force_done.set()
+
+    pool = Mock(close=AsyncMock(side_effect=_slow_or_force_close))
+    thread = _start_loop_thread(owner_loop)
+    try:
+        emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_STOP_AFTER_TO")
+        with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+            mock_odb.return_value.create_pool_async.return_value = pool
+            assert emb._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb._client._get_pool(), owner_loop))
+
+        eng = _make_engine(emb)
+        await asyncio.wait_for(eng.close(), timeout=2.0)
+        assert entered.is_set()
+        assert calls == [False]
+        assert completed == []
+
+        _shutdown_stopped_loop(owner_loop, thread)
+        await asyncio.wait_for(force_done.wait(), timeout=2.0)
+        assert calls == [False, True]
+        assert completed == [True]
+        assert len(pl._pending_close_tokens) == 0
+    finally:
+        _shutdown_stopped_loop(owner_loop, thread)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_close_calls_recover_after_first_cancelled() -> None:
+    """LIN-513 Codex: second concurrent eng.close() waits and finishes close after first cancels."""
+    pl._pending_close_tokens.clear()
+    emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_CONCURRENT_CLOSE")
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    completed: list[bool] = []
+
+    async def _close_pool(*, force: bool = False) -> None:
+        entered.set()
+        await release.wait()
+        completed.append(force)
+
+    pool = Mock(close=AsyncMock(side_effect=_close_pool))
+    with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+        mock_odb.return_value.create_pool_async.return_value = pool
+        assert emb._client is not None
+        await emb._client._get_pool()
+
+    eng = _make_engine(emb)
+    t1 = asyncio.create_task(eng.close())
+    await asyncio.wait_for(entered.wait(), timeout=2.0)
+    t2 = asyncio.create_task(eng.close())
+    await asyncio.sleep(0)
+
+    t1.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await t1
+
+    release.set()
+    await asyncio.wait_for(t2, timeout=2.0)
+    assert completed == [False]
+    assert len(emb._client._pending_close_pools) == 0
+    assert len(pl._pending_close_tokens) == 0
