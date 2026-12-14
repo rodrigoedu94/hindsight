@@ -362,8 +362,12 @@ async def test_slow_active_owner_pool_close_not_cancelled_and_stopped_owner_fall
 
 
 @pytest.mark.asyncio
-async def test_cross_loop_cancel_and_retry_closes_pool_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LIN-513 Codex: cancelling cross-loop close() and retrying reuses in-flight owner close."""
+@pytest.mark.parametrize("retry_on_owner", [False, True])
+async def test_cancel_and_retry_deduplicates_pool_close(
+    monkeypatch: pytest.MonkeyPatch,
+    retry_on_owner: bool,
+) -> None:
+    """LIN-513 Codex: retrying a cancelled cross-loop close (remotely or on owner_loop) closes once."""
     monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 1.0)
     pl._pending_close_tokens.clear()
 
@@ -397,10 +401,22 @@ async def test_cross_loop_cancel_and_retry_closes_pool_once(monkeypatch: pytest.
         with pytest.raises(asyncio.CancelledError):
             await t1
 
-        retry_task = asyncio.create_task(eng.close())
-        await asyncio.sleep(0.02)
-        owner_loop.call_soon_threadsafe(release.set)
-        await asyncio.wait_for(retry_task, timeout=2.0)
+        if retry_on_owner:
+
+            async def _retry_here() -> None:
+                task = asyncio.create_task(eng.close())
+                await asyncio.sleep(0.02)
+                release.set()
+                await task
+                await eng.close()
+
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(_retry_here(), owner_loop))
+        else:
+            retry_task = asyncio.create_task(eng.close())
+            await asyncio.sleep(0.02)
+            owner_loop.call_soon_threadsafe(release.set)
+            await asyncio.wait_for(retry_task, timeout=2.0)
+
         assert calls == [False]
         assert completed == [False]
         assert len(pl._pending_close_tokens) == 0
@@ -420,7 +436,7 @@ async def test_owner_loop_stopped_after_timeout_triggers_force_close(
     calls: list[bool] = []
     completed: list[bool] = []
     entered = threading.Event()
-    force_done = asyncio.Event()
+    force_done = threading.Event()
 
     async def _slow_or_force_close(*, force: bool = False) -> None:
         calls.append(force)
@@ -431,7 +447,17 @@ async def test_owner_loop_stopped_after_timeout_triggers_force_close(
         force_done.set()
 
     pool = Mock(close=AsyncMock(side_effect=_slow_or_force_close))
-    thread = _start_loop_thread(owner_loop)
+    # Start loop without cancelling tasks immediately on stop() so the watchdog handles plain stop().
+    ready = threading.Event()
+
+    def _run_plain() -> None:
+        asyncio.set_event_loop(owner_loop)
+        ready.set()
+        owner_loop.run_forever()
+
+    thread = threading.Thread(target=_run_plain, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2.0)
     try:
         emb = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_STOP_AFTER_TO")
         with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
@@ -445,13 +471,30 @@ async def test_owner_loop_stopped_after_timeout_triggers_force_close(
         assert calls == [False]
         assert completed == []
 
-        _shutdown_stopped_loop(owner_loop, thread)
-        await asyncio.wait_for(force_done.wait(), timeout=2.0)
+        owner_loop.call_soon_threadsafe(owner_loop.stop)
+        thread.join(timeout=2.0)
+        assert await asyncio.to_thread(force_done.wait, 2.0)
         assert calls == [False, True]
         assert completed == [True]
         assert len(pl._pending_close_tokens) == 0
     finally:
-        _shutdown_stopped_loop(owner_loop, thread)
+        if owner_loop.is_running():
+            owner_loop.call_soon_threadsafe(owner_loop.stop)
+        thread.join(timeout=2.0)
+
+        def _cleanup_plain_loop() -> None:
+            pending = [t for t in asyncio.all_tasks(owner_loop) if not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+
+                async def _drain() -> None:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+                owner_loop.run_until_complete(_drain())
+            owner_loop.close()
+
+        await asyncio.to_thread(_cleanup_plain_loop)
 
 
 @pytest.mark.asyncio
@@ -489,3 +532,59 @@ async def test_concurrent_close_calls_recover_after_first_cancelled() -> None:
     assert completed == [False]
     assert len(emb._client._pending_close_pools) == 0
     assert len(pl._pending_close_tokens) == 0
+
+
+@pytest.mark.asyncio
+async def test_retry_during_blocked_fallback_deduplicates_force_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """LIN-513 Codex: retrying while an in-flight fallback force-close is running deduplicates it."""
+    monkeypatch.setattr(pl, "_CROSS_LOOP_CLOSE_TIMEOUT", 1.0)
+    pl._pending_close_tokens.clear()
+
+    owner_b = asyncio.new_event_loop()
+    entered_b = threading.Event()
+    fb_entered = threading.Event()
+    fb_release = threading.Event()
+    calls_b: list[bool] = []
+    completed_b: list[bool] = []
+
+    async def _close_or_fallback_b(*, force: bool = False) -> None:
+        calls_b.append(force)
+        if not force:
+            entered_b.set()
+            await asyncio.sleep(10.0)
+        else:
+            fb_entered.set()
+            await asyncio.to_thread(fb_release.wait, 2.0)
+        completed_b.append(force)
+
+    pool_b = Mock(close=AsyncMock(side_effect=_close_or_fallback_b))
+    thread_b = _start_loop_thread(owner_b)
+    try:
+        emb_b = OracleInDbEmbeddings(database_url="oracle://u:p@localhost:1521/FREEPDB1", model_name="HS_RETRY_FB")
+        with patch.object(oracle_indb, "_import_oracledb") as mock_odb:
+            mock_odb.return_value.create_pool_async.return_value = pool_b
+            assert emb_b._client is not None
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(emb_b._client._get_pool(), owner_b))
+
+        eng_b = _make_engine(emb_b)
+        t_cancel_b = asyncio.create_task(eng_b.close())
+        assert await asyncio.to_thread(entered_b.wait, 2.0)
+        t_cancel_b.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t_cancel_b
+
+        _shutdown_stopped_loop(owner_b, thread_b)
+        assert await asyncio.to_thread(fb_entered.wait, 2.0)
+
+        retry_task_b = asyncio.create_task(eng_b.close())
+        await asyncio.sleep(0.02)
+        fb_release.set()
+        await asyncio.wait_for(retry_task_b, timeout=2.0)
+        assert calls_b == [False, True]
+        assert completed_b == [True]
+        assert len(pl._pending_close_tokens) == 0
+    finally:
+        fb_release.set()
+        _shutdown_stopped_loop(owner_b, thread_b)

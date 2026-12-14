@@ -115,6 +115,7 @@ class OracleInDbClient:
         self._default_schema: str | None = None
         self._pool_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
         self._pending_close_pools: list[tuple[asyncio.AbstractEventLoop, Any]] = []
+        self._pool_close_handles: dict[int, Any] = {}
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
@@ -139,6 +140,7 @@ class OracleInDbClient:
                 stmtcachesize=_resolve_indb_statement_cache_size(),
             )
             pools[self._pool_cache_key] = pool
+            self._pool_close_handles.pop(id(pool), None)
             self._pool_loops.add(loop)
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             logger.info(
