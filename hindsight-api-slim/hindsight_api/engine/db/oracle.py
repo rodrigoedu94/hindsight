@@ -50,6 +50,7 @@ from ._oracle_helpers import (
     mark_conn_cancelled,
     restore_call_timeout,
     rewrite_boolean_eq_literals,
+    rewrite_pg_params,
     serialize_oracle_list_arg,
     session_outcome,
 )
@@ -85,8 +86,6 @@ class RewriteResult(NamedTuple):
 # ---------------------------------------------------------------------------
 # Regex patterns for PostgreSQL → Oracle query rewriting
 # ---------------------------------------------------------------------------
-
-_PG_PARAM_RE = re.compile(r"\$(\d+)")
 
 _PG_CAST_RE = re.compile(
     r"::(?:jsonb|json|text\[\]|text|uuid\[\]|uuid|varchar\[\]|varchar|"
@@ -655,7 +654,7 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     returning_cols: tuple[str, ...] | None = None
 
     # $N → :N
-    query = _PG_PARAM_RE.sub(r":\1", query)
+    query = rewrite_pg_params(query)
 
     # LEFT(expr, n) does not exist in Oracle (ORA-00904). DBMS_LOB.SUBSTR takes
     # VARCHAR2 and CLOB alike and returns VARCHAR2, so snippets stay plain strings.

@@ -30,6 +30,9 @@ _SQL_PROTECTED_SPAN_RE = re.compile(
     r"|/\*.*?\*/",
     re.DOTALL,
 )
+# $N placeholders, or one protected span: group 2 is the placeholder number.
+_PG_PARAM_OR_SPAN_RE = re.compile(_SQL_PROTECTED_SPAN_RE.pattern + r"|\$(\d+)", re.DOTALL)
+_PG_PARAM_RE = re.compile(r"\$(\d+)")
 
 __all__ = ["OracleScalarVarchar", "expand_tag_array_predicates"]
 
@@ -55,6 +58,24 @@ def rewrite_boolean_eq_literals(query: str) -> str:
     if tail:
         parts.append(_EQ_FALSE_RE.sub("= 0", _EQ_TRUE_RE.sub("= 1", tail)))
     return "".join(parts)
+
+
+def _pg_param_or_span(match: re.Match[str]) -> str:
+    if match.group(2) is not None:
+        return f":{match.group(2)}"
+    span = match.group(0)
+    # Literals and comments keep the historical $N rewrite, so only quoted identifiers change behaviour.
+    return span if span.startswith('"') else _PG_PARAM_RE.sub(r":\1", span)
+
+
+def rewrite_pg_params(query: str) -> str:
+    """Rewrite ``$N`` placeholders to ``:N``, leaving double-quoted identifiers untouched.
+
+    ``"OTHER$1"`` is a valid Oracle owner name, and a blind ``$N`` rewrite turned it into
+    ``"OTHER:1"``. Literals and comments are scanned as spans too, so a double quote or
+    apostrophe inside one never opens a fake identifier.
+    """
+    return _PG_PARAM_OR_SPAN_RE.sub(_pg_param_or_span, query) if "$" in query else query
 
 
 def serialize_oracle_list_arg(

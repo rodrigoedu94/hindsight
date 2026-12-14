@@ -11,23 +11,26 @@ and restores the original ``NOT DEFERRABLE`` constraints and row movement in
 ``finally``.
 
 Every DDL statement is recorded before it runs, the restore runs to completion even
-when the caller is cancelled, and the restored FKs are checked against the catalog:
-a restore that cannot be proven raises :class:`OracleSchemaRestoreError`. Oracle
-commits a session's pending transaction before any DDL, so when the rename
-transaction's commit or rollback fails, the restore DDL runs on a fresh session
-after the original one is closed (which rolls its pending work back).
+when the caller is cancelled, and the restored FKs and ``ROW MOVEMENT`` settings are
+checked against the catalog: a restore that cannot be proven raises
+:class:`OracleSchemaRestoreError`. Oracle commits a session's pending transaction
+before any DDL, so when the rename transaction's commit or rollback fails, or a
+cancellation invalidated the connection mid-call, the restore DDL runs on a fresh
+session after the original one is closed (which rolls its pending work back).
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Coroutine
+import functools
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import typer
 
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
+from ..engine.db._oracle_helpers import is_conn_cancelled
 from ..engine.db.oracle import (
     OracleBackend,
     OracleConnection,
@@ -42,7 +45,7 @@ from ..schema_context import _current_schema
 
 _DDL_LOCK_TIMEOUT_SECONDS = 5
 _ORACLE_LOCK_TIMEOUT_CODES = ("ORA-00054", "ORA-30006")
-_FK_RESTORE_ATTEMPTS = 2
+_RESTORE_ATTEMPTS = 2
 _SUPPORTED_FK_STATES: dict[str, tuple[str, ...]] = {
     "delete_rule": ("NO ACTION", "CASCADE", "SET NULL"),
     "status": ("ENABLED", "DISABLED"),
@@ -164,6 +167,10 @@ class OracleForeignKey:
     def key(self) -> tuple[str, str]:
         return (self.table_name, self.constraint_name)
 
+    @property
+    def label(self) -> str:
+        return f"{self.table_name}.{self.constraint_name}"
+
     def unsupported_state(self) -> str | None:
         """Name the first catalog attribute this module cannot reproduce in DDL, if any."""
         for attr, allowed in _SUPPORTED_FK_STATES.items():
@@ -201,6 +208,9 @@ class OracleForeignKey:
             f"{on_delete} {deferrability} {self.state_clause()}"
         )
 
+    def manual_restore_sql(self) -> str:
+        return f"{self.drop_constraint_sql()} (only if it exists); {self.add_constraint_sql('NOT DEFERRABLE')}"
+
 
 @dataclass(frozen=True, slots=True)
 class OracleBankTable:
@@ -215,9 +225,16 @@ class OracleBankTable:
     def needs_row_movement(self) -> bool:
         return self.partitioned and not self.row_movement_enabled
 
+    @property
+    def row_movement_label(self) -> str:
+        return f"{self.table_name} ROW MOVEMENT"
+
     def table_ref(self) -> str:
         quoted = _quote_oracle_ident(self.table_name)
         return f"{_quote_oracle_ident(self.owner)}.{quoted}" if self.owner else quoted
+
+    def disable_row_movement_sql(self) -> str:
+        return f"ALTER TABLE {self.table_ref()} DISABLE ROW MOVEMENT"
 
 
 _USER_BANK_ID_FKS_SQL = """
@@ -402,12 +419,14 @@ class _SchemaRestorePlan:
     row_movement: list[OracleBankTable] = field(default_factory=list)
     session_tainted: bool = False
 
+    def manual_restore_by_label(self) -> dict[str, str]:
+        """Map each recorded change to the SQL that undoes it by hand, FKs first."""
+        by_label = {fk.label: fk.manual_restore_sql() for fk in self.fks}
+        by_label.update({tbl.row_movement_label: tbl.disable_row_movement_sql() for tbl in self.row_movement})
+        return by_label
+
     def manual_restore_sql(self) -> list[str]:
-        fk_sql = [
-            f"{fk.drop_constraint_sql()} (only if it exists); {fk.add_constraint_sql('NOT DEFERRABLE')}"
-            for fk in self.fks
-        ]
-        return fk_sql + [f"ALTER TABLE {tbl.table_ref()} DISABLE ROW MOVEMENT" for tbl in self.row_movement]
+        return list(self.manual_restore_by_label().values())
 
 
 async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], touched: list[OracleForeignKey]) -> None:
@@ -436,45 +455,56 @@ async def _converge_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> No
     await conn.execute(fk.add_constraint_sql("NOT DEFERRABLE"))
 
 
-async def _restore_single_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> str | None:
-    """Retry restoring ``fk`` up to ``_FK_RESTORE_ATTEMPTS`` times, returning the last error if all fail."""
+async def _retry_restore(step: Callable[[], Awaitable[Any]]) -> str | None:
+    """Run ``step`` up to ``_RESTORE_ATTEMPTS`` times, returning the last error if every attempt fails."""
     last_error: str | None = None
-    for _attempt in range(_FK_RESTORE_ATTEMPTS):
+    for _attempt in range(_RESTORE_ATTEMPTS):
         try:
-            await _converge_fk(conn, fk, owner)
+            await step()
             return None
-        except Exception as exc:  # noqa: BLE001 - every failure is re-checked in the catalog below
+        except Exception as exc:  # noqa: BLE001 - every failure is re-checked in the catalog afterwards
             last_error = repr(exc)
     return last_error
 
 
-async def _restore_oracle_fks(conn: Any, plan: _SchemaRestorePlan) -> None:
-    """Restore every touched FK, then prove each one against the catalog or raise a critical error."""
-    errors: dict[tuple[str, str], str] = {}
-    for fk in reversed(plan.fks):
-        error = await _restore_single_fk(conn, fk, plan.owner)
+def _undo_steps(conn: Any, plan: _SchemaRestorePlan) -> dict[str, Callable[[], Awaitable[Any]]]:
+    """One idempotent undo step per recorded change, keyed by its label, in reverse order: FKs first."""
+    steps: dict[str, Callable[[], Awaitable[Any]]] = {
+        fk.label: functools.partial(_converge_fk, conn, fk, plan.owner) for fk in reversed(plan.fks)
+    }
+    for tbl in reversed(plan.row_movement):
+        steps[tbl.row_movement_label] = functools.partial(conn.execute, tbl.disable_row_movement_sql())
+    return steps
+
+
+async def _undo_schema_changes(conn: Any, plan: _SchemaRestorePlan) -> dict[str, str]:
+    """Undo every recorded change, returning the last error per change label."""
+    errors: dict[str, str] = {}
+    for label, step in _undo_steps(conn, plan).items():
+        error = await _retry_restore(step)
         if error is not None:
-            errors[fk.key] = error
-    try:
-        current = await _current_bank_id_fks(conn, plan.owner)
-    except Exception as exc:
-        raise OracleSchemaRestoreError(_restore_failure_message(plan.fks, errors)) from exc
-    broken = [fk for fk in plan.fks if current.get(fk.key) != fk]
-    if broken:
-        raise OracleSchemaRestoreError(_restore_failure_message(broken, errors))
+            errors[label] = error
+    return errors
 
 
-def _restore_failure_message(broken: list[OracleForeignKey], errors: dict[tuple[str, str], str]) -> str:
+async def _unrestored_labels(conn: Any, plan: _SchemaRestorePlan) -> set[str]:
+    """Read the catalog and name every recorded change it does not show undone."""
+    current_fks = await _current_bank_id_fks(conn, plan.owner)
+    tables = await fetch_bank_id_tables(conn, owner=plan.owner)
+    still_moving = {tbl.table_name for tbl in tables if tbl.row_movement_enabled}
+    broken = {fk.label for fk in plan.fks if current_fks.get(fk.key) != fk}
+    return broken | {tbl.row_movement_label for tbl in plan.row_movement if tbl.table_name in still_moving}
+
+
+def _restore_failure_message(plan: _SchemaRestorePlan, unrestored: set[str], errors: dict[str, str]) -> str:
+    broken = {label: sql for label, sql in plan.manual_restore_by_label().items() if label in unrestored}
     lines = [
-        f"CRITICAL: could not prove {len(broken)} foreign key(s) are back to their original NOT DEFERRABLE "
-        "definition. Do not write to these tables until each one is restored manually:"
+        f"CRITICAL: could not prove {len(broken)} schema change(s) are undone (foreign keys back to NOT DEFERRABLE, "
+        "ROW MOVEMENT disabled). Do not write to these tables until each one is restored manually:"
     ]
-    for fk in broken:
-        reason = errors.get(fk.key, "catalog definition differs or could not be read")
-        lines.append(
-            f"  {fk.table_name}.{fk.constraint_name} [{reason}]: {fk.drop_constraint_sql()} (only if it exists); "
-            f"{fk.add_constraint_sql('NOT DEFERRABLE')}"
-        )
+    for label, sql in broken.items():
+        reason = errors.get(label, "catalog definition differs or could not be read")
+        lines.append(f"  {label} [{reason}]: {sql}")
     return "\n".join(lines)
 
 
@@ -495,59 +525,79 @@ async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled
             raise
 
 
-async def _restore_row_movement(conn: Any, enabled: list[OracleBankTable]) -> None:
-    for tbl in reversed(enabled):
-        try:
-            await conn.execute(f"ALTER TABLE {tbl.table_ref()} DISABLE ROW MOVEMENT")
-        except Exception as exc:  # noqa: BLE001
-            typer.echo(
-                f"Warning: could not restore DISABLE ROW MOVEMENT on {tbl.table_name} ({exc}).",
-                err=True,
-            )
-
-
 async def _restore_schema_on(conn: Any, plan: _SchemaRestorePlan) -> None:
+    """Undo every recorded change, then prove each one against the catalog or raise a critical error."""
+    errors = await _undo_schema_changes(conn, plan)
     try:
-        await _restore_oracle_fks(conn, plan)
-    finally:
-        await _restore_row_movement(conn, plan.row_movement)
+        unrestored = await _unrestored_labels(conn, plan)
+    except Exception as exc:
+        everything = set(plan.manual_restore_by_label())
+        raise OracleSchemaRestoreError(_restore_failure_message(plan, everything, errors)) from exc
+    if unrestored:
+        raise OracleSchemaRestoreError(_restore_failure_message(plan, unrestored, errors))
 
 
-async def _restore_on_clean_session(ctx: OracleRenameContext, plan: _SchemaRestorePlan) -> None:
-    """Discard the tainted DML session and run the restore DDL on a fresh one.
+def _manual_restore_message(plan: _SchemaRestorePlan, reason: str) -> str:
+    return f"CRITICAL: {reason}, so the schema was not restored. Run manually on a new session:\n  " + "\n  ".join(
+        plan.manual_restore_sql()
+    )
 
-    Oracle commits a session's pending transaction before any DDL, so restore DDL on
-    the session whose rollback failed could commit a dry run. Closing that session
-    rolls its pending work back instead.
-    """
-    sessions = ctx.sessions
-    if sessions is None:
-        raise OracleSchemaRestoreError(
-            "CRITICAL: the rename transaction's outcome is unknown and no clean session is available, so the "
-            "schema was not restored. Run manually on a new session:\n  " + "\n  ".join(plan.manual_restore_sql())
-        )
+
+async def _close_quietly(sessions: OracleAdminSessions, raw_conn: Any, what: str) -> None:
+    """Close ``raw_conn`` without letting a close failure mask the restore outcome."""
     try:
-        await sessions.close(ctx.raw_conn)
-    except Exception as exc:  # noqa: BLE001 - restore DDL waits on the dead session's locks instead
-        typer.echo(f"Warning: closing the tainted rename session failed ({exc!r}).", err=True)
+        await sessions.close(raw_conn)
+    except Exception as exc:  # noqa: BLE001 - restore DDL waits on a dead session's locks instead
+        typer.echo(f"Warning: closing {what} failed ({exc!r}).", err=True)
+
+
+async def _open_restore_session(sessions: OracleAdminSessions, plan: _SchemaRestorePlan) -> OracleAdminSession:
+    """Open and configure a clean session for the restore; any failure is a critical restore error."""
     try:
         session = await sessions.open()
     except Exception as exc:
         raise OracleSchemaRestoreError(
-            "CRITICAL: could not open a clean session to restore the schema. Run manually:\n  "
-            + "\n  ".join(plan.manual_restore_sql())
+            _manual_restore_message(plan, f"could not open a clean session to restore the schema ({exc!r})")
         ) from exc
     try:
         await session.conn.execute(f"ALTER SESSION SET DDL_LOCK_TIMEOUT = {_DDL_LOCK_TIMEOUT_SECONDS}")
+    except Exception as exc:
+        await _close_quietly(sessions, session.raw_conn, "the restore session")
+        raise OracleSchemaRestoreError(
+            _manual_restore_message(plan, f"could not configure the clean restore session ({exc!r})")
+        ) from exc
+    return session
+
+
+async def _restore_on_clean_session(ctx: OracleRenameContext, plan: _SchemaRestorePlan) -> None:
+    """Discard the unusable rename session and run the restore DDL on a fresh one.
+
+    Oracle commits a session's pending transaction before any DDL, so restore DDL on
+    the session whose rollback failed could commit a dry run, and a session a
+    cancellation invalidated refuses every statement. Closing that session rolls its
+    pending work back instead.
+    """
+    sessions = ctx.sessions
+    if sessions is None:
+        raise OracleSchemaRestoreError(
+            _manual_restore_message(
+                plan,
+                "the rename session is unusable (its transaction outcome is unknown or a cancellation "
+                "invalidated it) and no clean session is available",
+            )
+        )
+    await _close_quietly(sessions, ctx.raw_conn, "the unusable rename session")
+    session = await _open_restore_session(sessions, plan)
+    try:
         await _restore_schema_on(session.conn, plan)
     finally:
-        await sessions.close(session.raw_conn)
+        await _close_quietly(sessions, session.raw_conn, "the restore session")
 
 
 async def _restore_schema(conn: Any, ctx: OracleRenameContext, plan: _SchemaRestorePlan) -> None:
     if not plan.fks and not plan.row_movement:
         return
-    if plan.session_tainted:
+    if plan.session_tainted or is_conn_cancelled(conn, ctx.raw_conn):
         await _restore_on_clean_session(ctx, plan)
     else:
         await _restore_schema_on(conn, plan)
