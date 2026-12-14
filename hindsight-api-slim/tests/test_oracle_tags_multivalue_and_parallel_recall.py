@@ -128,46 +128,71 @@ def test_tags_migration_pg_upgrade_drops_leftover_invalid_index() -> None:
 
 
 def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
-    """Oracle upgrade converts tags CLOB->JSON and adds MULTIVALUE indexes; downgrade reverses cleanly."""
+    """Oracle upgrade batches CLOB->JSON conversion, builds MULTIVALUE indexes ONLINE, and downgrades cleanly."""
     mod = _load_tags_migration()
     up_sql: list[str] = []
     down_sql: list[str] = []
 
-    with patch.object(mod, "op", SimpleNamespace(execute=up_sql.append)):
+    with patch.object(mod, "op", SimpleNamespace(get_bind=lambda: SimpleNamespace(exec_driver_sql=up_sql.append))):
         mod._oracle_upgrade()
-    with patch.object(mod, "op", SimpleNamespace(execute=down_sql.append)):
+    with patch.object(mod, "op", SimpleNamespace(get_bind=lambda: SimpleNamespace(exec_driver_sql=down_sql.append))):
         mod._oracle_downgrade()
 
     assert len(up_sql) == 5
     for idx, table in enumerate(("documents", "memory_units", "invalidated_memory_units")):
-        assert "all_tab_columns" in up_sql[idx].lower()
-        assert "user_tab_columns" not in up_sql[idx].lower()
-        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in up_sql[idx]
-        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in up_sql[idx]
-        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in up_sql[idx]
-        assert f"ALTER TABLE {table} ADD (tags_j JSON" in up_sql[idx]
-        assert "IF SQLCODE != -1430 THEN RAISE; END IF;" in up_sql[idx]
-        assert "COALESCE(tags," not in up_sql[idx]
+        stmt = up_sql[idx]
+        assert "all_tab_columns" in stmt.lower()
+        assert "user_tab_columns" not in stmt.lower()
+        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in stmt
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in stmt
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in stmt
+        assert f"ALTER TABLE {table} ADD (tags_j JSON)" in stmt
+        assert f"ALTER TABLE {table} MODIFY (tags_j DEFAULT JSON('[]'))" in stmt
+        assert f"ALTER TABLE {table} MODIFY (tags_j NOT NULL)" in stmt
+        assert "IF SQLCODE != -1430 THEN RAISE; END IF;" in stmt
+        assert "SQLCODE = -1442" in stmt
+        assert "SQLCODE = -2296" in stmt
+        assert "BULK COLLECT INTO" in stmt
+        assert "FORALL i IN 1 .. v_rids.COUNT" in stmt
+        assert f"UPDATE {table} SET tags_j = " in stmt
+        assert "WHERE ROWID = v_rids(i) AND tags_j IS NULL;" in stmt
+        assert f"BEFORE INSERT OR UPDATE OF tags ON {table}" in stmt
+        assert "COMMIT;" in stmt
+        assert "ROWNUM <= 5000" in stmt
+        assert "FORMAT JSON" not in stmt
         assert (
-            f"UPDATE {table} SET tags_j = CASE WHEN tags IS NOT NULL AND DBMS_LOB.GETLENGTH(tags) > 0 "
-            "AND tags IS JSON THEN JSON(tags) ELSE JSON(''[]'') END"
-        ) in up_sql[idx]
-    assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string())" in up_sql[3]
-    assert "IF SQLCODE != -955 THEN RAISE; END IF;" in up_sql[3]
-    assert "CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL" in up_sql[4]
+            "CASE WHEN tags IS NOT NULL AND DBMS_LOB.GETLENGTH(tags) > 0 "
+            "AND tags IS JSON THEN JSON(tags) ELSE JSON('[]') END"
+        ) in stmt
+        expected_order = "ORDER BY id, bank_id" if table == "documents" else "ORDER BY id"
+        assert expected_order in stmt
+
+    assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string()) ONLINE" in up_sql[3]
+    assert "SQLCODE = -8108" in up_sql[3]
+    assert "CREATE MULTIVALUE INDEX idx_docs_tags_mv ON documents d (d.tags.string())'" in up_sql[3]
+    assert "SQLCODE = -955" in up_sql[3]
+    assert "CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL ONLINE" in up_sql[4]
+    assert "SQLCODE = -8108" in up_sql[4]
+    assert "CREATE MULTIVALUE INDEX idx_mu_tags_mv ON memory_units m (m.tags.string()) LOCAL'" in up_sql[4]
 
     assert len(down_sql) == 5
     assert "DROP INDEX idx_mu_tags_mv" in down_sql[0]
     assert "DROP INDEX idx_docs_tags_mv" in down_sql[1]
     assert "IF SQLCODE != -1418 THEN RAISE; END IF;" in down_sql[0]
     for idx, table in enumerate(("documents", "memory_units", "invalidated_memory_units"), start=2):
-        assert "all_tab_columns" in down_sql[idx].lower()
-        assert "user_tab_columns" not in down_sql[idx].lower()
-        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in down_sql[idx]
-        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in down_sql[idx]
-        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in down_sql[idx]
-        assert "COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), TO_CLOB(''[]''))" in down_sql[idx]
-        assert "COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), ''[]'')" not in down_sql[idx]
+        stmt = down_sql[idx]
+        assert "all_tab_columns" in stmt.lower()
+        assert "user_tab_columns" not in stmt.lower()
+        assert "SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in stmt
+        assert f"ALTER TABLE {table} ADD (tags_c CLOB)" in stmt
+        assert f"ALTER TABLE {table} MODIFY (tags_c DEFAULT '[]')" in stmt
+        assert f"ALTER TABLE {table} MODIFY (tags_c NOT NULL)" in stmt
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_c TO tags" in stmt
+        assert f"ALTER TABLE {table} RENAME COLUMN tags_j TO tags" in stmt
+        assert "BULK COLLECT INTO" in stmt
+        assert "FORALL i IN 1 .. v_rids.COUNT" in stmt
+        assert "COMMIT;" in stmt
+        assert "COALESCE(JSON_SERIALIZE(tags RETURNING CLOB), TO_CLOB('[]'))" in stmt
 
 
 def _translate_pg_sql(sql: str) -> str:
