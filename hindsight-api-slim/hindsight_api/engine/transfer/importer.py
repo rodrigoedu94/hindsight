@@ -60,13 +60,20 @@ from ._merge_knowledge import (
     RestoredMentalModels,
     RestoredPages,
     RestorePagesOptions,
-    deterministic_remapped_page_id,
+    assert_page_backing_models_inserted,
+    delete_orphaned_backing_models,
+    execute_tracked_restore_batch,
+    find_orphaned_backing_model_ids,
     load_existing_bank_knowledge,
     lock_knowledge_tree_for_bank,
     plan_merge_knowledge,
+    record_existing_owned_page_id,
     resolve_mapped_id,
+    resolve_page_insert_ids,
+    resolve_planned_embeddings,
     row_was_inserted,
     topological_page_order,
+    validate_page_parent_ownership,
 )
 from .schema import (
     HISTORY_TABLES,
@@ -579,6 +586,57 @@ class _MergeKnowledgeContext:
     preserve_refresh_cron: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class _TxMergePlanData:
+    tx_plan: Any
+    mm_embeddings: dict[str, list[float]]
+    existing_page_ids: frozenset[str]
+
+
+async def _apply_tx_merge_plan(
+    target: Any,
+    ctx: _MergeKnowledgeContext,
+    tx_data: _TxMergePlanData,
+    result: ImportResult,
+) -> None:
+    tx_plan = tx_data.tx_plan
+    planned_embeddings = resolve_planned_embeddings(tx_plan, tx_data.mm_embeddings)
+    # Document archives serialize bank-row JSON values directly. Keep
+    # JSON strings as raw JSON here; treating them as decoded values
+    # would encode an object such as trigger_data as a JSON string,
+    # which later makes mental-model listing/tree endpoints fail.
+    restored_mm = await _restore_mental_models(
+        target,
+        tx_plan.mental_models,
+        tx_plan.knowledge_pages,
+        bank_rows_json_encoding="serialized",
+        track_inserted_ids=True,
+    )
+    assert_page_backing_models_inserted(tx_plan.knowledge_pages, tx_plan.mental_models, restored_mm.inserted_ids)
+    restored_pages = await _restore_pages_with_tracking(
+        target,
+        ctx.bank_id,
+        tx_plan.knowledge_pages,
+        RestorePagesOptions(parent_id_map=tx_plan.reused_node_ids, owned_parent_ids=tx_data.existing_page_ids),
+    )
+    orphan_mm_ids = find_orphaned_backing_model_ids(
+        tx_plan.knowledge_pages, restored_pages.inserted_pages, restored_mm.inserted_ids
+    )
+    await delete_orphaned_backing_models(target, ctx.bank_id, orphan_mm_ids)
+    surviving_mm_ids = restored_mm.inserted_ids - orphan_mm_ids
+    applied_embeddings = {mm_id: vec for mm_id, vec in planned_embeddings.items() if mm_id in surviving_mm_ids}
+    if applied_embeddings:
+        await _apply_mental_model_derived_state(target, ctx.bank_id, applied_embeddings, ctx.config)
+    result.mental_models_imported = restored_mm.standalone
+    result.page_mental_models_imported = restored_mm.page_backing - len(orphan_mm_ids)
+    result.knowledge_pages_imported = restored_pages.count
+    # After the tree AND its mental models exist: the index is derived from rows that
+    # must already be there, and is read back from them rather than from the archive.
+    result.knowledge_pages_indexed = await _index_restored_pages(
+        target, ctx.bank_id, restored_pages.inserted_pages, applied_embeddings
+    )
+
+
 async def _merge_imported_knowledge(ctx: _MergeKnowledgeContext, result: ImportResult) -> None:
     """Deduplicate archive pages/models against the target bank before embedding and writing."""
     if await _check_cancelled(ctx.check_alive):
@@ -614,41 +672,8 @@ async def _merge_imported_knowledge(ctx: _MergeKnowledgeContext, result: ImportR
             )
             if tx_plan.is_empty:
                 return
-            applied_embeddings = {
-                str(row["id"]): mm_embeddings[src_id]
-                for row in tx_plan.mental_models
-                if (src_id := str(row["id"])) in mm_embeddings
-                or (src_id := tx_plan.remapped_mm_ids.get(str(row["id"]), "")) in mm_embeddings
-            }
-            # Document archives serialize bank-row JSON values directly. Keep
-            # JSON strings as raw JSON here; treating them as decoded values
-            # would encode an object such as trigger_data as a JSON string,
-            # which later makes mental-model listing/tree endpoints fail.
-            restored_mm = await _restore_mental_models(
-                target,
-                tx_plan.mental_models,
-                tx_plan.knowledge_pages,
-                bank_rows_json_encoding="serialized",
-                exact_rowcount=True,
-            )
-            result.mental_models_imported = restored_mm.standalone
-            result.page_mental_models_imported = restored_mm.page_backing
-            if restored_mm.standalone or restored_mm.page_backing:
-                await _apply_mental_model_derived_state(target, ctx.bank_id, applied_embeddings, ctx.config)
-            restored_pages = await _restore_pages_with_tracking(
-                target,
-                ctx.bank_id,
-                tx_plan.knowledge_pages,
-                RestorePagesOptions(
-                    parent_id_map=tx_plan.reused_node_ids,
-                    owned_parent_ids=existing_tx.page_ids,
-                ),
-            )
-            result.knowledge_pages_imported = restored_pages.count
-            # After the tree AND its mental models exist: the index is derived from rows that
-            # must already be there, and is read back from them rather than from the archive.
-            result.knowledge_pages_indexed = await _index_restored_pages(
-                target, ctx.bank_id, restored_pages.inserted_pages, applied_embeddings
+            await _apply_tx_merge_plan(
+                target, ctx, _TxMergePlanData(tx_plan, mm_embeddings, existing_tx.page_ids), result
             )
     except _RestoreCancelled:
         result.cancelled = True
@@ -789,7 +814,6 @@ async def _replay_documents(
     check_alive: Callable[[], Awaitable[bool]] | None = None,
     checkpoint: ImportCheckpoint | None = None,
     on_checkpoint: CheckpointSaver | None = None,
-    preserve_refresh_cron: bool = False,
 ) -> ImportResult:
     """Replay the archive's documents, then its observations, one bounded batch at a time.
 
@@ -1012,7 +1036,7 @@ async def _restore_mental_models(
     knowledge_pages: list[TransferPage],
     *,
     bank_rows_json_encoding: BankRowsJSONEncoding,
-    exact_rowcount: bool = False,
+    track_inserted_ids: bool = False,
 ) -> RestoredMentalModels:
     """Restore every mental_models row; return exact standalone and page-backing counts.
 
@@ -1022,21 +1046,26 @@ async def _restore_mental_models(
     """
     standalone = standalone_mental_models(rows, knowledge_pages)
     standalone_ids = {str(row["id"]) for row in standalone}
+    inserted_ids: set[str] | None = set() if track_inserted_ids else None
     page_backing = await _restore_rows(
         conn_or_backend,
         "mental_models",
         [row for row in rows if str(row["id"]) not in standalone_ids],
         bank_rows_json_encoding=bank_rows_json_encoding,
-        exact_rowcount=exact_rowcount,
+        inserted_ids_out=inserted_ids,
     )
     standalone_count = await _restore_rows(
         conn_or_backend,
         "mental_models",
         standalone,
         bank_rows_json_encoding=bank_rows_json_encoding,
-        exact_rowcount=exact_rowcount,
+        inserted_ids_out=inserted_ids,
     )
-    return RestoredMentalModels(standalone=standalone_count, page_backing=page_backing)
+    return RestoredMentalModels(
+        standalone=standalone_count,
+        page_backing=page_backing,
+        inserted_ids=frozenset(inserted_ids or ()),
+    )
 
 
 #: Oracle text/CLOB data types whose UUID-shaped string values must stay literal VARCHAR2/CLOB
@@ -1082,22 +1111,17 @@ def _coerce_restored_value(
 async def _flush_restore_batch(
     conn_or_backend: Any,
     sql: str,
-    batch: list[tuple[Any, ...]],
+    batch: list[tuple[str | None, tuple[Any, ...]]],
     *,
-    exact_rowcount: bool,
+    inserted_ids_out: set[str] | None,
 ) -> int:
     """Flush one batch of ``_restore_rows`` values and return the inserted count."""
     if not batch:
         return 0
     async with as_connection(conn_or_backend) as conn:
-        if exact_rowcount:
-            count = 0
-            for values in batch:
-                status = await conn.execute(sql, *values)
-                if row_was_inserted(status):
-                    count += 1
-            return count
-        await conn.executemany(sql, batch)
+        if inserted_ids_out is not None:
+            return await execute_tracked_restore_batch(conn, sql, batch, inserted_ids_out)
+        await conn.executemany(sql, [values for _, values in batch])
         return len(batch)
 
 
@@ -1108,7 +1132,7 @@ async def _restore_rows(
     *,
     bank_rows_json_encoding: BankRowsJSONEncoding = "decoded",
     fq: Callable[[str], str] = fq_table,
-    exact_rowcount: bool = False,
+    inserted_ids_out: set[str] | None = None,
 ) -> int:
     """Insert verbatim rows into a bank-scoped table, coercing JSON-encoded values
     back to the column's type (timestamps, uuids, jsonb). ``ON CONFLICT DO NOTHING``
@@ -1155,7 +1179,7 @@ async def _restore_rows(
     }
     inserted = 0
     pending_sql: str | None = None
-    pending: list[tuple[Any, ...]] = []
+    pending: list[tuple[str | None, tuple[Any, ...]]] = []
     for row in itertools.chain((first,), rows):
         cols = [c for c in row if c in col_types]
         placeholders: list[str] = []
@@ -1174,13 +1198,14 @@ async def _restore_rows(
         sql = f"INSERT INTO {fq(table)} ({col_list}) VALUES ({', '.join(placeholders)}) ON CONFLICT DO NOTHING"
         if pending and (sql != pending_sql or len(pending) >= _RESTORE_BATCH_SIZE):
             inserted += await _flush_restore_batch(
-                conn_or_backend, cast(str, pending_sql), pending, exact_rowcount=exact_rowcount
+                conn_or_backend, cast(str, pending_sql), pending, inserted_ids_out=inserted_ids_out
             )
             pending = []
         pending_sql = sql
-        pending.append(tuple(values))
+        raw_id = row.get("id")
+        pending.append((None if raw_id is None else str(raw_id), tuple(values)))
     inserted += await _flush_restore_batch(
-        conn_or_backend, cast(str, pending_sql), pending, exact_rowcount=exact_rowcount
+        conn_or_backend, cast(str, pending_sql), pending, inserted_ids_out=inserted_ids_out
     )
     return inserted
 
@@ -1323,41 +1348,6 @@ async def _restore_pages(
     return restored.count
 
 
-async def _resolve_page_insert_ids(
-    conn: Any,
-    bank_id: str,
-    pages: list[TransferPage],
-    parent_id_map: dict[str, str],
-) -> dict[str, str]:
-    """Map every incoming page id to its destination id, remapping cross-bank collisions deterministically."""
-    lit_bank_id = OracleLiteralStr(bank_id)
-    id_map: dict[str, str] = dict(parent_id_map)
-    for page in pages:
-        page_id = page.id
-        if await conn.fetchval(
-            f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2",
-            OracleLiteralStr(page_id),
-            lit_bank_id,
-        ):
-            page_id = deterministic_remapped_page_id(bank_id, page.id)
-        id_map[page.id] = page_id
-    return id_map
-
-
-def _validate_page_parent_ownership(
-    parent_id: str | None,
-    owned_ids: set[str] | None,
-    page_name: str,
-    bank_id: str,
-) -> None:
-    if parent_id is None or owned_ids is None:
-        return
-    if parent_id not in owned_ids:
-        raise ValueError(
-            f"Resolved parent folder '{parent_id}' for page '{page_name}' does not belong to bank '{bank_id}'"
-        )
-
-
 async def _restore_pages_with_tracking(
     conn_or_backend: Any,
     bank_id: str,
@@ -1370,19 +1360,19 @@ async def _restore_pages_with_tracking(
     timestamps are preserved; ``bank_id`` is applied to the target. Chained folder
     remappings (e.g. duplicate archive folder ``B -> A`` plus cross-bank collision
     ``A -> new-A``) are resolved transitively and validated against destination-bank
-    ownership when ``options.owned_parent_ids`` is provided.
+    ownership on every restore path (whole-bank and merge).
     """
     if not pages:
         return RestoredPages()
     opts = options or RestorePagesOptions()
     lit_bank_id = OracleLiteralStr(bank_id)
-    owned_ids: set[str] | None = set(opts.owned_parent_ids) if opts.owned_parent_ids is not None else None
+    owned_ids: set[str] = set(opts.owned_parent_ids) if opts.owned_parent_ids is not None else set()
     async with as_connection(conn_or_backend) as conn:
         inserted_pages: list[TransferPage] = []
-        id_map = await _resolve_page_insert_ids(conn, bank_id, pages, opts.parent_id_map)
+        id_map = await resolve_page_insert_ids(conn, bank_id, pages, opts.parent_id_map)
         for page in _topological_page_order(pages, parent_id_map=opts.parent_id_map):
             parent_id = resolve_mapped_id(page.parent_id, id_map) if page.parent_id else None
-            _validate_page_parent_ownership(parent_id, owned_ids, page.name, bank_id)
+            validate_page_parent_ownership(parent_id, owned_ids, page.name, bank_id)
             status = await conn.execute(
                 f"""
                 INSERT INTO {fq_table("knowledge_pages")}
@@ -1403,8 +1393,9 @@ async def _restore_pages_with_tracking(
             )
             if row_was_inserted(status):
                 inserted_pages.append(page)
-                if owned_ids is not None:
-                    owned_ids.add(id_map[page.id])
+                owned_ids.add(id_map[page.id])
+            else:
+                await record_existing_owned_page_id(conn, bank_id, id_map[page.id], owned_ids)
         return RestoredPages(count=len(inserted_pages), inserted_pages=inserted_pages)
 
 

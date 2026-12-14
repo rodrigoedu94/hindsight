@@ -117,11 +117,14 @@ async def test_merge_resolves_chained_folder_remap_transitively_and_validates_ow
 
 @pytest.mark.asyncio
 async def test_restore_pages_rejects_parent_outside_destination_bank() -> None:
-    """Ownership validation fails fast if a resolved parent does not belong to the destination bank."""
+    """Whole-bank _restore_pages and merge restore both reject unresolved / foreign-bank parents."""
     db = _InMemoryKnowledgeDB()
     db.seed_page(_PageSeed(bank_id="foreign-bank", name="Foreign", kind="folder", page_id="kp-foreign"))
     backend = _FakeBackend(db, oracle=True)
     child = TransferPage(id="kp-child", parent_id="kp-foreign", kind="page", name="Orphan", mental_model_id="mm-1")
+
+    with pytest.raises(ValueError, match="does not belong to bank"):
+        await importer._restore_pages(backend, "dst-bank", [child])
 
     with pytest.raises(ValueError, match="does not belong to bank"):
         await importer._restore_pages_with_tracking(
@@ -134,7 +137,7 @@ async def test_restore_pages_rejects_parent_outside_destination_bank() -> None:
 
 @pytest.mark.asyncio
 async def test_merge_tracks_exact_rowcount_and_skips_indexing_on_conflict_noop() -> None:
-    """When ON CONFLICT DO NOTHING inserts 0 rows, counts are 0 and store.index_pages is not called."""
+    """When page ON CONFLICT DO NOTHING inserts 0 rows, counts are 0, orphan model is removed, and index is skipped."""
     db = _InMemoryKnowledgeDB()
     archive = _build_merge_archive(
         "src",
@@ -163,37 +166,19 @@ async def test_merge_tracks_exact_rowcount_and_skips_indexing_on_conflict_noop()
     orig_execute = backend._conn.execute
 
     async def raced_execute(sql: str, *args):
-        if "insert into" in sql.lower():
+        if "insert into" in sql.lower() and "knowledge_pages" in sql.lower():
             return "INSERT 0 0"
         return await orig_execute(sql, *args)
 
     backend._conn.execute = raced_execute  # type: ignore[method-assign]
     index_mock = AsyncMock()
     store = SimpleNamespace(store_owned_for=lambda _b: True, index_pages=index_mock)
-    embed_mock = AsyncMock(side_effect=lambda _m, texts: [[0.3]] * len(texts))
 
-    with (
-        patch("hindsight_api.engine.transfer.importer.schema._is_oracle", return_value=True),
-        patch("hindsight_api.engine.transfer.importer.assert_job_bank_alive_on_pool", AsyncMock()),
-        patch("hindsight_api.engine.transfer.importer._ensure_restore_active", AsyncMock()),
-        patch(
-            "hindsight_api.engine.transfer.importer._replay_documents", AsyncMock(return_value=importer.ImportResult())
-        ),
-        patch("hindsight_api.engine.transfer.importer._embed_in_batches", embed_mock),
-        patch("hindsight_api.engine.memories.get_memories", return_value=store),
-    ):
-        res = await importer.import_documents(
-            backend=backend,
-            embeddings_model=object(),
-            entity_resolver=object(),
-            config=SimpleNamespace(text_search_extension="native"),
-            format_date_fn=lambda _d: "",
-            bank_id="dst",
-            archive=archive,
-        )
+    res = await _run_merge_with_custom_backend(backend, archive, store=store)
 
     assert (res.knowledge_pages_imported, res.page_mental_models_imported, res.mental_models_imported) == (0, 0, 0)
     assert res.knowledge_pages_indexed == 0
+    assert db.models_for("dst") == []
     assert db.updated_embeddings == []
     index_mock.assert_not_awaited()
 
@@ -303,3 +288,148 @@ async def test_merge_strips_cloned_crons_by_default_and_honors_opt_in() -> None:
     trigger_opt_in = json.loads(db_opt_in.models_for("dst")[0]["trigger"])
     assert trigger_opt_in["refresh_cron"] == "15 * * * *"
     assert trigger_opt_in["full_refresh_cron"] == "0 3 * * 0"
+
+
+async def _run_merge_with_custom_backend(
+    backend: _FakeBackend,
+    archive: bytes,
+    *,
+    store: Any,
+) -> importer.ImportResult:
+    embed_mock = AsyncMock(side_effect=lambda _m, texts: [[0.6]] * len(texts))
+    with (
+        patch("hindsight_api.engine.transfer.importer.schema._is_oracle", return_value=True),
+        patch("hindsight_api.engine.transfer.importer.assert_job_bank_alive_on_pool", AsyncMock()),
+        patch("hindsight_api.engine.transfer.importer._ensure_restore_active", AsyncMock()),
+        patch(
+            "hindsight_api.engine.transfer.importer._replay_documents", AsyncMock(return_value=importer.ImportResult())
+        ),
+        patch("hindsight_api.engine.transfer.importer._embed_in_batches", embed_mock),
+        patch("hindsight_api.engine.memories.get_memories", return_value=store),
+    ):
+        return await importer.import_documents(
+            backend=backend,
+            embeddings_model=object(),
+            entity_resolver=object(),
+            config=SimpleNamespace(text_search_extension="native"),
+            format_date_fn=lambda _d: "",
+            bank_id="dst",
+            archive=archive,
+        )
+
+
+def _matches_insert_target(sql: str, table: str, args: tuple, target_id: str) -> bool:
+    low = sql.lower()
+    if "insert into" not in low or table not in low:
+        return False
+    return bool(args) and str(args[0]) == target_id
+
+
+@pytest.mark.asyncio
+async def test_merge_mixed_model_conflict_filters_embeddings_and_rejects_conflicting_backing_model() -> None:
+    """Conflicting standalone models keep their existing embeddings; conflicting backing models abort the merge."""
+    db = _InMemoryKnowledgeDB()
+    archive_standalone = _build_merge_archive(
+        "src",
+        [
+            {"id": "mm-ok", "bank_id": "src", "name": "OK", "content": "A", "trigger": json.dumps({})},
+            {"id": "mm-raced", "bank_id": "src", "name": "Raced", "content": "B", "trigger": json.dumps({})},
+        ],
+        [],
+    )
+    backend = _FakeBackend(db, oracle=True)
+    orig_execute = backend._conn.execute
+
+    async def mixed_standalone_execute(sql: str, *args):
+        if _matches_insert_target(sql, "mental_models", args, "mm-raced"):
+            return "INSERT 0 0"
+        return await orig_execute(sql, *args)
+
+    backend._conn.execute = mixed_standalone_execute  # type: ignore[method-assign]
+    res = await _run_merge_with_custom_backend(
+        backend, archive_standalone, store=SimpleNamespace(store_owned_for=lambda _b: False)
+    )
+    assert res.mental_models_imported == 1
+    assert db.updated_embeddings == [("dst", "mm-ok")]
+
+    archive_backing = _build_merge_archive(
+        "src",
+        [{"id": "mm-backing-raced", "bank_id": "src", "name": "Guide", "content": "G", "trigger": json.dumps({})}],
+        [
+            {
+                "id": "kp-guide",
+                "parent_id": None,
+                "kind": "page",
+                "name": "Guide",
+                "mental_model_id": "mm-backing-raced",
+                "sort_order": 0,
+                "managed": False,
+            }
+        ],
+    )
+    backend2 = _FakeBackend(_InMemoryKnowledgeDB(), oracle=True)
+    orig_exec2 = backend2._conn.execute
+
+    async def backing_conflict_execute(sql: str, *args):
+        if "insert into" in sql.lower() and "mental_models" in sql.lower():
+            return "INSERT 0 0"
+        return await orig_exec2(sql, *args)
+
+    backend2._conn.execute = backing_conflict_execute  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="conflicted concurrently during merge"):
+        await _run_merge_with_custom_backend(
+            backend2, archive_backing, store=SimpleNamespace(store_owned_for=lambda _b: False)
+        )
+
+
+@pytest.mark.asyncio
+async def test_merge_reconciles_orphan_backing_model_when_page_insert_conflicts() -> None:
+    """If a backing model inserts but its page insert returns INSERT 0 0, the orphan model is deleted atomically."""
+    db = _InMemoryKnowledgeDB()
+    archive = _build_merge_archive(
+        "src",
+        [
+            {"id": "mm-skip", "bank_id": "src", "name": "Skipped", "content": "S", "trigger": json.dumps({})},
+            {"id": "mm-keep", "bank_id": "src", "name": "Kept", "content": "K", "trigger": json.dumps({})},
+        ],
+        [
+            {
+                "id": "kp-skip",
+                "parent_id": None,
+                "kind": "page",
+                "name": "Skipped",
+                "mental_model_id": "mm-skip",
+                "sort_order": 0,
+                "managed": False,
+            },
+            {
+                "id": "kp-keep",
+                "parent_id": None,
+                "kind": "page",
+                "name": "Kept",
+                "mental_model_id": "mm-keep",
+                "sort_order": 1,
+                "managed": False,
+            },
+        ],
+    )
+    backend = _FakeBackend(db, oracle=True)
+    orig_execute = backend._conn.execute
+
+    async def skip_one_page_execute(sql: str, *args):
+        if _matches_insert_target(sql, "knowledge_pages", args, "kp-skip"):
+            return "INSERT 0 0"
+        return await orig_execute(sql, *args)
+
+    backend._conn.execute = skip_one_page_execute  # type: ignore[method-assign]
+    index_mock = AsyncMock()
+    store = SimpleNamespace(store_owned_for=lambda _b: True, index_pages=index_mock)
+
+    res = await _run_merge_with_custom_backend(backend, archive, store=store)
+
+    assert (res.knowledge_pages_imported, res.page_mental_models_imported, res.mental_models_imported) == (1, 1, 0)
+    assert [m["id"] for m in db.models_for("dst")] == ["mm-keep"]
+    assert [p["id"] for p in db.pages_for("dst")] == ["kp-keep"]
+    assert db.updated_embeddings == [("dst", "mm-keep")]
+    assert res.knowledge_pages_indexed == 1
+    assert [entry.page_id for entry in index_mock.await_args.args[1]] == ["mm-keep"]

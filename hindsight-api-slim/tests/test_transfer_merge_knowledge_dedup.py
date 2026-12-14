@@ -131,6 +131,17 @@ class _FakeConn:
     def _pg_columns_meta(self) -> list[dict[str, Any]]:
         return [{"column_name": c, "data_type": "jsonb" if c == "trigger" else "text"} for c in self._MM_COLS]
 
+    def _fetch_models(self, low: str, args: tuple[Any, ...]) -> list[dict[str, Any]]:
+        models = self._db.models_for(str(args[0]))
+        if "any(" not in low:
+            return [{"id": m["id"]} for m in models]
+        wanted = {str(x) for x in args[1]}
+        return [
+            {"id": m["id"], "name": m["name"], "content": m["content"], "tags": [], "last_refreshed_at": None}
+            for m in models
+            if str(m["id"]) in wanted
+        ]
+
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
         low = sql.lower()
         if "all_tab_columns" in low:
@@ -140,15 +151,17 @@ class _FakeConn:
         if "knowledge_pages" in low:
             return [dict(p) for p in self._db.pages_for(str(args[0]))]
         if "mental_models" in low:
-            return [{"id": m["id"]} for m in self._db.models_for(str(args[0]))]
+            return self._fetch_models(low, args)
         raise AssertionError(f"Unexpected fetch SQL: {sql}")
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
         low = sql.lower()
-        if "bank_id <>" not in low:
-            raise AssertionError(f"Unexpected fetchval SQL: {sql}")
         page_id, bank_id = str(args[0]), str(args[1])
-        return 1 if self._exists_in_other_bank(page_id, bank_id) else None
+        if "bank_id <>" in low:
+            return 1 if self._exists_in_other_bank(page_id, bank_id) else None
+        if "bank_id =" in low:
+            return 1 if any(p["id"] == page_id and p["bank_id"] == bank_id for p in self._db.pages) else None
+        raise AssertionError(f"Unexpected fetchval SQL: {sql}")
 
     def _exists_in_other_bank(self, page_id: str, bank_id: str) -> bool:
         return any(p["id"] == page_id and p["bank_id"] != bank_id for p in self._db.pages)
@@ -165,13 +178,25 @@ class _FakeConn:
         cols = [c.strip().strip('"').lower() for c in cols_part.split(",")]
         return "INSERT 0 1" if self._insert_model(dict(zip(cols, args, strict=True))) else "INSERT 0 0"
 
-    async def execute(self, sql: str, *args: Any) -> str:
-        low = sql.lower()
-        if "update" in low and "mental_models" in low:
+    def _delete_model(self, bank_id: str, mm_id: str) -> str:
+        before = len(self._db.mental_models)
+        self._db.mental_models = [
+            m for m in self._db.mental_models if not (str(m["bank_id"]) == bank_id and str(m["id"]) == mm_id)
+        ]
+        return f"DELETE {before - len(self._db.mental_models)}"
+
+    def _dispatch_model_dml(self, low: str, sql: str, args: tuple[Any, ...]) -> str:
+        if "update" in low:
             self._db.updated_embeddings.append((str(args[0]), str(args[1])))
             return "UPDATE 1"
+        if "delete" in low:
+            return self._delete_model(str(args[0]), str(args[1]))
+        return self._execute_insert_model(sql, args)
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        low = sql.lower()
         if "mental_models" in low:
-            return self._execute_insert_model(sql, args)
+            return self._dispatch_model_dml(low, sql, args)
         if "knowledge_pages" in low:
             return self._insert_page(args)
         raise AssertionError(f"Unexpected execute SQL: {sql}")

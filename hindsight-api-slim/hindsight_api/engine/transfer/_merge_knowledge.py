@@ -64,10 +64,11 @@ class MergeKnowledgePlan:
 
 @dataclass(frozen=True, slots=True)
 class RestoredMentalModels:
-    """Exact counts of mental-model rows written during restore, split by ownership."""
+    """Exact counts and inserted IDs of mental-model rows written during restore, split by ownership."""
 
     standalone: int = 0
     page_backing: int = 0
+    inserted_ids: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,6 +193,123 @@ def topological_page_order(
         placed.update(p.id for p in ready)
         remaining = [p for p in remaining if p.id not in placed]
     return ordered
+
+
+def assert_page_backing_models_inserted(
+    planned_pages: list[TransferPage],
+    planned_models: list[dict[str, Any]],
+    inserted_mm_ids: frozenset[str],
+) -> None:
+    """Reject a merge transaction if any planned page's backing model insert conflicted concurrently."""
+    conflicted_mm_ids = {str(row["id"]) for row in planned_models} - inserted_mm_ids
+    for page in planned_pages:
+        if page.mental_model_id in conflicted_mm_ids:
+            raise RuntimeError(
+                f"Backing mental model '{page.mental_model_id}' for page '{page.name}' "
+                "conflicted concurrently during merge"
+            )
+
+
+def find_orphaned_backing_model_ids(
+    planned_pages: list[TransferPage],
+    inserted_pages: list[TransferPage],
+    inserted_mm_ids: frozenset[str],
+) -> frozenset[str]:
+    """Return newly inserted backing model IDs whose owning page insert was skipped on conflict."""
+    inserted_page_ids = {p.id for p in inserted_pages}
+    skipped_mm_ids = {p.mental_model_id for p in planned_pages if p.id not in inserted_page_ids and p.mental_model_id}
+    return frozenset(skipped_mm_ids & inserted_mm_ids)
+
+
+async def delete_orphaned_backing_models(
+    conn_or_backend: Any,
+    bank_id: str,
+    orphan_mm_ids: frozenset[str],
+) -> None:
+    """Delete newly inserted backing mental models whose page insert conflicted within the same transaction."""
+    if not orphan_mm_ids:
+        return
+    lit_bank_id = OracleLiteralStr(bank_id)
+    async with as_connection(conn_or_backend) as conn:
+        for mm_id in sorted(orphan_mm_ids):
+            await conn.execute(
+                f"DELETE FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
+                lit_bank_id,
+                OracleLiteralStr(mm_id),
+            )
+
+
+def resolve_planned_embeddings(tx_plan: Any, mm_embeddings: dict[str, list[float]]) -> dict[str, list[float]]:
+    """Map each planned target mental-model ID to its regenerated embedding vector."""
+    return {
+        str(row["id"]): mm_embeddings[src_id]
+        for row in tx_plan.mental_models
+        if (src_id := str(row["id"])) in mm_embeddings
+        or (src_id := tx_plan.remapped_mm_ids.get(str(row["id"]), "")) in mm_embeddings
+    }
+
+
+async def execute_tracked_restore_batch(
+    conn: Any,
+    sql: str,
+    batch: list[tuple[str | None, tuple[Any, ...]]],
+    inserted_ids_out: set[str],
+) -> int:
+    """Execute a restore batch row-by-row, recording each actually inserted row ID."""
+    count = 0
+    for row_id, values in batch:
+        if not row_was_inserted(await conn.execute(sql, *values)):
+            continue
+        count += 1
+        if row_id is not None:
+            inserted_ids_out.add(row_id)
+    return count
+
+
+async def resolve_page_insert_ids(
+    conn: Any,
+    bank_id: str,
+    pages: list[TransferPage],
+    parent_id_map: dict[str, str],
+) -> dict[str, str]:
+    """Map every incoming page id to its destination id, remapping cross-bank collisions deterministically."""
+    lit_bank_id = OracleLiteralStr(bank_id)
+    id_map: dict[str, str] = dict(parent_id_map)
+    for page in pages:
+        page_id = page.id
+        if await conn.fetchval(
+            f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id <> $2",
+            OracleLiteralStr(page_id),
+            lit_bank_id,
+        ):
+            page_id = deterministic_remapped_page_id(bank_id, page.id)
+        id_map[page.id] = page_id
+    return id_map
+
+
+def validate_page_parent_ownership(
+    parent_id: str | None,
+    owned_ids: set[str],
+    page_name: str,
+    bank_id: str,
+) -> None:
+    """Ensure every resolved parent folder belongs to ``bank_id``."""
+    if parent_id is None:
+        return
+    if parent_id not in owned_ids:
+        raise ValueError(
+            f"Resolved parent folder '{parent_id}' for page '{page_name}' does not belong to bank '{bank_id}'"
+        )
+
+
+async def record_existing_owned_page_id(conn: Any, bank_id: str, page_id: str, owned_ids: set[str]) -> None:
+    """Register ``page_id`` as owned by ``bank_id`` when a conflict skip hits an existing row in ``bank_id``."""
+    if await conn.fetchval(
+        f"SELECT 1 FROM {fq_table('knowledge_pages')} WHERE id = $1 AND bank_id = $2",
+        OracleLiteralStr(page_id),
+        OracleLiteralStr(bank_id),
+    ):
+        owned_ids.add(page_id)
 
 
 async def lock_knowledge_tree_for_bank(conn_or_backend: Any, bank_id: str) -> None:
