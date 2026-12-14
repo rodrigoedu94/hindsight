@@ -158,7 +158,8 @@ def test_tags_migration_oracle_upgrade_and_downgrade_are_idempotent() -> None:
         assert "FORALL i IN 1 .. v_rids.COUNT" in stmt
         assert f"UPDATE {table} SET tags_j = " in stmt
         assert "WHERE ROWID = v_rids(i) AND tags_j IS NULL;" in stmt
-        assert f"BEFORE INSERT OR UPDATE OF tags ON {table}" in stmt
+        assert f"BEFORE INSERT OR UPDATE ON {table}" in stmt
+        assert "IF INSERTING OR UPDATING('tags') THEN" in stmt
         assert "COMMIT;" in stmt
         assert "ROWNUM <= 5000" in stmt
         assert "FORMAT JSON" not in stmt

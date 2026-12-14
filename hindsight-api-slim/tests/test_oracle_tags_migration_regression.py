@@ -188,8 +188,10 @@ def test_tags_migration_batch_keyset_and_online_fallback_contract() -> None:
     assert "FORMAT JSON" not in mu_up
     assert "id > v_last_id OR (id = v_last_id AND bank_id > v_last_bank)" in docs_up
     assert "AND id > v_last_id" in mu_up
-    assert "BEFORE INSERT OR UPDATE OF tags ON documents" in docs_up
+    assert "BEFORE INSERT OR UPDATE ON documents" in docs_up
+    assert "IF INSERTING OR UPDATING('tags') THEN" in docs_up
     assert "DROP TRIGGER trg_mv_tags_documents" in docs_up
+    assert docs_up.count("DROP TRIGGER trg_mv_tags_documents") == 3
     assert "WHERE ROWID = v_rids(i) AND tags_j IS NULL;" in docs_up
     assert "v_target_nullable = 'N'" in docs_up
     assert "IF SQLCODE != -1031" not in docs_up

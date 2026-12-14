@@ -166,8 +166,8 @@ def _oracle_convert_tags_column_plsql(
     )
     trigger_ddl = (
         f"CREATE OR REPLACE TRIGGER {trg_name} "
-        f"BEFORE INSERT OR UPDATE OF tags ON {table_name} "
-        f"FOR EACH ROW BEGIN :NEW.{target_col} := {trigger_expr}; END;"
+        f"BEFORE INSERT OR UPDATE ON {table_name} "
+        f"FOR EACH ROW BEGIN IF INSERTING OR UPDATING('tags') THEN :NEW.{target_col} := {trigger_expr}; END IF; END;"
     )
     batch_plsql = _oracle_keyset_batch_plsql(table_name, target_col, convert_expr)
     drain_plsql = _oracle_drain_null_target_plsql(table_name, target_col, convert_expr)
@@ -216,7 +216,13 @@ BEGIN
                     IF SQLCODE != -1430 THEN RAISE; END IF;
             END;
         END IF;
-        EXECUTE IMMEDIATE q'!{trigger_ddl}!';
+        BEGIN
+            EXECUTE IMMEDIATE q'!{trigger_ddl}!';
+        EXCEPTION
+            WHEN OTHERS THEN
+                {drop_trigger_block}
+                RAISE;
+        END;
         EXECUTE IMMEDIATE q'!{batch_plsql}!';
         EXECUTE IMMEDIATE q'!ALTER TABLE {table_name} MODIFY ({target_col} DEFAULT {default_expr})!';
         FOR v_try IN 1 .. 3 LOOP
