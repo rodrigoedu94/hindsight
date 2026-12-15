@@ -1011,7 +1011,7 @@ class DecisionModel:
             raise ValueError(f"the {self.provider} decision model takes no images; use a System One provider")
         text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
         omniroute = self.provider == "omniroute"
-        if self.provider == "openai" or (omniroute and not _is_gemini_decision_model(self.model)):
+        if self._speaks_openai_decisions():
             openai_questions = [
                 _openai_question(name, q).model_dump(exclude_none=True) for name, q in questions.items()
             ]
@@ -1026,6 +1026,12 @@ class DecisionModel:
             headers,
         )
         return _from_gemini(_GeminiResponse.model_validate(raw))
+
+    def _speaks_openai_decisions(self) -> bool:
+        """OpenAI's Decisions body: the openai provider, or OmniRoute serving any model but Gemini Decision 1."""
+        if self.provider == "omniroute":
+            return not _is_gemini_decision_model(self.model)
+        return self.provider == "openai"
 
     async def _post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
         # The slot is held per attempt, so a request waiting out its backoff frees it.
