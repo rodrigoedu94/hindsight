@@ -227,7 +227,7 @@ class _Upstream:
     async def handle(self, request: web.Request) -> web.StreamResponse:
         self.paths.append(request.path)
         self.bodies.append(await request.json())
-        self.auth.append(request.headers["Authorization"])
+        self.auth.append(request.headers.get("Authorization", ""))
         self.headers.append(dict(request.headers))
         return web.json_response(self.reply)
 
@@ -268,6 +268,7 @@ def test_with_vision_a_model_that_takes_images_is_shown_the_ones_system_one_acce
 def test_no_picture_is_shown_without_vision_or_to_a_model_that_takes_none():
     assert _client("typesafe", "https://example.invalid", "m").shown([_png()]) == {}
     assert _client("openai", "https://example.invalid", "m", vision=True).shown([_png()]) == {}
+    assert _client("gemini", "https://example.invalid", "m", vision=True).shown([_png()]) == {}
 
 
 @pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai"])
@@ -345,9 +346,10 @@ async def test_a_question_looking_at_an_image_goes_alone_with_its_image():
     assert [(set(body["questions"]), header) for body, header in seen if "assets" not in body] == [({"m1", "m2"}, None)]
 
 
-async def test_openai_takes_no_images():
+@pytest.mark.parametrize("provider", ["openai", "gemini"])
+async def test_openai_and_gemini_take_no_images(provider):
     with pytest.raises(ValueError, match="no images"):
-        await _client("openai", "http://unused", "gpt").ask(
+        await _client(provider, "http://unused", "m").ask(
             "q",
             {"m0": DecisionQuestion(type="noul", instructions="img-0")},
             scope="decision_test",
