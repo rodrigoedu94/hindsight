@@ -1877,6 +1877,9 @@ DECISION_MODEL_PROVIDER_DEFAULTS = {
         base_url="https://generativelanguage.googleapis.com",
         max_request_tokens=220_000,
     ),
+    # An OmniRoute gateway's /v1/decisions (LIN-537): the URL is the gateway's own, so it must be
+    # configured. Gemini Decision 1 by default, with the same window as on Google's API.
+    "omniroute": _DecisionProviderDefaults(model="gemini-decision-1", base_url=None, max_request_tokens=220_000),
 }
 DECISION_MODEL_PROVIDERS = ("none", *DECISION_MODEL_PROVIDER_DEFAULTS)
 # The providers reflect's decision-orchestrated mode and the delta page gate run on

@@ -91,3 +91,48 @@ def test_gemini_does_not_borrow_another_providers_llm_key(monkeypatch):
     }
     with pytest.raises(ValueError, match="HINDSIGHT_API_DECISION_MODEL_API_KEY"):
         _config(monkeypatch, env).decision_model_config("recall")
+
+
+async def test_omniroute_posts_google_questions_to_its_decisions_route_with_a_bearer_key():
+    """OmniRoute's /v1/decisions (LIN-537): Google's body for Gemini Decision 1, a bearer key, and
+    "" for an option with no description, since the gateway validates descriptions as strings."""
+    upstream = _Upstream(reply={"answers": {"team": {"choice": "ops"}}, "usage": {"total_input_tokens": 7}})
+    async with stub_server(upstream.handle) as base_url:
+        response = await _client("omniroute", base_url, "gemini/gemini-decision-1").ask(
+            "Checkout is down", _QUESTIONS, scope="decision_test"
+        )
+
+    assert upstream.paths == ["/v1/decisions"]
+    assert upstream.auth == ["Bearer k"] and "x-goog-api-key" not in upstream.headers[0]
+    body = upstream.bodies[0]
+    assert body["model"] == "gemini/gemini-decision-1" and body["input"] == "Checkout is down"
+    assert body["questions"]["team"]["criteria"] == {"billing": "Payments", "ops": ""}
+    assert response.answers["team"].choice == "ops" and response.usage.input_tokens == 7
+
+
+async def test_omniroute_sends_openai_models_in_openai_decisions_shape():
+    reply = {"answers": [{"type": "choice", "name": "team", "choice": "ops"}]}
+    upstream = _Upstream(reply=reply)
+    async with stub_server(upstream.handle) as base_url:
+        await _client("omniroute", base_url, "openai/gpt-6-luna").ask("q", _QUESTIONS, scope="decision_test")
+
+    assert upstream.paths == ["/v1/decisions"]
+    assert isinstance(upstream.bodies[0]["questions"], list)
+
+
+def test_omniroute_needs_the_gateway_url_and_defaults_to_gemini_decision_1(monkeypatch):
+    env = {
+        "HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_PROVIDER": "omniroute",
+        "HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_API_KEY": "gateway-key",
+    }
+    with pytest.raises(ValueError, match="BASE_URL"):
+        _config(monkeypatch, env).decision_model_config("consolidation")
+    env["HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL"] = "http://omniroute:20128"
+    setup = _config(monkeypatch, env).decision_model_config("consolidation")
+    assert (setup.provider, setup.model, setup.base_url, setup.api_key, setup.max_request_tokens) == (
+        "omniroute",
+        "gemini-decision-1",
+        "http://omniroute:20128",
+        "gateway-key",
+        220_000,
+    )
