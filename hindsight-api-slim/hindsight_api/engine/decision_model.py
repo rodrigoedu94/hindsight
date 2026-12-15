@@ -22,6 +22,10 @@ provider's wire format:
 - ``gemini``: Google's Decisions API at ``<base_url>/v1beta/decisions``, keyed with
   ``x-goog-api-key``. System One's questions and answers, keyed the same way; ``input`` (text)
   instead of ``state``, and instructions as one string.
+- ``omniroute``: an OmniRoute gateway's ``<base_url>/v1/decisions``, keyed with a bearer token.
+  The body follows the model's own Decisions API: Google's for ``gemini-decision-1`` (a choice
+  option with no description is sent as ``""``, which the gateway's schema requires), OpenAI's
+  for any other model.
 """
 
 from __future__ import annotations
@@ -202,12 +206,20 @@ class _GeminiResponse(BaseModel):
     prompt_feedback: _GeminiPromptFeedback | None = None
 
 
-def _gemini_question(question: DecisionQuestion) -> dict[str, Any]:
+def _gemini_question(question: DecisionQuestion, *, empty_descriptions: bool = False) -> dict[str, Any]:
     body = question.system_one()
     if not isinstance(question.instructions, str):
         # Named parts are a System One reading; Gemini takes the instructions as text.
         body["instructions"] = json.dumps(question.instructions, ensure_ascii=False)
+    if empty_descriptions and isinstance(question.criteria, dict):
+        # OmniRoute validates choice descriptions as strings, so an option with none goes as "".
+        body["criteria"] = {option: text or "" for option, text in question.criteria.items()}
     return body
+
+
+def _is_gemini_decision_model(model: str) -> bool:
+    """Whether an OmniRoute model id is Google's Gemini Decision 1 (``gemini/`` prefix or not)."""
+    return model.lower().removeprefix("gemini/") == "gemini-decision-1"
 
 
 def _from_gemini(response: _GeminiResponse) -> DecisionResponse:
@@ -415,7 +427,7 @@ class DecisionModel:
     def takes_images(self) -> bool:
         """Whether its questions can look at images: System One's ``assets``. OpenAI's Decisions API has
         none; Gemini's takes images as input parts, not System One's placeholders, which is not wired yet."""
-        return self.provider not in ("openai", "gemini")
+        return self.provider not in ("openai", "gemini", "omniroute")
 
     @classmethod
     def from_config(cls, config: DecisionModelConfig) -> DecisionModel:
@@ -971,7 +983,7 @@ class DecisionModel:
         extra_headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
         headers: dict[str, str] = dict(extra_headers or {})
-        if self.provider in ("openai", "gemini"):
+        if self.provider in ("openai", "gemini", "omniroute"):
             return await self._ask_decisions_api(state, questions, assets, headers)
         body: dict[str, Any] = {
             "model": self.model,
@@ -993,11 +1005,13 @@ class DecisionModel:
         assets: dict[str, DecisionAsset] | None,
         headers: dict[str, str],
     ) -> DecisionResponse:
-        """OpenAI's and Google's Decisions APIs: text ``input``, not a structured state, and no images."""
+        """OpenAI's and Google's Decisions APIs, direct or through OmniRoute: text ``input``, not a
+        structured state, and no images."""
         if assets:
             raise ValueError(f"the {self.provider} decision model takes no images; use a System One provider")
         text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-        if self.provider == "openai":
+        omniroute = self.provider == "omniroute"
+        if self.provider == "openai" or (omniroute and not _is_gemini_decision_model(self.model)):
             openai_questions = [
                 _openai_question(name, q).model_dump(exclude_none=True) for name, q in questions.items()
             ]
@@ -1005,9 +1019,11 @@ class DecisionModel:
                 "/v1/decisions", {"model": self.model, "input": text, "questions": openai_questions}, headers
             )
             return _from_openai(_OpenAIResponse.model_validate(raw))
-        gemini_questions = {name: _gemini_question(q) for name, q in questions.items()}
+        gemini_questions = {name: _gemini_question(q, empty_descriptions=omniroute) for name, q in questions.items()}
         raw = await self._post(
-            "/v1beta/decisions", {"model": self.model, "input": text, "questions": gemini_questions}, headers
+            "/v1/decisions" if omniroute else "/v1beta/decisions",
+            {"model": self.model, "input": text, "questions": gemini_questions},
+            headers,
         )
         return _from_gemini(_GeminiResponse.model_validate(raw))
 
