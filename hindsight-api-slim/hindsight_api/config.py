@@ -6782,6 +6782,10 @@ class HindsightConfig:
             if f.name.startswith("mental_model_refresh_llm_")
         )
 
+    def _shared_gemini_key(self, provider: str) -> str | None:
+        """One Google key for both: the LLM's, when the decision model and the LLM are both Gemini."""
+        return self.llm_api_key if provider == self.llm_provider == "gemini" else None
+
     def decision_model_config(self, operation: DecisionModelOperation) -> DecisionModelConfig | None:
         """The decision model ``operation`` uses, or None when it has none.
 
@@ -6853,10 +6857,7 @@ class HindsightConfig:
                 check_encoding(tokenizer)
             except ValueError as err:
                 raise ValueError(f"{ENV_DECISION_MODEL_TOKENIZER}: {err}") from err
-        api_key = setting("api_key")
-        if not api_key and provider == "gemini" and self.llm_provider == "gemini":
-            # One Google key for both: the LLM's, when that is Gemini too.
-            api_key = self.llm_api_key
+        api_key = setting("api_key") or self._shared_gemini_key(provider)
         if not api_key and provider == "hindsight":
             # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
             from .engine.providers.cloud_auth import saved_api_key

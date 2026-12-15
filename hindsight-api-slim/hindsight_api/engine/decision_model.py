@@ -970,36 +970,14 @@ class DecisionModel:
         assets: dict[str, DecisionAsset] | None = None,
         extra_headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
-        if self.provider == "openai":
-            if assets:
-                raise ValueError("the openai decision model takes no images; use a System One provider")
-            # The Decisions API takes text, not a structured state.
-            text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
-            body = {
-                "model": self.model,
-                "input": text,
-                "questions": [_openai_question(name, q).model_dump(exclude_none=True) for name, q in questions.items()],
-            }
-            raw = await self._post("/v1/decisions", body, dict(extra_headers) if extra_headers else None)
-            return _from_openai(_OpenAIResponse.model_validate(raw))
-
-        if self.provider == "gemini":
-            if assets:
-                raise ValueError("the gemini decision model takes no images here; use a System One provider")
-            body = {
-                "model": self.model,
-                "input": state if isinstance(state, str) else json.dumps(state, ensure_ascii=False),
-                "questions": {name: _gemini_question(q) for name, q in questions.items()},
-            }
-            raw = await self._post("/v1beta/decisions", body, headers)
-            return _from_gemini(_GeminiResponse.model_validate(raw))
-
+        headers: dict[str, str] = dict(extra_headers or {})
+        if self.provider in ("openai", "gemini"):
+            return await self._ask_decisions_api(state, questions, assets, headers)
         body: dict[str, Any] = {
             "model": self.model,
             "state": state,
             "questions": {name: q.system_one() for name, q in questions.items()},
         }
-        headers: dict[str, str] = dict(extra_headers or {})
         if assets:
             body["assets"] = {name: asset.model_dump() for name, asset in assets.items()}
             headers.update(JEV_IMAGES_HEADER)
@@ -1007,6 +985,31 @@ class DecisionModel:
             raw = await self._post(f"/@cf/cloudflare/{self.model}", body, headers)
             return _CloudflareEnvelope.model_validate(raw).result
         return DecisionResponse.model_validate(await self._post("/v1/systemone", body, headers))
+
+    async def _ask_decisions_api(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, DecisionQuestion],
+        assets: dict[str, DecisionAsset] | None,
+        headers: dict[str, str],
+    ) -> DecisionResponse:
+        """OpenAI's and Google's Decisions APIs: text ``input``, not a structured state, and no images."""
+        if assets:
+            raise ValueError(f"the {self.provider} decision model takes no images; use a System One provider")
+        text = state if isinstance(state, str) else json.dumps(state, ensure_ascii=False)
+        if self.provider == "openai":
+            openai_questions = [
+                _openai_question(name, q).model_dump(exclude_none=True) for name, q in questions.items()
+            ]
+            raw = await self._post(
+                "/v1/decisions", {"model": self.model, "input": text, "questions": openai_questions}, headers
+            )
+            return _from_openai(_OpenAIResponse.model_validate(raw))
+        gemini_questions = {name: _gemini_question(q) for name, q in questions.items()}
+        raw = await self._post(
+            "/v1beta/decisions", {"model": self.model, "input": text, "questions": gemini_questions}, headers
+        )
+        return _from_gemini(_GeminiResponse.model_validate(raw))
 
     async def _post(self, path: str, body: dict[str, Any], headers: dict[str, str] | None = None) -> Any:
         # The slot is held per attempt, so a request waiting out its backoff frees it.
