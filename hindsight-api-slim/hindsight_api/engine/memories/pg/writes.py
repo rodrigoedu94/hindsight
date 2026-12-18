@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from ....config import get_config
 from ...document_history import note_observations_removed
 from ..base import StoredMemory
+from ..ora import is_oracle_conn
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...retain.types import ProcessedFact
@@ -400,7 +401,7 @@ async def delete_stale_observations(
 # (embedding dimension, search backend), so keeping them out of the INSERT…SELECT
 # round-trip makes a model or text-backend switch structurally unable to trip a
 # type/dimension mismatch (#2209, #2503); each is recomputed on revert.
-_ARCHIVE_OMITTED = ('"embedding"', '"search_vector"')
+_ARCHIVE_OMITTED = frozenset({"embedding", "search_vector"})
 
 
 async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
@@ -410,18 +411,32 @@ async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
     the archive round-trip drift from the live table (the archive is created via
     ``LIKE memory_units``, so the lists line up).
     """
-    rows = await conn.fetch(
-        f"SELECT a.attname FROM pg_attribute a "
-        f"WHERE a.attrelid = '{fq_table('memory_units')}'::regclass "
-        f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
-    )
+    if is_oracle_conn(conn):
+        # Oracle has no pg_attribute, and ``::regclass`` is not in the SQL rewriter's cast list, so it
+        # reached the driver as an unbound ``:REGCLASS`` placeholder (DPY-4010). USER_TAB_COLUMNS, unlike
+        # USER_TAB_COLS, leaves out the hidden virtual columns that function-based indexes and the JSON
+        # in-memory store add to ``memory_units``. The DDL is unquoted, so the names come back upper case
+        # and quoting them below keeps them exact.
+        table = fq_table("memory_units").rsplit(".", 1)[-1].strip('"')
+        rows = await conn.fetch(
+            "SELECT column_name AS attname FROM user_tab_columns WHERE table_name = UPPER($1) ORDER BY column_id",
+            table,
+        )
+    else:
+        rows = await conn.fetch(
+            f"SELECT a.attname FROM pg_attribute a "
+            f"WHERE a.attrelid = '{fq_table('memory_units')}'::regclass "
+            f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        )
     return ", ".join(f'"{r["attname"]}"' for r in rows)
 
 
 async def _archive_columns(conn, fq_table: Callable[[str], str]) -> str:
     """`_memory_unit_columns` minus the two the archive does not carry."""
     collist = await _memory_unit_columns(conn, fq_table)
-    return ", ".join(c for c in (s.strip() for s in collist.split(",")) if c not in _ARCHIVE_OMITTED)
+    cols = (s.strip() for s in collist.split(","))
+    # Compare unquoted and case-folded: Oracle stores the names upper case, PostgreSQL lower case.
+    return ", ".join(c for c in cols if c.strip('"').lower() not in _ARCHIVE_OMITTED)
 
 
 _ARCHIVE_SELECT = (
@@ -551,7 +566,10 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
     # means the backend indexes base columns directly and leaves it empty.
     from ...db.ops_postgresql import pg_search_vector_expr
 
-    sv_expr = pg_search_vector_expr(get_config())
+    # PostgreSQL only: Oracle's ``memory_units`` has no ``search_vector`` column (its text index sits on the
+    # base columns), and the native expression's ``::regconfig`` cast would reach the driver as an unbound
+    # ``:REGCONFIG`` placeholder (DPY-4010). Same guard as ``apply_edit`` (#3021).
+    sv_expr = None if is_oracle_conn(conn) else pg_search_vector_expr(get_config())
     if sv_expr is not None:
         await conn.execute(
             f"UPDATE {mu} SET search_vector = {sv_expr} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id
