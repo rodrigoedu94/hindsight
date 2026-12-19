@@ -90,22 +90,26 @@ rm -rf "$ports_dir/9104"
 
 # 4. Stale dead numeric pid is reclaimed under flock.
 dead_pid="$(bash -c 'echo $$')"
-mkdir -p "$ports_dir/9110"
-printf '%s\n' "$dead_pid" > "$ports_dir/9110/pid"
-picked="$(
-  cd "$TMP/checkout"
-  env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" bash -c '
-    set -euo pipefail
-    source "$1" >/dev/null
-    PORT=$(free_port_from 9110)
-    printf "%s:%s\n" "$PORT" "$$"
-  ' _ "$SCRIPT"
-)"
-port="${picked%%:*}"
-caller_pid="${picked##*:}"
-[ "$port" = "9110" ] || fail "expected stale port 9110 to be reclaimed, got $port"
-[ "$(cat "$ports_dir/9110/pid")" = "$caller_pid" ] || fail "expected reclaimed pid $caller_pid"
-rm -rf "$ports_dir/9110"
+if PATH="$TMP/bin:/usr/bin:/bin" command -v flock >/dev/null 2>&1; then
+  mkdir -p "$ports_dir/9110"
+  printf '%s\n' "$dead_pid" > "$ports_dir/9110/pid"
+  picked="$(
+    cd "$TMP/checkout"
+    env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" bash -c '
+      set -euo pipefail
+      source "$1" >/dev/null
+      PORT=$(free_port_from 9110)
+      printf "%s:%s\n" "$PORT" "$$"
+    ' _ "$SCRIPT"
+  )"
+  port="${picked%%:*}"
+  caller_pid="${picked##*:}"
+  [ "$port" = "9110" ] || fail "expected stale port 9110 to be reclaimed, got $port"
+  [ "$(cat "$ports_dir/9110/pid")" = "$caller_pid" ] || fail "expected reclaimed pid $caller_pid"
+  rm -rf "$ports_dir/9110"
+else
+  echo "SKIP: stale claim reclamation requires flock"
+fi
 
 # 5. Without flock, stale claims are skipped instead of risking ABA deletion.
 mkdir -p "$ports_dir/9120" "$ports_dir/9121"
@@ -132,10 +136,30 @@ done_dir="$TMP/done"
 mkdir -p "$results" "$ready" "$done_dir"
 go_file="$TMP/go"
 release_file="$TMP/release"
+workers=()
+cleanup_workers() {
+  for pid in "${workers[@]}"; do
+    kill "$pid" 2>/dev/null || true
+  done
+  rm -rf "$TMP"
+}
+trap cleanup_workers EXIT
+
+await_markers() {
+  local dir=$1 deadline=$((SECONDS + 30)) i
+  for i in "${!workers[@]}"; do
+    while [ ! -f "$dir/$((i + 1))" ]; do
+      kill -0 "${workers[$i]}" 2>/dev/null || fail "worker $((i + 1)) exited before ${dir##*/}"
+      (( SECONDS < deadline )) || fail "timeout waiting for worker $((i + 1)) at ${dir##*/}"
+      sleep 0.02
+    done
+  done
+}
+
 for i in $(seq 1 16); do
   (
     cd "$TMP/checkout"
-    env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" bash -c '
+    exec env -i HOME="$TMP/home" PATH="$TMP/bin:/usr/bin:/bin" bash -c '
       set -euo pipefail
       source "$1" >/dev/null
       : > "$2/$3"
@@ -148,12 +172,17 @@ for i in $(seq 1 16); do
       [ "$(cat "$DEV_PORTS_DIR/$PORT/pid")" = "$$" ] || exit 45
     ' _ "$SCRIPT" "$ready" "$i" "$go_file" "$results" "$done_dir" "$release_file"
   ) &
+  workers+=("$!")
 done
-while [ "$(find "$ready" -type f | wc -l | tr -d ' ')" -lt 16 ]; do sleep 0.02; done
+await_markers "$ready"
 : > "$go_file"
-while [ "$(find "$done_dir" -type f | wc -l | tr -d ' ')" -lt 16 ]; do sleep 0.02; done
+await_markers "$done_dir"
 : > "$release_file"
-wait
+for i in "${!workers[@]}"; do
+  wait "${workers[$i]}" || fail "worker $((i + 1)) exited with status $?"
+  unset 'workers[i]'
+done
+trap 'rm -rf "$TMP"' EXIT
 
 unique_count="$(cat "$results"/* | sort -u | wc -l | tr -d ' ')"
 total_count="$(cat "$results"/* | wc -l | tr -d ' ')"

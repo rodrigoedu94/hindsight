@@ -679,3 +679,24 @@ async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch)
     loop._run_oracle_session_retention.assert_awaited_once_with(cfg)
     cfg.session_retention_days = 0
     assert not loop._any_job_enabled()
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.engine.maintenance import _current_schema
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.side_effect = RuntimeError("unavailable")
+    loop = MaintenanceLoop(engine)
+    visited = []
+
+    async def purge(table, column, cutoff):
+        visited.append((_current_schema.get(), table))
+
+    loop._purge_oracle_session_rows = purge
+    before = _current_schema.get()
+    await loop._run_oracle_session_retention(_tick_cfg(database_schema="lab", session_retention_days=7))
+    assert visited == [("lab", "session_moments"), ("lab", "session_turns")]
+    assert _current_schema.get() == before

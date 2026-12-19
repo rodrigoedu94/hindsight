@@ -83,6 +83,8 @@ describe("liveConfig: the per-repo override decides whether this session is live
         apiUrl: "http://localhost:8888",
         dynamicBankId: true,
         bankIdTemplate: "coding-agent::{gitProject}",
+        optInOnly: true,
+        optInPaths: [repo],
         autoInject: "thoughts",
       })
     );

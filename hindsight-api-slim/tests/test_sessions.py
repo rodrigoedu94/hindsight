@@ -158,7 +158,7 @@ def test_sessions_are_on_by_default(monkeypatch):
 async def test_sessions_turned_off_routes_answer_404_and_mcp_tools_refuse(memory, monkeypatch):
     from hindsight_api.api import create_app
     from hindsight_api.config import clear_config_cache
-    from hindsight_api.mcp_tools import _list_sessions, _ToolError
+    from hindsight_api.mcp_tools import MCPToolsConfig, _list_sessions, _ToolError
 
     monkeypatch.setenv("HINDSIGHT_API_ENABLE_SESSIONS", "false")
     clear_config_cache()
@@ -168,7 +168,23 @@ async def test_sessions_turned_off_routes_answer_404_and_mcp_tools_refuse(memory
         assert r.status_code == 404 and "not enabled" in r.json()["detail"]
         assert (await c.get("/v1/version")).json()["features"]["sessions"] is False
     with pytest.raises(_ToolError, match="not enabled"):
-        await _list_sessions(memory, None, _bank(), None, None, None, 10)
+        await _list_sessions(memory, MCPToolsConfig(bank_id_resolver=_bank), _bank(), None, None, None, 10)
+
+
+def _use_queue(memory, monkeypatch):
+    """Run a worker pass per enqueue. The inline backend alone cannot park an idle save."""
+    from hindsight_api.engine.sessions.service import SYNC_TASK
+    from hindsight_api.worker.exceptions import DeferOperation
+
+    async def enqueue(task, key, bank_id, session_id, request_context):
+        assert task == SYNC_TASK
+        try:
+            await memory.sessions.run_sync({"bank_id": bank_id, "session_id": session_id})
+        except DeferOperation:
+            pass  # The next enqueue or an explicit worker pass wakes the parked job.
+
+    monkeypatch.setattr(memory._task_backend, "can_defer", True)
+    monkeypatch.setattr(memory.sessions, "_queue", enqueue)
 
 
 def _record_retains(memory, monkeypatch) -> list[dict]:
@@ -189,6 +205,7 @@ def _lines(item: dict) -> list[tuple[str, str]]:
 async def test_a_first_append_that_loses_a_deadlock_creating_its_bank_is_retried(memory, request_context, monkeypatch):
     """A session's first append creates the bank; that transaction can lose a deadlock to another bank's
     index DDL (#5830) and is redone whole instead of answering 500."""
+    _use_queue(memory, monkeypatch)
     import asyncpg
 
     real = memory._ensure_bank_exists
@@ -210,7 +227,8 @@ async def test_a_first_append_that_loses_a_deadlock_creating_its_bank_is_retried
     assert await _turns(memory, bank, "s1", request_context) == [("user", "hi")]
 
 
-async def test_append_takes_each_message_once_and_a_retry_stores_nothing_twice(memory, request_context):
+async def test_append_takes_each_message_once_and_a_retry_stores_nothing_twice(memory, request_context, monkeypatch):
+    _use_queue(memory, monkeypatch)
     bank = _bank()
     s = memory.sessions
     r = await s.append(
@@ -243,10 +261,13 @@ async def test_append_takes_each_message_once_and_a_retry_stores_nothing_twice(m
     assert summary.document_id == "session:s1" and not summary.settings.thoughts and summary.settings.document
 
 
-async def test_openai_style_messages_are_stored_as_typed_turns_and_a_turn_end_counts_once(memory, api_client):
+async def test_openai_style_messages_are_stored_as_typed_turns_and_a_turn_end_counts_once(
+    memory, api_client, monkeypatch
+):
     """A client sends the messages it keeps as they are: content parts, tool calls with their arguments
     as a JSON string, tool messages, extra keys it does not know about. Each is one turn, read back
     typed by its role; the tool's output is kept."""
+    _use_queue(memory, monkeypatch)
     bank = _bank()
     url = f"/v1/default/banks/{bank}/sessions/s1"
     body = {
@@ -672,6 +693,7 @@ async def test_a_note_resting_on_this_sessions_own_turns_is_not_sent(
 
 
 async def test_a_turn_end_saves_the_unsaved_turns_into_the_document(memory, request_context, monkeypatch):
+    _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     submitted = _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
@@ -742,6 +764,7 @@ async def test_a_save_is_dated_by_its_first_turn_not_by_when_the_session_was_cre
 
 
 async def test_a_save_is_queued_only_every_n_turns(memory, request_context, monkeypatch):
+    _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "2")
     submitted = _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
@@ -767,6 +790,7 @@ async def test_a_save_is_queued_only_every_n_turns(memory, request_context, monk
 
 async def test_a_long_turn_is_saved_without_waiting_for_its_end(memory, request_context, monkeypatch):
     """A turn that leaves SAVE_AT_TURNS turns unsaved without ending is saved anyway."""
+    _use_queue(memory, monkeypatch)
     from hindsight_api.engine.sessions import service as svc
 
     monkeypatch.setattr(svc, "SAVE_AT_TURNS", 4)
@@ -782,6 +806,7 @@ async def test_a_long_turn_is_saved_without_waiting_for_its_end(memory, request_
 
 
 async def test_a_save_that_died_after_submitting_resubmits_the_same_operation(memory, request_context, monkeypatch):
+    _use_queue(memory, monkeypatch)
     submitted: list[dict] = []
     fail = [True]
 
@@ -828,6 +853,7 @@ async def test_a_save_that_died_after_submitting_resubmits_the_same_operation(me
 async def test_an_idle_session_saves_what_is_unsaved_and_document_off_never_does(memory, request_context, monkeypatch):
     """There is no close: a session that went quiet (finished, or its client died mid-turn) is idle,
     and its turns not saved yet are saved then. With `document` off, never."""
+    _use_queue(memory, monkeypatch)
     from hindsight_api.worker.exceptions import DeferOperation
 
     submitted = _record_retains(memory, monkeypatch)
@@ -838,7 +864,6 @@ async def test_an_idle_session_saves_what_is_unsaved_and_document_off_never_does
     await s.append(bank, "a", _req({"kind": "turn_end"}), request_context=request_context)
     assert submitted == []  # one turn end: under the server's every-10-turns save
     # On a real queue the save goes back for later: not due by turns, and the session only just moved.
-    monkeypatch.setattr(memory._task_backend, "can_defer", True)
     with pytest.raises(DeferOperation) as deferred:
         await s.run_sync({"bank_id": bank, "session_id": "a"})
     summary = await s.get(bank, "a", request_context=request_context)
@@ -927,7 +952,8 @@ async def test_session_search_treats_like_wildcards_as_text(memory, request_cont
     assert await found("chat") == ["my!chat", "my_chat", "myxchat"]
 
 
-async def test_http_routes(api_client):
+async def test_http_routes(api_client, memory, monkeypatch):
+    _use_queue(memory, monkeypatch)
     bank = _bank()
     r = await api_client.post(
         f"/v1/default/banks/{bank}/sessions/s1",
@@ -1024,11 +1050,11 @@ async def test_one_sync_checks_first_saves_even_when_the_check_breaks_and_parks_
         return datetime.now(timezone.utc) + timedelta(milliseconds=500)
 
     monkeypatch.setattr(s, "_run_checks", settling)
+    _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "10")
     await s.append(
         bank, "s1", _req({"id": "3", "role": "user", "text": "and the header"}), request_context=request_context
     )
-    monkeypatch.setattr(memory._task_backend, "can_defer", True)
     with pytest.raises(DeferOperation) as parked:
         await s.run_sync({"bank_id": bank, "session_id": "s1"})
     assert (parked.value.exec_date - datetime.now(timezone.utc)).total_seconds() < 1
@@ -1496,10 +1522,8 @@ async def test_search_finds_turns_by_their_words_with_hatchery_filters(memory, r
     assert not found.more and all(h.score > 0 for h in found.hits)
     assert found.hits[0].snippet.startswith("The invoice rounding uses floor")
 
-    def only(**kw):
-        return s.search(
-            bank, TurnSearch(**{"query": "invoice rounding", "limit": 10, **kw}), request_context=request_context
-        )
+    def only(*, limit=10, **kw):
+        return s.search(bank, TurnSearch(query="invoice rounding", limit=limit, **kw), request_context=request_context)
 
     assert {(h.session_id, h.seq) for h in (await only(session_ids=["b"])).hits} == {("b", 1)}
     assert {(h.session_id, h.seq) for h in (await only(role="user")).hits} == {("a", 1), ("b", 1)}
@@ -1581,6 +1605,7 @@ async def test_a_tool_output_kept_without_index_is_read_but_not_searched(memory,
 
 async def test_drop_saved_turns_deletes_them_once_saved(memory, request_context, monkeypatch):
     """The content goes at once, even in a session far under RESEND_TURNS_KEPT turns: only the ids stay."""
+    _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     submitted = _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
@@ -1635,6 +1660,7 @@ async def test_thoughts_work_without_a_document(memory, request_context, monkeyp
 
 
 async def test_flags_come_from_the_bank_and_change_with_patch(memory, request_context, monkeypatch, api_client):
+    _use_queue(memory, monkeypatch)
     submitted = _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
     await s.append(
@@ -1817,6 +1843,7 @@ async def test_native_search_ranks_the_newest_matches_only(memory, request_conte
 
 async def test_the_summary_counts_saved_and_waiting_turns_by_seq(memory, request_context, monkeypatch):
     """saved = the last saved turn's seq, waiting = the turns after it: turns, not document lines."""
+    _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
@@ -1890,12 +1917,14 @@ async def test_retention_removes_old_moments_and_saved_turns_never_an_unsaved_on
     """Turns and moments are kept HINDSIGHT_API_SESSION_RETENTION_DAYS, like the LLM request log; a
     turn not saved into the document yet is never removed, however old: it would be lost from memory.
     The session row and its counts stay."""
+    _use_queue(memory, monkeypatch)
     from hindsight_api.engine.maintenance import MaintenanceLoop
 
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     _record_retains(memory, monkeypatch)
     monkeypatch.setattr(memory, "reflect_async", _reflect_stub([("", [])], []))
     bank, s = _bank(), memory.sessions
+    _env(monkeypatch, "HINDSIGHT_API_SESSION_CHECK_QUIET_MS", "0")
     ask = {"id": "1", "role": "user", "text": "Fix the rounding bug in pay/rounding.py please"}
     await s.append(
         bank, "s1", _req(ask, {"kind": "turn_end"}, thoughts=True, document=True), request_context=request_context
@@ -2053,3 +2082,26 @@ async def test_a_long_multibyte_turn_is_stored_and_found(memory, request_context
     found = await s.search(bank, TurnSearch(query="zanzibar", limit=5), request_context=request_context)
     assert [(h.session_id, h.seq) for h in found.hits] == [("s1", 1)]
     assert await _turns(memory, bank, "s1", request_context) == [("user", text)]
+
+
+async def test_sync_backend_saves_short_session_without_a_followup(memory, request_context, monkeypatch):
+    submitted = _record_retains(memory, monkeypatch)
+    bank, s = _bank(), memory.sessions
+    assert not memory._task_backend.can_defer
+    req = _req({"id": "1", "role": "user", "text": "hello"}, {"kind": "turn_end"}, document=True)
+    await s.append(bank, "s1", req, request_context=request_context)
+    await s.append(bank, "s1", req, request_context=request_context)
+    assert len(submitted) == 1
+    assert (await s.get(bank, "s1", request_context=request_context)).unsaved_turn_count == 0
+
+
+async def test_sync_backend_drains_capped_batches(memory, request_context, monkeypatch):
+    from hindsight_api.engine.sessions import service
+
+    monkeypatch.setattr(service, "SAVE_MAX_TURNS", 1)
+    submitted = _record_retains(memory, monkeypatch)
+    bank, s = _bank(), memory.sessions
+    req = _req({"id": "1", "role": "user", "text": "one"}, {"id": "2", "role": "assistant", "text": "two"})
+    await s.append(bank, "s1", req, request_context=request_context)
+    assert [_lines(item["contents"][0])[-1] for item in submitted] == [("user", "one"), ("assistant", "two")]
+    assert (await s.get(bank, "s1", request_context=request_context)).unsaved_turn_count == 0

@@ -510,7 +510,7 @@ def test_multibank_with_auto_retain_off_and_thoughts_on_only_watches(provider, s
 def test_kanban_session_uses_kanban_document_id_and_stable_task_tag(provider, server, monkeypatch):
     """Every run on a Kanban task and profile shares one document_id and stable kanban:<task> tag in SessionLink."""
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_42")
-    base = {"sessions_api": True, "retain_kanban": True, "retain_tags": "env:ci,kanban:t_42", "api_url": server.url}
+    base = {"sessions_api": True, "retain_kanban": True, "retain_tags": "env:ci", "api_url": server.url}
     first, fake = provider(base, session_id="run-1", agent_identity="worker")
     first.sync_turn("work", "round 1")
     second, _ = provider(base, client=fake, session_id="run-2", agent_identity="worker")

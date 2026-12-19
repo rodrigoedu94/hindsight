@@ -8,7 +8,7 @@ The protocol is plain request/response, so any server instance can take any requ
   store (``turns.py``); with ``thoughts`` on they also go into the watcher's state. The response
   carries the notes the client has not acknowledged. When the messages make a moment worth checking,
   or leave turns to save, the session's ``session_sync`` operation is queued (one waits per session,
-  one runs at a time); the append never waits for it. The sync checks first, then saves.
+  one runs at a time); only the inline backend waits for it. The sync checks first, then saves.
 - **check** (the sync's first step): once the session has settled, takes its pending moment and asks
   reflect with ``abstain``, observations only; what reflect writes is filtered (no recap, no repeat,
   nothing built from this session's own turns) and goes out as a note. New moments that came during
@@ -20,8 +20,7 @@ The protocol is plain request/response, so any server instance can take any requ
   A save that is not due yet parks the sync until the session has been quiet for ``session_idle_ms``,
   and an append that makes it due (or brings a moment) moves it to now. There is no "close": a client
   that stops sending (finished, or crashed mid-turn) is the same thing, and its last turns are saved
-  either way. The idle wait used to be its own operation (``session_idle``) that queued a save: two
-  operations per save, and a bank's queue showed a timer next to every session.
+  either way. A backend without deferred jobs saves immediately.
 
 The session row keeps no log: the turns are in their own table, and a check only counts its outcome.
 A per-event log in the row came first; in beta it grew to 1.4 GB in six weeks, two thirds of it diff
@@ -1048,8 +1047,14 @@ class SessionService:
         except Exception as e:  # notes are best-effort: a broken check must not hold up the save
             logger.warning(f"session checks failed for {bank_id}/{session_id}: {e}")
             settle = None
-        wake = [w for w in (settle, await self._save(bank_id, session_id, rc)) if w]
-        if wake and self._engine._task_backend.can_defer:
+        save = await self._save(bank_id, session_id, rc)
+        if not self._engine._task_backend.can_defer:
+            # A capped save or a retry can leave more turns with no worker to revisit them.
+            while save is not None:
+                save = await self._save(bank_id, session_id, rc)
+            return
+        wake = [w for w in (settle, save) if w]
+        if wake:
             raise DeferOperation(exec_date=min(wake), reason="waiting for the session to settle or go idle")
 
     async def _run_checks(self, bank_id: str, session_id: str, rc: RequestContext) -> datetime | None:
@@ -1484,6 +1489,15 @@ class SessionService:
 
     # ------------------------------------------------------------------ save (worker)
 
+    def _idle_deadline(self, row: Any, unsaved: int) -> datetime | None:
+        """Only a queue can revisit a session. Measure the quiet window on the database clock."""
+        if not self._engine._task_backend.can_defer or row["last_event_at"] is None:
+            return None
+        if _save_due(int(row["turns_since_save"]), unsaved):
+            return None
+        idle_at = row["last_event_at"] + timedelta(milliseconds=get_config().session_idle_ms)
+        return idle_at if idle_at > row["db_now"] else None
+
     async def _save(self, bank_id: str, session_id: str, rc: RequestContext) -> datetime | None:
         """Append the turns after ``saved_seq`` to the session's document, when due. Returns when the
         sync should come back for the rest (the idle time, or now for turns left over), or None.
@@ -1524,13 +1538,9 @@ class SessionService:
                     unsaved = int(row["last_seq"]) - saved_seq
                     if not settings.document or unsaved <= 0:
                         return None
-                    # Not due by turns: wait until the session has been quiet for the idle time, by the
-                    # database's clock (like the check's settle wait). An append that makes it due
-                    # moves this wait to now.
-                    if not _save_due(int(row["turns_since_save"]), unsaved) and row["last_event_at"] is not None:
-                        idle_at = row["last_event_at"] + timedelta(milliseconds=get_config().session_idle_ms)
-                        if idle_at > row["db_now"]:
-                            return idle_at
+                    idle_at = self._idle_deadline(row, unsaved)
+                    if idle_at is not None:
+                        return idle_at
                     plan = SavePlan(
                         to_seq=min(int(row["last_seq"]), saved_seq + SAVE_MAX_TURNS), operation_id=str(uuid.uuid4())
                     )

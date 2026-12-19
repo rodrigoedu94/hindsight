@@ -43,7 +43,9 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine
+from collections import Counter
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal, TypeVar
@@ -56,7 +58,7 @@ from pydantic import BaseModel, ValidationError
 
 from hindsight_api import __version__
 
-from .aiohttp_session import LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
+from .aiohttp_session import LoopLocal, LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
 from .cross_encoder import CrossEncoderModel, LocalSTCrossEncoder, RerankTimeoutError
 from .embeddings import Embeddings, LocalSTEmbeddings
 
@@ -309,48 +311,54 @@ class _SharedHandle:
         self._request_timeout = request_timeout
         self.connection: _ServerConnection | None = None
         self._local_loaded = False
+        self._active: LoopLocal[Counter[_ServerConnection]] = LoopLocal(Counter)
 
     async def start(self) -> None:
         connection = await attach(self.spec, start_timeout=self._start_timeout, request_timeout=self._request_timeout)
-        await self._replace_connection(connection)
-        if connection is None:
-            await self._go_local()
-
-    async def _replace_connection(self, connection: _ServerConnection | None) -> None:
-        previous, self.connection = self.connection, connection
-        if previous is not None and previous is not connection:
-            await previous.close()
-
-    async def _go_local(self) -> None:
-        await self._replace_connection(None)
-        if not self._local_loaded:
-            # Loading blocks for seconds; keep it off whichever loop called us. Callers
-            # already run initialize() off the serving loop, so this nests one more thread.
+        if connection is None and not self._local_loaded:
+            # Keep the previous client published until the fallback is ready.
             await asyncio.to_thread(lambda: asyncio.run(self._load_local()))
             self._local_loaded = True
+        previous, self.connection = self.connection, connection
+        if previous is None or previous is connection:
+            return
+        if previous not in self._active.get():
+            await previous.close()
+
+    @asynccontextmanager
+    async def _borrow(self) -> AsyncIterator[_ServerConnection | None]:
+        # Each loop owns its HTTP session. The last request on that loop closes a retired client.
+        connection = self.connection
+        if connection is None:
+            yield None
+            return
+        active = self._active.get()
+        active[connection] += 1
+        try:
+            yield connection
+        finally:
+            active[connection] -= 1
+            if not active[connection]:
+                del active[connection]
+                if connection is not self.connection:
+                    await connection.close()
 
     async def run(
         self,
         remote: Callable[[_ServerConnection], Awaitable[T]],
         local: Callable[[], Awaitable[T]],
     ) -> T:
-        connection = self.connection
-        if connection is None:
-            return await local()
-        try:
-            return await remote(connection)
-        except (aiohttp.ClientConnectionError, TimeoutError) as e:
-            # The server went away (killed, crashed, machine slept past its idle window).
-            # Find or start it again once; if that fails, load the model here.
-            logger.warning(f"Shared {self.spec.kind} model server unreachable ({e}); reconnecting")
-            connection = await attach(
-                self.spec, start_timeout=self._start_timeout, request_timeout=self._request_timeout
-            )
+        async with self._borrow() as connection:
             if connection is None:
-                await self._go_local()
                 return await local()
-            await self._replace_connection(connection)
-            return await remote(connection)
+            try:
+                return await remote(connection)
+            except (aiohttp.ClientConnectionError, TimeoutError) as e:
+                logger.warning(f"Shared {self.spec.kind} model server unreachable ({e}); reconnecting")
+        if self.connection is connection:
+            await self.start()
+        async with self._borrow() as retry:
+            return await remote(retry) if retry is not None else await local()
 
 
 def _start_timeout() -> float:

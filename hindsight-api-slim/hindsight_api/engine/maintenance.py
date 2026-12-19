@@ -391,7 +391,13 @@ class MaintenanceLoop:
 
     async def _run_oracle_session_retention(self, cfg: ConfigLike) -> None:
         cutoff = datetime.now(timezone.utc) - timedelta(days=cfg.session_retention_days)
-        tenants = await self._engine._tenant_extension.list_tenants()
+        try:
+            tenants = await self._engine._tenant_extension.list_tenants()
+        except Exception:
+            logger.warning(
+                "Oracle session retention limited to the default schema: tenant discovery failed", exc_info=True
+            )
+            tenants = []
         for schema in dict.fromkeys([cfg.database_schema, *(t.schema for t in tenants)]):
             token = _current_schema.set(schema)
             try:

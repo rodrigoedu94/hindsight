@@ -94,7 +94,7 @@ export function liveConfig(
   const sessionRoot = sessionRootDir(harness, sessionId, cwd);
   const derived = deriveBankIdOrSkip(base, cwd, harness, sessionRoot);
   if (derived === null) return null;
-  const resolved = applyBankConfig(base, derived, cwd);
+  const resolved = applyBankConfig(base, derived, sessionRoot);
   return resolved.cfg.disabled || !isLive(resolved.cfg, harness) ? null : resolved;
 }
 
