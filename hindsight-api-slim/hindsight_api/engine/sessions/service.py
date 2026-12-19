@@ -313,6 +313,16 @@ def _json_text(conn: Any, column: str, key: str) -> str:
     return f"{column}->>'{key}'"
 
 
+def _goal_match_sql(conn: Any) -> str:
+    """Compare goals ignoring run numbers. Oracle REGEXP_REPLACE returns a CLOB for a CLOB input."""
+    goal = _json_text(conn, "watch_state", "goal")
+    if _oracle(conn):
+        return (
+            f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
+        )
+    return f"regexp_replace({goal}, '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
+
+
 def _save_due(turns_since_save: int, unsaved: int) -> bool:
     """Saved now rather than at idle: enough turns ended since the last save, or many turns wait."""
     return turns_since_save >= get_config().session_save_every_turns or unsaved >= SAVE_AT_TURNS
@@ -858,13 +868,7 @@ class SessionService:
         if not settings.thoughts or state.inherited or len(state.goal) < INHERIT_MIN_GOAL_CHARS:
             return
         state.inherited = True
-        # Numbers out of both sides. On Oracle, JSON_VALUE(... RETURNING CLOB) and REGEXP_REPLACE
-        # on it yield CLOBs, which cannot be compared with `=`.
-        goal = _json_text(conn, "watch_state", "goal")
-        if _oracle(conn):
-            goal_match = f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
-        else:
-            goal_match = f"regexp_replace({goal}, '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
+        goal_match = _goal_match_sql(conn)
         earlier = await conn.fetch(
             f"""
             SELECT {_json_part(conn, "watch_state", "set_aside")} AS set_aside,

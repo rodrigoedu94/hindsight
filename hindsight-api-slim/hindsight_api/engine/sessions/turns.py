@@ -256,7 +256,7 @@ class PostgresTurnStore(TurnStore):
             return [_from_row(conn, r) for r in rows]
 
     async def search(self, bank_id: str, search: TurnSearch) -> TurnSearchResult:
-        if search.session_ids is not None and not search.session_ids:
+        if search.session_ids == []:
             return TurnSearchResult(hits=[], more=False)
         tokens = tokenize_query(search.query)
         if not tokens:
@@ -563,8 +563,14 @@ async def restore_store_turns(store: TurnStore, bank_id: str, rows: Iterable[dic
             batch = [turn_from_stored(r["seq"], r["role"], r["created_at"], r["text"], _json(r["data"])) for r in group]
             for start in range(0, len(batch), _RESTORE_BATCH):
                 chunk = batch[start : start + _RESTORE_BATCH]
-                # External stores can retain an earlier batch even if the SQL import rolled back.
-                stored = await store.stored_ids(None, bank_id, session_id, [turn.id for turn in chunk])
-                fresh = [turn for turn in chunk if turn.id not in stored]
-                if fresh:
-                    await store.append(None, bank_id, session_id, fresh, index_tool_output=searchable)
+                await _restore_chunk(store, bank_id, session_id, chunk, searchable)
+
+
+async def _restore_chunk(
+    store: TurnStore, bank_id: str, session_id: str, chunk: list[SessionTurn], searchable: bool
+) -> None:
+    # External stores can retain an earlier batch even if the SQL import rolled back.
+    stored = await store.stored_ids(None, bank_id, session_id, [turn.id for turn in chunk])
+    fresh = [turn for turn in chunk if turn.id not in stored]
+    if fresh:
+        await store.append(None, bank_id, session_id, fresh, index_tool_output=searchable)

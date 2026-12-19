@@ -247,6 +247,22 @@ export interface HookOutput {
   turns: number;
 }
 
+function rosterCache(
+  cached: SessionCache,
+  pages: PageRef[],
+  turn: number,
+  refresh: boolean,
+  live: boolean
+): SessionCache["pages"] {
+  if (live) return cached.pages;
+  return { atTurn: refresh ? turn : (cached.pages?.atTurn ?? turn), list: pages };
+}
+
+function needsSeed(cfg: Config, harness: string, client: HookClient, pages: PageRef[]): boolean {
+  if (isLive(cfg, harness) || cfg.autoSeed === false) return false;
+  return client.pagesSupported !== false && pages.length === 0;
+}
+
 /**
  * Pure hook logic: auto-inject on the first prompt (cached; again every autoInjectEveryTurns for
  * recall/pages); the roster refresh on its cadence. Returns the injection plus a per-turn user-facing notice.
@@ -434,9 +450,7 @@ export async function buildHookOutput(args: {
     reflectAnswer,
     reflectAttempts,
     injectedAtTurn: reflectRanThisTurn ? turns : cached.injectedAtTurn,
-    pages: live
-      ? cached.pages
-      : { atTurn: stale ? turns : (cached.pages?.atTurn ?? turns), list: pages },
+    pages: rosterCache(cached, pages, turns, stale, live),
   } satisfies SessionCache);
 
   const blocks: string[] = [];
@@ -611,12 +625,7 @@ export async function runHook(
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
   // idempotent engine — the per-bank lock makes repeats free while it builds. Live sessions skip
   // fetching the page roster, so an empty `output.pages` there does not mean the bank is empty.
-  if (
-    cfg.autoSeed !== false &&
-    !isLive(cfg, spec.harness) &&
-    client.pagesSupported !== false &&
-    output.pages.length === 0
-  ) {
+  if (needsSeed(cfg, spec.harness, client, output.pages)) {
     startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
   }
   let context = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;

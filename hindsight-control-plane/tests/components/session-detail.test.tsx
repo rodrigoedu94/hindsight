@@ -85,39 +85,18 @@ describe("SessionDetail thoughts state", () => {
     cleanup();
   });
 
-  it("treats thoughts as off when session.settings.thoughts is false even with an empty thoughts array", async () => {
-    getSession.mockResolvedValue(makeSession(false));
-
+  it.each([false, true])("uses the thoughts setting (%s) even with no notes", async (enabled) => {
+    getSession.mockResolvedValue(makeSession(enabled));
     render(<SessionDetail sessionId="sess-1" focusSeq={null} onBack={vi.fn()} />);
 
-    const badge = await screen.findByText("thoughtsOff");
-    expect(badge.className).toContain("border-border");
-    expect(badge.className).not.toContain("bg-emerald-500/15");
-
-    const thoughtsTab = screen.getByRole("tab", { name: /tabThoughts/ });
-    expect(thoughtsTab.textContent).toContain("Off");
-
-    fireEvent.click(thoughtsTab);
+    const badge = await screen.findByText(enabled ? "thoughtsOn" : "thoughtsOff");
+    expect(badge.className.includes("bg-emerald-500/15")).toBe(enabled);
+    const tab = screen.getByRole("tab", { name: /tabThoughts/ });
+    expect(tab.textContent?.includes("Off")).toBe(!enabled);
+    fireEvent.click(tab);
     await waitFor(() => {
-      expect(screen.getByText("thoughtsOffTitle")).toBeTruthy();
-      expect(screen.getByText("thoughtsOffHint")).toBeTruthy();
-    });
-  });
-
-  it("treats thoughts as on when session.settings.thoughts is true even with an empty thoughts array", async () => {
-    getSession.mockResolvedValue(makeSession(true));
-
-    render(<SessionDetail sessionId="sess-1" focusSeq={null} onBack={vi.fn()} />);
-
-    const badge = await screen.findByText("thoughtsOn");
-    expect(badge.className).toContain("bg-emerald-500/15");
-
-    const thoughtsTab = screen.getByRole("tab", { name: /tabThoughts/ });
-    expect(thoughtsTab.textContent).not.toContain("Off");
-
-    fireEvent.click(thoughtsTab);
-    await waitFor(() => {
-      expect(screen.queryByText("thoughtsOffTitle")).toBeNull();
+      expect(Boolean(screen.queryByText("thoughtsOffTitle"))).toBe(!enabled);
+      expect(Boolean(screen.queryByText("thoughtsOffHint"))).toBe(!enabled);
     });
   });
 });

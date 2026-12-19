@@ -17,17 +17,12 @@ describe("proxySessionRequest", () => {
     vi.restoreAllMocks();
   });
 
-  it("returns parsed JSON payload on 200 responses", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ items: [{ session_id: "s1" }] }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        })
-      )
-    );
-
+  it.each([
+    { status: 200, data: { items: [{ session_id: "s1" }] } },
+    { status: 404, data: { detail: "Session not found" } },
+  ])("preserves JSON response status $status", async ({ status, data }) => {
+    const upstream = Response.json(data, { status });
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(upstream));
     const response = await proxySessionRequest(
       new Request("http://localhost/api/banks/b1/sessions"),
       "b1",
@@ -35,35 +30,10 @@ describe("proxySessionRequest", () => {
       "GET",
       "list"
     );
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ items: [{ session_id: "s1" }] });
-  });
-
-  it("preserves HTTP status and detail for JSON object error responses", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(
-        new Response(JSON.stringify({ detail: "Session not found" }), {
-          status: 404,
-          headers: { "content-type": "application/json" },
-        })
-      )
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(
+      status === 200 ? data : { ...data, error: "Failed to list sessions" }
     );
-
-    const response = await proxySessionRequest(
-      new Request("http://localhost/api/banks/b1/sessions/missing"),
-      "b1",
-      "/sessions/missing",
-      "GET",
-      "get"
-    );
-
-    expect(response.status).toBe(404);
-    expect(await response.json()).toEqual({
-      error: "Failed to get session",
-      detail: "Session not found",
-    });
   });
 
   it("preserves HTTP status for non-JSON HTML errors without leaking body details", async () => {

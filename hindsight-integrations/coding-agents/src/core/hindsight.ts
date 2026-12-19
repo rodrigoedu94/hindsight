@@ -541,6 +541,10 @@ function signalOnlyDispatcher(timeoutMs = CONNECT_TIMEOUT_MS): unknown {
   );
 }
 
+function unsafeRedirect(from: URL, to: URL): boolean {
+  return to.hostname !== from.hostname || (from.protocol === "https:" && to.protocol !== "https:");
+}
+
 /** The statuses fetch itself follows (Fetch spec "redirect status"). */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 /** Same-host redirects followed per request before giving up; fetch's own cap is 20. */
@@ -715,22 +719,16 @@ export class HindsightClient {
         // A host whose own fetch ignores `redirect: "manual"` (DSH runs plugins on its own) has
         // already followed it: at least still refuse another host's answer or a plain-http
         // downgrade as Hindsight's (#7286).
-        if (r.redirected) {
-          const finalUrl = new URL(r.url);
-          const from = new URL(target);
-          if (
-            finalUrl.hostname !== host ||
-            (from.protocol === "https:" && finalUrl.protocol !== "https:")
-          ) {
-            offHost = finalUrl;
-            return r;
-          }
+        const from = new URL(target);
+        const redirected = r.redirected && new URL(r.url);
+        if (redirected && unsafeRedirect(from, redirected)) {
+          offHost = redirected;
+          return r;
         }
         const location = REDIRECT_STATUSES.has(r.status) ? r.headers.get("location") : null;
         if (!location) return r;
-        const next = new URL(location, target);
-        const from = new URL(target);
-        if (next.hostname !== host || (from.protocol === "https:" && next.protocol !== "https:")) {
+        const next = new URL(location, from);
+        if (unsafeRedirect(from, next)) {
           offHost = next;
           return r;
         }

@@ -76,6 +76,7 @@ from ._merge_knowledge import (
     topological_page_order,
     validate_page_parent_ownership,
 )
+from ._session_rows import _decode_json_object, _imported_session_moments, _imported_sessions
 from .schema import (
     HISTORY_TABLES,
     SCHEMA_VERSION,
@@ -1413,17 +1414,6 @@ class _RestoredOperational:
     queue_rows: int = 0
 
 
-def _remapped_document_id(row: dict, document_id_map: dict[str, str]) -> str | None:
-    """The target's id for the document this row belongs to.
-
-    Unchanged unless the import wrote the document under a fresh id (``new-id``).
-    """
-    document_id = row.get("document_id")
-    if not isinstance(document_id, str):
-        return None
-    return document_id_map.get(document_id, document_id)
-
-
 def _drop_ids(rows: list[dict], column: str = "id") -> None:
     """Drop a globally-unique surrogate id so the column DEFAULT mints a fresh one.
 
@@ -1494,111 +1484,6 @@ def _finished_operations(rows: Iterable[dict]) -> Iterator[dict]:
     the copy, so the copy's log is the finished work only.
     """
     return (row for row in rows if row.get("status") not in _LIVE_OPERATION_STATUSES)
-
-
-def _remap_id_list(values: Any, id_map: dict[str, str]) -> list[Any] | None:
-    """Return a copy of ``values`` with mapped string ids replaced, or ``None`` if unchanged."""
-    if not isinstance(values, list) or not id_map:
-        return None
-    remapped = [id_map[v] if isinstance(v, str) and v in id_map else v for v in values]
-    return remapped if remapped != values else None
-
-
-def _remap_watch_state(row: dict, unit_id_map: dict[str, str] | None) -> None:
-    """Rewrite ``watch_state.sent_memories`` on a restored session row when units were remapped."""
-    if not unit_id_map:
-        return
-    watch_state = _decode_json_object(row.get("watch_state"))
-    if not isinstance(watch_state, dict):
-        return
-    remapped = _remap_id_list(watch_state.get("sent_memories"), unit_id_map)
-    if remapped is not None:
-        watch_state["sent_memories"] = remapped
-        row["watch_state"] = watch_state
-
-
-def _imported_sessions(
-    rows: Iterable[dict],
-    document_id_map: dict[str, str],
-    unit_id_map: dict[str, str] | None = None,
-) -> Iterator[dict]:
-    """Session rows as the copy should hold them: saving into the document the import wrote, with
-    nothing in flight and any watcher memory references remapped to the replayed units.
-
-    A planned save (``save_plan``) names a retain operation of the source bank, and a running check
-    or a settle timer (``checking_since``, ``pending_since``) is the source worker's — like the
-    in-flight operations in :func:`_finished_operations`, that work belongs to the bank that was
-    exported. The copy plans its next save from its buffer afresh.
-    """
-    for row in rows:
-        row["document_id"] = _remapped_document_id(row, document_id_map)
-        row["save_plan"] = None
-        row["checking_since"] = None
-        row["pending_since"] = None
-        _remap_watch_state(row, unit_id_map)
-        yield row
-
-
-def _remap_trace_memory_ids(trace: Any, unit_id_map: dict[str, str]) -> bool:
-    """Rewrite memory-unit ids inside a session moment's ``trace.memories`` list."""
-    if not isinstance(trace, dict) or not unit_id_map:
-        return False
-    memories = trace.get("memories")
-    if not isinstance(memories, list):
-        return False
-    changed = False
-    for entry in memories:
-        source_id = entry.get("id") if isinstance(entry, dict) else None
-        if isinstance(source_id, str) and source_id in unit_id_map:
-            entry["id"] = unit_id_map[source_id]
-            changed = True
-    return changed
-
-
-def _remap_source_document_id(source: Any, document_id_map: dict[str, str]) -> bool:
-    """Rewrite ``source.document_id`` inside a session thought payload."""
-    if not isinstance(source, dict) or not document_id_map:
-        return False
-    source_doc_id = source.get("document_id")
-    if isinstance(source_doc_id, str) and source_doc_id in document_id_map:
-        source["document_id"] = document_id_map[source_doc_id]
-        return True
-    return False
-
-
-def _remap_session_moment_payload(
-    payload: dict[str, Any],
-    unit_id_map: dict[str, str],
-    document_id_map: dict[str, str],
-) -> bool:
-    """Rewrite memory-unit and document references in a ``session_moments`` ``record`` or ``thought`` payload."""
-    changed = False
-    remapped_ids = _remap_id_list(payload.get("memory_ids"), unit_id_map)
-    if remapped_ids is not None:
-        payload["memory_ids"] = remapped_ids
-        changed = True
-    if _remap_trace_memory_ids(payload.get("trace"), unit_id_map):
-        changed = True
-    if _remap_source_document_id(payload.get("source"), document_id_map):
-        changed = True
-    return changed
-
-
-def _imported_session_moments(
-    rows: Iterable[dict],
-    unit_id_map: dict[str, str],
-    document_id_map: dict[str, str],
-) -> Iterator[dict]:
-    """Session moments with memory-unit and document references remapped to the replayed target ids."""
-    if not unit_id_map and not document_id_map:
-        yield from rows
-        return
-    for row in rows:
-        for column in ("record", "thought"):
-            payload = _decode_json_object(row.get(column))
-            if isinstance(payload, dict) and _remap_session_moment_payload(payload, unit_id_map, document_id_map):
-                row[column] = payload
-        yield row
 
 
 async def _restore_attachments(
@@ -1867,6 +1752,51 @@ async def import_bank(
     return result
 
 
+async def _restore_sessions(
+    target: Any,
+    zf: zipfile.ZipFile,
+    bank_id: str,
+    document_id_map: dict[str, str],
+    unit_id_map: dict[str, str],
+    bank_rows_json_encoding: BankRowsJSONEncoding,
+) -> int:
+    """Restore session metadata and moments together with their remapped turns."""
+    # After the documents they save into.
+    count = await _restore_rows(
+        target,
+        "sessions",
+        _imported_sessions(
+            _iter_data_rows(zf, "sessions", bank_id),
+            document_id_map,
+            unit_id_map=unit_id_map,
+        ),
+        bank_rows_json_encoding=bank_rows_json_encoding,
+    )
+    # Into wherever the bank keeps its turns: the table, or its memories store.
+    turn_store = store_turn_store(bank_id)
+    if turn_store is None:
+        await _restore_rows(
+            target,
+            "session_turns",
+            _iter_data_rows(zf, "session_turns", bank_id),
+            bank_rows_json_encoding=bank_rows_json_encoding,
+        )
+        await index_restored_turns(target, bank_id)
+    else:
+        await restore_store_turns(turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id))
+    await _restore_rows(
+        target,
+        "session_moments",
+        _imported_session_moments(
+            _iter_data_rows(zf, "session_moments", bank_id),
+            unit_id_map,
+            document_id_map,
+        ),
+        bank_rows_json_encoding=bank_rows_json_encoding,
+    )
+    return count
+
+
 async def _restore_bank(
     zf: zipfile.ZipFile,
     *,
@@ -2117,40 +2047,8 @@ async def _restore_bank(
                         )
 
                         await _ensure_restore_active(target, bank_id, check_alive)
-                        # After the documents they save into.
-                        result.sessions_imported = await _restore_rows(
-                            target,
-                            "sessions",
-                            _imported_sessions(
-                                _iter_data_rows(zf, "sessions", bank_id),
-                                document_id_map,
-                                unit_id_map=unit_id_map,
-                            ),
-                            bank_rows_json_encoding=bank_rows_json_encoding,
-                        )
-                        # Into wherever the bank keeps its turns: the table, or its memories store.
-                        turn_store = store_turn_store(bank_id)
-                        if turn_store is None:
-                            await _restore_rows(
-                                target,
-                                "session_turns",
-                                _iter_data_rows(zf, "session_turns", bank_id),
-                                bank_rows_json_encoding=bank_rows_json_encoding,
-                            )
-                            await index_restored_turns(target, bank_id)
-                        else:
-                            await restore_store_turns(
-                                turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id)
-                            )
-                        await _restore_rows(
-                            target,
-                            "session_moments",
-                            _imported_session_moments(
-                                _iter_data_rows(zf, "session_moments", bank_id),
-                                unit_id_map,
-                                document_id_map,
-                            ),
-                            bank_rows_json_encoding=bank_rows_json_encoding,
+                        result.sessions_imported = await _restore_sessions(
+                            target, zf, bank_id, document_id_map, unit_id_map, bank_rows_json_encoding
                         )
 
                         # Synthesized knowledge rides with the memories: the evidence remapped
@@ -2901,21 +2799,6 @@ def _remap_mental_model_evidence(rows: Iterable[dict], unit_id_map: dict[str, st
                 _remap_based_on_ids(previous, unit_id_map)
                 content["previous_reflect_response"] = previous
                 row["content"] = content
-
-
-def _decode_json_object(value: Any) -> Any:
-    """Accept decoded JSONB values and one or more serialized JSON layers."""
-    for _ in range(3):
-        if not isinstance(value, str):
-            return value
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return value
-        if decoded == value:
-            return value
-        value = decoded
-    return value
 
 
 def _observation_mentioned_at(obs: TransferObservation) -> datetime | None:
