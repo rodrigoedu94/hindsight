@@ -23,7 +23,6 @@ import re
 import sys
 import threading
 import time
-import urllib.error
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -959,15 +958,6 @@ _SYSTEM_PROMPT_TAILS = {
 
 # A session_context read runs before the first prompt is built, so it gets its own short bound.
 _SESSION_CONTEXT_TIMEOUT = 5.0
-
-
-def _session_never_stored(exc: Exception) -> bool:
-    """A session send the server certainly did not store: an error reply, or no connection at all.
-    A timeout is not one: the server may have stored it."""
-    if isinstance(exc, urllib.error.HTTPError):
-        return True
-    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
-    return isinstance(reason, ConnectionError)
 
 
 # How long a tool result waits for its live-session send (see on_tool_result).
@@ -2754,11 +2744,7 @@ class HindsightMemoryProvider(MemoryProvider):
         return self._auto_retain and len(self._write_bank_ids) > 1
 
     def _session_options(self, document_id: str, session_document: bool, *, kanban: bool) -> SessionOptions:
-        tags = (
-            _normalize_string_list([*(self._tags or []), f"kanban:{self._kanban_task()}"])
-            if kanban
-            else self._tags
-        )
+        tags = _normalize_string_list([*(self._tags or []), f"kanban:{self._kanban_task()}"]) if kanban else self._tags
         return SessionOptions(
             document_id=document_id,
             thoughts=self._thoughts,
@@ -2792,6 +2778,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 session_id=self._session_id,
                 options=self._session_options(document_id, session_document, kanban=bool(kanban_document_id)),
                 timeout=float(self._timeout),
+                retry_dir=get_hermes_home() / "hindsight" / "unsent-sessions",
             )
             self._session_link_target = target
         return self._session_link if self._session_link.supported else None
@@ -2838,23 +2825,9 @@ class HindsightMemoryProvider(MemoryProvider):
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
         batch = [] if turn.skipped else _stamped(turn.messages)
-        try:
-            try:
-                link.append(batch, turn_end=True)
-            except Exception:
-                link.append(batch, turn_end=True)  # once more: the messages carry ids, a resend is safe
-        except Exception as exc:
-            if _session_never_stored(exc):
-                # Refused or unreachable: the turn is retained the old way instead of being lost.
-                logger.warning("Hindsight session: turn not sent, retaining it per turn: %s", exc)
-                return False
-            # A timeout may have landed: retaining it per turn too would store the turn twice.
-            logger.warning("Hindsight session: turn may not have been sent: %s", exc)
+        handled = link.finish_turn(batch)
         # Multi-bank sessions run with document=False (thoughts only), so retain still fans out to all banks.
-        if self._uses_multibank_retain():
-            return False
-        # A server without sessions said so on this append: the turn is retained the old way.
-        return link.supported
+        return handled and not self._uses_multibank_retain()
 
     def on_tool_result(
         self, tool_name: str = "", args: Any = None, result: Any = None, tool_call_id: str = "", **_: Any

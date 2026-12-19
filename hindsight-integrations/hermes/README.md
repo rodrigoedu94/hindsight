@@ -423,6 +423,16 @@ the sessions API, or the checkpoint before Hermes compresses a conversation):
 
 **When a save fails.** Automatic saves are not dropped on the first error:
 
+If a single-bank session append times out twice, Hermes keeps the unconfirmed turn under
+`$HERMES_HOME/hindsight/unsent-sessions/` in an owner-only file. The next completed turn in
+the same session, even after a restart, retries it first with the original message IDs and
+timestamps. Retries are scoped to the same endpoint, bank and API key. A changed key or URL
+leaves the old file pending. A replay rejected with HTTP 400, 413 or 422 is kept as a
+`.rejected` file for inspection so later turns can proceed. If the disk is unwritable, the
+retry lasts only as long as the current session link. Thoughts-only sessions never spool conversations.
+
+For per-turn retains:
+
 - If the server can't be reached, times out, answers with a 5xx, or answers 401, 403 or 404 (a wrong `api_url`, port or key), the save is kept and sent again before the next one (and once more at exit), up to 5 tries. After that it is written to `~/.hermes/hindsight/unsent-retains/` for the next session instead of being dropped. Each save carries its own operation id, so a resend the server already received is not stored twice.
 - Five failed saves in a row with the same error log one ERROR naming the URL, at most once an hour.
 - After three 404s in a row, the plugin asks the server for its version. If it is not a Hindsight API (another service on that port), the plugin reads the URL again (the config's `api_url`, or the profile's port in `local_embedded`), so fixing the config heals a running Hermes without a restart. One ERROR names the old and the new URL.

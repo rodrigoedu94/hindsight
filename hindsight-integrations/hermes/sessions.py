@@ -18,10 +18,13 @@ import threading
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from pydantic import BaseModel
+
+from .session_retry import SessionRetries
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +101,7 @@ class SessionLink:
         session_id: str,
         options: SessionOptions,
         timeout: float = 10.0,
+        retry_dir: Path | None = None,
     ) -> None:
         self._url = (
             f"{api_url.rstrip('/')}/v1/default/banks/{quote(bank_id, safe='')}/sessions/{quote(session_id, safe='')}"
@@ -108,15 +112,34 @@ class SessionLink:
         self._acked = 0
         self._pending: list[SessionThought] = []
         self._lock = threading.Lock()
+        self._turn_lock = threading.Lock()
+        self._retries = SessionRetries(retry_dir if options.document else None, self._url, api_key)
         self.supported = True
 
     def append(
         self, messages: list[dict[str, Any]] | None = None, *, turn_end: bool = False, timeout: float | None = None
     ) -> AppendResult:
+        if self._retries:
+            # The turn's final transcript includes any prompt and tools we did not send live.
+            raise RuntimeError("a previous session turn is awaiting confirmation")
+        return self._post(self._body(messages, turn_end), timeout)
+
+    def _body(self, messages: list[dict[str, Any]] | None, turn_end: bool) -> bytes:
         body = _AppendBody(
             messages=messages or [], acked_thought=self._acked, turn_end=turn_end or None, session=self._options
         )
-        req = urllib.request.Request(self._url, data=body.model_dump_json(exclude_none=True).encode(), method="POST")
+        return body.model_dump_json(exclude_none=True).encode()
+
+    def finish_turn(self, messages: list[dict[str, Any]]) -> bool:
+        with self._turn_lock:
+            try:
+                return self._retries.submit(lambda: self._body(messages, True), lambda data: self._post(data).supported)
+            except ValueError:
+                logger.warning("Hindsight session: could not encode the turn, using per-turn retain")
+                return False
+
+    def _post(self, data: bytes, timeout: float | None = None) -> AppendResult:
+        req = urllib.request.Request(self._url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         if self._api_key:
             req.add_header("Authorization", f"Bearer {self._api_key}")
@@ -130,6 +153,9 @@ class SessionLink:
                 return AppendResult(supported=False)
             raise
         self._options = None
+        return self._receive(reply)
+
+    def _receive(self, reply: _AppendReply) -> AppendResult:
         thoughts = [
             SessionThought(
                 seq=n.seq,
@@ -202,7 +228,7 @@ def tool_call_messages(turn: int, call_id: str, name: str, args: Any, result: An
 
 
 def turn_messages(
-    messages: list[dict[str, Any]], turn: int, sent_calls: set[str] = frozenset()
+    messages: list[dict[str, Any]], turn: int, sent_calls: set[str] | frozenset[str] = frozenset()
 ) -> list[dict[str, Any]]:
     """This turn's messages (from its user message on), each with an id derived from the turn and its
     place in it: sending a turn twice stores it once, and the user message gets the same id the turn

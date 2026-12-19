@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
+import urllib.request
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -204,6 +206,144 @@ def test_a_turn_whose_session_send_fails_is_retained_per_turn(provider, server):
     attempts = [body["messages"] for body in server.bodies if body.get("turn_end")]
     assert len(attempts) == 2
     assert attempts[0] == attempts[1]
+
+
+def _lose_responses(monkeypatch, *, stored=False, failures=2):
+    send = urllib.request.urlopen
+    attempts = []
+
+    def unreliable(req, **kwargs):
+        attempts.append(json.loads(req.data))
+        if len(attempts) > failures:
+            return send(req, **kwargs)
+        if stored:
+            with send(req, **kwargs) as response:
+                response.read()
+        raise urllib.error.URLError(TimeoutError("response lost"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", unreliable)
+    return attempts
+
+
+@pytest.mark.parametrize("scenario", [(False, False), (False, True), (True, False), (True, True)])
+def test_session_retries_unconfirmed_turn_with_original_ids(provider, server, monkeypatch, scenario):
+    stored, restart = scenario
+    config = {"sessions_api": True, "api_url": server.url, "bank_id": "team"}
+    instance, fake = provider(config)
+    attempts = _lose_responses(monkeypatch, stored=stored)
+    instance.sync_turn("first", "reply")
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    if restart:
+        instance.shutdown()
+        assert fake.retains == []
+        instance, fake = provider(config)
+    instance.sync_turn("second", "next")
+    instance.shutdown()
+    assert attempts[2] == attempts[0]
+    assert [body["messages"][0]["content"] for body in attempts[2:]] == ["first", "second"]
+    by_id = {m["id"]: m["content"] for body in server.bodies for m in body["messages"]}
+    assert list(by_id.values()) == ["first", "reply", "second", "next"]
+    assert fake.retains == []
+
+
+def test_session_retry_keeps_first_timeout_ambiguous_after_connection_refused(provider, server, monkeypatch):
+    instance, fake = _session_provider(provider, server)
+    send = urllib.request.urlopen
+    failures = iter([TimeoutError(), ConnectionRefusedError()])
+
+    def unreliable(req, **kwargs):
+        if error := next(failures, None):
+            raise urllib.error.URLError(error)
+        return send(req, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", unreliable)
+    instance.sync_turn("first", "reply")
+    instance.on_turn_start(2, "second")
+    instance.on_tool_result("terminal", {"command": "ls"}, "ok", tool_call_id="call")
+    instance.sync_turn("second", "done")
+    instance.shutdown()
+    assert [body["messages"][0]["content"] for body in server.bodies] == ["first", "second"]
+    assert not fake.retains
+
+
+def test_session_retry_is_private_ordered_and_scoped_to_the_original_target(provider, server, monkeypatch, hermes_env):
+    config = {"sessions_api": True, "api_url": server.url, "bank_id": "team"}
+    instance, fake = provider(config)
+    attempts = _lose_responses(monkeypatch, failures=3)
+    instance.sync_turn("first", "one")
+    instance.sync_turn("second", "two")
+    instance.shutdown()
+    assert fake.retains == []
+    folder = hermes_env / "hindsight" / "unsent-sessions"
+    files = list(folder.rglob("*.json"))
+    assert len(files) == 2
+    for path in files:
+        assert "test-key" not in path.read_text()
+        assert not path.stat().st_mode & 0o077
+    for override in [{"bank_id": "other"}, {"apiKey": "other-key"}]:
+        other, _ = provider({**config, **override})
+        other.sync_turn("unrelated", "ok")
+        other.shutdown()
+    resumed, _ = provider(config)
+    resumed.on_session_switch("other-session")
+    resumed.sync_turn("other session", "ok")
+    resumed.on_session_switch("session-1")
+    resumed.sync_turn("third", "three")
+    resumed.shutdown()
+    assert [b["messages"][0]["content"] for b in server.bodies] == [
+        "unrelated",
+        "unrelated",
+        "other session",
+        "first",
+        "second",
+        "third",
+    ]
+    assert attempts[0] == attempts[1] == attempts[2] == attempts[-3]
+    assert not list(folder.rglob("*.json"))
+
+
+def test_session_retry_keeps_turn_in_memory_if_spool_is_unwritable(provider, server, monkeypatch, hermes_env):
+    instance, fake = provider({"sessions_api": True, "api_url": server.url, "bank_id": "team"})
+    (hermes_env / "hindsight" / "unsent-sessions").write_text("not a directory")
+    attempts = _lose_responses(monkeypatch)
+    instance.sync_turn("first", "one")
+    instance.sync_turn("second", "two")
+    instance.shutdown()
+    assert attempts[0] == attempts[1] == attempts[2]
+    assert [b["messages"][0]["content"] for b in server.bodies] == ["first", "second"]
+    assert not fake.retains
+
+
+def test_session_retry_isolates_rejected_batch_without_blocking_later_turns(provider, server, monkeypatch, hermes_env):
+    instance, fake = provider({"sessions_api": True, "api_url": server.url, "bank_id": "team"})
+    send = urllib.request.urlopen
+    failures = iter([TimeoutError(), TimeoutError(), urllib.error.HTTPError(server.url, 422, "invalid", {}, None)])
+
+    def unreliable(req, **kwargs):
+        if error := next(failures, None):
+            raise error
+        return send(req, **kwargs)
+
+    monkeypatch.setattr(urllib.request, "urlopen", unreliable)
+    instance.sync_turn("rejected", "one")
+    instance.sync_turn("valid", "two")
+    instance.shutdown()
+    assert [b["messages"][0]["content"] for b in server.bodies] == ["valid"]
+    assert not fake.retains
+    (parked,) = (hermes_env / "hindsight" / "unsent-sessions").rglob("*.rejected")
+    assert json.loads(parked.read_text())["messages"][0]["content"] == "rejected"
+    assert not parked.stat().st_mode & 0o077
+
+
+def test_failed_session_retry_does_not_spool_thoughts_only_turns(provider, server, monkeypatch, hermes_env):
+    instance, fake = provider({"api_url": server.url, "sessions_api": True, "thoughts": True, "auto_retain": False})
+    _lose_responses(monkeypatch)
+    instance.sync_turn("check only", "ignored")
+    instance.sync_turn("new", "next")
+    instance.shutdown()
+    assert [b["messages"][0]["content"] for b in server.bodies] == ["new"]
+    assert fake.retains == []
+    assert not (hermes_env / "hindsight" / "unsent-sessions").exists()
 
 
 def test_tool_calls_stream_mid_turn_and_thoughts_ride_on_the_result_without_waiting(provider, server):
