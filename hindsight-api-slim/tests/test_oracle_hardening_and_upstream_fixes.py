@@ -127,44 +127,40 @@ async def test_invalidate_memory_locks_unit_for_update_and_orders_unit_entities(
         async def delete_unit_links(self, conn: Any, table: str, bank_id: str, unit_ids: list[str]) -> None:
             calls.append(("delete_unit_links", table))
 
+    unit_id = str(uuid.uuid4())
+
     class _FakeConn:
         backend_type = "postgresql"
-        ops = _FakeOps()
-
-        async def fetchval(self, sql: str, *args: Any) -> Any:
-            calls.append(("fetchval", sql))
-            return "unit-1"
 
         async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
             calls.append(("fetch", sql))
             if "unit_entities" in sql:
-                return [{"entity_id": "e1"}, {"entity_id": "e2"}]
-            return []
+                return [{"unit_id": unit_id, "entity_id": "e1"}, {"unit_id": unit_id, "entity_id": "e2"}]
+            return [{"id": unit_id}]
 
         async def execute(self, sql: str, *args: Any) -> str:
             calls.append(("execute", sql))
             return "DELETE 1"
 
+        async def executemany(self, sql: str, rows: list[tuple]) -> None:
+            calls.append(("executemany", sql))
+            assert rows[0][2] == ["e1", "e2"]
+
     with (
         patch("hindsight_api.engine.memories.pg.writes._archive_columns", AsyncMock(return_value="id, bank_id")),
-        patch("hindsight_api.engine.memories.pg.links.snapshot_causal_links", AsyncMock(return_value=[])),
+        patch("hindsight_api.engine.memories.pg.links.snapshot_causal_links", AsyncMock(return_value={unit_id: []})),
         patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=_FakeOps()),
     ):
         ok = await invalidate_memory(
-            conn=_FakeConn(),
-            fq_table=lambda name: name,
-            bank_id="bank-1",
-            unit_id="unit-1",
-            reason="retired",
+            conn=_FakeConn(), fq_table=str, bank_id="bank-1", unit_id=unit_id, reason="retired"
         )
 
     assert ok is True
-    assert calls[0][0] == "fetchval"
-    assert "FOR UPDATE" in calls[0][1]
-    assert "FOR NO KEY UPDATE" not in calls[0][1]
+    assert "ORDER BY id FOR UPDATE" in calls[0][1]
     assert "memory_units" in calls[0][1]
-    assert calls[1][0] == "fetch"
-    assert "ORDER BY entity_id" in calls[1][1]
+    assert "ORDER BY unit_id, entity_id" in calls[2][1]
+    assert calls[3][0] == "executemany"
+    assert calls[4][0] == "delete_unit_links"
 
 
 @pytest.mark.asyncio
@@ -240,6 +236,10 @@ def _make_deadlock_retry_engine(memory_uuid: uuid.UUID) -> Any:
     from hindsight_api.engine.memory_engine import MemoryEngine
 
     class _FakeTxConn:
+        async def fetchrow(self, sql, bank_id):
+            assert "FOR NO KEY UPDATE" in sql
+            return {"bank_id": bank_id}
+
         @asynccontextmanager
         async def transaction(self):
             yield self

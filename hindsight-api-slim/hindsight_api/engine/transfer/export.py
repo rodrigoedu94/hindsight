@@ -33,6 +33,7 @@ from .schema import (
     HISTORY_TABLES,
     OPERATIONAL_TABLES,
     SCHEMA_VERSION,
+    SESSION_TABLES,
     BankRowsJSONEncoding,
     TransferAttachment,
     TransferCausalRelation,
@@ -102,7 +103,7 @@ _BANK_ROW_TABLES = (*_CONFIG_ROW_TABLES, *_SYNTHESIZED_ROW_TABLES)
 # attachment rows (whose bytes ride in ``blobs/``). These are keyed by globally
 # unique ids, or reference ids the replay regenerates, so the importer remaps
 # them rather than inserting them as they stand.
-_DATA_ROW_TABLES = (*OPERATIONAL_TABLES, *ATTACHMENT_TABLES, "invalidated_memory_units")
+_DATA_ROW_TABLES = (*OPERATIONAL_TABLES, *ATTACHMENT_TABLES, "invalidated_memory_units", *SESSION_TABLES)
 # Intentionally never exported.
 _SKIP_TABLES = frozenset(
     {
@@ -457,7 +458,11 @@ _PAGED_ROW_KEYS = {
     "llm_requests": "id",
     # Every refresh stores a full snapshot of the model: megabytes a row, gigabytes a bank (#6259).
     "mental_model_history": "id",
+    "sessions": "session_id",
 }
+#: Tables in ``_PAGED_ROW_KEYS`` whose key column is VARCHAR2 on Oracle (UUID-shaped keys must bind
+#: as literal text via ``OracleLiteralStr`` instead of RAW(16)).
+_TEXT_KEY_PAGED_TABLES = frozenset({"sessions"})
 #: Rows per page. Small, because one operation row carries its whole task payload.
 _ROW_PAGE = 100
 
@@ -487,16 +492,83 @@ async def _exportable_history_tables(conn_or_backend: Any, tables: tuple[str, ..
     return tuple(table for table in tables if table not in missing)
 
 
+async def _iter_text_key_row_pages(
+    conn_or_backend: Any, table: str, bank_id: str, key: str
+) -> AsyncIterator[list[dict]]:
+    """Keyset pagination for tables whose key column is VARCHAR2 on Oracle."""
+    lit_bank_id = OracleLiteralStr(bank_id)
+    after: str | None = None
+    while True:
+        args: list[Any] = [lit_bank_id]
+        bound = ""
+        if after is not None:
+            args.append(OracleLiteralStr(after))
+            bound = f" AND {key} > ${len(args)}"
+        args.append(_ROW_PAGE)
+        async with as_connection(conn_or_backend) as conn:
+            rows = await conn.fetch(
+                f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1{bound} ORDER BY {key} LIMIT ${len(args)}",
+                *args,
+            )
+        if rows:
+            yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
+        if len(rows) < _ROW_PAGE:
+            return
+        after = str(rows[-1][key])
+
+
 async def _iter_bank_row_pages(conn_or_backend: Any, table: str, bank_id: str) -> AsyncIterator[list[dict]]:
     """A paged table's rows, derived columns stripped, ``_ROW_PAGE`` at a time in key order."""
+    key = _PAGED_ROW_KEYS[table]
+    if table in _TEXT_KEY_PAGED_TABLES:
+        async for page in _iter_text_key_row_pages(conn_or_backend, table, bank_id, key):
+            yield page
+        return
     async for rows in iter_keyset_pages(
         conn_or_backend,
         f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1",
         [OracleLiteralStr(bank_id)],
-        key=_PAGED_ROW_KEYS[table],
+        key=key,
         page_size=_ROW_PAGE,
     ):
         yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
+
+
+def _session_turn_pages(conn_or_backend: Any, bank_id: str) -> AsyncIterator[list[dict]]:
+    """The bank's session turns from wherever they live: the table, or the bank's memories store
+    when it keeps them (``MemoriesExtension.session_turn_store``)."""
+    from ..sessions.turns import iter_store_turn_rows, store_turn_store
+
+    store = store_turn_store(bank_id)
+    if store is None:
+        return _iter_session_seq_pages(conn_or_backend, bank_id, "session_turns")
+    return iter_store_turn_rows(store, conn_or_backend, bank_id)
+
+
+async def _iter_session_seq_pages(conn_or_backend: Any, bank_id: str, table: str) -> AsyncIterator[list[dict]]:
+    """The bank's session turns or moments, ``_ROW_PAGE`` at a time in (session, seq) order. Their key is two
+    columns, which ``iter_keyset_pages`` does not page by; written out rather than with a row-value
+    comparison, which Oracle lacks. ``search_vector`` is stripped: the target writes its own."""
+    lit_bank_id = OracleLiteralStr(bank_id)
+    after: tuple[str, int] | None = None
+    while True:
+        args: list[Any] = [lit_bank_id]
+        bound = ""
+        if after is not None:
+            args += [OracleLiteralStr(after[0]), after[1]]
+            bound = " AND (session_id > $2 OR (session_id = $2 AND seq > $3))"
+        args.append(_ROW_PAGE)
+        async with as_connection(conn_or_backend) as conn:
+            rows = await conn.fetch(
+                f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1{bound} "
+                f"ORDER BY session_id, seq LIMIT ${len(args)}",
+                *args,
+            )
+        if rows:
+            yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
+        if len(rows) < _ROW_PAGE:
+            return
+        after = (str(rows[-1]["session_id"]), int(rows[-1]["seq"]))
 
 
 async def _load_pages(conn: Any, bank_id: str) -> list[TransferPage]:
@@ -680,6 +752,9 @@ async def stream_export_bank(
                 backend=conn_or_backend, fq_table=fq_table, bank_id=bank_id, page_size=_ROW_PAGE
             ),
             "data/invalidated_memory_units.json": _iter_invalidated_units(conn_or_backend, bank_id, memories),
+            "data/sessions.json": _iter_bank_row_pages(conn_or_backend, "sessions", bank_id),
+            "data/session_turns.json": _session_turn_pages(conn_or_backend, bank_id),
+            "data/session_moments.json": _iter_session_seq_pages(conn_or_backend, bank_id, "session_moments"),
         }
         for entry, row_pages in data_sections.items():
             async for chunk in write_row_pages(entry, row_pages):

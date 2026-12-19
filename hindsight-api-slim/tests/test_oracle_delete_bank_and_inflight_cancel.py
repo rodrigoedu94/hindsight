@@ -354,6 +354,8 @@ async def test_oracle_connection_fetch_enforces_cumulative_timeout_across_fetchm
 
 def _make_stub_engine_for_delete() -> MemoryEngine:
     engine = MemoryEngine.__new__(MemoryEngine)
+    engine.sessions = MagicMock()
+    engine.sessions.turns.bank_deleted = AsyncMock()
     engine._initialized = True
     engine._operation_validator = None
     engine._tenant_extension = None
@@ -2343,7 +2345,7 @@ def _replay_harness(
     )
 
 
-async def _replay(zf_bytes: bytes, *, on_conflict: str, check_alive, checkpoint, saved: list[dict]):
+async def _replay(zf_bytes: bytes, *, on_conflict: importer.OnConflict, check_alive, checkpoint, saved: list[dict]):
     async def save(progress: importer.ImportCheckpoint) -> None:
         saved.append(progress.model_dump(mode="json"))
 

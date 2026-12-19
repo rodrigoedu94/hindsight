@@ -28,6 +28,9 @@ export interface SessionCache {
   injectedAtTurn?: number;
   /** SessionStart saw a new/empty bank; consume this on prompt one, then allow reflect. */
   deferInitialReflect?: boolean;
+  /** This session's SessionStart handed the host the page preamble (tool guide included), so the
+   *  prompt hook need not send it again on turn 1 — see HookSpec.sessionStartReachesModel. */
+  preambleDelivered?: boolean;
   pages?: { atTurn: number; list: PageRef[] };
 }
 
@@ -51,7 +54,7 @@ export function readSessionCache(cacheFile: string): SessionCache {
  * Windows, so a reader sees either the old contents or the new, never a fragment (#3136, which
  * measured this class on the per-agent plugin; its Python state writes already had os.replace()).
  */
-function writeFileAtomic(path: string, body: string): void {
+export function writeFileAtomic(path: string, body: string): void {
   mkdirSync(dirname(path), { recursive: true });
   // The temp name is per-process, so two writers cannot collide on it.
   const tmp = `${path}.${process.pid}.tmp`;

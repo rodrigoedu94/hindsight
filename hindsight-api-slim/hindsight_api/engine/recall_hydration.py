@@ -3,7 +3,7 @@
 Extracted from ``MemoryEngine._recall_internal`` so the three independent
 enrichment lookups run concurrently on pooled connections when multiple
 enrichments are requested, and so Oracle uses the fused single-round-trip
-``observation_sources JOIN memory_units`` query for source facts.
+``observation_sources and memory_units`` query for source facts.
 """
 
 from __future__ import annotations

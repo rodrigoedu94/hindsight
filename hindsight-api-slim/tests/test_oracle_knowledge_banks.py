@@ -10,11 +10,12 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hindsight_api.engine.db.base import DatabaseConnection
 from hindsight_api.engine.db.oracle import OracleLiteralStr, _convert_arg
 from hindsight_api.engine.search.tags import TagGroupLeaf
 from hindsight_api.knowledge.service import KnowledgeService
@@ -129,6 +130,42 @@ def _sample_doc_row(doc_id: str = "doc-1", *, tags: object = '["alpha", "beta"]'
         "updated_at": now,
         "source_document_id": None,
         "content_tokens": 42,
+    }
+
+
+def _sample_passage_row(idx: int, text: str) -> dict:
+    return {
+        "idx": idx,
+        "modality": "text",
+        "text": text,
+        "page": None,
+        "start_ms": None,
+        "end_ms": None,
+        "media_key": None,
+        "view_of": None,
+    }
+
+
+def _tied_passage(doc: str, idx: int, *, passage_count: int) -> dict:
+    return {
+        "document_id": f"doc-{doc}",
+        **_sample_passage_row(idx, "same content"),
+        "filename": f"{doc}.txt",
+        "content_type": "text/plain",
+        "media_type": "text",
+        "language": None,
+        "size_bytes": 12,
+        "storage_key": None,
+        "content_hash": f"h{doc}",
+        "status": "ready",
+        "error": None,
+        "passage_count": passage_count,
+        "tags": "[]",
+        "source_document_id": None,
+        "content_tokens": 2,
+        "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
+        "score": 0.9,
     }
 
 
@@ -348,14 +385,8 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
 
     doc_row = _sample_doc_row("doc-1")
     passage_row = {
-        "idx": 0,
-        "modality": "text",
-        "text": "Oracle 26ai vector search",
-        "page": None,
-        "start_ms": None,
-        "end_ms": None,
-        "media_key": None,
-        **{k: v for k, v in doc_row.items()},
+        **_sample_passage_row(0, "Oracle 26ai vector search"),
+        **doc_row,
         "score": 0.92,
     }
     conn.fetchval_responses.extend([1, 10, 2])
@@ -366,18 +397,7 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
             [{"document_id": "doc-1", "idx": 0, "arm_score": 50.0}],
             [passage_row],
             [],
-            [
-                {
-                    "document_id": "doc-1",
-                    "idx": 1,
-                    "modality": "text",
-                    "text": "neighbor",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                }
-            ],
+            [{"document_id": "doc-1", **_sample_passage_row(1, "neighbor")}],
         ]
     )
     trace = StoreSearchTrace()
@@ -529,14 +549,8 @@ async def test_oracle_search_batches_multi_term_df_with_indexed_union_and_accum(
     store = OracleKnowledgeStore(AsyncMock(return_value=_FakeBackend(conn)))
     doc_row = _sample_doc_row("doc-1")
     passage_row = {
-        "idx": 0,
-        "modality": "text",
-        "text": "Oracle vector search",
-        "page": None,
-        "start_ms": None,
-        "end_ms": None,
-        "media_key": None,
-        **{k: v for k, v in doc_row.items()},
+        **_sample_passage_row(0, "Oracle vector search"),
+        **doc_row,
         "score": 0.91,
     }
     conn.fetchval_responses.extend([1, 20])
@@ -680,84 +694,9 @@ async def test_oracle_store_search_breaks_equal_score_ties_deterministically():
             ],
             [],  # extra vectors arm
             [  # hydrated rows returned out of order
-                {
-                    "document_id": "doc-b",
-                    "idx": 1,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "filename": "b.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "hb",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 1,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
-                {
-                    "document_id": "doc-a",
-                    "idx": 2,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "filename": "a.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "ha",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 2,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
-                {
-                    "document_id": "doc-a",
-                    "idx": 0,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "filename": "a.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "ha",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 2,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
+                _tied_passage("b", 1, passage_count=1),
+                _tied_passage("a", 2, passage_count=2),
+                _tied_passage("a", 0, passage_count=2),
             ],
             [],  # role scores
         ]
@@ -788,7 +727,7 @@ async def test_oracle_store_search_arms_include_sql_tie_breakers():
             [],  # Arm 2
             [{"term_idx": 0, "df": 1}, {"term_idx": 1, "df": 1}],  # batched df probe
             [{"document_id": "doc-a", "idx": 0, "arm_score": 50.0}],  # Arm 3
-            [_sample_doc_row("doc-a") | {"idx": 0, "modality": "text", "text": "alpha beta", "page": None, "start_ms": None, "end_ms": None, "media_key": None, "language": None, "score": 0.9}],
+            [_sample_doc_row("doc-a") | {"idx": 0, "modality": "text", "text": "alpha beta", "page": None, "start_ms": None, "end_ms": None, "media_key": None, "view_of": None, "language": None, "score": 0.9}],
             [],  # role scores
         ]
     )
@@ -815,6 +754,7 @@ def _make_kb_test_engine(backend: Any) -> Any:
     from hindsight_api.engine.memory_engine import MemoryEngine
 
     eng = MemoryEngine.__new__(MemoryEngine)
+    eng.sessions = SimpleNamespace(turns=SimpleNamespace(bank_deleted=AsyncMock()))
     eng._initialized = True
     eng._tenant_extension = None
     eng._operation_validator = None
@@ -873,13 +813,13 @@ async def test_uuid_knowledge_bank_delete_and_ingest_parent_rollup(monkeypatch):
     assert len(bank_queries) == 3
     assert all(isinstance(arg, OracleLiteralStr) and isinstance(_convert_arg(arg), str) for arg in bank_queries)
 
-    svc_engine = SimpleNamespace(
+    svc_engine = MagicMock(
         _db_backend=SimpleNamespace(backend_type="oracle"),
         _get_backend=AsyncMock(return_value=_kb_cm_backend(_FakeConn())),
         delete_bank=AsyncMock(return_value={"bank_deleted": True}),
         _file_storage=SimpleNamespace(delete_prefix=AsyncMock()),
     )
-    svc = KnowledgeService(svc_engine)  # type: ignore[arg-type]
+    svc = KnowledgeService(svc_engine)
     monkeypatch.setattr(svc, "_open_bank", AsyncMock())
     monkeypatch.setattr(
         svc,
@@ -953,7 +893,7 @@ async def test_uuid_knowledge_bank_ingest_parent_rollup_preserves_oracle_literal
 
     ops = OracleOps()
     ops_conn = _FakeConn()
-    await ops.fetch_reconcilable_batch_parents(ops_conn, "async_operations")  # type: ignore[arg-type]
+    await ops.fetch_reconcilable_batch_parents(cast(DatabaseConnection, ops_conn), "async_operations")
     assert "IN ('batch_retain', 'knowledge_ingest')" in ops_conn.executed[-1][0]
 
     eng = _make_kb_test_engine(_kb_cm_backend(_FakeConn()))
@@ -1098,7 +1038,7 @@ async def test_cancelled_children_legacy_parent_and_concurrent_cancel_status():
     child_op_id = str(uuid.uuid4())
 
     ops_conn = _FakeConn()
-    await OracleOps().fetch_reconcilable_batch_parents(ops_conn, "async_operations")  # type: ignore[arg-type]
+    await OracleOps().fetch_reconcilable_batch_parents(cast(DatabaseConnection, ops_conn), "async_operations")
     assert "NOT IN ('completed', 'failed', 'cancelled')" in ops_conn.executed[-1][0]
 
     rec_cancel_conn = _FakeConn()
@@ -1541,7 +1481,7 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
             conn.fetch_responses.append([{"storage_key": "att/k1"}])  # DELETE ... RETURNING
             conn.fetch_responses.append([])  # unreferenced_attachment_blobs SELECT
 
-        store = SimpleNamespace(
+        store = MagicMock(
             read_document_base=AsyncMock(return_value=SimpleNamespace(original_text="no placeholders here"))
         )
         file_storage = SimpleNamespace(delete=AsyncMock())
@@ -1549,7 +1489,7 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
         removed = await reclaim_unreferenced_attachments(
             conn,
             file_storage,
-            store,  # type: ignore[arg-type]
+            store,
             "bank-1",
             created_after=created_after,
             created_before=created_before,
@@ -1582,9 +1522,7 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
             conn.fetch_responses.append([{"storage_key": "att/k2"}])
             conn.fetch_responses.append([])
 
-        store = SimpleNamespace(
-            read_document_base=AsyncMock(return_value=SimpleNamespace(original_text="placeholder"))
-        )
+        store = MagicMock(read_document_base=AsyncMock(return_value=SimpleNamespace(original_text="placeholder")))
         file_storage = SimpleNamespace(delete=AsyncMock())
 
         with patch(
@@ -1594,7 +1532,7 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
             removed = await reclaim_unreferenced_attachments(
                 conn,
                 file_storage,
-                store,  # type: ignore[arg-type]
+                store,
                 "bank-1",
                 created_after=created_after,
                 created_before=created_before + timedelta(days=1),
@@ -1615,3 +1553,97 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
             assert "IN (/*EXPAND:5*/)" in rewritten
             assert "RETURNING storage_key INTO :ret_0" in rewritten
             file_storage.delete.assert_awaited_once_with("att/k2")
+
+
+def test_view_of_migration_covers_live_and_staged_passages():
+    migration = _load_migration_module("ca438ab1e2d7_oracle_passage_views")
+    with patch.object(migration, "op") as ddl:
+        migration._oracle_upgrade()
+        assert ddl.execute.call_count == 3
+        grants = ddl.execute.call_args.args[0]
+        _assert_grantees_scoped_to_current_schema(grants, "INSERT")
+        for table in ("SESSIONS", "SESSION_TURNS", "SESSION_MOMENTS"):
+            assert f"'{table}'" in grants
+        for table in ("kb_passages", "kb_staged_passages"):
+            assert f"ALTER TABLE {table} ADD (view_of CLOB)" in str(ddl.execute.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_view_of_survives_oracle_insert_and_promotion():
+    conn = _FakeConn()
+    key = "12345678-1234-1234-1234-123456789abc"
+    item = PassageReplacement(
+        document_id="doc",
+        storage_key="k",
+        staged=1,
+        passages=[KnowledgePassage(index=1, modality="image", text=None, embedding=[1.0], view_of=key)],
+    )
+    for prefix in ("kb_", "kb_staged_"):
+        await OracleKnowledgeStore._insert_passages(conn, "b", [item], prefix + "passages", prefix + "passage_vectors")
+        sql, rows = conn.executemany_calls[-1]
+        columns = sql.split("(")[1].split(")")[0].split(", ")
+        assert _convert_arg(rows[0][columns.index("view_of")]) == key
+    await OracleKnowledgeStore._move_staged_passages(conn, "b", [item])
+    promotion = next(sql for sql, _ in conn.executed if sql.startswith("INSERT INTO ") and "kb_passages " in sql)
+    assert "view_of" in promotion.split("SELECT")[0] and "s.view_of" in promotion
+    conn.fetch_responses.append(
+        [
+            {
+                "document_id": "doc",
+                "idx": 1,
+                "modality": "image",
+                "text": None,
+                "page": None,
+                "start_ms": None,
+                "end_ms": None,
+                "media_key": "frame",
+                "view_of": key,
+            }
+        ]
+    )
+    store = OracleKnowledgeStore(AsyncMock(return_value=_FakeBackend(conn)))
+    result = await store.list_passages("b", ["doc"])
+    assert result["doc"][0].view_of == key
+    assert "view_of" in conn.executed[-1][0]
+
+
+@pytest.mark.oracle
+@pytest.mark.asyncio
+async def test_oracle_passage_views_round_trip(oracle_db_url, monkeypatch):
+    import uuid
+
+    from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.db.oracle import OracleBackend
+    from hindsight_api.knowledge.service import KIND
+
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+    clear_config_cache()
+    backend = OracleBackend()
+    await backend.initialize(oracle_db_url, min_size=1, max_size=2)
+    bank = f"views-{uuid.uuid4()}"
+    key = str(uuid.uuid4())
+    store = OracleKnowledgeStore(AsyncMock(return_value=backend))
+    try:
+        async with backend.acquire() as conn, conn.transaction():
+            await conn.execute("INSERT INTO banks (bank_id, kind) VALUES ($1, $2)", bank, KIND)
+            await conn.execute(
+                "INSERT INTO kb_documents (bank_id, document_id, content_type, media_type, content_hash) "
+                "VALUES ($1, 'doc', 'text/plain', 'text', 'hash')",
+                bank,
+            )
+        views = [
+            KnowledgePassage(index=i, modality="text", text=f"part {i}", embedding=[1.0] * 384, view_of=key)
+            for i in range(2)
+        ]
+        assert await store.stage_passages(bank, [PassageStage("doc", views[:1])]) == []
+        assert (await store.list_passages(bank, ["doc"]))["doc"] == []
+        await store.replace_passages(bank, [PassageReplacement("doc", views[1:], staged=1)])
+        passages = (await store.list_passages(bank, ["doc"]))["doc"]
+        assert [(p.index, p.view_of) for p in passages] == [(0, key), (1, key)]
+    finally:
+        try:
+            async with backend.acquire() as conn:
+                await conn.execute("DELETE FROM banks WHERE bank_id=$1", bank)
+        finally:
+            await backend.shutdown()
+            clear_config_cache()

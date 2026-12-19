@@ -746,14 +746,15 @@ class OracleKnowledgeStore(KnowledgeStore):
                 p.start_ms,
                 p.end_ms,
                 p.media_key,
+                _lit_opt(p.view_of),
                 _vec(p.embedding or []),
             )
             for i in items
             for p in i.passages
         ]
         if rows:
-            columns = "bank_id, document_id, idx, modality, text, page, start_ms, end_ms, media_key, embedding"
-            values = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10"
+            columns = "bank_id, document_id, idx, modality, text, page, start_ms, end_ms, media_key, view_of, embedding"
+            values = "$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11"
             for chunk in _chunks(rows):
                 await conn.executemany(f"INSERT INTO {table} ({columns}) VALUES ({values})", chunk)
         extras = [
@@ -835,9 +836,9 @@ class OracleKnowledgeStore(KnowledgeStore):
                     moved_keys.add(r["media_key"])
             await conn.execute(
                 f"INSERT INTO {table} (bank_id, document_id, idx, modality, text, page, start_ms, end_ms, "
-                "media_key, embedding) "
+                "media_key, view_of, embedding) "
                 "SELECT s.bank_id, s.document_id, s.idx, s.modality, s.text, s.page, s.start_ms, "
-                "s.end_ms, s.media_key, s.embedding "
+                "s.end_ms, s.media_key, s.view_of, s.embedding "
                 f"FROM {staged_table} s "
                 f"{staged_join.format(alias='s')} "
                 "WHERE s.bank_id = $1 AND s.idx >= $3 AND s.idx < $4",

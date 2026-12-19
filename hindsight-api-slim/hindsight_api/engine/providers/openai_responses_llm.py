@@ -39,8 +39,15 @@ from urllib.parse import parse_qs, urlparse, urlunparse
 from openai import APIConnectionError, APIStatusError, AsyncOpenAI, Timeout
 
 from hindsight_api.config import get_config
+from hindsight_api.engine.azure_entra import openai_api_key
 from hindsight_api.engine.bank_attribution import apply_bank_attribution
-from hindsight_api.engine.cache_affinity import apply_opencode_session
+from hindsight_api.engine.cache_affinity import (
+    CacheAffinityMode,
+    apply_cache_affinity,
+    apply_opencode_session,
+    parse_cache_affinity,
+    resolve_cache_affinity,
+)
 from hindsight_api.engine.llm_interface import (
     LLMInterface,
     OutputTooLongError,
@@ -49,7 +56,6 @@ from hindsight_api.engine.llm_interface import (
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
 from hindsight_api.engine.llm_transport import build_sdk_timeout, describe_llm_error
-from hindsight_api.engine.llm_wrapper import validate_reply
 from hindsight_api.engine.providers.llm_debug import dump_request_on_4xx
 from hindsight_api.engine.providers.openai_compatible_headers import with_openai_compatible_user_agent
 
@@ -58,8 +64,8 @@ from hindsight_api.engine.providers.openai_compatible_headers import with_openai
 from hindsight_api.engine.providers.openai_compatible_llm import (
     _ensure_json_word_in_user_message,
     _raise_provider_quota_defer,
-    _strip_code_fences,
     _strip_reasoning_tags,
+    parse_json_reply,
     record_retried_attempt,
 )
 from hindsight_api.engine.remote_retry import jittered_backoff
@@ -193,6 +199,7 @@ class OpenAIResponsesLLM(LLMInterface):
         timeout: float | None = None,
         extra_body: dict[str, Any] | None = None,
         default_headers: dict[str, str] | None = None,
+        cache_affinity: str | None = None,
         **kwargs: Any,
     ):
         """Initialize the Responses provider.
@@ -209,6 +216,9 @@ class OpenAIResponsesLLM(LLMInterface):
             extra_body: Extra body params merged into every request.
             default_headers: Custom headers passed to the OpenAI SDK client (for
                 operators routing through proxies / request-tracing middleware).
+            cache_affinity: Backend prompt-cache pinning mode — "none" (default),
+                "openai_prompt_cache_key", "xai_conv_id" or "auto". See
+                ``engine/cache_affinity.py``.
             **kwargs: Additional provider-specific parameters (e.g. ``openai_service_tier``).
         """
         super().__init__(provider, api_key, base_url, model, reasoning_effort, **kwargs)
@@ -222,11 +232,16 @@ class OpenAIResponsesLLM(LLMInterface):
         self._config_extra_body = extra_body or {}
         self.default_headers = default_headers
         self.timeout = timeout or get_config().llm_timeout
+        # Resolved once: base_url never changes after construction, and a typo
+        # in the mode should fail at startup, not on the first call.
+        self._cache_affinity: CacheAffinityMode = resolve_cache_affinity(
+            parse_cache_affinity(cache_affinity), self.provider, self.base_url
+        )
 
         # Manual retries (max_retries=0). Extract query params from base_url so an
         # Azure-style ``?api-version=`` is forwarded as a default query param.
         client_kwargs: dict[str, Any] = {
-            "api_key": self.api_key,
+            "api_key": openai_api_key(self.api_key),
             "max_retries": 0,
             "default_headers": with_openai_compatible_user_agent(self.default_headers),
         }
@@ -412,6 +427,14 @@ class OpenAIResponsesLLM(LLMInterface):
                     f"{str(e)[:200]}"
                 )
                 if attempt < max_retries:
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
+                    )
                     await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                     continue
                 raise
@@ -453,6 +476,14 @@ class OpenAIResponsesLLM(LLMInterface):
                     logger.warning(
                         f"APIStatusError ({self.provider}/{self.model}, scope={scope}, "
                         f"attempt {attempt + 1}/{max_retries + 1}): HTTP {e.status_code}"
+                    )
+                    record_retried_attempt(
+                        provider=self.provider,
+                        model=self.model,
+                        scope=scope,
+                        messages=params["input"],
+                        error=e,
+                        started=attempt_started,
                     )
                     await asyncio.sleep(jittered_backoff(attempt, initial_backoff, max_backoff))
                     continue
@@ -524,6 +555,10 @@ class OpenAIResponsesLLM(LLMInterface):
             params["extra_body"] = merge_extra_body(params, self._config_extra_body)
 
         apply_bank_attribution(params)
+        # Per-operation prompt_cache_key (#7459), after the extra_body merge so an
+        # operator-set key there still wins. Built once before the retry loop, so
+        # every attempt of a call carries the same key, as on chat/completions.
+        apply_cache_affinity(params, self._cache_affinity)
         # opencode-go's /v1/responses requires x-opencode-session the same way
         # /v1/chat/completions does (#4071); the host check inside decides.
         apply_opencode_session(params, base_url=self.base_url)
@@ -535,8 +570,9 @@ class OpenAIResponsesLLM(LLMInterface):
             content = _strip_reasoning_tags(_reply_text(response))
 
             if response_format is not None:
-                json_data = json.loads(_strip_code_fences(content))
-                result: Any = json_data if skip_validation else validate_reply(response_format, json_data)
+                # _raise_if_incomplete above already failed a cut-off reply, so this one is whole
+                # and a small slip in it is repaired rather than retried (#7231).
+                result: Any = parse_json_reply(content, response_format, skip_validation=skip_validation)
             else:
                 result = content
 

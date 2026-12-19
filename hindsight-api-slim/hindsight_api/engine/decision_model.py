@@ -46,11 +46,11 @@ from pydantic import BaseModel, Field
 
 from .. import config as hindsight_config
 from .._cross_loop import CrossLoopSemaphore
-from ..config import DecisionModelConfig, DecisionModelOperation
+from ..config import HINDSIGHT_INFERENCE_URL, DecisionModelConfig, DecisionModelOperation
 from ..tracing import get_span_recorder
 from .aiohttp_session import LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
-from .bank_attribution import reranker_bank_attribution_headers
-from .decision_rerank_interface import MAX_QUERY_TOKENS, DecisionRerank, EvidenceImage
+from .bank_attribution import decision_bank_attribution_headers
+from .decision_rerank_interface import MAX_QUERY_TOKENS, MAX_QUESTIONS, DecisionRerank, EvidenceImage
 from .remote_retry import RetryPolicy, acall_with_retry, is_transient_remote_error, status_code_of
 from .token_encoding import count_tokens, truncate_to_tokens
 
@@ -185,6 +185,22 @@ class _EndpointDown(Exception):
 
     Not transient, so the loop stops at once; ``ask`` turns it into
     DecisionModelUnavailableError for the caller.
+    """
+
+
+# Every response of hs-decide-1-flash's serving plugin carries it (hindsight_decision/identity.py).
+# vLLM's own /v1/systemone, which answers when `vllm serve` runs without the plugin, does not.
+PLUGIN_IDENTITY_HEADER = "x-hindsight-decision-model"
+
+
+class NotServedByPluginError(Exception):
+    """A self-hosted ``hindsight`` endpoint answered without hs-decide-1-flash's serving plugin.
+
+    vLLM loads an endpoint plugin only when ``VLLM_PLUGINS`` names it, so plain ``vllm serve``
+    skips it, and vLLM's own ``/v1/systemone`` answers in its place: with its own limits (64
+    questions, 10 to 26 options) and a prompt the model was not trained on. Its 400s made reflect
+    prune nothing, and its answers are not the model's. Permanent: the server has to be restarted
+    with ``hindsight-decision serve``, or run as the hs-decide-1-flash image.
     """
 
 
@@ -379,9 +395,9 @@ _UNCUT = sys.maxsize
 
 
 class DecisionModel:
-    # A request holds at most decision_rerank_interface.MAX_QUESTIONS questions. The token
-    # ceiling is ``max_request_tokens``: it belongs to the model the endpoint serves, not to
-    # this client, so it is a setting. None when the endpoint fits each request to its model's
+    # A request holds at most ``max_questions`` questions, and its token ceiling is
+    # ``max_request_tokens``: both belong to the endpoint and the model it serves, not to
+    # this client, so they are settings. None when the endpoint fits each request to its model's
     # window itself (Hindsight Inference): then only the body size is bounded.
     def __init__(
         self,
@@ -395,8 +411,11 @@ class DecisionModel:
         retry_policy: RetryPolicy | None = None,
         tokenizer: str | None = None,
         vision: bool = False,
+        max_questions: int | None = None,
     ):
         self.provider = provider
+        # None: the System One default, MAX_QUESTIONS.
+        self.max_questions = MAX_QUESTIONS if max_questions is None else max_questions
         # Whether it is shown pictures (HINDSIGHT_API_DECISION_MODEL_VISION); see shown().
         self.vision = vision
         self.max_request_tokens = max_request_tokens
@@ -408,6 +427,8 @@ class DecisionModel:
         # for the process): once a request has failed through all its retries, nothing is sent
         # for DOWN_COOLDOWN_SECONDS (see _refuse_if_down).
         self._down_until = 0.0
+        # Logged once per client: every request to the wrong server raises NotServedByPluginError.
+        self._warned_not_plugin = False
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -441,6 +462,7 @@ class DecisionModel:
             max_request_tokens=config.max_request_tokens,
             tokenizer=config.tokenizer,
             vision=config.vision,
+            max_questions=config.max_questions,
         )
 
     def shown(self, pictures: Sequence[EvidenceImage]) -> dict[str, EvidenceImage]:
@@ -462,7 +484,6 @@ class DecisionModel:
         *,
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
-        headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
         """Ask ``questions`` (keyed by caller-chosen ids) about ``state`` in one request.
 
@@ -470,12 +491,12 @@ class DecisionModel:
         endpoint replica returns as soon as a few recalls overlap. A request the endpoint
         finds longer than its window is asked again in two halves, until one question
         alone is too long, which raises. Every attempt is traced under ``scope``, a
-        ``decision_*`` name for what the caller is deciding. ``headers`` go on this request
-        on top of the client's own (reflect's bank attribution).
+        ``decision_*`` name for what the caller is deciding. Each request carries the bank
+        attribution header when it is on (see ``_ask_once``).
         """
         try:
             return await acall_with_retry(
-                lambda: self._ask_guarded(state, questions, scope, assets, headers),
+                lambda: self._ask_guarded(state, questions, scope, assets),
                 policy=self.retry_policy,
                 budget=self.retry_policy.new_budget(),
                 provider=f"decision_model:{self.provider}",
@@ -495,8 +516,8 @@ class DecisionModel:
         half = len(items) // 2
         logger.warning(f"Decision model: {len(items)} questions overflowed the window, asking them in two halves")
         first, second = await asyncio.gather(
-            self.ask(state, dict(items[:half]), scope=scope, assets=assets, headers=headers),
-            self.ask(state, dict(items[half:]), scope=scope, assets=assets, headers=headers),
+            self.ask(state, dict(items[:half]), scope=scope, assets=assets),
+            self.ask(state, dict(items[half:]), scope=scope, assets=assets),
         )
         return DecisionResponse(
             answers={**first.answers, **second.answers},
@@ -535,7 +556,6 @@ class DecisionModel:
         questions: dict[str, DecisionQuestion],
         scope: str,
         assets: dict[str, DecisionAsset] | None,
-        headers: Mapping[str, str] | None,
     ) -> DecisionResponse:
         """One attempt, refused at once while the endpoint is marked down.
 
@@ -543,7 +563,7 @@ class DecisionModel:
         marks the endpoint down, and again in _post once a request slot is free.
         """
         self._refuse_if_down()
-        return await self._ask_traced(state, questions, scope, assets, headers)
+        return await self._ask_traced(state, questions, scope, assets)
 
     async def ask_all(
         self,
@@ -601,6 +621,7 @@ class DecisionModel:
             truncate=lambda text, max_tokens: truncate_to_tokens(text, max_tokens, self.tokenizer).text,
             # None when the endpoint fits requests itself: then nothing in a request is cut.
             max_request_tokens=self.max_request_tokens,
+            max_questions=self.max_questions,
         )
 
     # --- The listwise questions (see _RANK_INSTRUCTIONS_PREFIX), counted in ``tokenizer``.
@@ -754,6 +775,26 @@ class DecisionModel:
             raise ValueError("the decision model answered the sufficiency question with no score")
         return level >= len(self.SUFFICIENCY_LEVELS) - 1
 
+    async def choose(
+        self, state: str, instructions: str, options: dict[str, str | None], scope: str
+    ) -> dict[str, float]:
+        """One Choice over the caller's own ``options``: each option's probability, by key.
+
+        For a caller whose question is its own (the session watcher's "send this note or drop it?"),
+        not one of the fixed questions above. ``state`` is cut to fit the window, keeping its head.
+        """
+        overhead = self._count(instructions) + sum(self._count(o or "") for o in options.values()) + 50
+        question = DecisionQuestion(type="choice", instructions=instructions, criteria=options)
+
+        async def ask(question_budget: int) -> DecisionAnswer:
+            budget = max(100, question_budget - overhead)
+            fitted = self._truncate(state, budget) if self._count(state) > budget else state
+            return await self._ask_one(fitted, "choice", question, scope)
+
+        answer = await self._within_window(ask)
+        # A reply with only its choice counts as that choice for certain.
+        return answer.probabilities or ({answer.choice: 1.0} if answer.choice else {})
+
     async def could_change_page(self, topic: str, page: str, memory: str) -> bool:
         """Whether ``memory`` could change a page about ``topic`` that reads ``page``: one Choice.
 
@@ -793,10 +834,8 @@ class DecisionModel:
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
     ) -> DecisionAnswer:
-        """One listwise question in its own request, carrying the bank attribution header."""
-        response = await self.ask(
-            state, {key: question}, scope=scope, assets=assets or None, headers=reranker_bank_attribution_headers()
-        )
+        """One listwise question in its own request."""
+        response = await self.ask(state, {key: question}, scope=scope, assets=assets or None)
         return response.answers[key]
 
     async def _within_window(self, build: Callable[[int], Awaitable[_T]]) -> _T:
@@ -941,13 +980,12 @@ class DecisionModel:
         questions: dict[str, DecisionQuestion],
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
-        headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
         started = time.monotonic()
         answer: DecisionResponse | None = None
         error: BaseException | None = None
         try:
-            answer = await self._ask_once(state, questions, assets, headers)
+            answer = await self._ask_once(state, questions, assets)
             return answer
         except _EndpointDown:
             # Refused before it was sent (marked down while it waited for a slot): no call to trace.
@@ -980,9 +1018,8 @@ class DecisionModel:
         state: str | dict[str, Any],
         questions: dict[str, DecisionQuestion],
         assets: dict[str, DecisionAsset] | None = None,
-        extra_headers: Mapping[str, str] | None = None,
     ) -> DecisionResponse:
-        headers: dict[str, str] = dict(extra_headers or {})
+        headers = decision_bank_attribution_headers()
         if self.provider in ("openai", "gemini", "omniroute"):
             return await self._ask_decisions_api(state, questions, assets, headers)
         body: dict[str, Any] = {
@@ -1040,8 +1077,38 @@ class DecisionModel:
             # must not go out once the slot frees.
             self._refuse_if_down()
             async with self._session.get().post(f"{self.base_url}{path}", json=body, headers=headers) as response:
+                self._check_served_by_plugin(path, response.status, response.headers)
                 await raise_for_status(response)
                 return await response.json(content_type=None)
+
+    def _check_served_by_plugin(self, path: str, status: int, headers: Mapping[str, str]) -> None:
+        """Refuse an answer from vLLM's own /v1/systemone (see NotServedByPluginError).
+
+        Only on a self-hosted ``hindsight`` endpoint: Hindsight Inference serves the model behind
+        its own gateway. Not on 5xx, 429 or auth failures, which vLLM can return before the
+        plugin sees the request; 404 counts, since it is the route missing altogether.
+        """
+        if (
+            self.provider != "hindsight"
+            or path != "/v1/systemone"
+            or self.base_url == HINDSIGHT_INFERENCE_URL
+            or status >= 500
+            or status in (401, 403, 429)
+            or PLUGIN_IDENTITY_HEADER in headers
+        ):
+            return
+        message = (
+            f"Decision model at {self.base_url} is not served by hs-decide-1-flash's plugin: "
+            "vLLM's own /v1/systemone answered, which refuses most of Hindsight's requests and "
+            "answers in a format the model was not trained on. Start it with "
+            "`hindsight-decision serve <model folder>` (not plain `vllm serve`), or run the "
+            "images.hindsight.ai/hs-decide-1-flash image. A proxy in front of the plugin must pass "
+            f"its {PLUGIN_IDENTITY_HEADER} response header through."
+        )
+        if not self._warned_not_plugin:
+            self._warned_not_plugin = True
+            logger.error(message)
+        raise NotServedByPluginError(message)
 
 
 #: Which decision model an operation asks, or None for none: :func:`decision_engine`, or one injected

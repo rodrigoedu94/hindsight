@@ -291,6 +291,7 @@ async def test_oracle_store_search_batches_candidates_and_rescore_with_json_tabl
             "start_ms": None,
             "end_ms": None,
             "media_key": None,
+            "view_of": None,
             **_sample_doc_row(r["document_id"]),
             "score": r["arm_score"],
         }

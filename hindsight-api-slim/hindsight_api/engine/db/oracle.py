@@ -1594,28 +1594,36 @@ class OracleConnection(DatabaseConnection):
             exc.offset = getattr(err, "offset", None)
             raise exc
 
-    async def _execute_ignore_dup_lob_row(self, cursor: Any, query: str, params: dict[str, Any]) -> None:
+    async def _execute_lob_row(self, cursor: Any, query: str, params: dict[str, Any], *, ignore_dup: bool) -> None:
         await self._bind_large_values_as_lobs(params)
         self._apply_clob_input_sizes(cursor, query, params)
-        await execute_ignoring_dup(cursor, query, params)
+        if ignore_dup:
+            await execute_ignoring_dup(cursor, query, params)
+        else:
+            await cursor.execute(query, params)
 
-    async def _executemany_ignore_dup(self, cursor: Any, query: str, converted_dicts: list[dict[str, Any]]) -> None:
-        async def _flush_batch(batch_rows: list[dict[str, Any]]) -> None:
-            if not batch_rows:
+    async def _executemany_with_lobs(
+        self, cursor: Any, query: str, rows: list[dict[str, Any]], *, ignore_dup: bool
+    ) -> None:
+        # A SELECT source cannot use a LONG bind. Keep temporary LOBs out of
+        # arrays of short strings, and preserve input order across each split.
+        async def flush(batch: list[dict[str, Any]]) -> None:
+            if not batch:
                 return
-            self._set_batch_clob_inputsizes(cursor, batch_rows, query)
-            await cursor.executemany(query, batch_rows, batcherrors=True)
-            self._raise_unexpected_batch_errors(cursor, query, True)
-
-        pending_batch: list[dict[str, Any]] = []
-        for params in converted_dicts:
-            if any(_needs_blob_bind(v) or _needs_clob_lob(v) for v in params.values()):
-                await _flush_batch(pending_batch)
-                pending_batch.clear()
-                await self._execute_ignore_dup_lob_row(cursor, query, params)
+            self._set_batch_clob_inputsizes(cursor, batch, query)
+            if ignore_dup:
+                await cursor.executemany(query, batch, batcherrors=True)
+                self._raise_unexpected_batch_errors(cursor, query, True)
             else:
-                pending_batch.append(params)
-        await _flush_batch(pending_batch)
+                await cursor.executemany(query, batch)
+
+        start = 0
+        for i, params in enumerate(rows):
+            if any(_needs_blob_bind(v) or _needs_clob_lob(v) for v in params.values()):
+                await flush(rows[start:i])
+                await self._execute_lob_row(cursor, query, params, ignore_dup=ignore_dup)
+                start = i + 1
+        await flush(rows[start:])
 
     async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
         if getattr(self, "_closed_on_cancel", False):
@@ -1631,8 +1639,8 @@ class OracleConnection(DatabaseConnection):
         cursor = self._conn.cursor()
         try:
             async with self._call_scope(timeout):
-                if ignore_dup:
-                    await self._executemany_ignore_dup(cursor, query, converted_dicts)
+                if ignore_dup or "SELECT" in query.upper():
+                    await self._executemany_with_lobs(cursor, query, converted_dicts, ignore_dup=ignore_dup)
                     return
                 self._set_batch_clob_inputsizes(cursor, converted_dicts, query)
                 try:

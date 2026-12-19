@@ -21,19 +21,24 @@ from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
 
-from ...db_utils import acquire_with_retry
+from ...db.oracle import OracleLiteralStr
+from ...db_utils import acquire_with_retry, escape_like
 from ...search.tags import TagGroup, TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
 from ...time_filter import DOCUMENT_TIME_FIELDS, build_time_clause
 from ..base import (
     AttachmentRef,
     DeletedDocument,
+    DeletedDocuments,
     DocumentCursor,
+    DocumentSelector,
     DocumentSourceUnits,
+    DocumentsSourceUnits,
     DocumentTags,
     ObservationChunkIds,
     RetagResult,
     StoredMemory,
 )
+from ..ora import is_oracle_conn
 from . import counts, writes
 from .writes import delete_stale_observations
 
@@ -448,13 +453,13 @@ async def delete_document_rows(
         bank_id,
     )
 
-    # Drop the facts' links in lock order before the cascade reaches them (#4251).
-    await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, unit_ids)
-    # And lock the facts themselves in id order: the document delete cascades to them in
-    # whatever order it meets them.
+    # Lock the facts in id order: the document delete cascades to them in whatever order it
+    # meets them. Before their links, so a relinker never waits on a link this holds (#7388).
     await writes.lock_memories_for_delete(
         conn=conn, fq_table=fq_table, bank_id=bank_id, where="document_id = $2", arg=document_id
     )
+    # Then drop the facts' links in lock order before the cascade reaches them (#4251).
+    await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, unit_ids)
 
     # Delete document first (cascades to memory_units and all their links).
     # Running the stale-observation sweep AFTER the delete ensures we also
@@ -467,6 +472,154 @@ async def delete_document_rows(
         bank_id,
     )
     return DeletedDocument(deleted=bool(deleted), file_storage_key=file_storage_key)
+
+
+# Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795): document ids go in
+# groups no larger than that.
+_ID_GROUP = 1000
+
+
+def _document_id_list_param(conn: Any, document_ids: list[str]) -> list[str]:
+    """Keep document ids as VARCHAR2 literals on Oracle even when UUID-formatted."""
+    return [OracleLiteralStr(doc_id) for doc_id in document_ids] if is_oracle_conn(conn) else document_ids
+
+
+async def select_document_ids(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, selector: DocumentSelector
+) -> list[str]:
+    """The sorted ids of the bank's `documents` rows ``selector`` matches. Ids, prefix and tags
+    are filtered in SQL; metadata in Python, from `retain_params`, since its JSON operators do not
+    translate to Oracle."""
+    where = ["bank_id = $1"]
+    params: list[Any] = [writes._bank_param(conn, bank_id)]
+    if selector.id_prefix is not None:
+        # The prefix is a literal: escape LIKE's wildcards ("!" needs no quoting in either dialect).
+        params.append(f"{escape_like(selector.id_prefix)}%")
+        where.append(f"id LIKE ${len(params)} ESCAPE '!'")
+    tags_clause = build_tags_where_clause(selector.tags, param_offset=len(params) + 1, match=selector.tags_match)
+    params.extend(tags_clause.params)
+    columns = "id, retain_params" if selector.metadata else "id"
+    sql = f"SELECT {columns} FROM {fq_table('documents')} WHERE {' AND '.join(where)} {tags_clause.sql}"
+
+    if selector.document_ids is None:
+        rows = await conn.fetch(sql, *params)
+    else:
+        rows = []
+        wanted = sorted(set(selector.document_ids))
+        for start in range(0, len(wanted), _ID_GROUP):
+            group = _document_id_list_param(conn, wanted[start : start + _ID_GROUP])
+            rows.extend(await conn.fetch(f"{sql} AND id = ANY(${len(params) + 1})", *params, group))
+
+    found: list[str] = []
+    for row in rows:
+        metadata = None
+        if selector.metadata:
+            metadata = (conn.parse_json(row["retain_params"]) or {}).get("metadata")
+        if selector.matches(row["id"], metadata):
+            found.append(row["id"])
+    return sorted(found)
+
+
+async def lock_document_rows(*, conn, fq_table: Callable[[str], str], bank_id: str, document_ids: list[str]) -> None:
+    """Row-lock the batch's `documents` rows in id order — the lock :func:`retain.lock_document_hash`
+    takes for one document, taken for many in an order two bulk deletes agree on."""
+    docs_table = fq_table("documents")
+    if is_oracle_conn(conn):
+        # Oracle locks before sorting ORDER BY ... FOR UPDATE and execute() does not fetch rows;
+        # documents has composite PK (id, bank_id), so lock per (id, bank_id) in sorted order.
+        bank_param = writes._bank_param(conn, bank_id)
+        ordered = sorted(set(document_ids))
+        plsql = (
+            f"DECLARE\n"
+            f"    v_id {docs_table}.id%TYPE;\n"
+            f"BEGIN\n"
+            f"    SELECT id INTO v_id FROM {docs_table} WHERE id = $1 AND bank_id = $2 FOR UPDATE;\n"
+            f"EXCEPTION\n"
+            f"    WHEN NO_DATA_FOUND THEN NULL;\n"
+            f"END;"
+        )
+        for start in range(0, len(ordered), _ID_GROUP):
+            chunk = ordered[start : start + _ID_GROUP]
+            await conn.executemany(plsql, [(OracleLiteralStr(doc_id), bank_param) for doc_id in chunk])
+        return
+    ordered = sorted(document_ids)
+    for start in range(0, len(ordered), _ID_GROUP):
+        await conn.execute(
+            f"SELECT id FROM {docs_table} WHERE bank_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+            bank_id,
+            ordered[start : start + _ID_GROUP],
+        )
+
+
+async def documents_source_units(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, document_ids: list[str]
+) -> DocumentsSourceUnits:
+    """The batch's experience/world unit ids and its total unit count, in one read per id group."""
+    bank_param = writes._bank_param(conn, bank_id)
+    unit_ids: list[str] = []
+    units_count = 0
+    for start in range(0, len(document_ids), _ID_GROUP):
+        group = _document_id_list_param(conn, document_ids[start : start + _ID_GROUP])
+        rows = await conn.fetch(
+            f"SELECT id, fact_type FROM {fq_table('memory_units')} WHERE bank_id = $1 AND document_id = ANY($2)",
+            bank_param,
+            group,
+        )
+        units_count += len(rows)
+        unit_ids.extend(str(row["id"]) for row in rows if row["fact_type"] in ("experience", "world"))
+    return DocumentsSourceUnits(unit_ids=unit_ids, units_count=units_count)
+
+
+async def delete_documents_rows(
+    *, conn, ops, fq_table: Callable[[str], str], bank_id: str, document_ids: list[str], unit_ids: list[str]
+) -> DeletedDocuments:
+    """Lock the batch's memories, remove their links, then cascade each documents DELETE."""
+    # A relinker locks both endpoints before the link (#7388). Match that order across
+    # the whole batch, including memories reached only by the cascade (#7217).
+    bank_param = writes._bank_param(conn, bank_id)
+    if is_oracle_conn(conn):
+        from ...db._oracle_helpers import lock_rows_in_id_order
+
+        mu_table = fq_table("memory_units")
+        memory_ids: set[str] = set()
+        for start in range(0, len(document_ids), _ID_GROUP):
+            group = _document_id_list_param(conn, document_ids[start : start + _ID_GROUP])
+            rows = await conn.fetch(
+                f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND document_id = ANY($2)",
+                bank_param,
+                group,
+            )
+            memory_ids.update(str(row["id"]) for row in rows)
+        await lock_rows_in_id_order(conn, mu_table, sorted(memory_ids))
+    elif document_ids:
+        await writes.lock_memories_for_delete(
+            conn=conn,
+            fq_table=fq_table,
+            bank_id=bank_id,
+            where="document_id = ANY($2)",
+            arg=document_ids,
+        )
+    await ops.delete_unit_links(conn, fq_table("memory_links"), bank_param, unit_ids)
+    deleted_ids: list[str] = []
+    file_storage_keys: list[str] = []
+    for start in range(0, len(document_ids), _ID_GROUP):
+        group = _document_id_list_param(conn, document_ids[start : start + _ID_GROUP])
+        # Which rows exist, and their uploaded originals' keys (only the rows know them), read
+        # before the DELETE rather than from a RETURNING: Oracle's RETURNING INTO hands back one
+        # row. The caller locked these rows, so nothing removes one in between.
+        rows = await conn.fetch(
+            f"SELECT id, file_storage_key FROM {fq_table('documents')} WHERE bank_id = $1 AND id = ANY($2)",
+            bank_param,
+            group,
+        )
+        deleted_ids.extend(row["id"] for row in rows)
+        file_storage_keys.extend(row["file_storage_key"] for row in rows if row["file_storage_key"])
+        await conn.execute(
+            f"DELETE FROM {fq_table('documents')} WHERE bank_id = $1 AND id = ANY($2)",
+            bank_param,
+            group,
+        )
+    return DeletedDocuments(deleted_ids=deleted_ids, file_storage_keys=file_storage_keys)
 
 
 async def current_document_tags(
@@ -741,8 +894,7 @@ async def list_documents(
             param_count += 1
             like = f"ILIKE ${param_count} ESCAPE '!'"
             query_conditions.append(f"(id {like} OR original_text {like})")
-            literal = search_query.replace("!", "!!").replace("%", "!%").replace("_", "!_")
-            query_params.append(f"%{literal}%")
+            query_params.append(f"%{escape_like(search_query)}%")
             match_columns = (
                 f"CASE WHEN id {like} THEN 1 ELSE 0 END AS id_matched, "
                 f"CASE WHEN original_text {like} THEN 1 ELSE 0 END AS text_matched"
