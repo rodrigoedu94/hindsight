@@ -3,9 +3,13 @@
 Marked `oracle`, so they run only with ORACLE_TEST_DSN set (see conftest's oracle_memory).
 """
 
+import uuid
+
 import pytest
 
+from hindsight_api.engine.sessions.models import SessionAppendRequest, SessionMessage, SessionOptions
 from tests import test_sessions as pg
+from tests.oracle_wave4_support import oracle_bank, oracle_engine  # noqa: F401
 
 pytestmark = pytest.mark.oracle
 
@@ -36,3 +40,27 @@ test_turns_are_read_by_seq_in_pages = pg.test_turns_are_read_by_seq_in_pages
 test_search_finds_turns_by_their_words_with_hatchery_filters = (
     pg.test_search_finds_turns_by_their_words_with_hatchery_filters
 )
+
+
+@pytest.mark.asyncio
+async def test_uuid_message_retry_preserves_the_id_and_turn_end(oracle_bank, request_context):
+    engine, backend, bank = oracle_bank
+    message_id = str(uuid.uuid4())
+    content = str(uuid.uuid4()).upper()
+    request = SessionAppendRequest(
+        session=SessionOptions(document=False, thoughts=False),
+        messages=[SessionMessage(id=message_id, role="user", content=content)],
+        turn_end=True,
+    )
+    for _ in range(2):
+        await engine.sessions.append(bank, "retry", request, request_context=request_context)
+    page = await engine.sessions.read_turns(bank, "retry", request_context=request_context)
+    assert [(t.id, t.content) for t in page.items] == [(message_id, content)]
+    async with backend.acquire() as conn:
+        assert await engine.sessions.turns.message_id_at(conn, bank, "retry", 1) == message_id
+        row = await conn.fetchrow(
+            "SELECT message_count, turns_since_save, last_turn_end FROM sessions WHERE bank_id=$1 AND session_id=$2",
+            bank,
+            "retry",
+        )
+        assert row and (row["message_count"], row["turns_since_save"], row["last_turn_end"]) == (1, 1, message_id)

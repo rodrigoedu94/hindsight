@@ -30,7 +30,7 @@ jobs:
   learn:
     runs-on: ubuntu-latest
     # Only merged PRs carry the override signal (a closed-unmerged PR tells us nothing).
-    if: github.event.pull_request.merged == true
+    if: github.repository == 'hindsightai/hindsight' && github.event.pull_request.merged == true
     steps:
       - name: Checkout (for the learner script)
         uses: actions/checkout@v4

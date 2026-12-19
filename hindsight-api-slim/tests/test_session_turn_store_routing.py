@@ -6,13 +6,16 @@ turns through its store. No database: the store is an in-memory one, the session
 
 from datetime import datetime, timezone
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
 from hindsight_api.engine import memories as memories_mod
+from hindsight_api.engine.db.oracle import _convert_arg, _expand_list_bind
 from hindsight_api.engine.sessions.models import AssistantTurn, SessionTurn, ToolTurn, UserTurn
 from hindsight_api.engine.sessions.turns import (
     DROPPED_ROLE,
+    PostgresTurnStore,
     RoutedTurnStore,
     TurnSearch,
     TurnStore,
@@ -158,3 +161,17 @@ async def test_a_store_without_its_own_turn_store_keeps_the_turns_in_postgres(mo
     await _every_call(RoutedTurnStore(pg), "own")
 
     assert pg.calls == EVERY_CALL
+
+
+async def test_oracle_message_ids_are_text_on_insert_and_retry():
+    conn = AsyncMock(backend_type="oracle")
+    conn.fetch.return_value = []
+    store = PostgresTurnStore(None)
+    mid = "524C7AC0-555D-45CE-990C-317A920C5F15"
+    turn = UserTurn(id=mid, role="user", seq=1, at=AT, content=mid)
+    await store.append(conn, "bank", "session", [turn], index_tool_output=False)
+    row = conn.executemany.await_args.args[1][0]
+    assert _convert_arg(row[5]) == _convert_arg(row[7]) == mid
+    await store.stored_ids(conn, "bank", "session", [mid, "other"])
+    ids = conn.fetch.await_args.args[-1]
+    assert _expand_list_bind(_convert_arg(ids), literal=False) == ids

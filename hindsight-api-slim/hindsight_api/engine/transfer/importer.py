@@ -2045,7 +2045,9 @@ async def _restore_bank(
                             )
                             await index_restored_turns(target, bank_id)
                         else:
-                            await restore_store_turns(turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id))
+                            await restore_store_turns(
+                                turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id)
+                            )
                         await _restore_rows(
                             target,
                             "session_moments",

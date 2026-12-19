@@ -27,6 +27,7 @@ from ..._text_search import session_turns_indexed_text, text_search_index_name
 from ...config import get_config
 from ...knowledge.store import idf_term_ctes
 from ..db.ops_postgresql import pg_search_vector_expr
+from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, as_connection
 from ..schema import fq_table
 from ..search.retrieval import tokenize_query
@@ -181,10 +182,21 @@ class PostgresTurnStore(TurnStore):
         if vector:
             columns += ", search_vector"
             values += f", {vector}"
+        # Client IDs are text even when they look like UUIDs. Match the ANY lookup below.
+        literal = OracleLiteralStr if conn.backend_type == "oracle" else str
         rows = []
         for t in turns:
             row = stored_turn(t, index_tool_output)
-            args = (bank_id, session_id, t.seq, t.role, t.at, row.text, row.data, t.id)
+            args = (
+                bank_id,
+                session_id,
+                t.seq,
+                t.role,
+                t.at,
+                literal(row.text) if row.text is not None else None,
+                row.data,
+                literal(t.id),
+            )
             rows.append((*args, session_turns_indexed_text(row.text)) if vector else args)
         await conn.executemany(f"INSERT INTO {fq_table('session_turns')} ({columns}) VALUES ({values})", rows)
 
@@ -204,7 +216,7 @@ class PostgresTurnStore(TurnStore):
             "WHERE bank_id = $1 AND session_id = $2 AND message_id = ANY($3::text[])",
             bank_id,
             session_id,
-            message_ids,
+            [OracleLiteralStr(mid) for mid in message_ids] if conn.backend_type == "oracle" else message_ids,
         )
         return {r["message_id"] for r in rows}
 

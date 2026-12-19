@@ -52,6 +52,7 @@ from pydantic import BaseModel, TypeAdapter
 from ...config import get_config
 from ...extensions import BankReadOperation, BankWriteOperation
 from ...worker.exceptions import DeferOperation
+from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, escape_like
 from ..llm_wrapper import sanitize_value
 from ..schema import fq_table
@@ -709,12 +710,14 @@ class SessionService:
             for n in handed:
                 n.delivered_at = at
             await _save_thoughts(conn, bank_id, session_id, handed)
+            # Both CASE branches must be CLOBs on Oracle, even for a short or null bind.
+            watch_bind, file_bind = ("TO_CLOB($3)", "TO_CLOB($15)") if _oracle(conn) else ("$3::jsonb", "$15")
             await conn.execute(
                 f"""
                 UPDATE {fq_table("sessions")}
-                SET watch_state = CASE WHEN $7 = 1 THEN $3::jsonb ELSE watch_state END,
+                SET watch_state = CASE WHEN $7 = 1 THEN {watch_bind} ELSE watch_state END,
                     settings = $4::jsonb, metadata = $5::jsonb, last_seq = $6,
-                    request_file = CASE WHEN $8 = 1 THEN $15 ELSE request_file END,
+                    request_file = CASE WHEN $8 = 1 THEN {file_bind} ELSE request_file END,
                     message_count = message_count + $9, acked_thought = $10,
                     verdicts = $11::jsonb, turns_since_save = $12, last_turn_end = $13,
                     last_event_at = CASE WHEN $9 > 0 THEN now() ELSE last_event_at END,
@@ -738,7 +741,7 @@ class SessionService:
                 acked,
                 json.dumps(verdicts),
                 turns_since_save,
-                last_turn_end,
+                OracleLiteralStr(last_turn_end) if _oracle(conn) and last_turn_end is not None else last_turn_end,
                 # An int compared to 1, not a bare bool bind: Oracle's CASE WHEN takes a condition.
                 1 if state.pending is not None else 0,
                 state.request_file or None,
