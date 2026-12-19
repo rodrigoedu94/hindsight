@@ -173,7 +173,7 @@ export function parseArgs(raw: unknown): unknown {
 const SHELL_RE = /(?:^|\/)(?:sh|bash|zsh|dash|ksh|fish)$/;
 
 /** The script of a `["/bin/zsh", "-lc", script]` style wrapper; other argv is joined as is. */
-function commandText(command: unknown): string {
+export function commandText(command: unknown): string {
   if (typeof command === "string") return command;
   if (!Array.isArray(command) || !command.every((c) => typeof c === "string")) return "";
   const argv: string[] = command;

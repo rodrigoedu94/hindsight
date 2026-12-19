@@ -1,0 +1,182 @@
+import { jsonlLines } from "./jsonl";
+import type { SessionMessage } from "./session-events";
+import { commandText, parseArgs } from "./transcript-codex";
+import { hasKeptToolInput, keptToolText } from "./transcript-util";
+
+type RecordData = Record<string, unknown>;
+const outputTypes = new Set(["function_call_output", "custom_tool_call_output"]);
+const commandRule = { name: "exec_command" };
+const rejected = new Set(["declined", "failed", "cancelled", "canceled", "aborted", "interrupted"]);
+
+export function commandFailed(item: RecordData): boolean {
+  const code = Number(item.exit_code ?? item.exitCode ?? 0);
+  return rejected.has(String(item.status)) || item.is_error === true || code !== 0;
+}
+
+interface Source {
+  harness: string;
+  transcriptPath?: string;
+  turnEnd?: boolean;
+}
+
+type Call = { id: string; kind: "call"; content: string };
+type Result = { id: string; kind: "result"; failed: boolean };
+type Delivery = Call | Result;
+interface Line {
+  at: number;
+  events: SessionMessage[];
+  delivery?: Delivery;
+}
+
+// A result can arrive on the next hook. Persist only where the input was recorded.
+type CommandState = number | "settled";
+export type PendingCodexCommands = [callId: string, state: CommandState][];
+
+function directReply(payload: RecordData): string {
+  const args = parseArgs(payload.arguments ?? payload.input);
+  if (!args || typeof args !== "object") return "";
+  const input = args as RecordData;
+  const command = commandText(input.cmd ?? input.command);
+  return keptToolText("exec_command", { ...input, command });
+}
+
+function resultFailed(payload: RecordData): boolean {
+  if (commandFailed(payload)) return true;
+  // Only the command runner's envelope reports its exit status. Output can quote another run.
+  const header = String(payload.output ?? "").split(/\r?\nOutput:/, 1)[0];
+  const exit = /^(?:Process exited with code |Exit code:\s*)(-?\d+)\s*$/m.exec(header);
+  return Number(exit?.[1] ?? 0) !== 0;
+}
+
+function responseDelivery(p: RecordData, id: string): Delivery | undefined {
+  if (outputTypes.has(String(p.type))) {
+    return { id, kind: "result", failed: resultFailed(p) };
+  }
+  if (p.name !== "exec_command" || commandFailed(p)) return;
+  const content = directReply(p);
+  if (content) return { id, kind: "call", content };
+}
+
+export function codexDelivery(source: Source, line: RecordData, at: number): Delivery | undefined {
+  if (source.harness !== "codex" || !hasKeptToolInput(commandRule)) return;
+  return deliveryOf(line, at);
+}
+
+export function responseCallId(payload: RecordData, at: number): string {
+  return String(payload.call_id ?? payload.id ?? `o${at}:0`);
+}
+
+function deliveryOf(line: RecordData, at: number): Delivery | undefined {
+  const p = line.payload as RecordData | undefined;
+  if (!p) return;
+  const id = responseCallId(p, at);
+  if (line.type === "response_item") return responseDelivery(p, id);
+  if (line.type === "event_msg" && p.type === "exec_command_end") {
+    return { id, kind: "result", failed: commandFailed(p) };
+  }
+}
+
+function replyMessage(line: { at: number }, call: Call, timestamp: unknown): SessionMessage {
+  const dated = typeof timestamp === "string" && Number.isFinite(Date.parse(timestamp));
+  return {
+    id: `o${line.at}:spoken`,
+    role: "assistant",
+    content: call.content,
+    ...(dated ? { timestamp } : {}),
+  };
+}
+
+function deliveredReply(
+  path: string,
+  position: { at: number; id: string }
+): SessionMessage | undefined {
+  const { at, id } = position;
+  try {
+    for (const { text } of jsonlLines(path, { from: at })) {
+      if (!text) return;
+      const line = JSON.parse(text);
+      const call = deliveryOf(line, at);
+      if (call?.kind !== "call" || call.id !== id) return;
+      return replyMessage(position, call, line.timestamp);
+    }
+  } catch {
+    // A rotated transcript may no longer contain the original call.
+  }
+}
+
+class CommandReplies {
+  private readonly calls = new Map<string, SessionMessage>();
+  readonly commands: Map<string, CommandState>;
+
+  get pending(): PendingCodexCommands | undefined {
+    return this.commands.size ? [...this.commands] : undefined;
+  }
+
+  constructor(
+    private readonly path: string,
+    previous?: PendingCodexCommands
+  ) {
+    this.commands = new Map(previous);
+  }
+
+  accept(line: Line, delivery: Delivery) {
+    if (delivery.kind === "result") {
+      this.settle(line, delivery);
+      return;
+    }
+    const call = line.events[0];
+    if (!call) return;
+    this.commands.set(delivery.id, line.at);
+    this.calls.set(delivery.id, replyMessage(line, delivery, call.timestamp));
+  }
+
+  private settle(line: Line, { id, failed }: Result) {
+    const at = this.commands.get(id);
+    if (typeof at !== "number") return;
+    this.commands.set(id, "settled");
+    if (failed) return;
+    const reply = this.calls.get(id) ?? deliveredReply(this.path, { id, at });
+    if (reply) line.events.push(reply);
+  }
+
+  finish(last: Line | undefined) {
+    if (!last) return;
+    // Older plain rollouts have no output. Match the transcript reader at turn end.
+    for (const [id, at] of this.commands) {
+      if (typeof at === "number") this.settle(last, { kind: "result", id, failed: false });
+    }
+  }
+}
+
+/** An item carries both command and outcome. Prefer it over the direct call in the same
+ * read, but do not repeat a reply already settled on an earlier hook. */
+function completedCalls(lines: Line[], commands: Map<string, CommandState>): Set<string> {
+  const completed = new Set<string>();
+  for (const line of lines) {
+    const id = line.events.find((m) => m.role === "tool")?.tool_call_id;
+    if (!id) continue;
+    completed.add(id);
+    if (commands.get(id) === "settled") {
+      line.events = line.events.filter((m) => m.tool_calls || m.role === "tool");
+    }
+    commands.delete(id);
+  }
+  return completed;
+}
+
+export function addCodexToolMessages(
+  lines: Line[],
+  source: Source,
+  previous?: PendingCodexCommands
+): PendingCodexCommands | undefined {
+  if (!source.transcriptPath) return previous;
+  if (!hasKeptToolInput(commandRule)) return;
+  const replies = new CommandReplies(source.transcriptPath, previous);
+  const completed = completedCalls(lines, replies.commands);
+  for (const line of lines) {
+    const delivery = line.delivery;
+    if (delivery && !completed.has(delivery.id)) replies.accept(line, delivery);
+  }
+  if (source.turnEnd) replies.finish(lines.at(-1));
+  else return replies.pending;
+}

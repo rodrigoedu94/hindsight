@@ -10,8 +10,9 @@
  * is never saved.
  */
 import { queuedPrompt, unwrapChannel } from "./transcript";
-import { fallbackUserText, isPrivateMessage, parseArgs } from "./transcript-codex";
-import { stripInjectedMemory } from "./transcript-util";
+import { commandText, fallbackUserText, isPrivateMessage, parseArgs } from "./transcript-codex";
+import { keptToolText, stripInjectedMemory } from "./transcript-util";
+import { commandFailed, responseCallId } from "./session-codex-tools";
 
 /** One message of a session append. */
 export interface SessionMessage {
@@ -185,8 +186,7 @@ export const claudeEventsOf: EventsOf = (line, offset) => {
   if (queued) said("user", queued);
   else if (line.type === "assistant" && Array.isArray(content)) {
     for (const b of content as Record<string, unknown>[]) {
-      if (textBlock(b))
-        said("assistant", b.text);
+      if (textBlock(b)) said("assistant", b.text);
       else if (b.type === "tool_use")
         push(toolCall(String(b.id ?? ""), String(b.name ?? ""), compactInput(b.input)));
     }
@@ -206,19 +206,7 @@ export const claudeEventsOf: EventsOf = (line, offset) => {
   return out;
 };
 
-/** `["/bin/zsh", "-lc", script]` → script; a `cmd` string is already one. */
-function codexCommand(item: Record<string, unknown>): string {
-  const c = item.cmd ?? item.command;
-  if (typeof c === "string") return c;
-  if (!Array.isArray(c)) return "";
-  return c.length === 3 && /^-[a-z]*c$/.test(String(c[1])) ? String(c[2]) : c.join(" ");
-}
-
-function codexMessage(
-  item: Record<string, unknown>,
-  id: string,
-  role: unknown
-): SessionMessage[] {
+function codexMessage(item: Record<string, unknown>, id: string, role: unknown): SessionMessage[] {
   if (role !== "user" && role !== "assistant") return [];
   if (isPrivateMessage(item)) return [];
   const text = item.role === "user" ? fallbackUserText(item) : textOf(item.content);
@@ -231,11 +219,11 @@ function codexResponse(p: Record<string, unknown>, offset: number): SessionMessa
   if (p.type === "message") return codexMessage(p, id, p.role);
   if (p.type !== "function_call" && p.type !== "custom_tool_call") return [];
   if (typeof p.name !== "string" || !p.name) return [];
-  const callId = String(p.call_id ?? p.id ?? id);
+  const callId = responseCallId(p, offset);
   const args = compactInput(parseArgs(p.type === "function_call" ? p.arguments : p.input));
   const action =
     p.name === "exec_command"
-      ? toolCall(callId, "Bash", { command: codexCommand(args) })
+      ? toolCall(callId, "Bash", { command: commandText(args.cmd ?? args.command) })
       : toolCall(callId, p.name, args);
   return [{ id, ...action }];
 }
@@ -247,6 +235,18 @@ const codexItems: EventsOf = (line, offset) => {
   if (line.type === "response_item") return codexResponse(p, offset);
   if (line.type !== "event_msg" || p.type !== "item_completed") return [];
   const item = (p.item ?? {}) as Record<string, unknown>;
+  if (item.type === "UserMessage" || item.type === "AgentMessage") {
+    const id = String(item.id ?? `o${offset}`);
+    return codexMessage(
+      item,
+      `${id}@${offset}:0`,
+      item.type === "UserMessage" ? "user" : "assistant"
+    );
+  }
+  return codexToolItem(item, offset);
+};
+
+function codexToolItem(item: Record<string, unknown>, offset: number): SessionMessage[] {
   const callId = String(item.id ?? `o${offset}`);
   const base = `${callId}@${offset}`;
   const msg = (i: number, m: Omit<SessionMessage, "id">): SessionMessage => ({
@@ -261,17 +261,18 @@ const codexItems: EventsOf = (line, offset) => {
       ...(failed ? { is_error: true } : {}),
     });
   switch (item.type) {
-    case "UserMessage":
-    case "AgentMessage":
-      return codexMessage(item, `${base}:0`, item.type === "UserMessage" ? "user" : "assistant");
-    case "CommandExecution":
-      return [
-        msg(0, toolCall(callId, "Bash", { command: codexCommand(item) })),
-        result(
-          item.aggregated_output ?? item.stdout,
-          item.exit_code !== undefined && Number(item.exit_code) !== 0
-        ),
+    case "CommandExecution": {
+      const command = commandText(item.cmd ?? item.command);
+      const failed = commandFailed(item);
+      const events = [
+        msg(0, toolCall(callId, "Bash", { command })),
+        result(item.aggregated_output ?? item.stdout, failed),
       ];
+      // The server drops tool output on save. Prose must survive even when actions are off.
+      const content = failed ? "" : keptToolText("exec_command", { command: command.trim() });
+      if (content) events.push(msg(2, { role: "assistant", content }));
+      return events;
+    }
     case "FileChange": {
       const files = Object.keys((item.changes ?? {}) as Record<string, unknown>);
       return [
@@ -282,7 +283,7 @@ const codexItems: EventsOf = (line, offset) => {
     default:
       return [];
   }
-};
+}
 
 /** The rollout time belongs to every message produced by the item, including tool output. */
 export const codexEventsOf: EventsOf = (line, offset) => {

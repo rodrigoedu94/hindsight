@@ -27,6 +27,11 @@ import type {
   SessionThought,
   SessionOptions,
 } from "./session-events";
+import {
+  addCodexToolMessages,
+  codexDelivery,
+  type PendingCodexCommands,
+} from "./session-codex-tools";
 import { addClaudeToolMessages, type PendingClaudeTools } from "./session-claude-tools";
 import { ownSessionLines, stripInjectedMemory } from "./transcript-util";
 import { diag } from "./diag";
@@ -87,6 +92,7 @@ export interface SessionSyncState {
   /** Final replies the Stop hook already sent, by hash, likewise. */
   replies: string[];
   claudeTools?: PendingClaudeTools;
+  codexCommands?: PendingCodexCommands;
   /** A rollout can report the same item twice, on either side of a hook read. */
   codexMirror?: { response: boolean; key: string };
 }
@@ -150,6 +156,7 @@ interface TranscriptEvents {
   requestSessionId?: unknown;
   forkedFrom?: unknown;
   response: boolean;
+  delivery?: ReturnType<typeof codexDelivery>;
   events: SessionMessage[];
 }
 
@@ -192,6 +199,7 @@ interface TranscriptSource {
   harness: string;
   sessionId: string;
   transcriptPath?: string;
+  turnEnd?: boolean;
   eventsOf: EventsOf;
   /** Tests only: a smaller line cap than jsonl's 64MB. */
   maxLineBytes?: number;
@@ -202,7 +210,7 @@ function sessionLines(
   state: SessionSyncState,
   source: TranscriptSource
 ) {
-  if (source.harness === "codex") return codexSessionLines(lines, state);
+  if (source.harness === "codex") return codexSessionLines(lines, state, source);
   // A fork's or a continuation's copied history is already in its parent's session: skip it, by the
   // same rule as the Stop hook's write-back (#7605). It sits at the top of the file, so in the first read.
   // The session's own id is the hook's, not the file's last one as in the write-back: a first read
@@ -215,13 +223,25 @@ function sessionLines(
   return own;
 }
 
-function codexSessionLines(lines: TranscriptEvents[], state: SessionSyncState) {
+function ensureFinalLine(lines: TranscriptEvents[], state: SessionSyncState) {
+  if (lines.length || !state.codexCommands) return;
+  lines.push({ at: state.offset, end: state.offset, response: false, events: [] });
+}
+
+function codexSessionLines(
+  lines: TranscriptEvents[],
+  state: SessionSyncState,
+  source: TranscriptSource
+) {
   const sources = codexSources(lines);
   for (const line of lines) {
     if (!line.events.length) continue;
     // Keep the tool result even when the call was already sent with the response.
     if (fallbackCovered(line, sources) || isMirror(state, line)) line.events.shift();
   }
+  // Stop can arrive after the last line was read. Give any outstanding reply a batch position.
+  if (source.turnEnd) ensureFinalLine(lines, state);
+  state.codexCommands = addCodexToolMessages(lines, source, state.codexCommands);
   return lines;
 }
 
@@ -234,6 +254,7 @@ function transcriptStart(path: string, state: SessionSyncState): number | undefi
   // A shorter file replaced the previous transcript. Its calls cannot answer the old ones.
   state.offset = 0;
   delete state.through;
+  delete state.codexCommands;
   delete state.claudeTools;
   delete state.codexMirror;
   return 0;
@@ -289,6 +310,7 @@ function readNew(
         at,
         end,
         response: l.type === "response_item",
+        delivery: codexDelivery(source, l, at),
         sessionId: l.sessionId,
         requestSessionId: l.requestSessionId,
         forkedFrom: l.forkedFrom,
@@ -374,7 +396,6 @@ export async function syncSession(
     /** How the session is set up; built only for the append that opens it. */
     options: () => SessionOptions;
     prompt?: { text: string };
-    turnEnd?: boolean;
     /** The turn's final reply, from the Stop hook: the transcript may not hold it yet when the turn
      *  ends (Claude Code writes it after Stop runs), and it is the message that credits memory. */
     reply?: string;
@@ -400,6 +421,7 @@ export async function syncSession(
         state.ack = 0;
         state.filesHash = "";
         delete state.codexMirror;
+        delete state.codexCommands;
         delete state.claudeTools;
       }
       state.bank = args.bankId;
