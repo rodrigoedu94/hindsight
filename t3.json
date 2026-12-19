@@ -10,7 +10,7 @@
     },
     {
       "name": "Lint",
-      "command": "uvx ruff==0.14.9 check hindsight-api-slim/hindsight_api/engine/db hindsight-api-slim/tests/test_db_abstraction.py",
+      "command": "cd hindsight-api-slim && uv run --frozen --extra oracle ruff check hindsight_api/engine/db tests/test_db_abstraction.py",
       "icon": "lint"
     },
     {
@@ -20,22 +20,22 @@
     },
     {
       "name": "Build",
-      "command": "cd hindsight-api-slim && uv build --wheel --out-dir \"$(git rev-parse --git-path lin594/$(git rev-parse HEAD)/build)\"",
+      "command": "sha=$(git rev-parse HEAD) && changes=$(git status --porcelain) && test -z \"$changes\" && cd hindsight-api-slim && uv build --wheel --out-dir \"../dist/lin594/$sha\"",
       "icon": "build"
     },
     {
       "name": "DiffStat",
-      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight diffstat",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 2f96a97fb41feb2ac4bb3f028688feff30b0819c && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight diffstat",
       "icon": "test"
     },
     {
       "name": "NoProse",
-      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight no-prose",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 2f96a97fb41feb2ac4bb3f028688feff30b0819c && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight no-prose",
       "icon": "test"
     },
     {
       "name": "Folha de revisão",
-      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight folha",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 2f96a97fb41feb2ac4bb3f028688feff30b0819c && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight folha",
       "icon": "play"
     }
   ]
