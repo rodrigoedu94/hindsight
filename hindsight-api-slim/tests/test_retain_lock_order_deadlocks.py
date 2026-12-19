@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from hindsight_api.engine.db.ops_postgresql import PostgreSQLOps
+from hindsight_api.engine.memories.base import DocumentSelector
 from hindsight_api.engine.memories.pg import documents, writes
 from hindsight_api.engine.memories.pg import links as pg_links
 from hindsight_api.engine.memories.pg import retain as pg_retain
@@ -235,7 +236,9 @@ async def test_retain_writes_all_its_links_in_one_insert(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["invalidate", "delete_one", "delete_many", "delete_document", "delete_type"])
+@pytest.mark.parametrize(
+    "path", ["invalidate", "delete_one", "delete_many", "delete_document", "delete_documents", "delete_type"]
+)
 async def test_removing_a_memory_does_not_deadlock_against_relink(
     memory: MemoryEngine, request_context: RequestContext, path: str, caplog: pytest.LogCaptureFixture
 ):
@@ -271,6 +274,10 @@ async def test_removing_a_memory_does_not_deadlock_against_relink(
             await memory.delete_memory_units([str(gone)], bank_id=bank_id, request_context=request_context)
         elif path == "delete_document":
             await memory.delete_document(doc, bank_id, request_context=request_context)
+        elif path == "delete_documents":
+            await memory.delete_documents(
+                bank_id, DocumentSelector(document_ids=[doc]), request_context=request_context
+            )
         else:
             await memory.delete_bank(
                 bank_id, fact_type="experience", delete_bank_profile=False, request_context=request_context

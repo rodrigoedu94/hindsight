@@ -546,19 +546,23 @@ async def documents_source_units(
 async def delete_documents_rows(
     *, conn, ops, fq_table: Callable[[str], str], bank_id: str, document_ids: list[str], unit_ids: list[str]
 ) -> DeletedDocuments:
-    """:func:`delete_document_rows` for a batch, set-based: one links delete, then per id group one
-    id-ordered lock of the memories and one `documents` DELETE (its FK cascade takes the memories)."""
-    # Links in lock order before the cascade reaches them (#4251).
+    """Lock the batch's memories, remove their links, then cascade each documents DELETE."""
+    # A relinker locks both endpoints before the link (#7388). Match that order across
+    # the whole batch, including memories reached only by the cascade (#7217).
+    lock_group = _ID_GROUP if getattr(conn, "backend_type", None) == "oracle" else max(1, len(document_ids))
+    for start in range(0, len(document_ids), lock_group):
+        await writes.lock_memories_for_delete(
+            conn=conn,
+            fq_table=fq_table,
+            bank_id=bank_id,
+            where="document_id = ANY($2)",
+            arg=document_ids[start : start + lock_group],
+        )
     await ops.delete_unit_links(conn, fq_table("memory_links"), bank_id, unit_ids)
     deleted_ids: list[str] = []
     file_storage_keys: list[str] = []
     for start in range(0, len(document_ids), _ID_GROUP):
         group = document_ids[start : start + _ID_GROUP]
-        # The memories in id order, as delete_document_rows does: the cascade meets them in
-        # whatever order it likes (#7217).
-        await writes.lock_memories_for_delete(
-            conn=conn, fq_table=fq_table, bank_id=bank_id, where="document_id = ANY($2)", arg=group
-        )
         # Which rows exist, and their uploaded originals' keys (only the rows know them), read
         # before the DELETE rather than from a RETURNING: Oracle's RETURNING INTO hands back one
         # row. The caller locked these rows, so nothing removes one in between.
