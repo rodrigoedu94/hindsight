@@ -374,6 +374,66 @@ describe("syncSession", () => {
     ]);
   });
 
+  it("resets ack and filesHash when switching banks", async () => {
+    const s = session();
+    const firstNote = {
+      seq: 5,
+      text: "Repo A note.",
+      source: { document_id: "conversation:a", quote: "A.", mentioned_at: "2026-10-01T10:00:00Z" },
+    };
+    const secondNote = {
+      seq: 1,
+      text: "Repo B note.",
+      source: { document_id: "conversation:b", quote: "B.", mentioned_at: "2026-10-01T10:00:00Z" },
+    };
+    const { client, appends } = server([
+      { supported: true, thoughts: [firstNote] },
+      { supported: true, thoughts: [secondNote] },
+    ]);
+    appendFileSync(s.transcript, edit("u1", "t1"));
+    await syncSession({ ...base(s, client), bankId: "coding-agent::a" });
+    appendFileSync(s.transcript, edit("u2", "t2"));
+    const second = await syncSession({ ...base(s, client), bankId: "coding-agent::b" });
+    expect(appends[0].acked_thought).toBe(0);
+    expect(appends[0].state?.files).toEqual([{ path: "units.py", added: 1, removed: 0 }]);
+    expect(appends[1].acked_thought).toBe(0);
+    expect(appends[1].state?.files).toEqual([{ path: "units.py", added: 1, removed: 0 }]);
+    expect(second.notes).toHaveLength(1);
+    expect(second.notes[0]).toContain("Repo B note.");
+  });
+
+  it("gives identical synthetic final replies distinct ids across turns and keeps retries idempotent", async () => {
+    const s = session();
+    const { client, appends } = server();
+    appendFileSync(s.transcript, prompt("u1", "First task."));
+    await syncSession({ ...base(s, client), turnEnd: true, reply: "Done." });
+    appendFileSync(s.transcript, prompt("u2", "Second task."));
+    await syncSession({ ...base(s, client), turnEnd: true, reply: "Done." });
+    const replyIds = appends.map(
+      (a) => a.messages.find((m) => m.role === "assistant" && m.content === "Done.")?.id
+    );
+    expect(replyIds[0]).toMatch(/^reply:[0-9a-f]{16}:\d+$/);
+    expect(replyIds[1]).toMatch(/^reply:[0-9a-f]{16}:\d+$/);
+    expect(replyIds[0]).not.toBe(replyIds[1]);
+
+    // Retrying a failed append at the same offset reuses the exact same reply id.
+    const s2 = session();
+    const failing: SessionClient = {
+      appendSession: vi.fn(async () => Promise.reject(new Error("down"))),
+    };
+    const retry = server();
+    appendFileSync(s2.transcript, prompt("u1", "Only task."));
+    await expect(
+      syncSession({ ...base(s2, failing), turnEnd: true, reply: "Done." })
+    ).rejects.toThrow("down");
+    await syncSession({ ...base(s2, retry.client), turnEnd: true, reply: "Done." });
+    const firstAttempt = vi
+      .mocked(failing.appendSession)
+      .mock.calls[0][1].messages.find((m) => m.role === "assistant")?.id;
+    const secondAttempt = retry.appends[0].messages.find((m) => m.role === "assistant")?.id;
+    expect(secondAttempt).toBe(firstAttempt);
+  });
+
   it("returns new notes rendered for the agent, and acknowledges them on the next append", async () => {
     const s = session();
     const note = {

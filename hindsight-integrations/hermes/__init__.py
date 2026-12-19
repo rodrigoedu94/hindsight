@@ -989,6 +989,7 @@ class HindsightMemoryProvider(MemoryProvider):
     def __init__(self):
         self._config = self._api_key = self._client = None
         self._embedded_url = None
+        self._embedded_api_key: str | None = None
         self._client_lock = threading.Lock()
         self._api_url, self._mode = _DEFAULT_API_URL, "cloud"
         self._timeout, self._idle_timeout = _DEFAULT_TIMEOUT, _DEFAULT_IDLE_TIMEOUT
@@ -1029,6 +1030,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # Live session mode (see _apply_retain_policy); set here so a disabled provider reads it too.
         self._sessions_api, self._thoughts = False, False
         self._session_link: SessionLink | None = None
+        self._session_link_target: tuple[str, str, str, str, bool, str] | None = None
         self._session_turn = 0
         self._turn_started = False
         self._sent_calls: set[str] = set()  # tool calls this turn already sent live
@@ -1480,12 +1482,15 @@ class HindsightMemoryProvider(MemoryProvider):
             daemon_config.get("HINDSIGHT_API_LLM_PROVIDER", ""),
         )
         self._announce_slow_first_start(profile)
-        self._embedded_url = _start_daemon(daemon_config, profile)
-        logger.info("Connected to embedded Hindsight daemon at %s", self._embedded_url)
+        embedded_url = _start_daemon(daemon_config, profile)
+        logger.info("Connected to embedded Hindsight daemon at %s", embedded_url)
         # A daemon running ApiKeyTenantExtension rejects every keyless call with 401 (#5023). Its key
         # lives in the profile env the daemon boots from; a configured apiKey is the fallback.
         api_key = _load_simple_env(_embedded_profile_env_path(cfg)).get("HINDSIGHT_API_TENANT_API_KEY") or self._api_key
-        return Hindsight(base_url=self._embedded_url, api_key=api_key or None)
+        # Publish the key before the URL so a concurrent _session() never pairs the new URL with a stale key.
+        self._embedded_api_key = api_key or ""
+        self._embedded_url = embedded_url
+        return Hindsight(base_url=embedded_url, api_key=api_key or None)
 
     def _new_cloud_client(self):
         from hindsight_client import Hindsight
@@ -1786,7 +1791,7 @@ class HindsightMemoryProvider(MemoryProvider):
         except _VersionProbeUnreachable:
             return  # down, not wrong: the connection retry handles that
         with self._client_lock:
-            stale, self._client, self._embedded_url = self._client, None, None
+            stale, self._client, self._embedded_url, self._embedded_api_key = self._client, None, None, None
         if stale is not None:
             with contextlib.suppress(Exception):
                 self._run_sync(stale.aclose())
@@ -2728,33 +2733,66 @@ class HindsightMemoryProvider(MemoryProvider):
 
     # -- live session --------------------------------------------------------------
 
+    def _session_endpoint_and_key(self) -> tuple[str, str]:
+        """Resolve (api_url, api_key) for SessionLink; empty URL in local_embedded until the daemon is ready."""
+        if self._mode == "local_embedded":
+            if not self._embedded_url:
+                return "", ""
+            api_key = self._embedded_api_key
+            if api_key is None:
+                api_key = (
+                    _load_simple_env(_embedded_profile_env_path(self._config or {})).get("HINDSIGHT_API_TENANT_API_KEY")
+                    or self._api_key
+                    or ""
+                )
+            return str(self._embedded_url), api_key
+        return self._api_url or "", self._api_key or ""
+
+    def _uses_multibank_retain(self) -> bool:
+        """True when auto-retain must fan out across multiple banks via the per-turn retain path."""
+        return self._auto_retain and len(self._write_bank_ids) > 1
+
     def _session(self) -> SessionLink | None:
         """The live session link, when session mode is on and the server has sessions."""
         if not self._sessions_api or self._mode == "disabled" or not self._session_id:
             return None
-        # Nothing to save (auto_retain off) and nothing to check (thoughts off): a session would only
-        # store turns nobody reads.
-        if not self._auto_retain and not self._thoughts:
+        # Multi-bank mirroring stays on the per-turn retain fan-out so every write bank gets the turn
+        # once; with thoughts on, the session still watches with document=False without saving.
+        session_document = self._auto_retain and not self._uses_multibank_retain()
+        # Nothing to save and nothing to check: a session would only store turns nobody reads.
+        if not session_document and not self._thoughts:
             return None
-        if self._session_link is None:
+        api_url, api_key = self._session_endpoint_and_key()
+        if not api_url:
+            return None
+        kanban_document_id = self._kanban_document_id()
+        document_id = kanban_document_id or self._document_id
+        target = (api_url, api_key, self._bank_id, self._session_id, session_document, document_id)
+        if self._session_link is None or self._session_link_target != target:
+            tags = (
+                _normalize_string_list([*(self._tags or []), f"kanban:{self._kanban_task()}"])
+                if kanban_document_id
+                else self._tags
+            )
             options = SessionOptions(
-                document_id=self._document_id,
+                document_id=document_id,
                 thoughts=self._thoughts,
-                document=self._auto_retain,
+                document=session_document,
                 metadata={"harness": "hermes", "session_id": self._session_id},
                 context=self._retain_context,
                 strategy=self._retain_strategy or None,
-                tags=self._tags or None,
+                tags=tags or None,
                 observation_scopes=self._observation_scopes or None,
             )
             self._session_link = SessionLink(
-                api_url=self._api_url,
-                api_key=self._api_key or "",
+                api_url=api_url,
+                api_key=api_key,
                 bank_id=self._bank_id,
                 session_id=self._session_id,
                 options=options,
                 timeout=float(self._timeout),
             )
+            self._session_link_target = target
         return self._session_link if self._session_link.supported else None
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
@@ -2811,6 +2849,9 @@ class HindsightMemoryProvider(MemoryProvider):
                 return False
             # A timeout may have landed: retaining it per turn too would store the turn twice.
             logger.warning("Hindsight session: turn may not have been sent: %s", exc)
+        # Multi-bank sessions run with document=False (thoughts only), so retain still fans out to all banks.
+        if self._uses_multibank_retain():
+            return False
         # A server without sessions said so on this append: the turn is retained the old way.
         return link.supported
 
@@ -3433,7 +3474,7 @@ class HindsightMemoryProvider(MemoryProvider):
         # mental model refreshed since the last session is picked up here, as the docs promise.
         self._session_context_block = None
         # The new Hermes session is a new Hindsight session; the old one goes idle and saves itself.
-        self._session_link, self._session_turn, self._turn_started = None, 0, False
+        self._session_link, self._session_link_target, self._session_turn, self._turn_started = None, None, 0, False
         self._sent_calls = set()
         logger.debug(
             "Hindsight on_session_switch: new_session=%s parent=%s reset=%s doc=%s",

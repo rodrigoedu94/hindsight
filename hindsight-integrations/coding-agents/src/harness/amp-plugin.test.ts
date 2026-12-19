@@ -138,6 +138,40 @@ describe("amp hooks", () => {
     const lengths = core.onTranscript.mock.calls.map((c) => (c as unknown[])[1] as unknown[]);
     expect(lengths.map((t) => t.length)).toEqual([2, 4]);
   });
+
+  it("drops a thread's write-back chain entry after it settles, including after failure", async () => {
+    const core = fakeCore();
+    const hooks = createAmpHooks(core as never, "amp");
+    const del = vi.spyOn(Map.prototype, "delete");
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const slow = threadOf("T-chain", 2);
+      const read = slow.messages.bind(slow);
+      slow.messages = async (o) => {
+        await gate;
+        return read(o);
+      };
+      const first = hooks.agentEnd({ thread: { id: "T-chain" }, status: "done" }, slow);
+      const second = hooks.agentEnd(
+        { thread: { id: "T-chain" }, status: "done" },
+        threadOf("T-chain", 4)
+      );
+      release();
+      await Promise.all([first, second]);
+      await Promise.resolve();
+      expect(del.mock.calls.filter((c) => c[0] === "T-chain")).toHaveLength(1);
+
+      core.onTranscript.mockRejectedValueOnce(new Error("boom"));
+      await expect(
+        hooks.agentEnd({ thread: { id: "T-err" }, status: "done" }, threadOf("T-err", 2))
+      ).rejects.toThrow("boom");
+      await Promise.resolve();
+      expect(del.mock.calls.filter((c) => c[0] === "T-err")).toHaveLength(1);
+    } finally {
+      del.mockRestore();
+    }
+  });
 });
 
 describe("toAmpTool", () => {

@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -60,6 +61,36 @@ describe("liveConfig: the per-repo override decides whether this session is live
         banks: { b1: { disabled: true } },
       })
     ).toBeNull();
+  });
+
+  it("uses the recorded session root directory when cwd moved into a non-git directory", async () => {
+    const repo = join(root, "repo-a");
+    const scratch = join(root, "non-git-dir");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(scratch, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/repo-a.git"], {
+      cwd: repo,
+    });
+    const sessionId = `s-root-${Math.random().toString(36).slice(2)}`;
+    const { sessionRootDir } = await import("./session-cache");
+    sessionRootDir("claude-code", sessionId, repo);
+
+    process.env.HINDSIGHT_CONFIG = join(root, "coding-agent.json");
+    writeFileSync(
+      process.env.HINDSIGHT_CONFIG,
+      JSON.stringify({
+        apiUrl: "http://localhost:8888",
+        dynamicBankId: true,
+        bankIdTemplate: "coding-agent::{gitProject}",
+        autoInject: "thoughts",
+      })
+    );
+    const { liveConfig } = await import("./live-entry");
+    const got = liveConfig("claude-code", scratch, sessionId);
+    expect(got?.bankId).toBe("coding-agent::repo-a");
+    expect(got?.cfg.autoInject).toBe("thoughts");
+    rmSync(join(tmpdir(), "hindsight-claude-code", `${sessionId}.root`), { force: true });
   });
 });
 

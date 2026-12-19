@@ -17,6 +17,7 @@ import pytest
 class _Sessions:
     def __init__(self, status: int = 200) -> None:
         self.bodies: list[dict] = []
+        self.auth_headers: list[str | None] = []
         self.thoughts: list[dict] = []
         self.status = status
 
@@ -29,6 +30,7 @@ def server():
         def do_POST(self):  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             state.bodies.append({"path": self.path, **body})
+            state.auth_headers.append(self.headers.get("Authorization"))
             if state.status != 200:
                 self.send_response(state.status)
                 self.end_headers()
@@ -315,3 +317,222 @@ def test_live_sends_are_cleaned_too(provider, server):
     prompt, call = server.bodies[0]["messages"][0], server.bodies[1]["messages"][0]
     assert prompt["content"] == "what next?"
     assert json.loads(call["tool_calls"][0]["function"]["arguments"]) == {}
+
+
+def test_local_embedded_waits_for_daemon_url_and_uses_tenant_key(provider, server, monkeypatch):
+    """In local_embedded, SessionLink skips until _embedded_url is resolved, then uses it with the tenant key."""
+    import sys
+    from types import SimpleNamespace
+
+    import hindsight_hermes as plugin
+    from hindsight_hermes.embedded import LocalRuntimeStatus, _embedded_profile_env_path
+
+    profile_env = _embedded_profile_env_path({"profile": "hermes"})
+    profile_env.parent.mkdir(parents=True, exist_ok=True)
+    profile_env.write_text("HINDSIGHT_API_TENANT_API_KEY=tenant-secret\n")
+
+    instance, fake = provider(
+        {"sessions_api": True, "profile": "hermes", "api_url": "http://127.0.0.1:1", "apiKey": ""}
+    )
+    instance._mode = "local_embedded"
+    instance._embedded_url = None
+    instance._embedded_api_key = None
+    # Simulate _new_embedded_client() not having run yet during turn 1.
+    instance._client = None
+
+    monkeypatch.setattr(plugin, "_check_local_runtime", lambda: LocalRuntimeStatus(available=True))
+    monkeypatch.setattr(plugin, "_start_daemon", lambda config, profile: server.url)
+    monkeypatch.setattr(plugin, "_installed_api_binary_exists", lambda: True)
+    monkeypatch.setitem(sys.modules, "hindsight_client", SimpleNamespace(Hindsight=lambda **kw: fake))
+
+    try:
+        assert instance._session() is None
+        instance.on_turn_start(1, "before daemon")
+        assert server.bodies == []
+        instance.sync_turn("before daemon", "saved via retain")
+        instance._retain_queue.join()
+        assert server.bodies == []
+        assert len(fake.retains) == 1
+        assert instance._embedded_url == server.url
+
+        instance.sync_turn("after daemon", "sent to session")
+    finally:
+        instance.shutdown()
+
+    assert len(server.bodies) == 1
+    assert server.auth_headers == ["Bearer tenant-secret"]
+    assert len(fake.retains) == 1
+
+
+def test_local_embedded_session_reads_tenant_key_when_url_set_directly(provider, server):
+    """If _embedded_url is populated without _new_embedded_client, SessionLink still reads the tenant key."""
+    from hindsight_hermes.embedded import _embedded_profile_env_path
+
+    profile_env = _embedded_profile_env_path({"profile": "hermes"})
+    profile_env.parent.mkdir(parents=True, exist_ok=True)
+    profile_env.write_text("HINDSIGHT_API_TENANT_API_KEY=env-tenant-key\n")
+
+    instance, fake = provider({"sessions_api": True, "profile": "hermes", "apiKey": ""})
+    instance._mode = "local_embedded"
+    instance._embedded_url = server.url
+    instance._embedded_api_key = None
+
+    instance.sync_turn("hello", "hi")
+    instance.shutdown()
+
+    assert len(server.bodies) == 1
+    assert server.auth_headers == ["Bearer env-tenant-key"]
+    assert fake.retains == []
+
+
+def test_local_embedded_session_rebuilds_when_daemon_endpoint_changes(provider, server, monkeypatch):
+    """A cached unsupported link from an old daemon port is replaced once the daemon resolves to a new URL."""
+    import sys
+    from types import SimpleNamespace
+
+    import hindsight_hermes as plugin
+    from hindsight_hermes.embedded import LocalRuntimeStatus
+
+    bad_state = _Sessions(status=404)
+
+    class BadHandler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            bad_state.bodies.append({"path": self.path, **body})
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    bad_httpd = HTTPServer(("127.0.0.1", 0), BadHandler)
+    threading.Thread(target=bad_httpd.serve_forever, daemon=True).start()
+    try:
+        bad_url = f"http://127.0.0.1:{bad_httpd.server_port}"
+        instance, fake = provider({"sessions_api": True, "profile": "hermes", "apiKey": "cfg-key"})
+        instance._mode = "local_embedded"
+        instance._embedded_url = bad_url
+        instance._embedded_api_key = "old-key"
+
+        instance.sync_turn("first", "fallback")
+        assert len(bad_state.bodies) == 1
+        assert instance._session() is None
+
+        monkeypatch.setattr(plugin, "_check_local_runtime", lambda: LocalRuntimeStatus(available=True))
+        monkeypatch.setattr(plugin, "_start_daemon", lambda config, profile: server.url)
+        monkeypatch.setattr(plugin, "_installed_api_binary_exists", lambda: True)
+        monkeypatch.setitem(sys.modules, "hindsight_client", SimpleNamespace(Hindsight=lambda **kw: fake))
+        instance._new_embedded_client()
+
+        instance.sync_turn("second", "recovered")
+        instance.shutdown()
+
+        assert len(server.bodies) == 1
+        assert server.auth_headers == ["Bearer cfg-key"]
+        assert len(fake.retains) == 1
+    finally:
+        bad_httpd.shutdown()
+
+
+def test_multibank_without_thoughts_falls_back_without_duplicate_writes(provider, server):
+    """Multi-bank write sets bypass SessionLink so every write bank gets the turn exactly once."""
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "thoughts": False,
+            "api_url": server.url,
+            "bank_id": "primary",
+            "additional_banks": ["mirror"],
+        }
+    )
+    instance.on_turn_start(1, "hello")
+    instance.sync_turn("hello", "world")
+    instance.shutdown()
+
+    assert server.bodies == []
+    assert [r["bank_id"] for r in fake.retains] == ["primary", "mirror"]
+
+
+def test_multibank_with_thoughts_watches_without_saving_and_retains_all_banks_once(provider, server):
+    """With thoughts on in multi-bank mode, the session only watches (document=False) while retain fans out once."""
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "api_url": server.url,
+            "bank_id": "primary",
+            "additional_banks": ["mirror"],
+        }
+    )
+    instance.on_turn_start(1, "hello")
+    instance.sync_turn("hello", "world")
+    instance.shutdown()
+
+    assert server.bodies[0]["session"]["document"] is False
+    assert server.bodies[0]["session"]["thoughts"] is True
+    assert [r["bank_id"] for r in fake.retains] == ["primary", "mirror"]
+
+
+def test_multibank_with_auto_retain_off_and_thoughts_on_only_watches(provider, server):
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "thoughts": True,
+            "auto_retain": False,
+            "api_url": server.url,
+            "bank_id": "primary",
+            "additional_banks": ["mirror"],
+        }
+    )
+    instance.on_turn_start(1, "hello")
+    instance.sync_turn("hello", "world")
+    instance.shutdown()
+
+    assert server.bodies[0]["session"]["document"] is False
+    assert server.bodies[0]["session"]["thoughts"] is True
+    assert fake.retains == []
+
+
+def test_kanban_session_uses_kanban_document_id_and_stable_task_tag(provider, server, monkeypatch):
+    """Every run on a Kanban task and profile shares one document_id and stable kanban:<task> tag in SessionLink."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_42")
+    base = {"sessions_api": True, "retain_kanban": True, "retain_tags": "env:ci,kanban:t_42", "api_url": server.url}
+    first, fake = provider(base, session_id="run-1", agent_identity="worker")
+    first.sync_turn("work", "round 1")
+    second, _ = provider(base, client=fake, session_id="run-2", agent_identity="worker")
+    second.sync_turn("work", "round 2")
+    reviewer, _ = provider(base, client=fake, session_id="run-3", agent_identity="reviewer")
+    reviewer.sync_turn("review", "looks good")
+    for p in (first, second, reviewer):
+        p.shutdown()
+
+    assert [b["session"]["document_id"] for b in server.bodies] == [
+        "kanban-t_42-worker",
+        "kanban-t_42-worker",
+        "kanban-t_42-reviewer",
+    ]
+    assert all(b["session"]["tags"] == ["env:ci", "kanban:t_42"] for b in server.bodies)
+    assert fake.retains == []
+
+
+def test_multibank_kanban_falls_back_preserving_document_id_and_banks(provider, server, monkeypatch):
+    """Multi-bank Kanban keeps both fan-out mirroring and the kanban document/tag via per-turn retain."""
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_42")
+    instance, fake = provider(
+        {
+            "sessions_api": True,
+            "retain_kanban": True,
+            "api_url": server.url,
+            "bank_id": "primary",
+            "additional_banks": ["mirror"],
+        },
+        session_id="run-1",
+        agent_identity="worker",
+    )
+    instance.sync_turn("work", "round 1")
+    instance.shutdown()
+
+    assert server.bodies == []
+    assert [r["bank_id"] for r in fake.retains] == ["primary", "mirror"]
+    assert all(r["document_id"] == "kanban-t_42-worker" for r in fake.retains)
+    assert all("kanban:t_42" in r["items"][0]["tags"] for r in fake.retains)

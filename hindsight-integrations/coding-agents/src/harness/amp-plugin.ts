@@ -200,7 +200,11 @@ export function createAmpHooks(
         if (turns.length) await core.onTranscript(thread.id, turns, true);
       };
       const next = (chains.get(thread.id) ?? Promise.resolve()).then(run, run);
-      chains.set(thread.id, next);
+      const tail = next.catch(() => {});
+      chains.set(thread.id, tail);
+      void tail.then(() => {
+        if (chains.get(thread.id) === tail) chains.delete(thread.id);
+      });
       return next;
     },
     /** Amp is stopping the plugin: give in-flight write-backs their bounded window. */

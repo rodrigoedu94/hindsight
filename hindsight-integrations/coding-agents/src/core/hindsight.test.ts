@@ -1252,6 +1252,22 @@ describe("HindsightClient redirects", () => {
     );
   });
 
+  it("refuses a same-host https -> http downgrade when the host's own fetch followed the redirect", async () => {
+    const followed = new Response("<html>Downgraded</html>", { status: 200 });
+    Object.defineProperties(followed, {
+      redirected: { value: true },
+      url: { value: "http://api.example/x" },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => followed)
+    );
+    const client = new HindsightClient({ apiUrl: "https://api.example", bank: "b" });
+    await expect(client.req("GET", "https://api.example/x")).rejects.toThrow(
+      /redirected to http:\/\/api\.example and never reached Hindsight — plain http, refused/
+    );
+  });
+
   it.each([
     [307, "POST", "POST", true],
     [308, "POST", "POST", true],

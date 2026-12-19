@@ -1043,6 +1043,16 @@ vi.mock("./diag", async (orig) => ({
   readHookEvent: vi.fn(),
 }));
 
+vi.mock("./seed", async (orig) => ({
+  ...(await orig<typeof import("./seed")>()),
+  startBackgroundSeed: vi.fn(),
+}));
+
+vi.mock("./live-entry", async (orig) => ({
+  ...(await orig<typeof import("./live-entry")>()),
+  startSync: vi.fn(),
+}));
+
 describe("runHook prompt cleaning (#6488)", () => {
   const spec = {
     harness: "hs-test-6488",
@@ -1166,5 +1176,53 @@ describe("runHook turn-1 tool guide (#7222)", () => {
     expect(context).toContain("RECALLED_MEMORY");
     expect(context).toContain("<hindsight_page_refresh>");
     expect(context).toContain("CREDITING IS NOT OPTIONAL");
+  });
+});
+
+describe("live sessions skip empty-roster seed heal", () => {
+  const SESSION = "s-live-seed";
+
+  beforeEach(() => {
+    vi.stubEnv("HINDSIGHT_AUTO_SEED", "true");
+    vi.stubEnv("HINDSIGHT_API_URL", "http://127.0.0.1:9");
+    vi.stubEnv("HINDSIGHT_BANK_ID", "hs-test-live-seed");
+    vi.stubEnv("HINDSIGHT_AUTO_INJECT", "thoughts");
+  });
+
+  afterEach(() => {
+    rmSync(sessionCacheFile("claude-code", SESSION), { force: true });
+  });
+
+  it("does not cache an empty page roster in live mode", async () => {
+    const client = makeClient();
+    await buildHookOutput({
+      harness: "claude-code",
+      prompt: "check this",
+      cfg: resolveConfig({ autoInject: "thoughts", harness: "claude-code" }),
+      client,
+      cacheFile,
+    });
+    expect(client.listPages).not.toHaveBeenCalled();
+    expect(JSON.parse(readFileSync(cacheFile, "utf8")).pages).toBeUndefined();
+  });
+
+  it("does not re-spawn background seed on subsequent prompts when live", async () => {
+    const { startBackgroundSeed } = await import("./seed");
+    vi.mocked(startBackgroundSeed).mockClear();
+    // Simulate a live session past its first prompt (cache file already exists).
+    writeSessionCache(sessionCacheFile("claude-code", SESSION), { turns: 1 });
+    vi.mocked(readHookEvent).mockReturnValue({ prompt: "next step" });
+    const spec = { ...HOOK_HARNESSES["claude-code"].prompt };
+    spec.parse = () => ({ prompt: "next step", cwd: root, sessionId: SESSION });
+    spec.emit = (c: string) => ({ c });
+    const client = makeClient();
+    const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      await runHook(spec, () => client as never);
+    } finally {
+      write.mockRestore();
+    }
+    expect(client.listPages).not.toHaveBeenCalled();
+    expect(startBackgroundSeed).not.toHaveBeenCalled();
   });
 });

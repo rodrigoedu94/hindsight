@@ -713,10 +713,18 @@ export class HindsightClient {
           ...(dispatcher ? { dispatcher } : {}),
         } as RequestInit);
         // A host whose own fetch ignores `redirect: "manual"` (DSH runs plugins on its own) has
-        // already followed it: at least still refuse another host's answer as Hindsight's (#7286).
-        if (r.redirected && new URL(r.url).hostname !== host) {
-          offHost = new URL(r.url);
-          return r;
+        // already followed it: at least still refuse another host's answer or a plain-http
+        // downgrade as Hindsight's (#7286).
+        if (r.redirected) {
+          const finalUrl = new URL(r.url);
+          const from = new URL(target);
+          if (
+            finalUrl.hostname !== host ||
+            (from.protocol === "https:" && finalUrl.protocol !== "https:")
+          ) {
+            offHost = finalUrl;
+            return r;
+          }
         }
         const location = REDIRECT_STATUSES.has(r.status) ? r.headers.get("location") : null;
         if (!location) return r;

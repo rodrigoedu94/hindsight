@@ -434,7 +434,9 @@ export async function buildHookOutput(args: {
     reflectAnswer,
     reflectAttempts,
     injectedAtTurn: reflectRanThisTurn ? turns : cached.injectedAtTurn,
-    pages: { atTurn: stale ? turns : (cached.pages?.atTurn ?? turns), list: pages },
+    pages: live
+      ? cached.pages
+      : { atTurn: stale ? turns : (cached.pages?.atTurn ?? turns), list: pages },
   } satisfies SessionCache);
 
   const blocks: string[] = [];
@@ -607,8 +609,14 @@ export async function runHook(
   });
   // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
   // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
-  // idempotent engine — the per-bank lock makes repeats free while it builds.
-  if (cfg.autoSeed !== false && client.pagesSupported !== false && output.pages.length === 0) {
+  // idempotent engine — the per-bank lock makes repeats free while it builds. Live sessions skip
+  // fetching the page roster, so an empty `output.pages` there does not mean the bank is empty.
+  if (
+    cfg.autoSeed !== false &&
+    !isLive(cfg, spec.harness) &&
+    client.pagesSupported !== false &&
+    output.pages.length === 0
+  ) {
     startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
   }
   let context = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;

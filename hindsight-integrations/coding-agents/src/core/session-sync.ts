@@ -283,7 +283,11 @@ export async function syncSession(args: {
     if (args.bankId && state.bank !== args.bankId) {
       // Only what happens from here on goes to the new bank: the offset stays, so the transcript
       // already sent is not sent (and saved, and paid for) a second time.
-      if (state.bank) state.opened = false;
+      if (state.bank) {
+        state.opened = false;
+        state.ack = 0;
+        state.filesHash = "";
+      }
       state.bank = args.bankId;
     }
     const read = readNew(
@@ -327,7 +331,11 @@ export async function syncSession(args: {
       );
       if (!inTranscript) {
         state.replies = [...state.replies, h].slice(-20);
-        messages.push({ id: `reply:${h.slice(0, 16)}`, role: "assistant", content: reply });
+        messages.push({
+          id: `reply:${h.slice(0, 16)}:${read.offset}`,
+          role: "assistant",
+          content: reply,
+        });
       }
     }
 
