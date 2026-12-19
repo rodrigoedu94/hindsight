@@ -965,6 +965,21 @@ async def snapshot_causal_links(
         Every unit id mapped to the descriptors to store on its archive row
         (deduplicated across both sources by the UNION).
     """
+    from ..ora import is_oracle_conn
+
+    if is_oracle_conn(conn):
+        from ..ora.links import archived_causal_links_sql
+
+        archive_sql = archived_causal_links_sql()
+    else:
+        archive_sql = f"""
+        SELECT d.from_unit_id, d.to_unit_id, d.link_type, d.weight
+        FROM {fq_table("invalidated_memory_units")} a
+        CROSS JOIN LATERAL jsonb_to_recordset(a.causal_links)
+            AS d(from_unit_id uuid, to_unit_id uuid, link_type text, weight float8)
+        WHERE a.bank_id = $2
+          AND a.causal_links <> '[]'::jsonb
+        """
     ids = [uuid.UUID(str(u)) for u in unit_ids]
     rows = await conn.fetch(
         f"""
@@ -974,12 +989,7 @@ async def snapshot_causal_links(
           AND bank_id = $2
           AND link_type = ANY($3::text[])
         UNION
-        SELECT d.from_unit_id, d.to_unit_id, d.link_type, d.weight
-        FROM {fq_table("invalidated_memory_units")} a
-        CROSS JOIN LATERAL jsonb_to_recordset(a.causal_links)
-            AS d(from_unit_id uuid, to_unit_id uuid, link_type text, weight float8)
-        WHERE a.bank_id = $2
-          AND a.causal_links <> '[]'::jsonb
+        {archive_sql}
           AND (d.from_unit_id = ANY($5::uuid[]) OR d.to_unit_id = ANY($6::uuid[]))
           -- Same guard as CausalLinkDescriptor.from_json_dict: the column is
           -- schemaless JSON, and a malformed entry would otherwise be copied

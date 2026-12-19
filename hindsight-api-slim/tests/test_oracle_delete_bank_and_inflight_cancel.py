@@ -2345,7 +2345,7 @@ def _replay_harness(
     )
 
 
-async def _replay(zf_bytes: bytes, *, on_conflict: str, check_alive, checkpoint, saved: list[dict]):
+async def _replay(zf_bytes: bytes, *, on_conflict: importer.OnConflict, check_alive, checkpoint, saved: list[dict]):
     async def save(progress: importer.ImportCheckpoint) -> None:
         saved.append(progress.model_dump(mode="json"))
 

@@ -151,7 +151,9 @@ async def test_invalidate_memory_locks_unit_for_update_and_orders_unit_entities(
         patch("hindsight_api.engine.memories.pg.links.snapshot_causal_links", AsyncMock(return_value={unit_id: []})),
         patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=_FakeOps()),
     ):
-        ok = await invalidate_memory(conn=_FakeConn(), fq_table=str, bank_id="bank-1", unit_id=unit_id, reason="retired")
+        ok = await invalidate_memory(
+            conn=_FakeConn(), fq_table=str, bank_id="bank-1", unit_id=unit_id, reason="retired"
+        )
 
     assert ok is True
     assert "ORDER BY id FOR UPDATE" in calls[0][1]

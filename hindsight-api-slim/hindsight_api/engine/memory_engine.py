@@ -781,6 +781,7 @@ if TYPE_CHECKING:
     from .prompt_preview import PromptPreview
     from .retain.attachment_content import AttachmentOccurrence, LoadedAttachment, RetainAttachment
     from .retain.attachment_store import StoredAttachment
+    from .retain.orchestrator import DocumentBodyAccumulator
     from .transfer import BankImportResult, ImportResult, TransferScope
     from .transfer.importer import Archive, OnConflict
     from .vector_index_health import CoverageTrigger

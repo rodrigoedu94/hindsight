@@ -9,7 +9,7 @@ pinned here.
 """
 
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -27,7 +27,7 @@ def _make_engine(decision_engine_for=None):
         memory_llm_provider="mock",
         memory_llm_model="mock-model",
         skip_llm_verification=True,
-        embeddings=object(),
+        embeddings=MagicMock(),
         decision_engine_for=decision_engine_for,
     )
     eng._authenticate_tenant = AsyncMock()  # type: ignore[method-assign]

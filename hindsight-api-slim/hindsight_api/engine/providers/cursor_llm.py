@@ -239,6 +239,46 @@ def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
+def _last_result(stdout: str) -> _CliResult | None:
+    """Find the ``type: "result"`` object among the CLI's other output."""
+    # The CLI prints unrelated diagnostics ("cursor-retrieval: tracing to ...")
+    # alongside its JSON, so scan for the single `type: "result"` object rather
+    # than parsing the whole stream.
+    result: _CliResult | None = None
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            result = _CliResult.model_validate_json(line)
+        except ValidationError:
+            # A `type` other than "result" (stream-json progress events) or a
+            # truncated line — both are noise, not a failure.
+            continue
+    return result
+
+
+def _turn_from_output(returncode: int | None, stdout: bytes, stderr: bytes, scope: str) -> _CliTurn:
+    """Turn a finished ``cursor-agent`` process into a reply, or raise with URL queries redacted."""
+    out = stdout.decode(errors="replace")
+    if returncode != 0:
+        output = stderr.decode(errors="replace").strip() or out.strip()
+        raise _cli_error(f"cursor-agent exited with {returncode}: {redact_url_queries(output)[-2000:]}")
+
+    result = _last_result(out)
+    if result is None:
+        raise RuntimeError(f"cursor-agent produced no result object: {redact_url_queries(out)[:2000]}")
+    if result.is_error:
+        raise _cli_error(redact_url_queries(f"cursor-agent reported an error: {result.result or result.subtype}"))
+
+    logger.debug(f"Cursor: scope={scope} returned {len(result.result)} chars")
+    return _CliTurn(
+        text=result.result,
+        input_tokens=result.usage.input_tokens,
+        output_tokens=result.usage.output_tokens,
+    )
+
+
 class CursorLLM(LLMInterface):
     """LLM provider backed by a Cursor subscription via the ``cursor-agent`` CLI."""
 

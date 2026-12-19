@@ -60,9 +60,10 @@ from ..search.types import RetrievalResult
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..consolidation.consolidator import _TemporalBounds
     from ..embeddings import Embeddings
-    from ..response_models import MemoryFact
+    from ..response_models import MemoryFact, RecallResult
     from ..retain.types import CausalRelation, EmbeddingLike, EntityResolutionResult, ProcessedFact
     from ..search.retrieval import GraphRetriever
+    from ..sessions.turns import TurnStore
     from ..transfer.export import _LoadedExport, _UnitLocation
     from ..transfer.importer import FactLifecycle, _ObservationOutcome
     from ..transfer.schema import TransferFact, TransferObservation

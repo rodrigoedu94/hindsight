@@ -93,13 +93,10 @@ async def test_oracle_release_reads_the_postings_once_and_queues_before_it_debit
     id_a = "00000000-0000-0000-0000-00000000000a"
     id_b = "00000000-0000-0000-0000-00000000000b"
     # Out-of-order entries include the same key in two driver representations.
-    conn.fetch.side_effect = [
-        [{"id": "u1"}, {"id": "u2"}],
-        [
-            {"entity_id": id_b, "n": 1},
-            {"entity_id": id_a, "n": 2},
-            {"entity_id": uuid.UUID(id_a), "n": 1},
-        ],
+    conn.fetch.return_value = [
+        {"entity_id": id_b, "n": 1},
+        {"entity_id": id_a, "n": 2},
+        {"entity_id": uuid.UUID(id_a), "n": 1},
     ]
 
     enqueued = await ops.release_entity_postings(
@@ -107,17 +104,17 @@ async def test_oracle_release_reads_the_postings_once_and_queues_before_it_debit
     )
 
     assert enqueued == 2
-    assert conn.fetch.await_count == 2, "must batch into one lock query and one postings scan per chunk"
-    conn.fetchrow.assert_not_awaited()
-    lock_sql, lock_ids = conn.fetch.await_args_list[0].args
-    assert "FROM memory_units" in lock_sql
-    assert "ORDER BY id FOR UPDATE" in lock_sql
-    assert lock_ids == ["u1", "u2"]
-    postings_sql, postings_ids = conn.fetch.await_args_list[1].args
+    assert [call[0] for call in conn.mock_calls] == ["executemany", "fetch", "executemany", "executemany"]
+    lock, queue, debit = conn.executemany.await_args_list
+    lock_sql, lock_ids = lock.args
+    assert "FROM memory_units WHERE id = $1 FOR UPDATE" in lock_sql
+    assert lock_ids == [("u1",), ("u2",)]
+    postings_sql, postings_ids = conn.fetch.await_args_list[0].args
     assert "FROM unit_entities" in postings_sql
     assert postings_ids == ["u1", "u2"]
 
-    (queue_sql, queue_rows), (debit_sql, debit_rows) = (call.args for call in conn.executemany.await_args_list)
+    queue_sql, queue_rows = queue.args
+    debit_sql, debit_rows = debit.args
     assert "MERGE INTO entity_maintenance_queue" in queue_sql
     assert "WHEN DUP_VAL_ON_INDEX THEN NULL" in queue_sql
     assert queue_rows == [("bank-1", id_a), ("bank-1", id_b)]
@@ -137,7 +134,10 @@ async def test_oracle_release_of_units_with_no_postings_writes_nothing():
     )
 
     assert released == 0
-    conn.executemany.assert_not_awaited()
+    assert [call[0] for call in conn.mock_calls] == ["executemany", "fetch"]
+    lock_sql, lock_ids = conn.executemany.await_args_list[0].args
+    assert "FROM memory_units WHERE id = $1 FOR UPDATE" in lock_sql
+    assert lock_ids == [("u1",)]
 
 
 @pytest.mark.asyncio

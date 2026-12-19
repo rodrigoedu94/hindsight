@@ -20,7 +20,7 @@ import pytest
 from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.pg import writes
 
-# USER_TAB_COLUMNS of production ``memory_units`` (hidden function-index columns are not listed there).
+# Representative Oracle dictionary columns, excluding hidden function-index columns.
 ORACLE_COLUMNS = (
     "ID BANK_ID DOCUMENT_ID CHUNK_ID TEXT EMBEDDING CONTEXT EVENT_DATE OCCURRED_START OCCURRED_END MENTIONED_AT "
     "FACT_TYPE CONFIDENCE_SCORE CONSOLIDATED_AT OBSERVATION_SCOPES METADATA PROOF_COUNT SOURCE_MEMORY_IDS "
@@ -151,9 +151,7 @@ async def test_postgres_archive_columns_still_use_pg_attribute() -> None:
 async def test_oracle_invalidate_memory_sends_no_postgres_sql() -> None:
     conn = _OracleConn()
 
-    with (
-        patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=_FakeOps()),
-    ):
+    with patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=_FakeOps()):
         ok = await writes.invalidate_memory(
             conn=conn, fq_table=lambda name: name, bank_id="bank-1", unit_id=UNIT_ID, reason="retired"
         )
@@ -205,3 +203,26 @@ async def test_incomplete_archive_stops_before_deleting_live_facts():
         await writes.invalidate_memories(conn=conn, fq_table=str, bank_id="b", unit_ids=ids, reason=None)
     assert [row[0] for row in conn.archive_rows] == ids
     assert not any("DELETE FROM" in sql for sql in conn.statements)
+
+
+@pytest.mark.asyncio
+async def test_oracle_transfers_the_causal_edge_to_both_archive_rows():
+    import json
+
+    peer = "00000000-0000-0000-0000-000000000002"
+    edge = {"from_unit_id": UNIT_ID, "to_unit_id": peer, "link_type": "caused_by", "weight": 0.5}
+
+    class Connected(_OracleConn):
+        async def fetch(self, sql, *args):
+            if "JSON_TABLE" in sql:
+                assert "jsonb_to_recordset" not in self._run(sql)
+                return [edge]
+            return await super().fetch(sql, *args)
+
+    conn = Connected()
+    with patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=_FakeOps()):
+        moved = await writes.invalidate_memories(
+            conn=conn, fq_table=str, bank_id="b", unit_ids=[peer, UNIT_ID, peer], reason=None
+        )
+    assert moved == [UNIT_ID, peer]
+    assert [json.loads(row[-1]) for row in conn.archive_rows] == [[edge], [edge]]
