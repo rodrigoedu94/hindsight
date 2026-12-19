@@ -688,6 +688,31 @@ describe("live transcript formats", () => {
     expect(codexEventsOf(fn, 6)[0].id).toBe("o6:0");
   });
 
+  it("retains the original Codex time across messages, calls and results on resume", async () => {
+    const s = session();
+    const { client, appends } = server();
+    const first = "2026-06-17T23:59:59.123Z";
+    const later = "2026-06-18T00:00:03Z";
+    const command = {
+      type: "event_msg",
+      timestamp: later,
+      payload: { type: "item_completed", item: { type: "CommandExecution", command: "pwd" } },
+    };
+    appendFileSync(
+      s.transcript,
+      line({ ...response("assistant", "tomorrow"), timestamp: first }) +
+        line({ ...completed("UserMessage", "when?"), timestamp: later }) +
+        line(command)
+    );
+    await syncSession({ ...base(s, client), harness: "codex", eventsOf: codexEventsOf });
+    expect(appends.flatMap((a) => a.messages.map((m) => m.timestamp))).toEqual([
+      first, later, later, later,
+    ]);
+    for (const timestamp of [undefined, "", 123, "bad date"]) {
+      expect(codexEventsOf({ ...command, timestamp }, 0)[0]).not.toHaveProperty("timestamp");
+    }
+  });
+
   it("sends overlapping Codex formats only once, even across hook reads", async () => {
     const s = session();
     const { client, appends } = server();

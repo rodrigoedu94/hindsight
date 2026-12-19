@@ -242,7 +242,7 @@ function codexResponse(p: Record<string, unknown>, offset: number): SessionMessa
 
 /** Codex: the finished items of its rollout (prompt, agent message, shell command, file change),
  *  read as Claude's Bash and Edit so the live session judges both with one set of rules. */
-export const codexEventsOf: EventsOf = (line, offset) => {
+const codexItems: EventsOf = (line, offset) => {
   const p = (line.payload ?? {}) as Record<string, unknown>;
   if (line.type === "response_item") return codexResponse(p, offset);
   if (line.type !== "event_msg" || p.type !== "item_completed") return [];
@@ -282,6 +282,14 @@ export const codexEventsOf: EventsOf = (line, offset) => {
     default:
       return [];
   }
+};
+
+/** The rollout time belongs to every message produced by the item, including tool output. */
+export const codexEventsOf: EventsOf = (line, offset) => {
+  const messages = codexItems(line, offset);
+  const { timestamp } = line;
+  if (typeof timestamp !== "string" || !Number.isFinite(Date.parse(timestamp))) return messages;
+  return messages.map((message) => ({ ...message, timestamp }));
 };
 
 /** The harnesses whose transcript the plugin reads into a session, and the built entry file of
