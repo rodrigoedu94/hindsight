@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any, get_args
 from pydantic import BaseModel, TypeAdapter
 
 from ...config import get_config
-from ...extensions import BankReadOperation, BankWriteOperation
+from ...extensions import BankReadOperation, BankWriteOperation, OperationValidationError
 from ...worker.exceptions import DeferOperation
 from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, escape_like
@@ -252,6 +252,31 @@ def _events_of(m: SessionMessage) -> list[W.Event]:
             )
         )
     return out
+
+
+async def _validate_session_ids(conn: Any, session_id: str, document_id: str) -> None:
+    """Only multibyte IDs can fit the API limits but overflow Oracle BYTE columns."""
+    if not _oracle(conn):
+        return
+    lengths = {"SESSION_ID": len(session_id.encode()), "DOCUMENT_ID": len(document_id.encode())}
+    if lengths["SESSION_ID"] <= 256 and lengths["DOCUMENT_ID"] <= 512:
+        return
+    # The schema may have been created with CHAR semantics. Keep those IDs usable.
+    rows = await conn.fetch(
+        "SELECT column_name, data_length FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'SESSIONS' "
+        "AND column_name IN ('SESSION_ID', 'DOCUMENT_ID') AND char_used = 'B'"
+    )
+    for row in rows:
+        name, limit = row["column_name"], row["data_length"]
+        if lengths[name] > limit:
+            raise OperationValidationError(f"{name.lower()} exceeds the Oracle limit of {limit} bytes", status_code=422)
+
+
+async def _session_insert_ids(conn: Any, session_id: str, opts: SessionOptions | None) -> tuple[str, str]:
+    document_id = opts.document_id if opts and opts.document_id else default_document_id(session_id)
+    await _validate_session_ids(conn, session_id, document_id)
+    return _lit(conn, session_id), _lit(conn, document_id)
 
 
 def default_document_id(session_id: str) -> str:
@@ -635,10 +660,7 @@ class SessionService:
 
         async def _write(conn: Any) -> _Appended:
             lit_bank_id = _lit(conn, bank_id)
-            lit_session_id = _lit(conn, session_id)
-            lit_document_id = _lit(
-                conn, opts.document_id if opts and opts.document_id else default_document_id(session_id)
-            )
+            lit_session_id, lit_document_id = await _session_insert_ids(conn, session_id, opts)
             # Create on first sight, then lock: concurrent first appends both insert-or-skip,
             # and the row lock serializes everything after (the turns' seq, the watcher state).
             await conn.execute(

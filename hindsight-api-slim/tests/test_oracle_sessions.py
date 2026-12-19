@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 
-from hindsight_api.engine.sessions.models import SessionAppendRequest, SessionMessage, SessionOptions
+from hindsight_api.engine.sessions.models import MAX_EVENT_TEXT, SessionAppendRequest, SessionMessage, SessionOptions
 from tests import test_sessions as pg
 from tests.oracle_wave4_support import oracle_bank, oracle_engine  # noqa: F401
 
@@ -150,7 +150,7 @@ async def test_large_oracle_session_turns_round_trip(oracle_bank):
     engine, backend, bank = oracle_bank
     sid = str(uuid.uuid4())
     now = datetime.now(timezone.utc)
-    text = "ação " * 10000
+    text = "🍇" * MAX_EVENT_TEXT
     turns = [
         UserTurn(id="m1", role="user", at=now, seq=1, content="short"),
         UserTurn(id="m2", role="user", at=now, seq=2, content=text),

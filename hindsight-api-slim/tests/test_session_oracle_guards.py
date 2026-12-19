@@ -36,6 +36,7 @@ from hindsight_api.engine.sessions.service import (
     _save_thoughts,
     _thoughts,
     _thoughts_numbered,
+    _validate_session_ids,
 )
 from hindsight_api.engine.sessions.turns import (
     PostgresTurnStore,
@@ -428,3 +429,22 @@ async def test_service_sql_wraps_uuid_identifiers_consistently(backend_type: str
         await _add_moments(conn, bank_id, session_id, [], None)
 
     _assert_service_sql_binds(conn, backend_type, bank_id, session_id, doc_id, msg_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("column,limit", [("SESSION_ID", 256), ("DOCUMENT_ID", 512)])
+async def test_oracle_byte_limits_preserve_character_schemas(column, limit):
+    from hindsight_api.extensions import OperationValidationError
+
+    conn = SimpleNamespace(backend_type="oracle", fetch=AsyncMock())
+    await _validate_session_ids(conn, "é" * 128, "é" * 256)
+    conn.fetch.assert_not_awaited()
+
+    conn.fetch.return_value = [{"column_name": column, "data_length": limit}]
+    with pytest.raises(OperationValidationError, match=column.lower()) as exc:
+        await _validate_session_ids(conn, "é" * 256, "é" * 512)
+    assert exc.value.status_code == 422
+
+    conn.fetch.return_value = []
+    await _validate_session_ids(conn, "é" * 256, "é" * 512)
+    assert "char_used = 'B'" in conn.fetch.await_args.args[0]
