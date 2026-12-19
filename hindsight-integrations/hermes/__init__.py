@@ -1447,6 +1447,10 @@ class HindsightMemoryProvider(MemoryProvider):
         value = self._config.get(key)
         return _parse_int_setting(os.environ.get(env_var, env_default) if value is None else value, default)
 
+    def _embedded_tenant_key(self, cfg: dict) -> str:
+        profile = _load_simple_env(_embedded_profile_env_path(cfg))
+        return profile.get("HINDSIGHT_API_TENANT_API_KEY") or self._api_key or ""
+
     def _new_embedded_client(self):
         """Client for local_embedded: start the daemon out-of-process, then talk HTTP to it.
 
@@ -1487,9 +1491,9 @@ class HindsightMemoryProvider(MemoryProvider):
         logger.info("Connected to embedded Hindsight daemon at %s", embedded_url)
         # A daemon running ApiKeyTenantExtension rejects every keyless call with 401 (#5023). Its key
         # lives in the profile env the daemon boots from; a configured apiKey is the fallback.
-        api_key = _load_simple_env(_embedded_profile_env_path(cfg)).get("HINDSIGHT_API_TENANT_API_KEY") or self._api_key
+        api_key = self._embedded_tenant_key(cfg)
         # Publish the key before the URL so a concurrent _session() never pairs the new URL with a stale key.
-        self._embedded_api_key = api_key or ""
+        self._embedded_api_key = api_key
         self._embedded_url = embedded_url
         return Hindsight(base_url=embedded_url, api_key=api_key or None)
 
@@ -2736,31 +2740,42 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def _session_endpoint_and_key(self) -> tuple[str, str]:
         """Resolve (api_url, api_key) for SessionLink; empty URL in local_embedded until the daemon is ready."""
-        if self._mode == "local_embedded":
-            if not self._embedded_url:
-                return "", ""
-            api_key = self._embedded_api_key
-            if api_key is None:
-                api_key = (
-                    _load_simple_env(_embedded_profile_env_path(self._config or {})).get("HINDSIGHT_API_TENANT_API_KEY")
-                    or self._api_key
-                    or ""
-                )
-            return str(self._embedded_url), api_key
-        return self._api_url or "", self._api_key or ""
+        if self._mode != "local_embedded":
+            return self._api_url or "", self._api_key or ""
+        if not self._embedded_url:
+            return "", ""
+        api_key = self._embedded_api_key
+        if api_key is None:
+            api_key = self._embedded_tenant_key(self._config or {})
+        return str(self._embedded_url), api_key
 
     def _uses_multibank_retain(self) -> bool:
         """True when auto-retain must fan out across multiple banks via the per-turn retain path."""
         return self._auto_retain and len(self._write_bank_ids) > 1
 
+    def _session_options(self, document_id: str, session_document: bool, *, kanban: bool) -> SessionOptions:
+        tags = (
+            _normalize_string_list([*(self._tags or []), f"kanban:{self._kanban_task()}"])
+            if kanban
+            else self._tags
+        )
+        return SessionOptions(
+            document_id=document_id,
+            thoughts=self._thoughts,
+            document=session_document,
+            metadata={"harness": "hermes", "session_id": self._session_id},
+            context=self._retain_context,
+            strategy=self._retain_strategy or None,
+            tags=tags or None,
+            observation_scopes=self._observation_scopes or None,
+        )
+
     def _session(self) -> SessionLink | None:
         """The live session link, when session mode is on and the server has sessions."""
         if not self._sessions_api or self._mode == "disabled" or not self._session_id:
             return None
-        # Multi-bank mirroring stays on the per-turn retain fan-out so every write bank gets the turn
-        # once; with thoughts on, the session still watches with document=False without saving.
+        # Multi-bank sessions still watch for thoughts but retain via the per-turn fan-out.
         session_document = self._auto_retain and not self._uses_multibank_retain()
-        # Nothing to save and nothing to check: a session would only store turns nobody reads.
         if not session_document and not self._thoughts:
             return None
         api_url, api_key = self._session_endpoint_and_key()
@@ -2770,27 +2785,12 @@ class HindsightMemoryProvider(MemoryProvider):
         document_id = kanban_document_id or self._document_id
         target = (api_url, api_key, self._bank_id, self._session_id, session_document, document_id)
         if self._session_link is None or self._session_link_target != target:
-            tags = (
-                _normalize_string_list([*(self._tags or []), f"kanban:{self._kanban_task()}"])
-                if kanban_document_id
-                else self._tags
-            )
-            options = SessionOptions(
-                document_id=document_id,
-                thoughts=self._thoughts,
-                document=session_document,
-                metadata={"harness": "hermes", "session_id": self._session_id},
-                context=self._retain_context,
-                strategy=self._retain_strategy or None,
-                tags=tags or None,
-                observation_scopes=self._observation_scopes or None,
-            )
             self._session_link = SessionLink(
                 api_url=api_url,
                 api_key=api_key,
                 bank_id=self._bank_id,
                 session_id=self._session_id,
-                options=options,
+                options=self._session_options(document_id, session_document, kanban=bool(kanban_document_id)),
                 timeout=float(self._timeout),
             )
             self._session_link_target = target

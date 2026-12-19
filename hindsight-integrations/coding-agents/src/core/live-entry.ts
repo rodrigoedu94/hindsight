@@ -83,15 +83,15 @@ export function startSync(harness: string, ev: LiveEvent): void {
  *  (or outside `optInOnly`) gets neither the notes nor a detached sync per tool call. */
 export function liveConfig(
   harness: string,
-  cwd: string,
-  sessionId?: string
+  ev: LiveEvent
 ): { cfg: Config; bankId: string } | null {
   const base = loadConfig({ harness });
   // The hook runs on every tool call of every Claude Code and Codex session, live or not. Nothing
   // asks for "thoughts" anywhere (globally, per bank or per path): exit before working out the
   // bank, which can run git, so a default install pays only for loading its config.
   if (!asksForThoughts(base)) return null;
-  const sessionRoot = sessionRootDir(harness, sessionId, cwd);
+  const cwd = ev.cwd ?? process.cwd();
+  const sessionRoot = sessionRootDir(harness, ev.session_id, cwd);
   const derived = deriveBankIdOrSkip(base, cwd, harness, sessionRoot);
   if (derived === null) return null;
   const resolved = applyBankConfig(base, derived, sessionRoot);
@@ -162,7 +162,7 @@ export async function retrying<T>(
 /** The background half: send what the session did, and leave its notes for the next tool call. */
 async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
   if (!ev.session_id) return;
-  const resolved = liveConfig(harness, ev.cwd ?? process.cwd(), ev.session_id);
+  const resolved = liveConfig(harness, ev);
   if (!resolved) return;
   await ensureDaemon(resolved.cfg, harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
   // A Stop hook whose sync failed (the server restarting) hands it here with a deadline: the turn's
@@ -186,7 +186,7 @@ async function main(harness: string): Promise<string | null> {
     return null;
   }
   const ev = readHookEvent(harness) as LiveEvent | null;
-  if (!ev?.session_id || !liveConfig(harness, ev.cwd ?? process.cwd(), ev.session_id)) return null;
+  if (!ev?.session_id || !liveConfig(harness, ev)) return null;
   const note = takePendingContext(notesKey(harness), ev.session_id);
   if (note) diag(harness, "live_delivered", { chars: note.length });
   // A server without sessions answered once: no sync per tool call for the rest of the session.

@@ -26,7 +26,7 @@ async function liveConfigWith(config: object) {
     JSON.stringify({ apiUrl: "http://localhost:8888", ...config })
   );
   const { liveConfig } = await import("./live-entry");
-  return liveConfig("claude-code", root);
+  return liveConfig("claude-code", { cwd: root });
 }
 
 describe("liveConfig: the per-repo override decides whether this session is live", () => {
@@ -89,7 +89,7 @@ describe("liveConfig: the per-repo override decides whether this session is live
       })
     );
     const { liveConfig } = await import("./live-entry");
-    const got = liveConfig("claude-code", scratch, sessionId);
+    const got = liveConfig("claude-code", { cwd: scratch, session_id: sessionId });
     expect(got?.bankId).toBe("coding-agent::repo-a");
     expect(got?.cfg.autoInject).toBe("thoughts");
     rmSync(join(tmpdir(), "hindsight-claude-code", `${sessionId}.root`), { force: true });
