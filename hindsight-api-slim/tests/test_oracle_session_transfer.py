@@ -31,7 +31,12 @@ from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, OracleConnection
 from hindsight_api.engine.transfer import export as export_mod
 from hindsight_api.engine.transfer import importer as importer_mod
-from hindsight_api.engine.transfer.schema import SCHEMA_VERSION, TransferManifest, TransferScopeManifest
+from hindsight_api.engine.transfer.schema import (
+    SCHEMA_VERSION,
+    BankRowsJSONEncoding,
+    TransferManifest,
+    TransferScopeManifest,
+)
 
 _NOW = datetime(2026, 12, 19, 4, 0, tzinfo=UTC)
 _UUID_BANK = "550e8400-e29b-41d4-a716-446655440000"
@@ -212,22 +217,15 @@ def _make_trace(memories: list[tuple[str, str]], *, answer: str = "", reflect_ms
     }
 
 
-def _make_thought(
-    memory_ids: list[str],
-    doc_id: str,
-    *,
-    quote: str,
-    text: str,
-    trace_memories: list[tuple[str, str]],
-) -> dict[str, Any]:
+def _make_thought(*, quote: str, text: str) -> dict[str, Any]:
     return {
         "seq": 1,
         "number": 7,
         "text": text,
         "trigger": "request",
-        "memory_ids": memory_ids,
-        "source": {"document_id": doc_id, "quote": quote},
-        "trace": _make_trace(trace_memories, answer=text, reflect_ms=20),
+        "memory_ids": [_UUID_FACT_OLD, _UUID_OBS_OLD, _UUID_MISSING],
+        "source": {"document_id": _UUID_DOC_OLD, "quote": quote},
+        "trace": _make_trace([(_UUID_FACT_OLD, "fact"), (_UUID_OBS_OLD, "obs")], answer=text, reflect_ms=20),
         "created_at": _NOW.isoformat(),
     }
 
@@ -236,9 +234,8 @@ def _make_record(outcome: str, *, trigger: str = "work", moment: str = "run", **
     return {"at": _NOW.isoformat(), "trigger": trigger, "moment": moment, "outcome": outcome, **extra}
 
 
-def _moment_row(
-    seq: int, record: Any, thought: Any, *, thought_seq: int | None = None, thought_number: int | None = None
-) -> dict[str, Any]:
+def _moment_row(seq: int, record: Any, thought: Any, *, thought_ref: tuple[int, int] | None = None) -> dict[str, Any]:
+    thought_seq, thought_number = thought_ref or (None, None)
     return {
         "bank_id": _UUID_BANK,
         "session_id": _UUID_SESSION_1,
@@ -254,16 +251,10 @@ def _moment_row(
 def _archive_moments() -> list[dict[str, Any]]:
     silent_rec = _make_record("silent", trace=_make_trace([(_UUID_FACT_OLD, "fact")]))
     thought_rec = _make_record("thought", trigger="request", moment="ask", thought_number=7)
-    thought = _make_thought(
-        [_UUID_FACT_OLD, _UUID_OBS_OLD, _UUID_MISSING],
-        _UUID_DOC_OLD,
-        quote="the rule",
-        text="Remember the rule.",
-        trace_memories=[(_UUID_FACT_OLD, "fact"), (_UUID_OBS_OLD, "obs")],
-    )
+    thought = _make_thought(quote="the rule", text="Remember the rule.")
     return [
         _moment_row(1, json.dumps(silent_rec), None),
-        _moment_row(2, json.dumps(thought_rec), json.dumps(thought), thought_seq=1, thought_number=7),
+        _moment_row(2, json.dumps(thought_rec), json.dumps(thought), thought_ref=(thought["seq"], thought["number"])),
     ]
 
 
@@ -456,8 +447,9 @@ async def test_iter_bank_row_pages_sessions_binds_uuid_bank_and_session_as_varch
         nonlocal call_idx
         assert "FROM SESSIONS" in query.upper()
         _assert_varchar_uuid(params, "1", _UUID_BANK)
-        if cursors[call_idx] is not None:
-            _assert_varchar_uuid(params, "2", cursors[call_idx])
+        cursor = cursors[call_idx]
+        if cursor is not None:
+            _assert_varchar_uuid(params, "2", cursor)
         rows = pages[call_idx]
         call_idx += 1
         return [("BANK_ID",), ("SESSION_ID",), ("DOCUMENT_ID",)], rows, len(rows)
@@ -479,13 +471,7 @@ def test_imported_session_moments_remaps_record_and_thought_references() -> None
         thought="plain repeat text",
         trace=_make_trace([(_UUID_FACT_OLD, "fact text"), (_UUID_MISSING, "deleted fact")]),
     )
-    thought_payload = _make_thought(
-        [_UUID_FACT_OLD, _UUID_OBS_OLD, _UUID_MISSING],
-        _UUID_DOC_OLD,
-        quote="floor rounding",
-        text="Use floor rounding.",
-        trace_memories=[(_UUID_FACT_OLD, "fact"), (_UUID_OBS_OLD, "obs")],
-    )
+    thought_payload = _make_thought(quote="floor rounding", text="Use floor rounding.")
     rows = [
         _moment_row(1, json.dumps(repeat_rec), None),
         _moment_row(
@@ -556,7 +542,7 @@ async def test_import_bank_preserves_session_unit_ids_and_remaps_moments_on_orac
 @pytest.mark.asyncio
 @pytest.mark.parametrize("encoding", ["serialized", "decoded"])
 async def test_restore_rows_session_moments_remapped_json_for_pg_serialized_and_decoded(
-    monkeypatch: pytest.MonkeyPatch, encoding: str
+    monkeypatch: pytest.MonkeyPatch, encoding: BankRowsJSONEncoding
 ) -> None:
     monkeypatch.setattr("hindsight_api.engine.schema._is_oracle", lambda: False)
     conn = _FakePgConn()

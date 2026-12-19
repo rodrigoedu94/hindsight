@@ -44,6 +44,7 @@ from hindsight_api.engine.sessions.turns import (
     TurnSearchResult,
     iter_store_turn_rows,
 )
+from hindsight_api.models import RequestContext
 
 _TURN_ADAPTER: TypeAdapter[SessionTurn] = TypeAdapter(SessionTurn)
 _TEXT_SEARCH_SETTINGS = {
@@ -207,16 +208,16 @@ def _assert_turn_search_binds(backend_type: str, search_call: tuple[str, str, tu
         rewritten, params, literal_list_keys=frozenset({"3"})
     )
     assert "IN (:any0_0)" in expanded_sql
+    assert expanded_params is not None
     assert expanded_params["any0_0"] == sid
     assert isinstance(expanded_params["any0_0"], str)
     assert expanded_params["1"] == bank_id
     assert isinstance(expanded_params["1"], str)
 
 
-def _assert_turn_store_binds(
-    conn: _RecordingConn, backend_type: str, bank_id: str, session_id: str, msg_id: str, content: str
-) -> None:
-    check = _bind_checker(backend_type)
+def _assert_turn_store_binds(conn: _RecordingConn, session_key: tuple[str, str], msg_id: str, content: str) -> None:
+    bank_id, session_id = session_key
+    check = _bind_checker(conn.backend_type)
     row = _find_call(conn, lambda c: c[0] == "executemany")[2][0]
     for idx, expected in ((0, bank_id), (1, session_id), (5, content), (7, msg_id)):
         check(row[idx], expected)
@@ -227,7 +228,7 @@ def _assert_turn_store_binds(
         (lambda c: "FROM" in c[1] and "ORDER BY session_id" in c[1], (0,)),
     ):
         args = _find_call(conn, pred)[2]
-        for idx, expected in zip(indices, (bank_id, session_id), strict=False):
+        for idx, expected in zip(indices, session_key, strict=False):
             check(args[idx], expected)
 
     stored_args = _find_call(conn, lambda c: "message_id = ANY" in c[1])[2]
@@ -238,7 +239,7 @@ def _assert_turn_store_binds(
     search_call = _find_call(conn, lambda c: "t.session_id = ANY" in c[1])
     check(search_call[2][0], bank_id)
     check(search_call[2][2][0], session_id)
-    _assert_turn_search_binds(backend_type, search_call, bank_id, session_id)
+    _assert_turn_search_binds(conn.backend_type, search_call, bank_id, session_id)
 
     drop_calls = [c for c in conn.calls if c[0] == "execute" and "session_turns" in c[1]]
     assert len(drop_calls) == 3  # drop delete, drop update, delete_session
@@ -247,7 +248,8 @@ def _assert_turn_store_binds(
         check(args[1], session_id)
 
 
-def _assert_where_clauses(query: str, args: tuple, check, bank_id: str, session_id: str) -> None:
+def _assert_where_clauses(query: str, args: tuple, check, session_key: tuple[str, str]) -> None:
+    bank_id, session_id = session_key
     if "WHERE bank_id = $1" in query or "WHERE t.bank_id = $1" in query:
         check(args[0], bank_id)
     if "session_id = $2" in query or "session_id <> $2" in query:
@@ -256,10 +258,9 @@ def _assert_where_clauses(query: str, args: tuple, check, bank_id: str, session_
         check(args[2], session_id)
 
 
-def _assert_service_sql_binds(
-    conn: _RecordingConn, backend_type: str, bank_id: str, session_id: str, doc_id: str, msg_id: str
-) -> None:
-    check = _bind_checker(backend_type)
+def _assert_service_sql_binds(conn: _RecordingConn, session_key: tuple[str, str], doc_id: str, msg_id: str) -> None:
+    bank_id, session_id = session_key
+    check = _bind_checker(conn.backend_type)
     expectations = (
         (lambda c: "INSERT INTO" in c[1] and "sessions" in c[1], ((0, bank_id), (1, session_id), (2, doc_id))),
         (lambda c: "last_turn_end = $13" in c[1], ((0, bank_id), (1, session_id), (12, msg_id))),
@@ -270,7 +271,7 @@ def _assert_service_sql_binds(
         for idx, expected in pairs:
             check(args[idx], expected)
     for _, query, args in conn.calls:
-        _assert_where_clauses(query, args, check, bank_id, session_id)
+        _assert_where_clauses(query, args, check, session_key)
 
 
 @pytest.mark.asyncio
@@ -301,7 +302,7 @@ async def test_turn_store_wraps_uuid_ids_only_on_oracle(backend_type: str):
         async for _ in iter_store_turn_rows(store, conn, bank_id):
             pass
 
-    _assert_turn_store_binds(conn, backend_type, bank_id, session_id, msg_id, content)
+    _assert_turn_store_binds(conn, (bank_id, session_id), msg_id, content)
 
 
 def _assert_inherit_query(backend_type: str, query: str) -> None:
@@ -406,7 +407,7 @@ async def test_service_sql_wraps_uuid_identifiers_consistently(backend_type: str
         delete_session=AsyncMock(),
     )
     service = SessionService(engine, turns=turns)
-    rc = SimpleNamespace(tenant_id=None, api_key_id=None, internal=True, retry_count=0)
+    rc = RequestContext(internal=True)
     req = SessionAppendRequest(
         session=SessionOptions(document_id=doc_id, document=False, thoughts=False),
         messages=[SessionMessage(id=msg_id, role="user", content="hello")],
@@ -428,7 +429,7 @@ async def test_service_sql_wraps_uuid_identifiers_consistently(backend_type: str
         await _recent_moments(conn, bank_id, session_id)
         await _add_moments(conn, bank_id, session_id, [], None)
 
-    _assert_service_sql_binds(conn, backend_type, bank_id, session_id, doc_id, msg_id)
+    _assert_service_sql_binds(conn, (bank_id, session_id), doc_id, msg_id)
 
 
 @pytest.mark.asyncio
