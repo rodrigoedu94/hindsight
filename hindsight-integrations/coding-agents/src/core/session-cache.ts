@@ -54,7 +54,7 @@ export function readSessionCache(cacheFile: string): SessionCache {
  * Windows, so a reader sees either the old contents or the new, never a fragment (#3136, which
  * measured this class on the per-agent plugin; its Python state writes already had os.replace()).
  */
-function writeFileAtomic(path: string, body: string): void {
+export function writeFileAtomic(path: string, body: string): void {
   mkdirSync(dirname(path), { recursive: true });
   // The temp name is per-process, so two writers cannot collide on it.
   const tmp = `${path}.${process.pid}.tmp`;

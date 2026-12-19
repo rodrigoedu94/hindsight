@@ -455,6 +455,99 @@ describe("syncSession", () => {
     expect(appends.map((a) => a.acked_thought)).toEqual([0, 3]);
   });
 
+  it("resumes after two saved batches when the server only retains the latest 200 ids", async () => {
+    const s = session();
+    const ids = Array.from({ length: 401 }, (_, i) => "p" + i);
+    appendFileSync(s.transcript, ids.map((id) => prompt(id, "ação " + id)).join(""));
+    const saved: string[] = [];
+    const appends: SessionAppend[] = [];
+    const client: SessionClient = {
+      async appendSession(_, body) {
+        appends.push(body);
+        if (appends.length === 3) throw new Error("down");
+        const recent = new Set(saved.slice(-200));
+        for (const message of body.messages) {
+          if (!recent.has(message.id)) saved.push(message.id);
+        }
+        return { supported: true, thoughts: [{ seq: 3, text: "undelivered" }] };
+      },
+    };
+    const sync = () => syncSession({ ...base(s, client), turnEnd: true });
+    await expect(sync()).rejects.toThrow("down");
+    expect(saved).toHaveLength(400);
+    const result = await sync();
+    expect(saved).toHaveLength(401);
+    expect(saved).toEqual(ids.map((id) => id + ":0"));
+    expect(appends.map((body) => body.messages.length)).toEqual([200, 200, 1, 1]);
+    expect(appends[3].session).toBeUndefined();
+    expect(appends[3]).toMatchObject({ turn_end: true, acked_thought: 0 });
+    expect(result.notes).toHaveLength(1);
+    await sync();
+    expect(appends[4]).toMatchObject({ messages: [], acked_thought: 3 });
+  });
+
+  it("resumes inside a line when new lines arrive and keeps file changes for the last append", async () => {
+    const s = session();
+    const { client, appends } = server();
+    const block = (text: string) => ({ type: "text", text });
+    const transcript = line({
+      type: "assistant",
+      uuid: "a",
+      message: { content: Array.from({ length: 201 }, (_, i) => block("response " + i)) },
+    });
+    appendFileSync(s.transcript, edit("e", "tool") + transcript);
+    const sync = () => syncSession({ ...base(s, client), sendTools: false, turnEnd: true });
+    vi.mocked(client.appendSession)
+      .mockResolvedValueOnce({ supported: true, thoughts: [] })
+      .mockRejectedValueOnce(new Error("down"));
+    await expect(sync()).rejects.toThrow("down");
+    appendFileSync(s.transcript, prompt("p", "next"));
+    await sync();
+    expect(appends[0].messages.map((m) => m.id)).toEqual(["a:200", "p:0"]);
+    expect(appends[0].state?.files).toEqual(base(s, client).files());
+    await sync();
+    expect(appends[1].messages).toEqual([]);
+  });
+
+  it("keeps hook messages pending and suppresses their transcript copies only after delivery", async () => {
+    const s = session();
+    const { client, appends } = server();
+    const history = Array.from({ length: 199 }, (_, i) => prompt("p" + i, "past " + i));
+    appendFileSync(s.transcript, history.join(""));
+    const sync = () =>
+      syncSession({
+        ...base(s, client),
+        prompt: { text: "Question" },
+        turnEnd: true,
+        reply: "Done",
+      });
+    vi.mocked(client.appendSession)
+      .mockResolvedValueOnce({ supported: true, thoughts: [] })
+      .mockRejectedValueOnce(new Error("down"));
+    await expect(sync()).rejects.toThrow("down");
+    await sync();
+    expect(appends[0].messages.map((m) => m.content)).toEqual(["Question", "Done"]);
+    appendFileSync(s.transcript, prompt("new", "Question") + reply("end", "Done"));
+    await syncSession(base(s, client));
+    expect(appends[1].messages).toEqual([]);
+  });
+
+  it("does not apply an interrupted batch position to a shorter replacement transcript", async () => {
+    const s = session();
+    const { client, appends } = server();
+    appendFileSync(
+      s.transcript,
+      Array.from({ length: 201 }, (_, i) => prompt("p" + i, "old")).join("")
+    );
+    vi.mocked(client.appendSession)
+      .mockResolvedValueOnce({ supported: true, thoughts: [] })
+      .mockRejectedValueOnce(new Error("down"));
+    await expect(syncSession(base(s, client))).rejects.toThrow("down");
+    writeFileSync(s.transcript, prompt("replacement", "new"));
+    await syncSession(base(s, client));
+    expect(appends[0].messages.map((m) => m.id)).toEqual(["replacement:0"]);
+  });
+
   it("does not move past lines a failed append did not deliver", async () => {
     const s = session();
     const { client, appends } = server();
@@ -706,7 +799,10 @@ describe("live transcript formats", () => {
     );
     await syncSession({ ...base(s, client), harness: "codex", eventsOf: codexEventsOf });
     expect(appends.flatMap((a) => a.messages.map((m) => m.timestamp))).toEqual([
-      first, later, later, later,
+      first,
+      later,
+      later,
+      later,
     ]);
     for (const timestamp of [undefined, "", 123, "bad date"]) {
       expect(codexEventsOf({ ...command, timestamp }, 0)[0]).not.toHaveProperty("timestamp");

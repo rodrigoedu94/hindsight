@@ -6,23 +6,16 @@
  *
  * One sync reads the transcript's new complete lines, sends them as session messages (plus the
  * files the work changed, when a tool that can change them just ran and they moved), and returns the notes the server has
- * not handed out yet. Every step is safe to repeat: messages carry ids from the transcript, so a
- * line sent twice is stored once, and the transcript offset only moves once the server took it.
+ * not handed out yet. Save progress after every confirmed batch: a server that drops saved turns
+ * only keeps enough message ids to deduplicate the latest request.
  *
  * On a server without sessions the first sync answers `unsupported`: the Stop hook then writes the
  * conversation back itself (core/retain-hook.ts), and there is no live session.
  */
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  rmSync,
-  statSync,
-  writeFileSync,
-} from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { writeFileAtomic } from "./session-cache";
 import { conversationDocument } from "./chat";
 import { isLive, type Config } from "./config";
 import { resolveRetainScopes, type HindsightClient } from "./hindsight";
@@ -64,10 +57,19 @@ export const THOUGHT_QUERY =
 
 export type SessionClient = Pick<HindsightClient, "appendSession">;
 
+/** A single JSONL record can span several requests. */
+interface BatchPosition {
+  at: number;
+  end: number;
+  index: number;
+}
+
 /** What the plugin keeps per session between hooks. */
 export interface SessionSyncState {
   /** Bytes of the transcript already sent. */
   offset: number;
+  /** Last confirmed message within a read that still has batches outstanding. */
+  through?: BatchPosition;
   /** The last note handed to the hooks to deliver; sent back as `acked_thought`. */
   ack: number;
   /** The changed files last sent, by hash. */
@@ -143,6 +145,7 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
 
 interface TranscriptEvents {
   at: number;
+  end: number;
   sessionId?: unknown;
   requestSessionId?: unknown;
   forkedFrom?: unknown;
@@ -164,7 +167,10 @@ function codexSources(lines: TranscriptEvents[]) {
   };
 }
 
-function fallbackCovered(line: TranscriptEvents, sources: ReturnType<typeof codexSources>): boolean {
+function fallbackCovered(
+  line: TranscriptEvents,
+  sources: ReturnType<typeof codexSources>
+): boolean {
   if (!line.response) return false;
   const message = line.events[0];
   if (message.role === "user") return sources.users;
@@ -191,8 +197,17 @@ interface TranscriptSource {
   maxLineBytes?: number;
 }
 
-function sessionLines(lines: TranscriptEvents[], state: SessionSyncState, source: TranscriptSource) {
+function sessionLines(
+  lines: TranscriptEvents[],
+  state: SessionSyncState,
+  source: TranscriptSource
+) {
   if (source.harness === "codex") return codexSessionLines(lines, state);
+  // A fork's or a continuation's copied history is already in its parent's session: skip it, by the
+  // same rule as the Stop hook's write-back (#7605). It sits at the top of the file, so in the first read.
+  // The session's own id is the hook's, not the file's last one as in the write-back: a first read
+  // may hold only a continuation's copied lines, all under the old id. Claude Code names its
+  // transcript lines with the same session_id it hands the hook (checked on 2.1.351, forks included).
   const own = ownSessionLines(lines, source.sessionId);
   if (source.harness === "claude-code" && source.transcriptPath) {
     state.claudeTools = addClaudeToolMessages(own, source.transcriptPath, state.claudeTools);
@@ -212,14 +227,25 @@ function codexSessionLines(lines: TranscriptEvents[], state: SessionSyncState) {
 
 function transcriptStart(path: string, state: SessionSyncState): number | undefined {
   try {
-    if (statSync(path).size >= state.offset) return state.offset;
+    if (statSync(path).size >= (state.through?.end ?? state.offset)) return state.offset;
   } catch {
     return undefined;
   }
   // A shorter file replaced the previous transcript. Its calls cannot answer the old ones.
+  state.offset = 0;
+  delete state.through;
   delete state.claudeTools;
   delete state.codexMirror;
   return 0;
+}
+
+function parseRecord(text: string): Record<string, unknown> | undefined {
+  try {
+    const line: unknown = JSON.parse(text);
+    if (line && typeof line === "object") return line as Record<string, unknown>;
+  } catch {
+    // Ignore malformed records and keep the complete lines that follow.
+  }
 }
 
 /**
@@ -234,11 +260,11 @@ function transcriptStart(path: string, state: SessionSyncState): number | undefi
 function readNew(
   source: TranscriptSource,
   state: SessionSyncState
-): { messages: SessionMessage[]; offset: number } {
+): { lines: TranscriptEvents[]; offset: number } {
   const { transcriptPath: transcript, eventsOf, harness, maxLineBytes } = source;
-  if (!transcript) return { messages: [], offset: state.offset };
+  if (!transcript) return { lines: [], offset: state.offset };
   const from = transcriptStart(transcript, state);
-  if (from === undefined) return { messages: [], offset: state.offset };
+  if (from === undefined) return { lines: [], offset: state.offset };
   let offset = from;
   // Per line, only what the fork rule below reads and the line's messages: keeping the parsed lines
   // would keep every huge tool output in memory until the read ends.
@@ -250,14 +276,8 @@ function readNew(
         diag(harness, "session_line_skipped", { offset: at, bytes: end - at - 1 });
         continue;
       }
-      let line: unknown;
-      try {
-        line = JSON.parse(text);
-      } catch {
-        continue;
-      }
-      if (!line || typeof line !== "object") continue;
-      const l = line as Record<string, unknown>;
+      const l = parseRecord(text);
+      if (!l) continue;
       let events: SessionMessage[];
       try {
         events = eventsOf(l, at);
@@ -267,6 +287,7 @@ function readNew(
       }
       lines.push({
         at,
+        end,
         response: l.type === "response_item",
         sessionId: l.sessionId,
         requestSessionId: l.requestSessionId,
@@ -278,32 +299,55 @@ function readNew(
     // What was read so far stands: the offset is the end of its last full line.
     diag(harness, "session_read_failed", { offset, error: describeError(e) });
   }
-  // A fork's or a continuation's copied history is already in its parent's session: skip it, by the
-  // same rule as the Stop hook's write-back (#7605). It sits at the top of the file, so in the first read.
-  // The session's own id is the hook's, not the file's last one as in the write-back: a first read
-  // may hold only a continuation's copied lines, all under the old id. Claude Code names its
-  // transcript lines with the same session_id it hands the hook (checked on 2.1.351, forks included).
-  const messages: SessionMessage[] = [];
-  for (const { events } of sessionLines(lines, state, source)) {
-    for (const m of events) {
-      // The prompt hook sent this request already, under its own id; the Stop hook this reply.
-      const seen =
-        m.content === undefined
-          ? null
-          : m.role === "user"
-            ? state.prompts
-            : m.role === "assistant"
-              ? state.replies
-              : null;
-      const sent = seen ? seen.indexOf(textHash(m.content ?? "")) : -1;
-      if (seen && sent >= 0) {
-        seen.splice(sent, 1);
-        continue;
-      }
-      messages.push(m);
+  return { lines, offset };
+}
+
+function sentByHook(message: SessionMessage, state: SessionSyncState): boolean {
+  if (message.content === undefined) return false;
+  const seen =
+    message.role === "user" ? state.prompts : message.role === "assistant" ? state.replies : null;
+  if (!seen) return false;
+  const index = seen.indexOf(textHash(message.content));
+  if (index < 0) return false;
+  seen.splice(index, 1);
+  return true;
+}
+
+function* pendingMessages(lines: TranscriptEvents[], through?: BatchPosition) {
+  for (const { at, end, events } of lines) {
+    if (through && at < through.at) continue;
+    const start = at === through?.at ? through.index + 1 : 0;
+    for (let index = start; index < events.length; index++) {
+      yield { message: events[index], position: { at, end, index } };
     }
   }
-  return { messages, offset };
+}
+
+function* appendBatches(
+  lines: TranscriptEvents[],
+  hooks: SessionMessage[],
+  through?: BatchPosition,
+  sendTools = true
+) {
+  let batch: SessionMessage[] = [];
+  let position: BatchPosition | undefined;
+  for (const item of pendingMessages(lines, through)) {
+    const { message } = item;
+    const tool = message.role === "tool" || message.tool_calls?.length;
+    if (!sendTools && tool) continue;
+    if (batch.length === BATCH) {
+      yield { messages: batch, through: position };
+      batch = [];
+    }
+    batch.push(message);
+    position = item.position;
+  }
+  // Hook-only messages have no line to resume from. Keep them together with the turn end.
+  if (batch.length + hooks.length > BATCH) {
+    yield { messages: batch, through: position };
+    batch = [];
+  }
+  yield { messages: batch.concat(hooks), through: undefined };
 }
 
 export interface SyncResult {
@@ -320,24 +364,26 @@ export interface SyncResult {
  * The prompt being submitted and the turn's end are what this hook knows and the transcript may
  * not have yet (the prompt is also recorded so its transcript copy is skipped).
  */
-export async function syncSession(args: TranscriptSource & {
-  cwd: string;
-  dir: string;
-  /** The bank this append goes to (the client's); a change reopens the session there. */
-  bankId?: string;
-  client: SessionClient;
-  /** How the session is set up; built only for the append that opens it. */
-  options: () => SessionOptions;
-  prompt?: { text: string };
-  turnEnd?: boolean;
-  /** The turn's final reply, from the Stop hook: the transcript may not hold it yet when the turn
-   *  ends (Claude Code writes it after Stop runs), and it is the message that credits memory. */
-  reply?: string;
-  files?: (cwd: string) => FileChange[];
-  /** false = tool calls and their output are not sent (`retainActions`, #7588): the server would
-   *  save each call as an action line. The files they changed still go as `state`. */
-  sendTools?: boolean;
-}): Promise<SyncResult> {
+export async function syncSession(
+  args: TranscriptSource & {
+    cwd: string;
+    dir: string;
+    /** The bank this append goes to (the client's); a change reopens the session there. */
+    bankId?: string;
+    client: SessionClient;
+    /** How the session is set up; built only for the append that opens it. */
+    options: () => SessionOptions;
+    prompt?: { text: string };
+    turnEnd?: boolean;
+    /** The turn's final reply, from the Stop hook: the transcript may not hold it yet when the turn
+     *  ends (Claude Code writes it after Stop runs), and it is the message that credits memory. */
+    reply?: string;
+    files?: (cwd: string) => FileChange[];
+    /** false = tool calls and their output are not sent (`retainActions`, #7588): the server would
+     *  save each call as an action line. The files they changed still go as `state`. */
+    sendTools?: boolean;
+  }
+): Promise<SyncResult> {
   const none: SyncResult = { notes: [], unsupported: false };
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
@@ -358,15 +404,21 @@ export async function syncSession(args: TranscriptSource & {
       }
       state.bank = args.bankId;
     }
+    // Replaying the read reconstructs pending tools, mirrored events and prompt hashes.
+    // Until its last batch, only the confirmed position and the session opening are durable.
     const read = readNew(args, state);
-    const messages = read.messages;
+    const checkpoint = structuredClone(state);
+    const own = sessionLines(read.lines, state, args);
+    for (const line of own) line.events = line.events.filter((m) => !sentByHook(m, state));
+    const messages = own.flatMap((line) => line.events);
+    const hooks: SessionMessage[] = [];
     // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
     // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
     const said = stripInjectedMemory(args.prompt?.text ?? "");
     if (said.trim()) {
       const h = textHash(said);
       state.prompts = [...state.prompts, h].slice(-20);
-      messages.push({
+      hooks.push({
         id: `prompt:${h.slice(0, 16)}:${read.offset}`,
         role: "user",
         content: said,
@@ -392,7 +444,7 @@ export async function syncSession(args: TranscriptSource & {
       );
       if (!inTranscript) {
         state.replies = [...state.replies, h].slice(-20);
-        messages.push({
+        hooks.push({
           id: `reply:${h.slice(0, 16)}:${read.offset}`,
           role: "assistant",
           content: reply,
@@ -400,21 +452,16 @@ export async function syncSession(args: TranscriptSource & {
       }
     }
 
-    const sent =
-      args.sendTools === false
-        ? messages.filter((m) => m.role !== "tool" && !m.tool_calls?.length)
-        : messages;
-
     const notes: SessionThought[] = [];
     let checking = false;
     // At least one append, even with nothing new: it is also how notes written since are fetched.
     // The files and the turn end go with the last one, after every message they follow.
-    for (let i = 0; i === 0 || i < sent.length; i += BATCH) {
-      const last = i + BATCH >= sent.length;
+    for (const batch of appendBatches(own, hooks, state.through, args.sendTools)) {
+      const last = !batch.through;
       const r = await args.client.appendSession(
         args.sessionId,
         {
-          messages: sent.slice(i, i + BATCH),
+          messages: batch.messages,
           // The thought query goes with the session's first append; the server keeps it from then on.
           ...((last && filesState) || !state.opened
             ? {
@@ -432,19 +479,26 @@ export async function syncSession(args: TranscriptSource & {
       );
       if (!r.supported) {
         state.unsupported = true;
-        writeFileSync(stateFile, JSON.stringify(state));
+        writeFileAtomic(stateFile, JSON.stringify(state));
         return { ...none, unsupported: true };
       }
       state.opened = true;
+      if (batch.through) {
+        writeFileAtomic(
+          stateFile,
+          JSON.stringify({ ...checkpoint, opened: true, through: batch.through })
+        );
+      }
       checking = r.checking === true;
       for (const n of r.thoughts)
         if (n.seq > state.ack && !notes.some((x) => x.seq === n.seq)) notes.push(n);
     }
     // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
+    if (read.offset >= (state.through?.end ?? 0)) delete state.through;
     state.offset = read.offset;
     notes.sort((a, b) => a.seq - b.seq);
     if (notes.length) state.ack = notes[notes.length - 1].seq;
-    writeFileSync(stateFile, JSON.stringify(state));
+    writeFileAtomic(stateFile, JSON.stringify(state));
     return { notes: notes.map((n) => renderNote(n, args.cwd)), unsupported: false, checking };
   } finally {
     rmSync(lockFile, { force: true });
