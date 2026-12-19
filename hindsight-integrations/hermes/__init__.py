@@ -1031,6 +1031,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._sessions_api, self._thoughts = False, False
         self._session_link: SessionLink | None = None
         self._session_link_target: tuple[str, str, str, str, bool, str] | None = None
+        # The server deduplicates across resumes. Mint once per turn, reuse for live events and retries.
         self._session_turn = 0
         self._turn_started = False
         self._sent_calls: set[str] = set()  # tool calls this turn already sent live
@@ -2801,7 +2802,7 @@ class HindsightMemoryProvider(MemoryProvider):
         link = self._session() if self._thoughts else None
         if link is None or not message:
             return
-        self._session_turn += 1
+        self._session_turn = uuid.uuid4().int
         self._turn_started = True
         # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
         prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}])
@@ -2827,7 +2828,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if link is None:
             return False
         if not self._turn_started:  # an older Hermes, without on_turn_start
-            self._session_turn += 1
+            self._session_turn = uuid.uuid4().int
         self._turn_started = False
         # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
         # shift the ids of the rows after it.
