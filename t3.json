@@ -20,7 +20,7 @@
     },
     {
       "name": "Build",
-      "command": "cd hindsight-api-slim && uv build --wheel --out-dir \"$(git rev-parse --git-path lin594/build)\"",
+      "command": "cd hindsight-api-slim && uv build --wheel --out-dir \"$(git rev-parse --git-path lin594/$(git rev-parse HEAD)/build)\"",
       "icon": "build"
     },
     {
