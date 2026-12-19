@@ -1,0 +1,42 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "worktree",
+  "scripts": [
+    {
+      "name": "Setup",
+      "command": "cd hindsight-api-slim && uv sync --frozen --extra oracle",
+      "icon": "configure",
+      "async": false
+    },
+    {
+      "name": "Lint",
+      "command": "uvx ruff==0.14.9 check hindsight-api-slim/hindsight_api/engine/db hindsight-api-slim/tests/test_db_abstraction.py",
+      "icon": "lint"
+    },
+    {
+      "name": "Test",
+      "command": "cd hindsight-api-slim && uv run --frozen --extra oracle pytest tests/test_db_abstraction.py -q",
+      "icon": "test"
+    },
+    {
+      "name": "Build",
+      "command": "cd hindsight-api-slim && uv build --wheel --out-dir \"$(git rev-parse --git-path lin594/$(git rev-parse HEAD)/build)\"",
+      "icon": "build"
+    },
+    {
+      "name": "DiffStat",
+      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight diffstat",
+      "icon": "test"
+    },
+    {
+      "name": "NoProse",
+      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight no-prose",
+      "icon": "test"
+    },
+    {
+      "name": "Folha de revisão",
+      "command": "python3 -I \"${AI_HUB_ROOT:-$HOME/ai-hub}/scripts/ops/revisar-pr.py\" hindsight folha",
+      "icon": "play"
+    }
+  ]
+}
