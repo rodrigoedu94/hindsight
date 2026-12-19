@@ -34,6 +34,7 @@ import type {
   SessionThought,
   SessionOptions,
 } from "./session-events";
+import { addClaudeToolMessages, type PendingClaudeTools } from "./session-claude-tools";
 import { ownSessionLines, stripInjectedMemory } from "./transcript-util";
 import { diag } from "./diag";
 import { jsonlLines } from "./jsonl";
@@ -83,6 +84,7 @@ export interface SessionSyncState {
   prompts: string[];
   /** Final replies the Stop hook already sent, by hash, likewise. */
   replies: string[];
+  claudeTools?: PendingClaudeTools;
   /** A rollout can report the same item twice, on either side of a hook read. */
   codexMirror?: { response: boolean; key: string };
 }
@@ -140,6 +142,7 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
 }
 
 interface TranscriptEvents {
+  at: number;
   sessionId?: unknown;
   requestSessionId?: unknown;
   forkedFrom?: unknown;
@@ -189,7 +192,15 @@ interface TranscriptSource {
 }
 
 function sessionLines(lines: TranscriptEvents[], state: SessionSyncState, source: TranscriptSource) {
-  if (source.harness !== "codex") return ownSessionLines(lines, source.sessionId);
+  if (source.harness === "codex") return codexSessionLines(lines, state);
+  const own = ownSessionLines(lines, source.sessionId);
+  if (source.harness === "claude-code" && source.transcriptPath) {
+    state.claudeTools = addClaudeToolMessages(own, source.transcriptPath, state.claudeTools);
+  }
+  return own;
+}
+
+function codexSessionLines(lines: TranscriptEvents[], state: SessionSyncState) {
   const sources = codexSources(lines);
   for (const line of lines) {
     if (!line.events.length) continue;
@@ -197,6 +208,18 @@ function sessionLines(lines: TranscriptEvents[], state: SessionSyncState, source
     if (fallbackCovered(line, sources) || isMirror(state, line)) line.events.shift();
   }
   return lines;
+}
+
+function transcriptStart(path: string, state: SessionSyncState): number | undefined {
+  try {
+    if (statSync(path).size >= state.offset) return state.offset;
+  } catch {
+    return undefined;
+  }
+  // A shorter file replaced the previous transcript. Its calls cannot answer the old ones.
+  delete state.claudeTools;
+  delete state.codexMirror;
+  return 0;
 }
 
 /**
@@ -214,14 +237,8 @@ function readNew(
 ): { messages: SessionMessage[]; offset: number } {
   const { transcriptPath: transcript, eventsOf, harness, maxLineBytes } = source;
   if (!transcript) return { messages: [], offset: state.offset };
-  let from: number;
-  try {
-    // A transcript shorter than what was sent was replaced (a new file under the same path): start
-    // over; ids from the lines themselves keep the server from storing what it already has.
-    from = statSync(transcript).size < state.offset ? 0 : state.offset;
-  } catch {
-    return { messages: [], offset: state.offset };
-  }
+  const from = transcriptStart(transcript, state);
+  if (from === undefined) return { messages: [], offset: state.offset };
   let offset = from;
   // Per line, only what the fork rule below reads and the line's messages: keeping the parsed lines
   // would keep every huge tool output in memory until the read ends.
@@ -249,6 +266,7 @@ function readNew(
         continue;
       }
       lines.push({
+        at,
         response: l.type === "response_item",
         sessionId: l.sessionId,
         requestSessionId: l.requestSessionId,
@@ -336,6 +354,7 @@ export async function syncSession(args: TranscriptSource & {
         state.ack = 0;
         state.filesHash = "";
         delete state.codexMirror;
+        delete state.claudeTools;
       }
       state.bank = args.bankId;
     }

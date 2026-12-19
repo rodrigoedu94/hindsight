@@ -164,8 +164,12 @@ export function setKeptToolInputs(rules: Record<string, KeptToolInput>): void {
   );
 }
 
+export function hasKeptToolInput(tool: { name: string }): boolean {
+  return keptToolInputs.has(tool.name);
+}
+
 /** The text a kept tool call delivered to the user, or "" when the call is not one the user named. */
-function keptToolText(tool: string, input: unknown): string {
+export function keptToolText(tool: string, input: unknown): string {
   const rule = keptToolInputs.get(tool);
   if (!rule || !input || typeof input !== "object") return "";
   const value = (input as Record<string, unknown>)[rule.field];
