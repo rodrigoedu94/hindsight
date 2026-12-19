@@ -188,6 +188,9 @@ class _ServerConnection:
     async def register(self) -> None:
         await self._post("/register", _RegisterRequest(pid=os.getpid()))
 
+    async def close(self) -> None:
+        await self._session.close()
+
     async def embed(self, texts: list[str], input_type: Literal["query", "document"] | None) -> list[list[float]]:
         raw = await self._post("/embed", _EmbedRequest(texts=texts, input_type=input_type))
         return _EmbedResponse.model_validate(orjson.loads(raw)).vectors
@@ -216,6 +219,8 @@ async def _connect(key: str, request_timeout: float) -> _ServerConnection | None
         await handshake.register()
     except (*_UNREACHABLE, UpstreamHTTPError):
         return None
+    finally:
+        await handshake.close()
     return _ServerConnection(state.port, info.dimension, request_timeout)
 
 
@@ -306,14 +311,18 @@ class _SharedHandle:
         self._local_loaded = False
 
     async def start(self) -> None:
-        self.connection = await attach(
-            self.spec, start_timeout=self._start_timeout, request_timeout=self._request_timeout
-        )
-        if self.connection is None:
+        connection = await attach(self.spec, start_timeout=self._start_timeout, request_timeout=self._request_timeout)
+        await self._replace_connection(connection)
+        if connection is None:
             await self._go_local()
 
+    async def _replace_connection(self, connection: _ServerConnection | None) -> None:
+        previous, self.connection = self.connection, connection
+        if previous is not None and previous is not connection:
+            await previous.close()
+
     async def _go_local(self) -> None:
-        self.connection = None
+        await self._replace_connection(None)
         if not self._local_loaded:
             # Loading blocks for seconds; keep it off whichever loop called us. Callers
             # already run initialize() off the serving loop, so this nests one more thread.
@@ -340,7 +349,7 @@ class _SharedHandle:
             if connection is None:
                 await self._go_local()
                 return await local()
-            self.connection = connection
+            await self._replace_connection(connection)
             return await remote(connection)
 
 

@@ -95,13 +95,13 @@ def _pg_downgrade() -> None:
     op.execute(f"DROP TABLE IF EXISTS {schema}sessions")
 
 
-def _oracle_execute_ignoring_955(sql: str) -> None:
-    """Run a CREATE statement and swallow ORA-00955 (object already exists)."""
+def _oracle_execute_ignoring(sql: str, code: int = -955) -> None:
+    """Ignore only the expected already-created or already-removed error."""
     block = (
         "BEGIN "
         "EXECUTE IMMEDIATE :stmt; "
         "EXCEPTION WHEN OTHERS THEN "
-        "IF SQLCODE = -955 THEN NULL; ELSE RAISE; END IF; "
+        f"IF SQLCODE = {code} THEN NULL; ELSE RAISE; END IF; "
         "END;"
     )
     op.get_bind().exec_driver_sql(block, {"stmt": sql.strip()})
@@ -110,7 +110,7 @@ def _oracle_execute_ignoring_955(sql: str) -> None:
 def _oracle_upgrade() -> None:
     # Same shape as PG. JSON columns are CLOB IS JSON, as in the rest of the Oracle schema;
     # VARCHAR2(256) ids mirror bank_id/document_id elsewhere.
-    _oracle_execute_ignoring_955(
+    _oracle_execute_ignoring(
         """
         CREATE TABLE sessions (
             bank_id          VARCHAR2(256) NOT NULL,
@@ -142,11 +142,11 @@ def _oracle_upgrade() -> None:
         )
         """
     )
-    _oracle_execute_ignoring_955("CREATE INDEX idx_sessions_bank_updated ON sessions (bank_id, updated_at DESC)")
+    _oracle_execute_ignoring("CREATE INDEX idx_sessions_bank_updated ON sessions (bank_id, updated_at DESC)")
 
 
 def _oracle_downgrade() -> None:
-    op.execute("DROP TABLE sessions")
+    _oracle_execute_ignoring("DROP TABLE sessions", -942)
 
 
 def upgrade() -> None:

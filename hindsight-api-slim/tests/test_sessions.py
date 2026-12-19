@@ -1519,6 +1519,8 @@ async def test_search_finds_turns_by_their_words_with_hatchery_filters(memory, r
     later = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
     search = f"/v1/default/banks/{bank}/sessions/search"
     assert (await api_client.get(search, params={"q": "invoice rounding", "start_date": later})).json()["hits"] == []
+    naive = {"q": "invoice rounding", "start_date": "2999-01-01T00:00:00"}
+    assert (await api_client.get(search, params=naive)).json()["hits"] == []
     assert len((await api_client.get(search, params={"q": "invoice rounding", "end_date": later})).json()["hits"]) == 4
 
 

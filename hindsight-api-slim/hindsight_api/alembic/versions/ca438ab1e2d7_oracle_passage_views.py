@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from alembic import op
 
 from hindsight_api.alembic._dialect import run_for_dialect
+from hindsight_api.alembic._oracle_grants import GRANT_SESSION_TABLES_PLSQL
 
 revision: str = "ca438ab1e2d7"
 down_revision: str | Sequence[str] | None = ("a9c3e5f7b1d2", "987888d4c7fa")
@@ -29,6 +30,8 @@ def _oracle_upgrade() -> None:
                 IF SQLCODE != -1430 THEN RAISE; END IF;
             END;
         """)
+
+    op.execute(GRANT_SESSION_TABLES_PLSQL)
 
 
 def _oracle_downgrade() -> None:

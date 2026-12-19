@@ -152,6 +152,18 @@ def turn_from_stored(seq: int, role: str, at: datetime, text: str | None, data: 
     return _TURN.validate_python({**data, "seq": int(seq), "role": role, "at": at, "content": content})
 
 
+def _oracle(conn: Any) -> bool:
+    return getattr(conn, "backend_type", "postgresql") == "oracle"
+
+
+def _lit(conn: Any, value: str) -> str:
+    return OracleLiteralStr(value) if _oracle(conn) else value
+
+
+def _lit_list(conn: Any, values: list[str]) -> list[str]:
+    return [OracleLiteralStr(v) for v in values] if _oracle(conn) else values
+
+
 def _from_row(conn: Any, r: Any) -> SessionTurn:
     return turn_from_stored(r["seq"], r["role"], r["created_at"], r["text"], conn.parse_json(r["data"]))
 
@@ -178,18 +190,20 @@ class PostgresTurnStore(TurnStore):
         columns = "bank_id, session_id, seq, role, created_at, text, data, message_id"
         values = "$1, $2, $3, $4, $5, $6, $7::jsonb, $8"
         # Oracle has no search_vector: its Oracle Text index reads ``text`` itself.
-        vector = None if conn.backend_type == "oracle" else _search_vector_sql("$9::text")
+        vector = None if _oracle(conn) else _search_vector_sql("$9::text")
         if vector:
             columns += ", search_vector"
             values += f", {vector}"
         # Client IDs are text even when they look like UUIDs. Match the ANY lookup below.
-        literal = OracleLiteralStr if conn.backend_type == "oracle" else str
+        literal = OracleLiteralStr if _oracle(conn) else str
+        lit_bank_id = literal(bank_id)
+        lit_session_id = literal(session_id)
         rows = []
         for t in turns:
             row = stored_turn(t, index_tool_output)
             args = (
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
                 t.seq,
                 t.role,
                 t.at,
@@ -203,8 +217,8 @@ class PostgresTurnStore(TurnStore):
     async def message_id_at(self, conn: Any, bank_id: str, session_id: str, seq: int) -> str | None:
         return await conn.fetchval(
             f"SELECT message_id FROM {fq_table('session_turns')} WHERE bank_id = $1 AND session_id = $2 AND seq = $3",
-            bank_id,
-            session_id,
+            _lit(conn, bank_id),
+            _lit(conn, session_id),
             seq,
         )
 
@@ -214,9 +228,9 @@ class PostgresTurnStore(TurnStore):
         rows = await conn.fetch(
             f"SELECT message_id FROM {fq_table('session_turns')} "
             "WHERE bank_id = $1 AND session_id = $2 AND message_id = ANY($3::text[])",
-            bank_id,
-            session_id,
-            [OracleLiteralStr(mid) for mid in message_ids] if conn.backend_type == "oracle" else message_ids,
+            _lit(conn, bank_id),
+            _lit(conn, session_id),
+            _lit_list(conn, message_ids),
         )
         return {r["message_id"] for r in rows}
 
@@ -224,13 +238,13 @@ class PostgresTurnStore(TurnStore):
         self, bank_id: str, session_id: str, *, from_seq: int, to_seq: int | None, limit: int
     ) -> list[SessionTurn]:
         backend = await self._backend()
-        args: list[Any] = [bank_id, session_id, from_seq]
-        upper = ""
-        if to_seq is not None:
-            args.append(to_seq)
-            upper = f" AND seq <= ${len(args)}"
-        args.append(limit)
         async with acquire_with_retry(backend) as conn:
+            args: list[Any] = [_lit(conn, bank_id), _lit(conn, session_id), from_seq]
+            upper = ""
+            if to_seq is not None:
+                args.append(to_seq)
+                upper = f" AND seq <= ${len(args)}"
+            args.append(limit)
             rows = await conn.fetch(
                 f"""
                 SELECT seq, role, created_at, text, data FROM {fq_table("session_turns")}
@@ -242,15 +256,17 @@ class PostgresTurnStore(TurnStore):
             return [_from_row(conn, r) for r in rows]
 
     async def search(self, bank_id: str, search: TurnSearch) -> TurnSearchResult:
+        if search.session_ids is not None and not search.session_ids:
+            return TurnSearchResult(hits=[], more=False)
         tokens = tokenize_query(search.query)
         if not tokens:
             return TurnSearchResult(hits=[], more=False)
         config = get_config()
         backend = await self._backend()
         async with acquire_with_retry(backend) as conn:
-            backend_type = conn.backend_type
+            backend_type = getattr(conn, "backend_type", "postgresql")
             dialect = create_sql_dialect(backend_type)
-            args: list[Any] = [bank_id]
+            args: list[Any] = [_lit(conn, bank_id)]
             ctes: list[str] = []
             if backend_type != "oracle" and config.text_search_extension == "native":
                 # Native ranks by BM25's IDF, as the knowledge passages do (knowledge/store.py,
@@ -296,8 +312,8 @@ class PostgresTurnStore(TurnStore):
                 )
                 order_by, match_filter = bm25.order_by, bm25.match_filter
             where = ""
-            if search.session_ids:
-                args.append(search.session_ids)
+            if search.session_ids is not None:
+                args.append(_lit_list(conn, search.session_ids))
                 where += f" AND t.session_id = ANY(${len(args)}::text[])"
             if search.start is not None:
                 args.append(search.start)
@@ -381,26 +397,30 @@ class PostgresTurnStore(TurnStore):
     async def drop_up_to(self, bank_id: str, session_id: str, seq: int, *, ids_kept: int) -> None:
         backend = await self._backend()
         async with acquire_with_retry(backend) as conn, conn.transaction():
+            lit_bank_id = _lit(conn, bank_id)
+            lit_session_id = _lit(conn, session_id)
             await conn.execute(
                 f"DELETE FROM {fq_table('session_turns')} WHERE bank_id = $1 AND session_id = $2 AND seq <= $3",
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
                 seq - ids_kept,
             )
             # A pg_search column is generated from ``text``; Oracle has none (see append).
-            vector = conn.backend_type != "oracle" and _search_vector_sql("text") is not None
+            vector = not _oracle(conn) and _search_vector_sql("text") is not None
             await conn.execute(
                 f"UPDATE {fq_table('session_turns')} SET role = '{DROPPED_ROLE}', text = NULL, data = '{{}}'"
                 + (", search_vector = NULL" if vector else "")
                 + f" WHERE bank_id = $1 AND session_id = $2 AND seq <= $3 AND role <> '{DROPPED_ROLE}'",
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
                 seq,
             )
 
     async def delete_session(self, conn: Any, bank_id: str, session_id: str) -> None:
         await conn.execute(
-            f"DELETE FROM {fq_table('session_turns')} WHERE bank_id = $1 AND session_id = $2", bank_id, session_id
+            f"DELETE FROM {fq_table('session_turns')} WHERE bank_id = $1 AND session_id = $2",
+            _lit(conn, bank_id),
+            _lit(conn, session_id),
         )
 
     async def bank_deleted(self, bank_id: str) -> None:
@@ -504,7 +524,7 @@ async def iter_store_turn_rows(store: TurnStore, conn_or_backend: Any, bank_id: 
     async with as_connection(conn_or_backend) as conn:
         sessions = await conn.fetch(
             f"SELECT session_id, settings FROM {fq_table('sessions')} WHERE bank_id = $1 ORDER BY session_id",
-            bank_id,
+            _lit(conn, bank_id),
         )
     for s in sessions:
         index_tool_output = SessionSettings.model_validate(_json(s["settings"]) or {}).index_tool_output
@@ -542,6 +562,9 @@ async def restore_store_turns(store: TurnStore, bank_id: str, rows: Iterable[dic
         for searchable, group in itertools.groupby(of_session, key=lambda r: r["text"] is not None):
             batch = [turn_from_stored(r["seq"], r["role"], r["created_at"], r["text"], _json(r["data"])) for r in group]
             for start in range(0, len(batch), _RESTORE_BATCH):
-                await store.append(
-                    None, bank_id, session_id, batch[start : start + _RESTORE_BATCH], index_tool_output=searchable
-                )
+                chunk = batch[start : start + _RESTORE_BATCH]
+                # External stores can retain an earlier batch even if the SQL import rolled back.
+                stored = await store.stored_ids(None, bank_id, session_id, [turn.id for turn in chunk])
+                fresh = [turn for turn in chunk if turn.id not in stored]
+                if fresh:
+                    await store.append(None, bank_id, session_id, fresh, index_tool_output=searchable)

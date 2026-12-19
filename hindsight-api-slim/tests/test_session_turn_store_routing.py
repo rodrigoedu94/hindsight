@@ -50,7 +50,7 @@ class MemoryTurnStore(TurnStore):
 
     async def stored_ids(self, conn: Any, bank_id: str, session_id: str, message_ids: list[str]) -> set[str]:
         self.calls.append("stored_ids")
-        return set()
+        return {t.id for t in self.turns.get((bank_id, session_id), []) if t.id in message_ids}
 
     async def message_id_at(self, conn: Any, bank_id: str, session_id: str, seq: int) -> str | None:
         self.calls.append("message_id_at")
@@ -135,6 +135,7 @@ async def test_an_exported_bank_imports_back_into_its_store_unchanged(stores):
     target = MemoryTurnStore()
     dropped = {**rows[0], "seq": 0, "role": DROPPED_ROLE, "text": None, "data": "{}"}
     await restore_store_turns(target, "own", [dropped, *rows])
+    await restore_store_turns(target, "own", rows)
 
     assert target.turns[("own", "s1")] == turns
     # The unsearchable tool output is appended unsearchable again; the id-only stub is not restored.

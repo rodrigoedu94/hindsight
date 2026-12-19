@@ -64,3 +64,118 @@ async def test_uuid_message_retry_preserves_the_id_and_turn_end(oracle_bank, req
             "retry",
         )
         assert row and (row["message_count"], row["turns_since_save"], row["last_turn_end"]) == (1, 1, message_id)
+
+
+@pytest.mark.asyncio
+async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from hindsight_api.engine import maintenance
+
+    engine, backend, bank = oracle_bank
+    past = datetime.now(timezone.utc) - timedelta(days=10)
+    cutoff = past + timedelta(days=3)
+    async with backend.acquire() as conn:
+        for sid, settings in [("saved", '{"document":true}'), ("off", '{"document":false}')]:
+            await conn.execute(
+                "INSERT INTO sessions (bank_id, session_id, document_id, settings, saved_seq) VALUES ($1,$2,$3,$4,1)",
+                bank,
+                sid,
+                f"doc-{sid}",
+                settings,
+            )
+            for seq in (1, 2, 3):
+                stamp = past if seq < 3 else datetime.now(timezone.utc)
+                await conn.execute(
+                    "INSERT INTO session_turns (bank_id, session_id, seq, role, created_at, message_id) "
+                    "VALUES ($1,$2,$3,'user',$4,$5)",
+                    bank,
+                    sid,
+                    seq,
+                    stamp,
+                    f"m{seq}",
+                )
+                await conn.execute(
+                    "INSERT INTO session_moments (bank_id, session_id, seq, at, record) VALUES ($1,$2,$3,$4,'{}')",
+                    bank,
+                    sid,
+                    seq,
+                    stamp,
+                )
+
+    monkeypatch.setattr(maintenance, "_RETENTION_BATCH_SIZE", 2)
+    loop = maintenance.MaintenanceLoop(engine)
+    await loop._purge_oracle_session_rows("session_turns", "created_at", cutoff)
+    await loop._purge_oracle_session_rows("session_moments", "at", cutoff)
+    async with backend.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT session_id, seq FROM session_turns WHERE bank_id=$1 ORDER BY session_id, seq", bank
+        )
+        assert [(row["session_id"], row["seq"]) for row in rows] == [("off", 3), ("saved", 2), ("saved", 3)]
+        rows = await conn.fetch("SELECT seq FROM session_moments WHERE bank_id=$1", bank)
+        assert [r["seq"] for r in rows] == [3, 3]
+
+
+@pytest.mark.asyncio
+async def test_uuid_model_pause_records_failure(oracle_bank):
+    from hindsight_api.engine.db.oracle import OracleLiteralStr
+
+    engine, backend, bank = oracle_bank
+    mid = str(uuid.uuid4())
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO mental_models (id,bank_id,subtype,name,description,source_query,content) "
+            "VALUES ($1,$2,'pinned','example','description','query','text')",
+            OracleLiteralStr(mid),
+            bank,
+        )
+    await engine._pause_automatic_refresh(bank, mid)
+    async with backend.acquire() as conn:
+        assert (
+            await conn.fetchval(
+                "SELECT last_refresh_failed_at FROM mental_models WHERE id=$1 AND bank_id=$2",
+                OracleLiteralStr(mid),
+                bank,
+            )
+            is not None
+        )
+
+
+@pytest.mark.asyncio
+async def test_large_oracle_session_turns_round_trip(oracle_bank):
+    from datetime import datetime, timezone
+
+    from hindsight_api.engine.sessions.models import ToolTurn, UserTurn
+
+    engine, backend, bank = oracle_bank
+    sid = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    text = "ação " * 10000
+    turns = [
+        UserTurn(id="m1", role="user", at=now, seq=1, content="short"),
+        UserTurn(id="m2", role="user", at=now, seq=2, content=text),
+        ToolTurn(id="m3", role="tool", at=now, seq=3, content=text, tool_call_id="c1"),
+    ]
+    async with backend.acquire() as conn, conn.transaction():
+        await engine.sessions.turns.append(conn, bank, sid, turns, index_tool_output=False)
+    page = await engine.sessions.turns.read(bank, sid, from_seq=1, to_seq=None, limit=10)
+    assert page == turns
+
+
+@pytest.mark.asyncio
+async def test_session_inherits_long_goals_across_run_numbers(oracle_bank):
+    from hindsight_api.engine.sessions.models import SessionSettings
+    from hindsight_api.engine.sessions.watch import WatchState
+
+    engine, backend, bank = oracle_bank
+    goal = "Check a new report in this folder. " * 150
+    old = WatchState(goal=goal + "20261218", set_aside=[17])
+    new = WatchState(goal=goal + "20261219")
+    async with backend.acquire() as conn:
+        await conn.execute(
+            "INSERT INTO sessions(bank_id, session_id, document_id, watch_state) VALUES ($1,'previous','doc',$2)",
+            bank,
+            old.model_dump_json(),
+        )
+        await engine.sessions._inherit(conn, bank, "current", SessionSettings(thoughts=True), new)
+    assert new.set_aside == [17]

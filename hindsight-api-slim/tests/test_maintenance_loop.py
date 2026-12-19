@@ -660,3 +660,22 @@ async def test_attachment_sweep_cadence_is_configurable(monkeypatch):
     await loop._tick()
     await loop._tick()
     loop._run_attachment_sweep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import hindsight_api.engine.maintenance as maintenance
+
+    cfg = _tick_cfg(enable_sessions=True, session_retention_days=7)
+    monkeypatch.setattr(maintenance, "_is_oracle", lambda: True)
+    monkeypatch.setattr(maintenance, "get_config", lambda: cfg)
+    loop = MaintenanceLoop(engine=None)
+    loop._run_oracle_session_retention = AsyncMock()
+    assert loop._any_job_enabled()
+    await loop._tick()
+    await loop._tick()
+    loop._run_oracle_session_retention.assert_awaited_once_with(cfg)
+    cfg.session_retention_days = 0
+    assert not loop._any_job_enabled()

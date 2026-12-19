@@ -1627,7 +1627,11 @@ def test_view_of_migration_covers_live_and_staged_passages():
     migration = _load_migration_module("ca438ab1e2d7_oracle_passage_views")
     with patch.object(migration, "op") as ddl:
         migration._oracle_upgrade()
-        assert ddl.execute.call_count == 2
+        assert ddl.execute.call_count == 3
+        grants = ddl.execute.call_args.args[0]
+        _assert_grantees_scoped_to_current_schema(grants, "INSERT")
+        for table in ("SESSIONS", "SESSION_TURNS", "SESSION_MOMENTS"):
+            assert f"'{table}'" in grants
         for table in ("kb_passages", "kb_staged_passages"):
             assert f"ALTER TABLE {table} ADD (view_of CLOB)" in str(ddl.execute.call_args_list)
 

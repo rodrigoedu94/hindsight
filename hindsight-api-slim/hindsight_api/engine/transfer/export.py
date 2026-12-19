@@ -460,6 +460,9 @@ _PAGED_ROW_KEYS = {
     "mental_model_history": "id",
     "sessions": "session_id",
 }
+#: Tables in ``_PAGED_ROW_KEYS`` whose key column is VARCHAR2 on Oracle (UUID-shaped keys must bind
+#: as literal text via ``OracleLiteralStr`` instead of RAW(16)).
+_TEXT_KEY_PAGED_TABLES = frozenset({"sessions"})
 #: Rows per page. Small, because one operation row carries its whole task payload.
 _ROW_PAGE = 100
 
@@ -489,13 +492,43 @@ async def _exportable_history_tables(conn_or_backend: Any, tables: tuple[str, ..
     return tuple(table for table in tables if table not in missing)
 
 
+async def _iter_text_key_row_pages(
+    conn_or_backend: Any, table: str, bank_id: str, key: str
+) -> AsyncIterator[list[dict]]:
+    """Keyset pagination for tables whose key column is VARCHAR2 on Oracle."""
+    lit_bank_id = OracleLiteralStr(bank_id)
+    after: str | None = None
+    while True:
+        args: list[Any] = [lit_bank_id]
+        bound = ""
+        if after is not None:
+            args.append(OracleLiteralStr(after))
+            bound = f" AND {key} > ${len(args)}"
+        args.append(_ROW_PAGE)
+        async with as_connection(conn_or_backend) as conn:
+            rows = await conn.fetch(
+                f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1{bound} ORDER BY {key} LIMIT ${len(args)}",
+                *args,
+            )
+        if rows:
+            yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
+        if len(rows) < _ROW_PAGE:
+            return
+        after = str(rows[-1][key])
+
+
 async def _iter_bank_row_pages(conn_or_backend: Any, table: str, bank_id: str) -> AsyncIterator[list[dict]]:
     """A paged table's rows, derived columns stripped, ``_ROW_PAGE`` at a time in key order."""
+    key = _PAGED_ROW_KEYS[table]
+    if table in _TEXT_KEY_PAGED_TABLES:
+        async for page in _iter_text_key_row_pages(conn_or_backend, table, bank_id, key):
+            yield page
+        return
     async for rows in iter_keyset_pages(
         conn_or_backend,
         f"SELECT * FROM {fq_table(table)} WHERE bank_id = $1",
         [OracleLiteralStr(bank_id)],
-        key=_PAGED_ROW_KEYS[table],
+        key=key,
         page_size=_ROW_PAGE,
     ):
         yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
@@ -516,12 +549,13 @@ async def _iter_session_seq_pages(conn_or_backend: Any, bank_id: str, table: str
     """The bank's session turns or moments, ``_ROW_PAGE`` at a time in (session, seq) order. Their key is two
     columns, which ``iter_keyset_pages`` does not page by; written out rather than with a row-value
     comparison, which Oracle lacks. ``search_vector`` is stripped: the target writes its own."""
+    lit_bank_id = OracleLiteralStr(bank_id)
     after: tuple[str, int] | None = None
     while True:
-        args: list[Any] = [bank_id]
+        args: list[Any] = [lit_bank_id]
         bound = ""
         if after is not None:
-            args += [after[0], after[1]]
+            args += [OracleLiteralStr(after[0]), after[1]]
             bound = " AND (session_id > $2 OR (session_id = $2 AND seq > $3))"
         args.append(_ROW_PAGE)
         async with as_connection(conn_or_backend) as conn:
@@ -534,7 +568,7 @@ async def _iter_session_seq_pages(conn_or_backend: Any, bank_id: str, table: str
             yield [{k: v for k, v in dict(row).items() if k not in _DERIVED_COLUMNS} for row in rows]
         if len(rows) < _ROW_PAGE:
             return
-        after = (rows[-1]["session_id"], int(rows[-1]["seq"]))
+        after = (str(rows[-1]["session_id"]), int(rows[-1]["seq"]))
 
 
 async def _load_pages(conn: Any, bank_id: str) -> list[TransferPage]:

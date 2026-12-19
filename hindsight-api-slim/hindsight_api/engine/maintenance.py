@@ -262,11 +262,8 @@ class MaintenanceLoop:
     def _any_job_enabled() -> bool:
         cfg = get_config()
         mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
-        # On Oracle, PG-only retention/reconcile/sweep routines are absent, but
-        # scheduled mental-model refresh (cron + failed-refresh cooldown recovery)
-        # runs directly against Oracle tables.
         if _is_oracle():
-            return mm_refresh_on
+            return mm_refresh_on or MaintenanceLoop._oracle_session_retention_enabled(cfg)
         return mm_refresh_on or MaintenanceLoop._pg_only_job_enabled(cfg)
 
     @staticmethod
@@ -350,8 +347,14 @@ class MaintenanceLoop:
     async def _tick(self) -> None:
         cfg = get_config()
         if _is_oracle():
-            # The only job on Oracle: the PG-only routines/tables behind the others are absent there.
             await self._tick_mm_refresh(cfg)
+            if self._oracle_session_retention_enabled(cfg):
+                await self._run_if_due(
+                    "retention",
+                    cfg.retention_sweep_interval_seconds,
+                    "session retention",
+                    lambda: self._run_oracle_session_retention(cfg),
+                )
             return
         await self._run_if_due(
             "retention", cfg.retention_sweep_interval_seconds, "retention", lambda: self._run_retention(cfg)
@@ -381,6 +384,53 @@ class MaintenanceLoop:
             logger.info(f"Maintenance: {name} took {time.monotonic() - start:.3f}s")
 
     # ── retention ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _oracle_session_retention_enabled(cfg: ConfigLike) -> bool:
+        return cfg.retention_sweep_interval_seconds > 0 and cfg.enable_sessions and cfg.session_retention_days > 0
+
+    async def _run_oracle_session_retention(self, cfg: ConfigLike) -> None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=cfg.session_retention_days)
+        tenants = await self._engine._tenant_extension.list_tenants()
+        for schema in dict.fromkeys([cfg.database_schema, *(t.schema for t in tenants)]):
+            token = _current_schema.set(schema)
+            try:
+                for table, column in (("session_moments", "at"), ("session_turns", "created_at")):
+                    await self._purge_oracle_session_rows(table, column, cutoff)
+            except Exception:
+                logger.exception("Session retention failed for Oracle schema %s", schema)
+            finally:
+                _current_schema.reset(token)
+
+    async def _purge_oracle_session_rows(self, table: str, column: str, cutoff: datetime) -> None:
+        # Lock only the rows claimed by this worker. The transaction keeps their ROWIDs stable.
+        guard = ""
+        if table == "session_turns":
+            guard = (
+                f" AND EXISTS (SELECT 1 FROM {fq_table('sessions')} s"
+                " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
+                " AND (x.seq <= s.saved_seq OR JSON_VALUE(s.settings, '$.document') = 'false'))"
+            )
+        name = fq_table(table)
+        limit = min(1000, _RETENTION_BATCH_SIZE)
+        for batch in range(_RETENTION_MAX_BATCHES):
+            if self._stop.is_set():
+                return
+            if batch:
+                await asyncio.sleep(_RETENTION_BATCH_PAUSE_SECONDS)
+            async with acquire_with_retry(self._engine._backend, max_retries=1) as conn, conn.transaction():
+                rows = await conn.fetch(
+                    f"SELECT ROWIDTOCHAR(x.ROWID) AS rid FROM {name} x"
+                    f" WHERE x.{column} < $1{guard} AND ROWNUM <= $2 FOR UPDATE SKIP LOCKED",
+                    cutoff,
+                    limit,
+                )
+                if rows:
+                    await conn.execute(
+                        f"DELETE FROM {name} WHERE ROWID = ANY($1::text[])", [row["rid"] for row in rows]
+                    )
+            if len(rows) < limit:
+                return
 
     async def _run_retention(self, cfg: ConfigLike) -> None:
         # Retention days are static server-level config, so one global cutoff

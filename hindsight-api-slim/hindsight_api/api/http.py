@@ -8258,7 +8258,16 @@ def _register_routes(app: FastAPI):
         try:
             return await app.state.memory.sessions.search(
                 bank_id,
-                TurnSearch(query=q, limit=limit, session_ids=session_ids, start=start_date, end=end_date, role=role),
+                TurnSearch(
+                    query=q,
+                    limit=limit,
+                    session_ids=session_ids,
+                    start=start_date.replace(tzinfo=timezone.utc)
+                    if start_date and start_date.tzinfo is None
+                    else start_date,
+                    end=end_date.replace(tzinfo=timezone.utc) if end_date and end_date.tzinfo is None else end_date,
+                    role=role,
+                ),
                 request_context=request_context,
             )
         except OperationValidationError as e:
@@ -8280,7 +8289,7 @@ def _register_routes(app: FastAPI):
     )
     async def api_get_session(
         bank_id: str,
-        session_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
         request_context: RequestContext = Depends(get_request_context),
     ):
         try:
@@ -8307,7 +8316,7 @@ def _register_routes(app: FastAPI):
     )
     async def api_list_session_turns(
         bank_id: str,
-        session_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
         from_seq: int = Query(default=1, ge=1, description="The first turn to return."),
         to_seq: int | None = Query(default=None, ge=1, description="The last turn to return."),
         limit: Annotated[
@@ -8340,7 +8349,7 @@ def _register_routes(app: FastAPI):
     )
     async def api_update_session(
         bank_id: str,
-        session_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
         request: SessionUpdateRequest = Body(...),
         request_context: RequestContext = Depends(get_request_context),
     ):
@@ -8367,7 +8376,7 @@ def _register_routes(app: FastAPI):
     )
     async def api_delete_session(
         bank_id: str,
-        session_id: str,
+        session_id: str = FastAPIPath(min_length=1, max_length=256),
         request_context: RequestContext = Depends(get_request_context),
     ):
         try:

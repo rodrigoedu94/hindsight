@@ -286,6 +286,14 @@ def _oracle(conn: Any) -> bool:
     return getattr(conn, "backend_type", "postgresql") == "oracle"
 
 
+def _lit(conn: Any, value: str) -> str:
+    return OracleLiteralStr(value) if _oracle(conn) else value
+
+
+def _lit_opt(conn: Any, value: str | None) -> str | None:
+    return OracleLiteralStr(value) if _oracle(conn) and value is not None else value
+
+
 VERDICTS: tuple[str, ...] = get_args(Verdict)
 
 
@@ -403,10 +411,12 @@ async def _add_moments(
     Needs the session row locked (it serializes the numbering)."""
     if not records:
         return
+    lit_bank_id = _lit(conn, bank_id)
+    lit_session_id = _lit(conn, session_id)
     last = await conn.fetchval(
         f"SELECT MAX(seq) FROM {fq_table('session_moments')} WHERE bank_id = $1 AND session_id = $2",
-        bank_id,
-        session_id,
+        lit_bank_id,
+        lit_session_id,
     )
     for i, record in enumerate(records):
         n = note if i == len(records) - 1 else None
@@ -416,8 +426,8 @@ async def _add_moments(
                 (bank_id, session_id, seq, at, thought_seq, thought_number, record, thought)
             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)
             """,
-            bank_id,
-            session_id,
+            lit_bank_id,
+            lit_session_id,
             int(last or 0) + i + 1,
             record.at,
             n.seq if n else None,
@@ -436,8 +446,8 @@ async def _thoughts(
         SELECT thought FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 AND thought_seq > $3 ORDER BY thought_seq{" FOR UPDATE" if lock else ""}
         """,
-        bank_id,
-        session_id,
+        _lit(conn, bank_id),
+        _lit(conn, session_id),
         after,
     )
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
@@ -451,8 +461,8 @@ async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: date
         SELECT thought FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 AND thought_seq IS NOT NULL AND at >= $3 ORDER BY thought_seq
         """,
-        bank_id,
-        session_id,
+        _lit(conn, bank_id),
+        _lit(conn, session_id),
         since,
     )
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
@@ -466,23 +476,25 @@ async def _thoughts_numbered(
         return []
     marks = ", ".join(f"${i + 2}" for i in range(len(numbers)))
     where = f"bank_id = $1 AND thought_number IN ({marks})"
-    args: list[Any] = [bank_id, *numbers]
+    args: list[Any] = [_lit(conn, bank_id), *numbers]
     if session_id is not None:
-        args.append(session_id)
+        args.append(_lit(conn, session_id))
         where += f" AND session_id = ${len(args)}"
     rows = await conn.fetch(f"SELECT thought FROM {fq_table('session_moments')} WHERE {where}", *args)
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
 
 
 async def _save_thoughts(conn: Any, bank_id: str, session_id: str, notes: list[ThoughtLog]) -> None:
+    lit_bank_id = _lit(conn, bank_id)
+    lit_session_id = _lit(conn, session_id)
     for n in notes:
         await conn.execute(
             f"""
             UPDATE {fq_table("session_moments")} SET thought = $4::jsonb
             WHERE bank_id = $1 AND session_id = $2 AND thought_seq = $3
             """,
-            bank_id,
-            session_id,
+            lit_bank_id,
+            lit_session_id,
             n.seq,
             _json_of(n),
         )
@@ -495,8 +507,8 @@ async def _recent_moments(conn: Any, bank_id: str, session_id: str) -> list[Mome
         SELECT record FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 ORDER BY seq DESC LIMIT {RECENT_CHECKS}
         """,
-        bank_id,
-        session_id,
+        _lit(conn, bank_id),
+        _lit(conn, session_id),
     )
     return [MomentRecord.model_validate(conn.parse_json(r["record"])) for r in reversed(rows)]
 
@@ -612,6 +624,11 @@ class SessionService:
         defaults = await self._defaults(bank_id, request_context)
 
         async def _write(conn: Any) -> _Appended:
+            lit_bank_id = _lit(conn, bank_id)
+            lit_session_id = _lit(conn, session_id)
+            lit_document_id = _lit(
+                conn, opts.document_id if opts and opts.document_id else default_document_id(session_id)
+            )
             # Create on first sight, then lock: concurrent first appends both insert-or-skip,
             # and the row lock serializes everything after (the turns' seq, the watcher state).
             await conn.execute(
@@ -621,9 +638,9 @@ class SessionService:
                 VALUES ($1, $2, $3, $4::jsonb, $5::jsonb)
                 ON CONFLICT DO NOTHING
                 """,
-                bank_id,
-                session_id,
-                (opts.document_id if opts and opts.document_id else default_document_id(session_id)),
+                lit_bank_id,
+                lit_session_id,
+                lit_document_id,
                 _settings_of(opts, None, defaults).model_dump_json(),
                 json.dumps(opts.metadata if opts and opts.metadata else {}),
             )
@@ -635,8 +652,8 @@ class SessionService:
                 WHERE bank_id = $1 AND session_id = $2
                 FOR UPDATE
                 """,
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
             )
             settings = _settings_of(opts, conn.parse_json(row["settings"]))
             metadata = {
@@ -725,8 +742,8 @@ class SessionService:
                     updated_at = now()
                 WHERE bank_id = $1 AND session_id = $2
                 """,
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
                 state.model_dump_json(),
                 settings.model_dump_json(),
                 json.dumps(metadata),
@@ -741,10 +758,10 @@ class SessionService:
                 acked,
                 json.dumps(verdicts),
                 turns_since_save,
-                OracleLiteralStr(last_turn_end) if _oracle(conn) and last_turn_end is not None else last_turn_end,
+                _lit_opt(conn, last_turn_end),
                 # An int compared to 1, not a bare bool bind: Oracle's CASE WHEN takes a condition.
                 1 if state.pending is not None else 0,
-                state.request_file or None,
+                _lit_opt(conn, state.request_file or None),
             )
             if passed:
                 await self._record(
@@ -841,10 +858,13 @@ class SessionService:
         if not settings.thoughts or state.inherited or len(state.goal) < INHERIT_MIN_GOAL_CHARS:
             return
         state.inherited = True
-        # Numbers out of both sides. Oracle's REGEXP_REPLACE replaces every match by default and
-        # takes a position, not flags, as its fourth argument.
-        flags = "" if _oracle(conn) else ", 'g'"
+        # Numbers out of both sides. On Oracle, JSON_VALUE(... RETURNING CLOB) and REGEXP_REPLACE
+        # on it yield CLOBs, which cannot be compared with `=`.
         goal = _json_text(conn, "watch_state", "goal")
+        if _oracle(conn):
+            goal_match = f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
+        else:
+            goal_match = f"regexp_replace({goal}, '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
         earlier = await conn.fetch(
             f"""
             SELECT {_json_part(conn, "watch_state", "set_aside")} AS set_aside,
@@ -852,11 +872,11 @@ class SessionService:
                    {_json_text(conn, "verdicts", "used")} AS used
             FROM {fq_table("sessions")}
             WHERE bank_id = $1 AND session_id <> $2
-              AND regexp_replace({goal}, '[0-9]+', '#'{flags}) = regexp_replace($3, '[0-9]+', '#'{flags})
+              AND {goal_match}
             ORDER BY updated_at DESC LIMIT 5
             """,
-            bank_id,
-            session_id,
+            _lit(conn, bank_id),
+            _lit(conn, session_id),
             state.goal,
         )
         taken = [t for r in earlier if not int(r["used"] or 0) for t in (conn.parse_json(r["set_aside"]) or [])]
@@ -872,14 +892,16 @@ class SessionService:
         out for the first time or the ack moves, and a session that does not exist yet is not created."""
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
+            lit_bank_id = _lit(conn, bank_id)
+            lit_session_id = _lit(conn, session_id)
             row = await conn.fetchrow(
                 f"""
                 SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
                        checking_since
                 FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2
                 """,
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
             )
             if row is None:
                 return SessionAppendResponse(thoughts=[], checking=False)
@@ -887,6 +909,19 @@ class SessionService:
             notes = await _thoughts(conn, bank_id, session_id, after=acked)
             if acked != int(row["acked_thought"]) or any(n.delivered_at is None for n in notes):
                 async with conn.transaction():
+                    # Lock the session row before session_moments to match append()'s lock order.
+                    row = await conn.fetchrow(
+                        f"""
+                        SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
+                               checking_since
+                        FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
+                        """,
+                        lit_bank_id,
+                        lit_session_id,
+                    )
+                    if row is None:
+                        return SessionAppendResponse(thoughts=[], checking=False)
+                    acked = max(int(row["acked_thought"]), ack or 0)
                     notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True)
                     handed = [n for n in notes if n.delivered_at is None]
                     at = _now()
@@ -898,8 +933,8 @@ class SessionService:
                         UPDATE {fq_table("sessions")} SET acked_thought = GREATEST(acked_thought, $3)
                         WHERE bank_id = $1 AND session_id = $2
                         """,
-                        bank_id,
-                        session_id,
+                        lit_bank_id,
+                        lit_session_id,
                         acked,
                     )
             settings = _settings_of(None, conn.parse_json(row["settings"]))
@@ -953,8 +988,8 @@ class SessionService:
                 WHERE bank_id = $1 AND operation_type = '{SYNC_TASK}' AND status = 'pending'
                   AND task_payload->>'session_id' = $2 AND next_retry_at IS NOT NULL
                 """,
-                bank_id,
-                session_id,
+                _lit(conn, bank_id),
+                _lit(conn, session_id),
             )
 
     @staticmethod
@@ -999,14 +1034,16 @@ class SessionService:
             # Take the moment under the session's lock; the slow part runs without it.
             async with acquire_with_retry(backend) as conn:
                 async with conn.transaction():
+                    lit_bank_id = _lit(conn, bank_id)
+                    lit_session_id = _lit(conn, session_id)
                     row = await conn.fetchrow(
                         f"""
                         SELECT watch_state, request_file, pending_since, last_event_at, now() AS db_now
                         FROM {fq_table("sessions")}
                         WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                         """,
-                        bank_id,
-                        session_id,
+                        lit_bank_id,
+                        lit_session_id,
                     )
                     if row is None:
                         return
@@ -1025,8 +1062,8 @@ class SessionService:
                         SET watch_state = $3::jsonb, checking_since = $4, pending_since = NULL
                         WHERE bank_id = $1 AND session_id = $2
                         """,
-                        bank_id,
-                        session_id,
+                        lit_bank_id,
+                        lit_session_id,
                         state.model_dump_json(),
                         _now() if moment and not skip else None,
                     )
@@ -1077,18 +1114,20 @@ class SessionService:
         session_moments (``note`` on the last). Needs the session row locked."""
         # Read, change, write back on the locked row, in Python: it was one UPDATE merging the counts
         # with jsonb_each_text / jsonb_object_agg, which only Postgres has.
+        lit_bank_id = _lit(conn, bank_id)
+        lit_session_id = _lit(conn, session_id)
         raw = await conn.fetchval(
             f"SELECT outcomes FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
-            bank_id,
-            session_id,
+            lit_bank_id,
+            lit_session_id,
         )
         outcomes: dict[str, int] = conn.parse_json(raw) or {}
         for r in records:
             outcomes[r.outcome] = outcomes.get(r.outcome, 0) + 1
         await conn.execute(
             f"UPDATE {fq_table('sessions')} SET outcomes = $3::jsonb WHERE bank_id = $1 AND session_id = $2",
-            bank_id,
-            session_id,
+            lit_bank_id,
+            lit_session_id,
             json.dumps(outcomes),
         )
         await _add_moments(conn, bank_id, session_id, records, note)
@@ -1220,13 +1259,15 @@ class SessionService:
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
+                lit_bank_id = _lit(conn, bank_id)
+                lit_session_id = _lit(conn, session_id)
                 row = await conn.fetchrow(
                     f"""
                     SELECT watch_state, thought_count FROM {fq_table("sessions")}
                     WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 if row is None:
                     return
@@ -1253,12 +1294,12 @@ class SessionService:
                     # ponytail: deleting the session that holds the highest number lets it be given
                     # again; keep a counter on the bank if numbers must never repeat.
                     await conn.fetchval(
-                        f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", bank_id
+                        f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", lit_bank_id
                     )
                     number = int(
                         await conn.fetchval(
                             f"SELECT COALESCE(MAX(last_thought_number), 0) + 1 FROM {fq_table('sessions')} WHERE bank_id = $1",
-                            bank_id,
+                            lit_bank_id,
                         )
                     )
                     record.thought_number = number
@@ -1294,8 +1335,8 @@ class SessionService:
                         updated_at = now()
                     WHERE bank_id = $1 AND session_id = $2
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                     state.model_dump_json(),
                     1 if number else 0,
                     number,
@@ -1321,8 +1362,8 @@ class SessionService:
             async with acquire_with_retry(backend) as conn:
                 own = await conn.fetchval(
                     f"SELECT document_id FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
-                    bank_id,
-                    session_id,
+                    _lit(conn, bank_id),
+                    _lit(conn, session_id),
                 )
             if not own:
                 return False
@@ -1435,14 +1476,16 @@ class SessionService:
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
+                lit_bank_id = _lit(conn, bank_id)
+                lit_session_id = _lit(conn, session_id)
                 row = await conn.fetchrow(
                     f"""
                     SELECT document_id, settings, metadata, created_at, saved_seq, last_seq, save_plan,
                            turns_since_save, last_event_at, now() AS db_now
                     FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 if row is None:
                     return None
@@ -1467,8 +1510,8 @@ class SessionService:
                     )
                     await conn.execute(
                         f"UPDATE {fq_table('sessions')} SET save_plan = $3::jsonb WHERE bank_id = $1 AND session_id = $2",
-                        bank_id,
-                        session_id,
+                        lit_bank_id,
+                        lit_session_id,
                         plan.model_dump_json(),
                     )
             metadata = conn.parse_json(row["metadata"]) or {}
@@ -1511,13 +1554,15 @@ class SessionService:
             )
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
+                lit_bank_id = _lit(conn, bank_id)
+                lit_session_id = _lit(conn, session_id)
                 current = await conn.fetchrow(
                     f"""
                     SELECT save_plan, last_seq, settings FROM {fq_table("sessions")}
                     WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 stored = conn.parse_json(current["save_plan"]) if current else None
                 if not stored or SavePlan.model_validate(stored).operation_id != plan.operation_id:
@@ -1528,8 +1573,8 @@ class SessionService:
                     SET saved_seq = $3, turns_since_save = 0, save_plan = NULL
                     WHERE bank_id = $1 AND session_id = $2
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                     plan.to_seq,
                 )
                 # Turns left after the plan (a save capped at SAVE_MAX_TURNS, or turns that came during
@@ -1591,8 +1636,8 @@ class SessionService:
                         WHERE t.bank_id = $1 AND t.session_id = $2 AND t.seq = s.last_seq) AS last_id
                 FROM {fq_table("sessions")} s WHERE bank_id = $1 AND session_id = $2
                 """,
-                bank_id,
-                session_id,
+                _lit(conn, bank_id),
+                _lit(conn, session_id),
             )
             if r is None:
                 raise SessionNotFoundError(session_id)
@@ -1614,7 +1659,9 @@ class SessionService:
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
             found = await conn.fetchval(
-                f"SELECT 1 FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2", bank_id, session_id
+                f"SELECT 1 FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
+                _lit(conn, bank_id),
+                _lit(conn, session_id),
             )
         if found is None:
             raise SessionNotFoundError(session_id)
@@ -1654,11 +1701,13 @@ class SessionService:
         await self._authorize(bank_id, request_context, write=BankWriteOperation.UPDATE_SESSION)
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
+            lit_bank_id = _lit(conn, bank_id)
+            lit_session_id = _lit(conn, session_id)
             async with conn.transaction():
                 raw = await conn.fetchval(
                     f"SELECT settings FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2 FOR UPDATE",
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 if raw is None:
                     raise SessionNotFoundError(session_id)
@@ -1668,14 +1717,14 @@ class SessionService:
                     UPDATE {fq_table("sessions")} SET settings = $3::jsonb, updated_at = now()
                     WHERE bank_id = $1 AND session_id = $2
                     """,
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                     settings.model_dump_json(),
                 )
             r = await conn.fetchrow(
                 f"SELECT {self._summary_columns(conn)} FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
-                bank_id,
-                session_id,
+                lit_bank_id,
+                lit_session_id,
             )
             summary = self._summary(conn, r)
         if settings.document and summary.unsaved_turn_count:
@@ -1721,6 +1770,7 @@ class SessionService:
             args.append(end)
             where += f" AND updated_at < ${len(args)}"
         async with acquire_with_retry(backend) as conn:
+            bind_args = [_lit(conn, bank_id), *args[1:]]
             # One pass over the matched sessions: their count and what their thoughts add up to.
             verdict = (
                 (lambda v: f"COALESCE(SUM(JSON_VALUE(verdicts, '$.{v}' RETURNING NUMBER)), 0)")
@@ -1731,7 +1781,7 @@ class SessionService:
                 "SELECT COUNT(*) AS n, COALESCE(SUM(thought_count), 0) AS thoughts, "
                 + ", ".join(f"{verdict(v)} AS {v}" for v in VERDICTS)
                 + f" FROM {fq_table('sessions')} WHERE {where}",
-                *args,
+                *bind_args,
             )
             total = int(agg["n"])
             totals = SessionTotals(
@@ -1740,9 +1790,9 @@ class SessionService:
             rows = await conn.fetch(
                 f"""
                 SELECT {self._summary_columns(conn)} FROM {fq_table("sessions")} WHERE {where}
-                ORDER BY updated_at DESC LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}
+                ORDER BY updated_at DESC LIMIT ${len(bind_args) + 1} OFFSET ${len(bind_args) + 2}
                 """,
-                *args,
+                *bind_args,
                 limit,
                 offset,
             )
@@ -1761,14 +1811,18 @@ class SessionService:
         # over its old turns (a key clash), and the turn delete after it wiped the new ones. Turns
         # left without a session row are deleted too, before the 404.
         async with acquire_with_retry(backend) as conn:
+            lit_bank_id = _lit(conn, bank_id)
+            lit_session_id = _lit(conn, session_id)
             async with conn.transaction():
                 status = await conn.execute(
-                    f"DELETE FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2", bank_id, session_id
+                    f"DELETE FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 await conn.execute(
                     f"DELETE FROM {fq_table('session_moments')} WHERE bank_id = $1 AND session_id = $2",
-                    bank_id,
-                    session_id,
+                    lit_bank_id,
+                    lit_session_id,
                 )
                 await self.turns.delete_session(conn, bank_id, session_id)
         if status.endswith(" 0"):
