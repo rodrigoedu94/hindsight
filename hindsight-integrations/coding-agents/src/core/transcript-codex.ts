@@ -182,6 +182,11 @@ export function commandText(command: unknown): string {
 }
 
 /** MCP tools are named `mcp__<server>__<tool>`, as in Claude transcripts. */
+export function mcpToolName({ server, tool }: { server?: unknown; tool?: unknown }): string {
+  if (typeof tool !== "string" || !tool) return "";
+  return typeof server === "string" && server ? `mcp__${server}__${tool}` : tool;
+}
+
 function toolItemTurn(
   item: NonNullable<Payload["item"]>
 ): { role: string; content: string } | undefined {
@@ -189,12 +194,8 @@ function toolItemTurn(
   // ran was never said (#6633). Not `!== "completed"`: some items carry no status at all.
   const undelivered = item.status === "failed" || item.status === "declined";
   if (item.type === "McpToolCall") {
-    if (typeof item.tool !== "string" || !item.tool) return undefined;
-    const name =
-      typeof item.server === "string" && item.server
-        ? `mcp__${item.server}__${item.tool}`
-        : item.tool;
-    return toolTurn(name, parseArgs(item.arguments), undelivered);
+    const name = mcpToolName(item);
+    return name ? toolTurn(name, parseArgs(item.arguments), undelivered) : undefined;
   }
   const command = commandText(item.command).trim();
   return command ? toolTurn("exec_command", { command }, undelivered) : undefined;

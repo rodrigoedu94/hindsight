@@ -27,7 +27,18 @@ function output(output: string) {
   return { type: "response_item", payload: { type: "function_call_output", call_id: "c", output } };
 }
 
-describe("Codex replies delivered through exec_command", () => {
+function mcp(arguments_: unknown, extra: Record<string, unknown> = {}) {
+  return completed(undefined, {
+    type: "McpToolCall",
+    server: "chat",
+    tool: "reply",
+    arguments: arguments_,
+    result: { content: [{ type: "text", text: "receipt" }] },
+    ...extra,
+  });
+}
+
+describe("Codex replies delivered through tools", () => {
   let dir: string;
   beforeEach(() => {
     dir = mkdtempSync(join(tmpdir(), "codex-reply-"));
@@ -71,6 +82,58 @@ describe("Codex replies delivered through exec_command", () => {
   }
 
   it.each([true, false])(
+    "saves completed MCP replies once with sendTools=%s",
+    async (sendTools) => {
+      setKeptToolInputs({ mcp__chat__reply: "text" });
+      const { add, sync, messages, prose } = session(sendTools);
+      const text = "x".repeat(2400) + " the answer";
+      add(mcp({ text }));
+      add(mcp(JSON.stringify({ text: "second" }), { id: "next" }));
+      await sync();
+      await sync(true);
+      expect(prose().map((m) => [m.content, m.timestamp])).toEqual([
+        [text, timestamp],
+        ["second", timestamp],
+      ]);
+      if (sendTools) {
+        expect(messages()[0].tool_calls?.[0].function.name).toBe("mcp__chat__reply");
+        expect(messages()[1]).toMatchObject({
+          role: "tool",
+          tool_call_id: "c",
+          content: "receipt",
+        });
+      } else expect(messages()).toEqual(prose());
+    }
+  );
+
+  it.each([
+    { status: "failed" },
+    { status: "declined" },
+    { error: "timeout" },
+    { result: { isError: true } },
+  ])("keeps an unsuccessful MCP call only as a failed action (%j)", async (extra) => {
+    setKeptToolInputs({ mcp__chat__reply: "text" });
+    const { add, sync, messages, prose } = session();
+    add(mcp({ text: "not delivered" }, extra));
+    await sync();
+    expect(prose()).toEqual([]);
+    expect(messages()[1]).toMatchObject({ role: "tool", is_error: true });
+  });
+
+  it("distinguishes servers and drops the code-mode wrapper for an unconfigured MCP action", async () => {
+    setKeptToolInputs({ mcp__other__reply: "text" });
+    const { add, sync, messages, prose } = session();
+    add({
+      type: "response_item",
+      payload: { type: "custom_tool_call", name: "exec", input: "wrapper" },
+    });
+    add(mcp({ text: "private" }));
+    await sync();
+    expect(messages().map((m) => m.role)).toEqual(["assistant", "tool"]);
+    expect(prose()).toEqual([]);
+  });
+
+  it.each([true, false])(
     "keeps the original reply and its time with sendTools=%s",
     async (sendTools) => {
       const { add, sync, prose, messages } = session(sendTools);
@@ -102,6 +165,32 @@ describe("Codex replies delivered through exec_command", () => {
     await sync();
     expect(prose()).toEqual([]);
     expect(messages()[1]).toMatchObject({ role: "tool", is_error: true });
+  });
+
+  it.each([false, true])("settles a plain MCP call across reads (isError=%s)", async (isError) => {
+    setKeptToolInputs({ mcp__chat__reply: "text" });
+    const { add, sync, prose } = session(false);
+    add({
+      type: "response_item",
+      timestamp,
+      payload: {
+        type: "function_call",
+        name: "mcp__chat__reply",
+        call_id: "c",
+        arguments: JSON.stringify({ text: "reply" }),
+      },
+    });
+    await sync();
+    expect(prose()).toEqual([]);
+    add({
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: "c", output: { isError } },
+    });
+    await sync();
+    expect(prose().map((m) => m.content)).toEqual(isError ? [] : ["reply"]);
+    add(mcp({ text: "reply" }, { result: { isError } }));
+    await sync(true);
+    expect(prose().map((m) => m.content)).toEqual(isError ? [] : ["reply"]);
   });
 
   it("does not expose unrelated commands, unconfigured inputs or output as replies", async () => {

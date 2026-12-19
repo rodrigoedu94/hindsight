@@ -164,8 +164,8 @@ export function setKeptToolInputs(rules: Record<string, KeptToolInput>): void {
   );
 }
 
-export function hasKeptToolInput(tool: { name: string }): boolean {
-  return keptToolInputs.has(tool.name);
+export function hasKeptToolInput(tool?: { name: string }): boolean {
+  return tool ? keptToolInputs.has(tool.name) : keptToolInputs.size > 0;
 }
 
 /** The text a kept tool call delivered to the user, or "" when the call is not one the user named. */
@@ -206,6 +206,11 @@ export function toolTurn(
 /** Larger than TOOL_TEXT_CAP: an agent's progress note grows to ~5KB over a run (CL-Bench, 15
  *  questions), and cutting it at 2KB drops the newest lessons, which it appends at the end. */
 const MEMORY_NOTE_CAP = 8000;
+
+export function sessionMemoryNote(input: unknown): string {
+  if (!retainActions) return "";
+  return truncate(stripInjectedMemory(memoryNoteText(input)).trim(), MEMORY_NOTE_CAP);
+}
 
 /** A file under a `memory/` or `memories/` folder, or a `MEMORY.md`: where an agent keeps the
  *  notes it writes for its future self (Claude Code's auto memory, Anthropic's memory protocol). */

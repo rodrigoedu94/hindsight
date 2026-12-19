@@ -4,8 +4,8 @@ import { commandText, parseArgs } from "./transcript-codex";
 import { hasKeptToolInput, keptToolText } from "./transcript-util";
 
 type RecordData = Record<string, unknown>;
+const inputTypes = new Set(["function_call", "custom_tool_call"]);
 const outputTypes = new Set(["function_call_output", "custom_tool_call_output"]);
-const commandRule = { name: "exec_command" };
 const rejected = new Set(["declined", "failed", "cancelled", "canceled", "aborted", "interrupted"]);
 
 export function commandFailed(item: RecordData): boolean {
@@ -32,16 +32,29 @@ interface Line {
 type CommandState = number | "settled";
 export type PendingCodexCommands = [callId: string, state: CommandState][];
 
-function directReply(payload: RecordData): string {
-  const args = parseArgs(payload.arguments ?? payload.input);
-  if (!args || typeof args !== "object") return "";
-  const input = args as RecordData;
+function commandReply(input: RecordData): string {
   const command = commandText(input.cmd ?? input.command);
   return keptToolText("exec_command", { ...input, command });
 }
 
+function directReply(payload: RecordData): string {
+  const { name } = payload;
+  if (typeof name !== "string" || !hasKeptToolInput({ name })) return "";
+  const args = parseArgs(payload.arguments ?? payload.input);
+  if (!args || typeof args !== "object") return "";
+  return name === "exec_command" ? commandReply(args as RecordData) : keptToolText(name, args);
+}
+
+function reportedError(response: RecordData | undefined): boolean {
+  return response?.isError === true || response?.is_error === true;
+}
+
+export function mcpFailed(item: RecordData, result: unknown): boolean {
+  return commandFailed(item) || !!item.error || reportedError(result as RecordData | undefined);
+}
+
 function resultFailed(payload: RecordData): boolean {
-  if (commandFailed(payload)) return true;
+  if (mcpFailed(payload, payload.output)) return true;
   // Only the command runner's envelope reports its exit status. Output can quote another run.
   const header = String(payload.output ?? "").split(/\r?\nOutput:/, 1)[0];
   const exit = /^(?:Process exited with code |Exit code:\s*)(-?\d+)\s*$/m.exec(header);
@@ -52,13 +65,13 @@ function responseDelivery(p: RecordData, id: string): Delivery | undefined {
   if (outputTypes.has(String(p.type))) {
     return { id, kind: "result", failed: resultFailed(p) };
   }
-  if (p.name !== "exec_command" || commandFailed(p)) return;
+  if (!inputTypes.has(String(p.type)) || commandFailed(p)) return;
   const content = directReply(p);
   if (content) return { id, kind: "call", content };
 }
 
 export function codexDelivery(source: Source, line: RecordData, at: number): Delivery | undefined {
-  if (source.harness !== "codex" || !hasKeptToolInput(commandRule)) return;
+  if (source.harness !== "codex" || !hasKeptToolInput()) return;
   return deliveryOf(line, at);
 }
 
@@ -170,7 +183,7 @@ export function addCodexToolMessages(
   previous?: PendingCodexCommands
 ): PendingCodexCommands | undefined {
   if (!source.transcriptPath) return previous;
-  if (!hasKeptToolInput(commandRule)) return;
+  if (!hasKeptToolInput()) return;
   const replies = new CommandReplies(source.transcriptPath, previous);
   const completed = completedCalls(lines, replies.commands);
   for (const line of lines) {

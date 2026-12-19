@@ -10,9 +10,15 @@
  * is never saved.
  */
 import { queuedPrompt, unwrapChannel } from "./transcript";
-import { commandText, fallbackUserText, isPrivateMessage, parseArgs } from "./transcript-codex";
+import {
+  commandText,
+  fallbackUserText,
+  isPrivateMessage,
+  mcpToolName,
+  parseArgs,
+} from "./transcript-codex";
 import { keptToolText, stripInjectedMemory } from "./transcript-util";
-import { commandFailed, responseCallId } from "./session-codex-tools";
+import { commandFailed, mcpFailed, responseCallId } from "./session-codex-tools";
 
 /** One message of a session append. */
 export interface SessionMessage {
@@ -246,43 +252,70 @@ const codexItems: EventsOf = (line, offset) => {
   return codexToolItem(item, offset);
 };
 
+function completedMcpTool(item: Record<string, unknown>) {
+  const name = mcpToolName(item);
+  if (!name) return;
+  const input = parseArgs(item.arguments);
+  const result = item.result as { content?: unknown } | undefined;
+  const failed = mcpFailed(item, result);
+  return {
+    name,
+    input: compactInput(input),
+    output: textOf(result?.content),
+    failed,
+    reply: failed ? "" : keptToolText(name, input),
+  };
+}
+
+function completedTool(item: Record<string, unknown>) {
+  switch (item.type) {
+    case "McpToolCall":
+      return completedMcpTool(item);
+    case "CommandExecution": {
+      const command = commandText(item.cmd ?? item.command);
+      const failed = commandFailed(item);
+      return {
+        name: "Bash",
+        input: { command },
+        output: item.aggregated_output ?? item.stdout,
+        failed,
+        reply: failed ? "" : keptToolText("exec_command", { command: command.trim() }),
+      };
+    }
+    case "FileChange": {
+      const files = Object.keys((item.changes ?? {}) as Record<string, unknown>);
+      return {
+        name: "Edit",
+        input: { file_path: files.join(", ") },
+        output: item.stdout,
+        failed: item.status === "failed",
+        reply: "",
+      };
+    }
+  }
+}
+
 function codexToolItem(item: Record<string, unknown>, offset: number): SessionMessage[] {
-  const callId = String(item.id ?? `o${offset}`);
+  const tool = completedTool(item);
+  if (!tool) return [];
+  const callId = String(item.call_id ?? item.id ?? `o${offset}`);
   const base = `${callId}@${offset}`;
   const msg = (i: number, m: Omit<SessionMessage, "id">): SessionMessage => ({
     id: `${base}:${i}`,
     ...m,
   });
-  const result = (output: unknown, failed: boolean): SessionMessage =>
+  const events = [
+    msg(0, toolCall(callId, tool.name, tool.input)),
     msg(1, {
       role: "tool",
       tool_call_id: callId,
-      content: cap(String(output ?? ""), RESULT_CAP),
-      ...(failed ? { is_error: true } : {}),
-    });
-  switch (item.type) {
-    case "CommandExecution": {
-      const command = commandText(item.cmd ?? item.command);
-      const failed = commandFailed(item);
-      const events = [
-        msg(0, toolCall(callId, "Bash", { command })),
-        result(item.aggregated_output ?? item.stdout, failed),
-      ];
-      // The server drops tool output on save. Prose must survive even when actions are off.
-      const content = failed ? "" : keptToolText("exec_command", { command: command.trim() });
-      if (content) events.push(msg(2, { role: "assistant", content }));
-      return events;
-    }
-    case "FileChange": {
-      const files = Object.keys((item.changes ?? {}) as Record<string, unknown>);
-      return [
-        msg(0, toolCall(callId, "Edit", { file_path: files.join(", ") })),
-        result(item.stdout, item.status === "failed"),
-      ];
-    }
-    default:
-      return [];
-  }
+      content: cap(String(tool.output ?? ""), RESULT_CAP),
+      ...(tool.failed ? { is_error: true } : {}),
+    }),
+  ];
+  // The server drops tool output on save. Prose must survive even when actions are off.
+  if (tool.reply) events.push(msg(2, { role: "assistant", content: tool.reply }));
+  return events;
 }
 
 /** The rollout time belongs to every message produced by the item, including tool output. */

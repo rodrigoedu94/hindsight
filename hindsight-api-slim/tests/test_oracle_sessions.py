@@ -29,6 +29,9 @@ test_a_save_that_died_after_submitting_resubmits_the_same_operation = (
 )
 test_sync_backend_saves_short_session_without_a_followup = pg.test_sync_backend_saves_short_session_without_a_followup
 test_sync_backend_drains_capped_batches = pg.test_sync_backend_drains_capped_batches
+test_retry_after_saved_turns_are_dropped = (
+    pg.test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again
+)
 test_an_idle_session_saves_what_is_unsaved_and_document_off_never_does = (
     pg.test_an_idle_session_saves_what_is_unsaved_and_document_off_never_does
 )

@@ -1,6 +1,25 @@
 import { jsonlLines } from "./jsonl";
 import type { SessionMessage } from "./session-events";
-import { hasKeptToolInput, keptToolText, stripInjectedMemory } from "./transcript-util";
+import {
+  hasKeptToolInput,
+  keptToolText,
+  sessionMemoryNote,
+  stripInjectedMemory,
+} from "./transcript-util";
+
+/** Inspect the original inputs before the session's tool argument cap cuts a path or command. */
+export function claudeNoteIds(
+  harness: string,
+  line: Record<string, unknown>
+): Set<string> | undefined {
+  if (harness !== "claude-code" || line.type !== "assistant") return;
+  const blocks = (line.message as { content?: unknown } | undefined)?.content;
+  if (!Array.isArray(blocks)) return;
+  const ids = blocks
+    .filter((b) => b?.type === "tool_use" && sessionMemoryNote(b.input))
+    .map((b) => b.id);
+  return ids.length ? new Set(ids) : undefined;
+}
 
 /** A question waits for the user's answer. A reply waits for delivery. Keep only its byte
  *  offset in the cursor so the temporary state file never holds the text of an unsent message. */
@@ -10,8 +29,8 @@ function originalCallText(text: string, id: string): string {
   const blocks = JSON.parse(text)?.message?.content;
   if (!Array.isArray(blocks)) return "";
   const call = blocks.find((b) => b?.type === "tool_use" && b.id === id);
-  if (typeof call?.name !== "string") return "";
-  return keptToolText(call.name, call.input);
+  if (!call) return "";
+  return keptToolText(call.name, call.input) || sessionMemoryNote(call.input);
 }
 
 function deliveredText(path: string, at: number, id: string): string {
@@ -49,9 +68,17 @@ function spokenMessage(
   };
 }
 
-/** Keep calls and results for live checks. Only the spoken part also belongs in the document. */
+function pendingSource(
+  call: NonNullable<SessionMessage["tool_calls"]>[number],
+  line: { at: number; noteIds?: Set<string> }
+) {
+  if (call.function.name === "AskUserQuestion") return "question";
+  if (hasKeptToolInput(call.function) || line.noteIds?.has(call.id)) return line.at;
+}
+
+/** Only successful replies, answers and memory writes also become document text. */
 export function addClaudeToolMessages(
-  lines: { at: number; events: SessionMessage[] }[],
+  lines: { at: number; events: SessionMessage[]; noteIds?: Set<string> }[],
   path: string,
   previous?: PendingClaudeTools
 ): PendingClaudeTools | undefined {
@@ -60,9 +87,8 @@ export function addClaudeToolMessages(
     line.events = line.events.flatMap((message) => {
       const call = message.tool_calls?.[0];
       if (call?.id) {
-        const name = call.function.name;
-        if (name === "AskUserQuestion") pending.set(call.id, "question");
-        else if (hasKeptToolInput(call.function)) pending.set(call.id, line.at);
+        const source = pendingSource(call, line);
+        if (source !== undefined) pending.set(call.id, source);
       }
       if (message.role !== "tool") return message;
       const spoken = spokenMessage(message, pending, path);

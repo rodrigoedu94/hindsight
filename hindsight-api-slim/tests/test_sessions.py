@@ -15,7 +15,13 @@ import httpx
 import pytest
 
 from hindsight_api.engine.response_models import LLMCallTrace, MemoryFact, ReflectResult, TokenUsage
-from hindsight_api.engine.sessions.models import SessionAppendRequest, SessionMessage, SessionOptions, SessionState
+from hindsight_api.engine.sessions.models import (
+    MAX_MESSAGES_PER_APPEND,
+    SessionAppendRequest,
+    SessionMessage,
+    SessionOptions,
+    SessionState,
+)
 from hindsight_api.engine.sessions.turns import TurnSearch
 from hindsight_api.engine.sessions.watch import QUESTION
 
@@ -1604,7 +1610,7 @@ async def test_a_tool_output_kept_without_index_is_read_but_not_searched(memory,
 
 
 async def test_drop_saved_turns_deletes_them_once_saved(memory, request_context, monkeypatch):
-    """The content goes at once, even in a session far under RESEND_TURNS_KEPT turns: only the ids stay."""
+    """Even in a short session, only the ids stay after the save."""
     _use_queue(memory, monkeypatch)
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     submitted = _record_retains(memory, monkeypatch)
@@ -1626,19 +1632,21 @@ async def test_drop_saved_turns_deletes_them_once_saved(memory, request_context,
     assert (summary.turn_count, summary.saved_turn_count, summary.unsaved_turn_count) == (2, 1, 1)
 
 
+@pytest.mark.parametrize("size", [1, MAX_MESSAGES_PER_APPEND])
 async def test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again(
-    memory, request_context, monkeypatch
+    memory, request_context, monkeypatch, size
 ):
-    """The latest saved turns keep their ids (RESEND_TURNS_KEPT), so a retry after a lost response finds them."""
+    """A retry after a lost response finds every id, even for a full batch."""
     _env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     submitted = _record_retains(memory, monkeypatch)
     bank, s = _bank(), memory.sessions
-    batch = _req({"id": "1", "role": "user", "text": "hello"}, {"kind": "turn_end"}, drop_saved_turns=True)
+    messages = [{"id": str(i), "role": "user", "text": f"hello {i}"} for i in range(size)]
+    batch = _req(*messages, {"kind": "turn_end"}, drop_saved_turns=True)
     await s.append(bank, "s1", batch, request_context=request_context)
     await s.append(bank, "s1", batch, request_context=request_context)
     assert len(submitted) == 1
     summary = await s.get(bank, "s1", request_context=request_context)
-    assert (summary.message_count, summary.turn_count, summary.turns_since_save) == (1, 1, 0)
+    assert (summary.message_count, summary.turn_count, summary.turns_since_save) == (size, size, 0)
 
 
 async def test_thoughts_work_without_a_document(memory, request_context, monkeypatch):

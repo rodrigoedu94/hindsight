@@ -58,6 +58,7 @@ from ..schema import fq_table
 from . import watch as W
 from .models import (
     MAX_EVENT_TEXT,
+    MAX_MESSAGES_PER_APPEND,
     ContentPart,
     FileChange,
     MomentRecord,
@@ -118,8 +119,6 @@ MIN_QUOTE_SCORE = 3
 # turns since the turn table: about two per tool call (the call and its output); it was 300 saved
 # lines, one per tool call.
 SAVE_AT_TURNS = 600
-# Saved turns whose ids drop_saved_turns keeps (content dropped), so a resent batch is still found by its ids.
-RESEND_TURNS_KEPT = 200
 # The most turns one save writes; a save that leaves more queues the next one.
 SAVE_MAX_TURNS = 2000
 # The moments a session keeps a short record of (checked or set aside, how each ended), newest last.
@@ -1607,12 +1606,9 @@ class SessionService:
             # Read again: a PATCH may have turned it on or off while the retain was submitted.
             drop = _settings_of(None, conn.parse_json(current["settings"])).drop_saved_turns
         if drop:
-            # The latest saved turns keep their message ids, with no content: a client resends its
-            # last unacknowledged batch (the coding-agents plugin: at most 200 messages), and the
-            # turn store finds a resent message by its id. Deleted, it would be stored and saved a
-            # second time. Keeping the whole turns instead (as at first) left drop_saved_turns
-            # dropping nothing in any session under 200 turns.
-            await self.turns.drop_up_to(bank_id, session_id, plan.to_seq, ids_kept=RESEND_TURNS_KEPT)
+            # The save can finish before the client gets its response. Keep just enough IDs
+            # to recognize a retry of the largest valid append, dropping its content immediately.
+            await self.turns.drop_up_to(bank_id, session_id, plan.to_seq, ids_kept=MAX_MESSAGES_PER_APPEND)
         return _now() if left else None
 
     # ------------------------------------------------------------------ reads

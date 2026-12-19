@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { claudeEventsOf, type SessionAppend } from "./session-events";
 import { syncSession, type SessionClient } from "./session-sync";
-import { setKeptToolInputs } from "./transcript-util";
+import { setKeptToolInputs, setRetainActions } from "./transcript-util";
 
 const line = (o: unknown) => JSON.stringify(o) + "\n";
 const dirs: string[] = [];
@@ -37,6 +37,7 @@ function session() {
 describe("Claude messages delivered through tools", () => {
   afterEach(() => {
     setKeptToolInputs({});
+    setRetainActions(true);
     for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
   });
 
@@ -54,6 +55,76 @@ describe("Claude messages delivered through tools", () => {
     });
   const prose = (append: SessionAppend) =>
     append.messages.filter((m) => m.role !== "tool" && m.content).map((m) => [m.role, m.content]);
+
+  it("saves successful memory writes across reads, including text beyond the tool input cap", async () => {
+    const { dir, transcript, appends, options } = session();
+    const note = "lesson " + "x".repeat(2400) + " in cents";
+    const shell = "echo 'keep me' >> /repo/memory/log.md";
+    appendFileSync(
+      transcript,
+      calls(
+        { id: "w", name: "Write", input: { file_path: "/repo/memory/lesson.md", content: note } },
+        {
+          id: "e",
+          name: "Edit",
+          input: { file_path: "/repo/MEMORY.md", old_string: "was", new_string: "now" },
+        },
+        { id: "b", name: "Bash", input: { command: shell } }
+      )
+    );
+    await syncSession(options);
+    expect(prose(appends[0])).toEqual([]);
+    expect(readFileSync(join(dir, "session.json"), "utf8")).not.toContain("lesson");
+    appendFileSync(
+      transcript,
+      results(...["w", "e", "b"].map((tool_use_id) => ({ tool_use_id, content: "ok" })))
+    );
+    await syncSession(options);
+    await syncSession(options);
+    expect(appends.flatMap(prose)).toEqual([
+      ["assistant", note],
+      ["assistant", "now"],
+      ["assistant", shell],
+    ]);
+  });
+
+  it("keeps note content out of the document when action retention is off", async () => {
+    setRetainActions(false);
+    const { transcript, appends, options } = session();
+    appendFileSync(
+      transcript,
+      calls({
+        id: "w",
+        name: "Write",
+        input: { file_path: "/repo/memory/file.md", content: "private" },
+      }) + results({ tool_use_id: "w", content: "ok" })
+    );
+    await syncSession({ ...options, sendTools: false });
+    expect(appends.flatMap(prose)).toEqual([]);
+  });
+
+  it("leaves failed notes, ordinary file contents and shell reads out of prose", async () => {
+    const { transcript, appends, options } = session();
+    appendFileSync(
+      transcript,
+      calls(
+        { id: "w", name: "Write", input: { file_path: "/repo/src/memory.ts", content: "code" } },
+        {
+          id: "e",
+          name: "Edit",
+          input: { file_path: "/repo/memories/file.md", new_string: "failed" },
+        },
+        { id: "b", name: "Bash", input: { command: "cat /repo/memory/log.md" } }
+      ) +
+        results(
+          { tool_use_id: "w", content: "ok" },
+          { tool_use_id: "e", content: "error", is_error: true },
+          { tool_use_id: "b", content: "secret" }
+        )
+    );
+    await syncSession(options);
+    expect(appends.flatMap(prose)).toEqual([]);
+  });
 
   it("extracts a reply from the original input only after delivery, even across reads", async () => {
     setKeptToolInputs({ Bash: { field: "command", match: '^send-reply "(?<text>.*)"$' } });
@@ -105,32 +176,38 @@ describe("Claude messages delivered through tools", () => {
     expect(prose(appends[1])).toEqual([]);
   });
 
-  it.each([true, false])("keeps replies and decisions once with sendTools=%s", async (sendTools) => {
-    setKeptToolInputs({ reply: "text" });
-    const { transcript, appends, options } = session();
-    const sync = () => syncSession({ ...options, sendTools });
-    appendFileSync(
-      transcript,
-      calls(
-        { id: "q", name: "AskUserQuestion" },
-        { id: "read", name: "Read" },
-        { id: "failed", name: "reply", input: { text: "never delivered" } },
-        { id: "sent", name: "reply", input: { text: "done" } }
-      )
-    );
-    await sync();
-    expect(prose(appends[0])).toEqual([]);
-    appendFileSync(
-      transcript,
-      results(
-        { tool_use_id: "read", content: "README.md" },
-        { tool_use_id: "q", content: [{ type: "text", text: "Use Oracle Free" }] },
-        { tool_use_id: "failed", content: "error", is_error: true },
-        { tool_use_id: "sent", content: "ok" }
-      )
-    );
-    await sync();
-    expect(prose(appends[1])).toEqual([["user", "Use Oracle Free"], ["assistant", "done"]]);
-    if (!sendTools) expect(appends.flatMap((a) => a.messages)).toHaveLength(2);
-  });
+  it.each([true, false])(
+    "keeps replies and decisions once with sendTools=%s",
+    async (sendTools) => {
+      setKeptToolInputs({ reply: "text" });
+      const { transcript, appends, options } = session();
+      const sync = () => syncSession({ ...options, sendTools });
+      appendFileSync(
+        transcript,
+        calls(
+          { id: "q", name: "AskUserQuestion" },
+          { id: "read", name: "Read" },
+          { id: "failed", name: "reply", input: { text: "never delivered" } },
+          { id: "sent", name: "reply", input: { text: "done" } }
+        )
+      );
+      await sync();
+      expect(prose(appends[0])).toEqual([]);
+      appendFileSync(
+        transcript,
+        results(
+          { tool_use_id: "read", content: "README.md" },
+          { tool_use_id: "q", content: [{ type: "text", text: "Use Oracle Free" }] },
+          { tool_use_id: "failed", content: "error", is_error: true },
+          { tool_use_id: "sent", content: "ok" }
+        )
+      );
+      await sync();
+      expect(prose(appends[1])).toEqual([
+        ["user", "Use Oracle Free"],
+        ["assistant", "done"],
+      ]);
+      if (!sendTools) expect(appends.flatMap((a) => a.messages)).toHaveLength(2);
+    }
+  );
 });

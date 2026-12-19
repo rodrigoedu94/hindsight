@@ -32,7 +32,11 @@ import {
   codexDelivery,
   type PendingCodexCommands,
 } from "./session-codex-tools";
-import { addClaudeToolMessages, type PendingClaudeTools } from "./session-claude-tools";
+import {
+  addClaudeToolMessages,
+  claudeNoteIds,
+  type PendingClaudeTools,
+} from "./session-claude-tools";
 import { ownSessionLines, stripInjectedMemory } from "./transcript-util";
 import { diag } from "./diag";
 import { jsonlLines } from "./jsonl";
@@ -157,6 +161,7 @@ interface TranscriptEvents {
   forkedFrom?: unknown;
   response: boolean;
   delivery?: ReturnType<typeof codexDelivery>;
+  noteIds?: Set<string>;
   events: SessionMessage[];
 }
 
@@ -311,6 +316,7 @@ function readNew(
         end,
         response: l.type === "response_item",
         delivery: codexDelivery(source, l, at),
+        noteIds: claudeNoteIds(harness, l),
         sessionId: l.sessionId,
         requestSessionId: l.requestSessionId,
         forkedFrom: l.forkedFrom,
