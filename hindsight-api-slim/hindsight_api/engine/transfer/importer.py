@@ -55,6 +55,7 @@ from ..retain.types import (
     pack_embedding,
 )
 from ..schema import fq_table
+from ..sessions.turns import index_restored_turns, restore_store_turns, store_turn_store
 from ._merge_knowledge import (
     MergeKnowledgeOptions,
     RestoredMentalModels,
@@ -966,6 +967,7 @@ class BankImportResult:
     #: not reproduce are dropped rather than restored against a stale id.
     maintenance_queue_rows_imported: int = 0
     invalidated_memories_imported: int = 0
+    sessions_imported: int = 0
     #: Source document id -> new unit id per fact ordinal, for the post-retain hook (as on ImportResult).
     fact_unit_ids: dict[str, list[str | None]] = field(default_factory=dict)
     cancelled: bool = False
@@ -1494,6 +1496,23 @@ def _finished_operations(rows: Iterable[dict]) -> Iterator[dict]:
     return (row for row in rows if row.get("status") not in _LIVE_OPERATION_STATUSES)
 
 
+def _imported_sessions(rows: Iterable[dict], document_id_map: dict[str, str]) -> Iterator[dict]:
+    """Session rows as the copy should hold them: saving into the document the import wrote, with
+    nothing in flight.
+
+    A planned save (``save_plan``) names a retain operation of the source bank, and a running check
+    or a settle timer (``checking_since``, ``pending_since``) is the source worker's — like the
+    in-flight operations in :func:`_finished_operations`, that work belongs to the bank that was
+    exported. The copy plans its next save from its buffer afresh.
+    """
+    for row in rows:
+        row["document_id"] = _remapped_document_id(row, document_id_map)
+        row["save_plan"] = None
+        row["checking_since"] = None
+        row["pending_since"] = None
+        yield row
+
+
 async def _restore_attachments(
     conn_or_backend: Any,
     bank_id: str,
@@ -2008,6 +2027,32 @@ async def _restore_bank(
                         )
 
                         await _ensure_restore_active(target, bank_id, check_alive)
+                        # After the documents they save into.
+                        result.sessions_imported = await _restore_rows(
+                            target,
+                            "sessions",
+                            _imported_sessions(_iter_data_rows(zf, "sessions", bank_id), document_id_map),
+                            bank_rows_json_encoding=bank_rows_json_encoding,
+                        )
+                        # Into wherever the bank keeps its turns: the table, or its memories store.
+                        turn_store = store_turn_store(bank_id)
+                        if turn_store is None:
+                            await _restore_rows(
+                                target,
+                                "session_turns",
+                                _iter_data_rows(zf, "session_turns", bank_id),
+                                bank_rows_json_encoding=bank_rows_json_encoding,
+                            )
+                            await index_restored_turns(target, bank_id)
+                        else:
+                            await restore_store_turns(turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id))
+                        await _restore_rows(
+                            target,
+                            "session_moments",
+                            _iter_data_rows(zf, "session_moments", bank_id),
+                            bank_rows_json_encoding=bank_rows_json_encoding,
+                        )
+
                         # Synthesized knowledge rides with the memories: the evidence remapped
                         # just above points at the facts the replay has now written, so these
                         # rows are only coherent alongside them.

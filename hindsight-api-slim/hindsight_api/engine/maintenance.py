@@ -112,6 +112,8 @@ _STOP_CANCEL_GRACE_SECONDS = 5.0
 # transactions with a pause between them, so no statement holds locks for long and
 # the deletes never monopolise disk I/O.
 _RETENTION_BATCH_SIZE = 2000
+# Retention tables keyed by (bank_id, session_id, seq) instead of an id.
+_SESSION_TABLES = ("session_moments", "session_turns")
 # Ceiling on chunks per table per schema per run: a backstop against looping
 # forever on a table that is filling faster than it drains. A full run therefore
 # removes at most 2M rows per schema, and the next sweep (whose cadence is
@@ -275,7 +277,8 @@ class MaintenanceLoop:
         if cfg.retention_sweep_interval_seconds <= 0:
             return False
         llm_on = cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
-        return cfg.audit_log_retention_days > 0 or llm_on
+        sessions_on = cfg.enable_sessions and cfg.session_retention_days > 0
+        return cfg.audit_log_retention_days > 0 or llm_on or sessions_on
 
     @staticmethod
     def _pg_only_job_enabled(cfg: ConfigLike) -> bool:
@@ -389,12 +392,17 @@ class MaintenanceLoop:
             await self._purge_expired("audit_log", "started_at", cfg.audit_log_retention_days)
         if cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0:
             await self._purge_expired("llm_requests", "started_at", cfg.llm_trace_retention_days)
+        # Only while sessions are on: with them off the tables are empty, and the sweep stays as it was.
+        if cfg.enable_sessions and cfg.session_retention_days > 0:
+            await self._purge_expired("session_moments", "at", cfg.session_retention_days)
+            await self._purge_expired("session_turns", "created_at", cfg.session_retention_days)
 
     async def _purge_expired(self, table: str, ts_col: str, days: int) -> int:
         """Delete rows older than ``days`` from ``table`` across every tenant schema.
 
-        Only for the retention tables (``audit_log``, ``llm_requests``): chunking
-        deletes by primary key assumes the ``id`` column both of them carry.
+        For the retention tables: ``audit_log`` and ``llm_requests`` (chunked by
+        their ``id``), and the sessions' ``session_moments`` and ``session_turns``
+        (keyed by session and ``seq``; see ``_SESSION_TABLES``).
         Returns the number of rows deleted by *this* process.
         """
         backend = self._engine._backend
@@ -437,6 +445,33 @@ class MaintenanceLoop:
         """
         backend = self._engine._backend
         deleted = 0
+        name = table.rsplit(".", 1)[-1]
+        if name in _SESSION_TABLES:
+            schema = table.rsplit(".", 1)[0] + "." if "." in table else ""
+            # Keyed by (bank_id, session_id, seq), not an id. A turn not saved into the session's
+            # document yet is never removed, however old: it would be lost from memory. A session
+            # with `document` off never saves, so its turns expire like any other row (they were
+            # kept forever before: saved_seq never moves there).
+            unsaved = (
+                f" AND EXISTS (SELECT 1 FROM {schema}sessions s"
+                " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
+                " AND (x.seq <= s.saved_seq OR s.settings->>'document' = 'false'))"
+                if name == "session_turns"
+                else ""
+            )
+            expired_sql = (
+                f"SELECT x.bank_id, x.session_id, x.seq FROM {table} x WHERE x.{ts_col} < $1{unsaved} "
+                f"ORDER BY x.{ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )
+            delete_sql = (
+                f"DELETE FROM {table} t USING expired e "
+                "WHERE t.bank_id = e.bank_id AND t.session_id = e.session_id AND t.seq = e.seq RETURNING 1"
+            )
+        else:
+            expired_sql = (
+                f"SELECT id FROM {table} WHERE {ts_col} < $1 ORDER BY {ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+            )
+            delete_sql = f"DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1"
         for batch in range(_RETENTION_MAX_BATCHES):
             if self._stop.is_set():
                 break
@@ -445,15 +480,7 @@ class MaintenanceLoop:
             async with acquire_with_retry(backend, max_retries=1) as conn, conn.transaction():
                 removed = await conn.fetchval(
                     f"""
-                    WITH expired AS (
-                        SELECT id FROM {table}
-                        WHERE {ts_col} < $1
-                        ORDER BY {ts_col}
-                        LIMIT $2
-                        FOR UPDATE SKIP LOCKED
-                    ), removed AS (
-                        DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1
-                    )
+                    WITH expired AS ({expired_sql}), removed AS ({delete_sql})
                     SELECT count(*) FROM removed
                     """,
                     cutoff,

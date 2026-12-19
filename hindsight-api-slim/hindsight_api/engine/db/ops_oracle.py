@@ -1871,14 +1871,14 @@ class OracleOps(DataAccessOps):
         # native FETCH FIRST form on RU 23.26.4+, or ROWNUM on older servers.
         return await conn.fetch(
             f"""
-            SELECT operation_id, task_payload, retry_count
+            SELECT operation_id, task_payload, retry_count,
+                   CASE WHEN next_retry_at IS NULL OR next_retry_at <= NOW() THEN 1 ELSE 0 END AS ready
             FROM {table}
             WHERE status = 'pending'
               AND task_payload IS NOT NULL
               AND operation_type = 'retain'
               AND bank_id = $1
               AND serialization_key = $2
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
             ORDER BY created_at, operation_id
             LIMIT $3
             FOR UPDATE SKIP LOCKED

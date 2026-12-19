@@ -35,8 +35,7 @@ from hindsight_api.engine.llm_interface import (
     ProviderContentPolicyError,
 )
 from hindsight_api.engine.llm_trace import LLMResponseUsage, stash_response_usage
-from hindsight_api.engine.llm_wrapper import validate_reply
-from hindsight_api.engine.providers.openai_compatible_llm import _strip_code_fences, record_retried_attempt
+from hindsight_api.engine.providers.openai_compatible_llm import parse_json_reply, record_retried_attempt
 from hindsight_api.engine.response_models import (
     LLMCallResult,
     TokenUsage,
@@ -240,54 +239,6 @@ def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
-def _extract_json(text: str) -> Any:
-    """Parse JSON out of a free-form reply, tolerating markdown fences and prose."""
-    # The shared helper finds fences by line and falls back to the outermost JSON
-    # span. The non-greedy ```(.*?)``` regex used here before cut the payload at a
-    # ``` inside a JSON string value (#4819).
-    return json.loads(_strip_code_fences(text.strip()))
-
-
-def _last_result(stdout: str) -> _CliResult | None:
-    """Find the ``type: "result"`` object among the CLI's other output."""
-    # The CLI prints unrelated diagnostics ("cursor-retrieval: tracing to ...")
-    # alongside its JSON, so scan for the single `type: "result"` object rather
-    # than parsing the whole stream.
-    result: _CliResult | None = None
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
-            continue
-        try:
-            result = _CliResult.model_validate_json(line)
-        except ValidationError:
-            # A `type` other than "result" (stream-json progress events) or a
-            # truncated line — both are noise, not a failure.
-            continue
-    return result
-
-
-def _turn_from_output(returncode: int | None, stdout: bytes, stderr: bytes, scope: str) -> _CliTurn:
-    """Turn a finished ``cursor-agent`` process into a reply, or raise with URL queries redacted."""
-    out = stdout.decode(errors="replace")
-    if returncode != 0:
-        output = stderr.decode(errors="replace").strip() or out.strip()
-        raise _cli_error(f"cursor-agent exited with {returncode}: {redact_url_queries(output)[-2000:]}")
-
-    result = _last_result(out)
-    if result is None:
-        raise RuntimeError(f"cursor-agent produced no result object: {redact_url_queries(out)[:2000]}")
-    if result.is_error:
-        raise _cli_error(redact_url_queries(f"cursor-agent reported an error: {result.result or result.subtype}"))
-
-    logger.debug(f"Cursor: scope={scope} returned {len(result.result)} chars")
-    return _CliTurn(
-        text=result.result,
-        input_tokens=result.usage.input_tokens,
-        output_tokens=result.usage.output_tokens,
-    )
-
-
 class CursorLLM(LLMInterface):
     """LLM provider backed by a Cursor subscription via the ``cursor-agent`` CLI."""
 
@@ -451,17 +402,27 @@ class CursorLLM(LLMInterface):
                     result: Any = text
                 else:
                     try:
-                        data = _extract_json(text)
+                        # The shared helper finds fences by line (#4819) and repairs a small slip
+                        # rather than paying for a retry (#7231). The CLI hands back only a finished
+                        # turn, so there is no cut-off reply to keep away from the repair.
+                        result = parse_json_reply(text, response_format, skip_validation=skip_validation)
                     except json.JSONDecodeError as e:
                         logger.warning(
                             f"{self.provider} JSON parse error (attempt {attempt + 1}/{max_retries + 1}): {e}"
                         )
                         if attempt < max_retries:
+                            record_retried_attempt(
+                                provider=self.provider,
+                                model=self.model,
+                                scope=scope,
+                                messages=messages,
+                                error=e,
+                                started=attempt_started,
+                            )
                             last_exception = e
                             await asyncio.sleep(min(initial_backoff * (2**attempt), max_backoff))
                             continue
                         raise
-                    result = data if skip_validation else validate_reply(response_format, data)
 
                 self._record(scope, start, messages, result, in_tok, out_tok)
                 return LLMCallResult(
