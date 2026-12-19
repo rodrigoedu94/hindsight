@@ -373,7 +373,7 @@ export function SessionDetail({
             <span
               className={cn(
                 "rounded-full px-2.5 py-0.5 text-xs",
-                session.thoughts
+                session.settings.thoughts
                   ? "bg-emerald-500/15 font-medium text-emerald-700 dark:text-emerald-400"
                   : "border border-border text-muted-foreground"
               )}
@@ -426,7 +426,7 @@ export function SessionDetail({
       <UnderlineTabs
         tabs={[
           { id: "trace" as const, label: t("tabTrace") },
-          { id: "thoughts" as const, label: t("tabThoughts"), off: !session.thoughts },
+          { id: "thoughts" as const, label: t("tabThoughts"), off: !session.settings.thoughts },
           { id: "settings" as const, label: t("tabSettings") },
         ]}
         value={tab}
@@ -462,7 +462,7 @@ export function SessionDetail({
       )}
 
       {tab === "thoughts" &&
-        (!session.thoughts ? (
+        (!session.settings.thoughts ? (
           <div className="rounded-xl border border-dashed border-border px-4 py-12 text-center">
             <div className="text-sm font-medium">{t("thoughtsOffTitle")}</div>
             <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">

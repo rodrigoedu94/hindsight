@@ -16,26 +16,46 @@ if [ -z "${HINDSIGHT_API_DATABASE_URL:-}" ]; then
   _slug=$(printf %s "${_checkout##*/}" | tr -c 'A-Za-z0-9-' '-' | cut -c1-30)
   _hash=$(printf %s "$_checkout" | shasum -a 256 | cut -c1-6)
   export HINDSIGHT_API_DATABASE_URL="pg0://hindsight-dev-$_slug-$_hash?data_dir=$_checkout/.local-db/dev"
+  echo "Database: local embedded pg0"
   unset _checkout _slug _hash
+else
+  echo "Database: configured via HINDSIGHT_API_DATABASE_URL"
 fi
-echo "Database: $HINDSIGHT_API_DATABASE_URL"
 
 # First free port from $1 up, so several checkouts can run at once. The port is also
 # claimed (a folder holding this script's pid) until the script exits: the API opens it only
 # after loading its models, and a checkout starting meanwhile would otherwise pick it too.
-# A claim whose script is gone is stale and taken over.
+# Claims are checked/reclaimed under flock when available; claims without a valid numeric
+# pid are left untouched so concurrent creators are never deleted.
 DEV_PORTS_DIR="$HOME/.hindsight/dev-ports"
 free_port_from() {
   local port=$1
+  local owner_pid pid_file pid_tmp can_reclaim=0
   mkdir -p "$DEV_PORTS_DIR"
+  if [ "${_HINDSIGHT_PORT_LOCKED:-0}" -eq 0 ] && command -v flock >/dev/null 2>&1; then
+    (
+      flock -x 9 || exit 1
+      _HINDSIGHT_PORT_LOCKED=1 free_port_from "$port"
+    ) 9>"$DEV_PORTS_DIR/.lock"
+    return $?
+  fi
+  if [ "${_HINDSIGHT_PORT_LOCKED:-0}" -eq 1 ]; then
+    can_reclaim=1
+  fi
   while :; do
     if ! lsof -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
       if mkdir "$DEV_PORTS_DIR/$port" 2>/dev/null; then
-        echo $$ > "$DEV_PORTS_DIR/$port/pid"
-        echo "$port"
-        return
+        pid_file="$DEV_PORTS_DIR/$port/pid"
+        pid_tmp="$DEV_PORTS_DIR/$port/.pid.$$"
+        if printf '%s\n' "$$" > "$pid_tmp" && mv -f "$pid_tmp" "$pid_file"; then
+          echo "$port"
+          return 0
+        fi
+        rm -rf "$DEV_PORTS_DIR/$port"
+        return 1
       fi
-      if ! kill -0 "$(cat "$DEV_PORTS_DIR/$port/pid" 2>/dev/null)" 2>/dev/null; then
+      owner_pid=$(cat "$DEV_PORTS_DIR/$port/pid" 2>/dev/null || true)
+      if [ "$can_reclaim" -eq 1 ] && [[ "$owner_pid" =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner_pid" 2>/dev/null; then
         rm -rf "$DEV_PORTS_DIR/$port"
         continue
       fi

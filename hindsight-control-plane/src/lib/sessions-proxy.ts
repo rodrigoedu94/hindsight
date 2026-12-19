@@ -27,17 +27,38 @@ export async function proxySessionRequest(
       headers: { ...getDataplaneHeaders(), "Content-Type": "application/json" },
       body: method === "GET" ? undefined : await request.text(),
     });
-    const data = await response.json();
+    const raw = await response.text();
+    let data: unknown;
+    let isJson = false;
+    if (raw) {
+      try {
+        data = JSON.parse(raw);
+        isJson = true;
+      } catch {
+        isJson = false;
+      }
+    }
     if (!response.ok) {
+      const payload = localizeApiErrorPayload(request, {
+        error: fallback,
+        errorKey: `api.errors.sessions.${errorKey}`,
+      });
+      const detail =
+        isJson && data !== null && typeof data === "object" && !Array.isArray(data) && "detail" in data
+          ? (data as { detail?: unknown }).detail
+          : undefined;
       return NextResponse.json(
-        {
-          ...localizeApiErrorPayload(request, {
-            error: fallback,
-            errorKey: `api.errors.sessions.${errorKey}`,
-          }),
-          detail: data.detail,
-        },
+        detail !== undefined ? { ...payload, detail } : payload,
         { status: response.status }
+      );
+    }
+    if (!isJson) {
+      return NextResponse.json(
+        localizeApiErrorPayload(request, {
+          error: fallback,
+          errorKey: `api.errors.sessions.${errorKey}`,
+        }),
+        { status: 502 }
       );
     }
     return NextResponse.json(data, { status: 200 });
