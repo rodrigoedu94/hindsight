@@ -106,6 +106,7 @@ def _sample_kb_hydrated_rows() -> list[dict[str, Any]]:
             "start_ms": None,
             "end_ms": None,
             "media_key": None,
+            "view_of": None,
             "score": 0.90,
         },
         {
@@ -117,6 +118,7 @@ def _sample_kb_hydrated_rows() -> list[dict[str, Any]]:
             "start_ms": None,
             "end_ms": None,
             "media_key": None,
+            "view_of": None,
             "score": 0.60,
         },
     ]

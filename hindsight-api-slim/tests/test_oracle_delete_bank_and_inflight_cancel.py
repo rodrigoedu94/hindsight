@@ -354,6 +354,8 @@ async def test_oracle_connection_fetch_enforces_cumulative_timeout_across_fetchm
 
 def _make_stub_engine_for_delete() -> MemoryEngine:
     engine = MemoryEngine.__new__(MemoryEngine)
+    engine.sessions = MagicMock()
+    engine.sessions.turns.bank_deleted = AsyncMock()
     engine._initialized = True
     engine._operation_validator = None
     engine._tenant_extension = None

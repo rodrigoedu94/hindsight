@@ -355,6 +355,7 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
         "start_ms": None,
         "end_ms": None,
         "media_key": None,
+        "view_of": None,
         **{k: v for k, v in doc_row.items()},
         "score": 0.92,
     }
@@ -376,6 +377,7 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
                     "start_ms": None,
                     "end_ms": None,
                     "media_key": None,
+                    "view_of": None,
                 }
             ],
         ]
@@ -536,6 +538,7 @@ async def test_oracle_search_batches_multi_term_df_with_indexed_union_and_accum(
         "start_ms": None,
         "end_ms": None,
         "media_key": None,
+        "view_of": None,
         **{k: v for k, v in doc_row.items()},
         "score": 0.91,
     }
@@ -689,6 +692,7 @@ async def test_oracle_store_search_breaks_equal_score_ties_deterministically():
                     "start_ms": None,
                     "end_ms": None,
                     "media_key": None,
+                    "view_of": None,
                     "filename": "b.txt",
                     "content_type": "text/plain",
                     "media_type": "text",
@@ -715,6 +719,7 @@ async def test_oracle_store_search_breaks_equal_score_ties_deterministically():
                     "start_ms": None,
                     "end_ms": None,
                     "media_key": None,
+                    "view_of": None,
                     "filename": "a.txt",
                     "content_type": "text/plain",
                     "media_type": "text",
@@ -741,6 +746,7 @@ async def test_oracle_store_search_breaks_equal_score_ties_deterministically():
                     "start_ms": None,
                     "end_ms": None,
                     "media_key": None,
+                    "view_of": None,
                     "filename": "a.txt",
                     "content_type": "text/plain",
                     "media_type": "text",
@@ -788,7 +794,7 @@ async def test_oracle_store_search_arms_include_sql_tie_breakers():
             [],  # Arm 2
             [{"term_idx": 0, "df": 1}, {"term_idx": 1, "df": 1}],  # batched df probe
             [{"document_id": "doc-a", "idx": 0, "arm_score": 50.0}],  # Arm 3
-            [_sample_doc_row("doc-a") | {"idx": 0, "modality": "text", "text": "alpha beta", "page": None, "start_ms": None, "end_ms": None, "media_key": None, "language": None, "score": 0.9}],
+            [_sample_doc_row("doc-a") | {"idx": 0, "modality": "text", "text": "alpha beta", "page": None, "start_ms": None, "end_ms": None, "media_key": None, "view_of": None, "language": None, "score": 0.9}],
             [],  # role scores
         ]
     )
@@ -815,6 +821,7 @@ def _make_kb_test_engine(backend: Any) -> Any:
     from hindsight_api.engine.memory_engine import MemoryEngine
 
     eng = MemoryEngine.__new__(MemoryEngine)
+    eng.sessions = SimpleNamespace(turns=SimpleNamespace(bank_deleted=AsyncMock()))
     eng._initialized = True
     eng._tenant_extension = None
     eng._operation_validator = None
@@ -1615,3 +1622,29 @@ async def test_reclaim_unreferenced_attachments_empty_and_nonempty_referenced():
             assert "IN (/*EXPAND:5*/)" in rewritten
             assert "RETURNING storage_key INTO :ret_0" in rewritten
             file_storage.delete.assert_awaited_once_with("att/k2")
+
+
+def test_view_of_migration_covers_live_and_staged_passages():
+    migration = _load_migration_module("ca438ab1e2d7_oracle_passage_views")
+    with patch.object(migration, "op") as ddl:
+        migration._oracle_upgrade()
+        assert ddl.execute.call_count == 2
+        for table in ("kb_passages", "kb_staged_passages"):
+            assert f"ALTER TABLE {table} ADD (view_of CLOB)" in str(ddl.execute.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_view_of_survives_oracle_insert_and_promotion():
+    conn = _FakeConn()
+    key = "12345678-1234-1234-1234-123456789abc"
+    item = PassageReplacement(document_id="doc", storage_key="k", staged=1, passages=[
+        KnowledgePassage(index=1, modality="image", text=None, embedding=[1.0], view_of=key)
+    ])
+    for prefix in ("kb_", "kb_staged_"):
+        await OracleKnowledgeStore._insert_passages(conn, "b", [item], prefix+"passages", prefix+"passage_vectors")
+        sql, rows = conn.executemany_calls[-1]
+        columns = sql.split("(")[1].split(")")[0].split(", ")
+        assert _convert_arg(rows[0][columns.index("view_of")]) == key
+    await OracleKnowledgeStore._move_staged_passages(conn, "b", [item])
+    promotion = next(sql for sql, _ in conn.executed if sql.startswith("INSERT INTO kb_passages "))
+    assert "view_of" in promotion.split("SELECT")[0] and "s.view_of" in promotion
