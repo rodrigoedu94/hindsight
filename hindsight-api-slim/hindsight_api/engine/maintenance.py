@@ -73,6 +73,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import ConfigLike, get_config
 from ..models import RequestContext
 from ..schema_context import _current_schema
+from . import retention
 from .db_utils import acquire_with_retry
 from .memories.ora.maintenance_discovery import (
     discover_oracle_mm_refresh_rows,
@@ -96,33 +97,8 @@ _STOP_GRACE_SECONDS = 5.0
 # cancellation (a call that does not yield, a cleanup that catches CancelledError) is
 # left behind after this rather than waited on.
 _STOP_CANCEL_GRACE_SECONDS = 5.0
-# ── retention sweep pacing ────────────────────────────────────────────────────
-# Retention used to issue one unbounded `DELETE FROM <table> WHERE started_at <
-# cutoff` per schema. On a table with a real backlog that is a single statement
-# holding row locks for minutes while it reads the whole expired range — and the
-# maintenance loop runs in every API/worker process with no leader election, so
-# every pod issued it at the same hourly boundary. Observed as two concurrent
-# 330s+ deletes pinned on IO.DataFileRead, blocking each other on row locks,
-# saturating RDS I/O and tripling recall latency.
-#
-# The fix is to design the collision out rather than elect one sweeper: each chunk
-# claims its rows with FOR UPDATE SKIP LOCKED, so concurrent sweepers take
-# *disjoint* chunks instead of waiting on each other, and the total work stays the
-# number of expired rows however many pods join in. Chunks are short, index-driven
-# transactions with a pause between them, so no statement holds locks for long and
-# the deletes never monopolise disk I/O.
-_RETENTION_BATCH_SIZE = 2000
 # Retention tables keyed by (bank_id, session_id, seq) instead of an id.
 _SESSION_TABLES = ("session_moments", "session_turns")
-# Ceiling on chunks per table per schema per run: a backstop against looping
-# forever on a table that is filling faster than it drains. A full run therefore
-# removes at most 2M rows per schema, and the next sweep (whose cadence is
-# HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS, default hourly) continues.
-_RETENTION_MAX_BATCHES = 1000
-# Breather between chunks. Paces one process at ~8k rows/s worst case; several
-# pods sweeping at once multiply that, which is still orders of magnitude gentler
-# than the unbounded delete this replaces.
-_RETENTION_BATCH_PAUSE_SECONDS = 0.25
 # ── attachment sweep ──────────────────────────────────────────────────────────
 # A retain's attachments are stored before the retain runs; one its document
 # still does not reference a day later — the document was never created, or an
@@ -209,6 +185,7 @@ class MaintenanceLoop:
         self._engine = engine
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._oracle_retention = retention.OracleSessionRetention(engine, self._stop)
         # Monotonic timestamps of the last run per job, keyed by job name.
         self._last_run: dict[str, float] = {}
 
@@ -263,7 +240,7 @@ class MaintenanceLoop:
         cfg = get_config()
         mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
         if _is_oracle():
-            return mm_refresh_on or MaintenanceLoop._oracle_session_retention_enabled(cfg)
+            return mm_refresh_on or retention.OracleSessionRetention.enabled(cfg)
         return mm_refresh_on or MaintenanceLoop._pg_only_job_enabled(cfg)
 
     @staticmethod
@@ -348,12 +325,12 @@ class MaintenanceLoop:
         cfg = get_config()
         if _is_oracle():
             await self._tick_mm_refresh(cfg)
-            if self._oracle_session_retention_enabled(cfg):
+            if self._oracle_retention.enabled(cfg):
                 await self._run_if_due(
                     "retention",
                     cfg.retention_sweep_interval_seconds,
                     "session retention",
-                    lambda: self._run_oracle_session_retention(cfg),
+                    lambda: self._oracle_retention.run(cfg),
                 )
             return
         await self._run_if_due(
@@ -384,59 +361,6 @@ class MaintenanceLoop:
             logger.info(f"Maintenance: {name} took {time.monotonic() - start:.3f}s")
 
     # ── retention ──────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _oracle_session_retention_enabled(cfg: ConfigLike) -> bool:
-        return cfg.retention_sweep_interval_seconds > 0 and cfg.enable_sessions and cfg.session_retention_days > 0
-
-    async def _run_oracle_session_retention(self, cfg: ConfigLike) -> None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=cfg.session_retention_days)
-        try:
-            tenants = await self._engine._tenant_extension.list_tenants()
-        except Exception:
-            logger.warning(
-                "Oracle session retention limited to the default schema: tenant discovery failed", exc_info=True
-            )
-            tenants = []
-        for schema in dict.fromkeys([cfg.database_schema, *(t.schema for t in tenants)]):
-            token = _current_schema.set(schema)
-            try:
-                for table, column in (("session_moments", "at"), ("session_turns", "created_at")):
-                    await self._purge_oracle_session_rows(table, column, cutoff)
-            except Exception:
-                logger.exception("Session retention failed for Oracle schema %s", schema)
-            finally:
-                _current_schema.reset(token)
-
-    async def _purge_oracle_session_rows(self, table: str, column: str, cutoff: datetime) -> None:
-        # Lock only the rows claimed by this worker. The transaction keeps their ROWIDs stable.
-        guard = ""
-        if table == "session_turns":
-            guard = (
-                f" AND EXISTS (SELECT 1 FROM {fq_table('sessions')} s"
-                " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
-                " AND (x.seq <= s.saved_seq OR JSON_VALUE(s.settings, '$.document') = 'false'))"
-            )
-        name = fq_table(table)
-        limit = min(1000, _RETENTION_BATCH_SIZE)
-        for batch in range(_RETENTION_MAX_BATCHES):
-            if self._stop.is_set():
-                return
-            if batch:
-                await asyncio.sleep(_RETENTION_BATCH_PAUSE_SECONDS)
-            async with acquire_with_retry(self._engine._backend, max_retries=1) as conn, conn.transaction():
-                rows = await conn.fetch(
-                    f"SELECT ROWIDTOCHAR(x.ROWID) AS rid FROM {name} x"
-                    f" WHERE x.{column} < $1{guard} AND ROWNUM <= $2 FOR UPDATE SKIP LOCKED",
-                    cutoff,
-                    limit,
-                )
-                if rows:
-                    await conn.execute(
-                        f"DELETE FROM {name} WHERE ROWID = ANY($1::text[])", [row["rid"] for row in rows]
-                    )
-            if len(rows) < limit:
-                return
 
     async def _run_retention(self, cfg: ConfigLike) -> None:
         # Retention days are static server-level config, so one global cutoff
@@ -528,11 +452,11 @@ class MaintenanceLoop:
                 f"SELECT id FROM {table} WHERE {ts_col} < $1 ORDER BY {ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
             )
             delete_sql = f"DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1"
-        for batch in range(_RETENTION_MAX_BATCHES):
+        for batch in range(retention.MAX_BATCHES):
             if self._stop.is_set():
                 break
             if batch:
-                await asyncio.sleep(_RETENTION_BATCH_PAUSE_SECONDS)
+                await asyncio.sleep(retention.BATCH_PAUSE_SECONDS)
             async with acquire_with_retry(backend, max_retries=1) as conn, conn.transaction():
                 removed = await conn.fetchval(
                     f"""
@@ -540,12 +464,12 @@ class MaintenanceLoop:
                     SELECT count(*) FROM removed
                     """,
                     cutoff,
-                    _RETENTION_BATCH_SIZE,
+                    retention.BATCH_SIZE,
                 )
             deleted += removed
             # A short chunk means the expired range is drained — or that another
             # sweeper holds the rest, which is equally a reason to stop.
-            if removed < _RETENTION_BATCH_SIZE:
+            if removed < retention.BATCH_SIZE:
                 break
         else:
             logger.warning(

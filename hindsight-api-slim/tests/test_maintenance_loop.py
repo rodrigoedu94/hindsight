@@ -396,9 +396,9 @@ class TestRetentionSweepPacing:
     async def test_chunked_delete_drains_every_expired_row(self, memory: MemoryEngine, monkeypatch):
         """Chunking is a pacing device, not a cap: the sweep keeps going until the
         expired range is gone, and never touches rows inside the window."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
         table = await self._make_probe_table(memory, expired=5, recent=1)
         try:
             deleted = await MaintenanceLoop(memory)._purge_expired(table, "started_at", 7)
@@ -411,10 +411,10 @@ class TestRetentionSweepPacing:
     @pytest.mark.asyncio
     async def test_per_run_batch_ceiling_bounds_one_sweep(self, memory: MemoryEngine, monkeypatch):
         """A backlog is drained over several runs rather than in one long statement."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_MAX_BATCHES", 1)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "MAX_BATCHES", 1)
         table = await self._make_probe_table(memory, expired=5, recent=1)
         try:
             await MaintenanceLoop(memory)._purge_expired(table, "started_at", 7)
@@ -429,9 +429,9 @@ class TestRetentionSweepPacing:
         """The point of SKIP LOCKED: with no leader, several pods sweep at once and
         each row is deleted exactly once — the deletes partition the backlog instead
         of waiting on each other's row locks."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
         table = await self._make_probe_table(memory, expired=20, recent=1)
         try:
             sweepers = [MaintenanceLoop(memory)._purge_expired(table, "started_at", 7) for _ in range(3)]
@@ -672,11 +672,11 @@ async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch)
     monkeypatch.setattr(maintenance, "_is_oracle", lambda: True)
     monkeypatch.setattr(maintenance, "get_config", lambda: cfg)
     loop = MaintenanceLoop(engine=None)
-    loop._run_oracle_session_retention = AsyncMock()
+    loop._oracle_retention.run = AsyncMock()
     assert loop._any_job_enabled()
     await loop._tick()
     await loop._tick()
-    loop._run_oracle_session_retention.assert_awaited_once_with(cfg)
+    loop._oracle_retention.run.assert_awaited_once_with(cfg)
     cfg.session_retention_days = 0
     assert not loop._any_job_enabled()
 
@@ -695,8 +695,8 @@ async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
     async def purge(table, column, cutoff):
         visited.append((_current_schema.get(), table))
 
-    loop._purge_oracle_session_rows = purge
+    loop._oracle_retention.purge = purge
     before = _current_schema.get()
-    await loop._run_oracle_session_retention(_tick_cfg(database_schema="lab", session_retention_days=7))
+    await loop._oracle_retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
     assert visited == [("lab", "session_moments"), ("lab", "session_turns")]
     assert _current_schema.get() == before

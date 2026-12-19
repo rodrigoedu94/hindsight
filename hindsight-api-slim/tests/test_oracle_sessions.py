@@ -72,7 +72,7 @@ async def test_uuid_message_retry_preserves_the_id_and_turn_end(oracle_bank, req
 async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch):
     from datetime import datetime, timedelta, timezone
 
-    from hindsight_api.engine import maintenance
+    from hindsight_api.engine import maintenance, retention
 
     engine, backend, bank = oracle_bank
     past = datetime.now(timezone.utc) - timedelta(days=10)
@@ -105,10 +105,10 @@ async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch
                     stamp,
                 )
 
-    monkeypatch.setattr(maintenance, "_RETENTION_BATCH_SIZE", 2)
+    monkeypatch.setattr(retention, "BATCH_SIZE", 2)
     loop = maintenance.MaintenanceLoop(engine)
-    await loop._purge_oracle_session_rows("session_turns", "created_at", cutoff)
-    await loop._purge_oracle_session_rows("session_moments", "at", cutoff)
+    await loop._oracle_retention.purge("session_turns", "created_at", cutoff)
+    await loop._oracle_retention.purge("session_moments", "at", cutoff)
     async with backend.acquire() as conn:
         rows = await conn.fetch(
             "SELECT session_id, seq FROM session_turns WHERE bank_id=$1 ORDER BY session_id, seq", bank

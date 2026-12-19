@@ -133,6 +133,42 @@ def _sample_doc_row(doc_id: str = "doc-1", *, tags: object = '["alpha", "beta"]'
     }
 
 
+def _sample_passage_row(idx: int, text: str) -> dict:
+    return {
+        "idx": idx,
+        "modality": "text",
+        "text": text,
+        "page": None,
+        "start_ms": None,
+        "end_ms": None,
+        "media_key": None,
+        "view_of": None,
+    }
+
+
+def _tied_passage(doc: str, idx: int, *, passage_count: int) -> dict:
+    return {
+        "document_id": f"doc-{doc}",
+        **_sample_passage_row(idx, "same content"),
+        "filename": f"{doc}.txt",
+        "content_type": "text/plain",
+        "media_type": "text",
+        "language": None,
+        "size_bytes": 12,
+        "storage_key": None,
+        "content_hash": f"h{doc}",
+        "status": "ready",
+        "error": None,
+        "passage_count": passage_count,
+        "tags": "[]",
+        "source_document_id": None,
+        "content_tokens": 2,
+        "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
+        "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
+        "score": 0.9,
+    }
+
+
 def test_oracle_knowledge_banks_migration_ddl_and_dialect():
     mod = _load_migration_module()
     assert mod.revision == "e3c4d5e6f7a8"
@@ -349,15 +385,8 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
 
     doc_row = _sample_doc_row("doc-1")
     passage_row = {
-        "idx": 0,
-        "modality": "text",
-        "text": "Oracle 26ai vector search",
-        "page": None,
-        "start_ms": None,
-        "end_ms": None,
-        "media_key": None,
-        "view_of": None,
-        **{k: v for k, v in doc_row.items()},
+        **_sample_passage_row(0, "Oracle 26ai vector search"),
+        **doc_row,
         "score": 0.92,
     }
     conn.fetchval_responses.extend([1, 10, 2])
@@ -368,19 +397,7 @@ async def test_oracle_store_search_tags_stats_and_timeseries():
             [{"document_id": "doc-1", "idx": 0, "arm_score": 50.0}],
             [passage_row],
             [],
-            [
-                {
-                    "document_id": "doc-1",
-                    "idx": 1,
-                    "modality": "text",
-                    "text": "neighbor",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "view_of": None,
-                }
-            ],
+            [{"document_id": "doc-1", **_sample_passage_row(1, "neighbor")}],
         ]
     )
     trace = StoreSearchTrace()
@@ -532,15 +549,8 @@ async def test_oracle_search_batches_multi_term_df_with_indexed_union_and_accum(
     store = OracleKnowledgeStore(AsyncMock(return_value=_FakeBackend(conn)))
     doc_row = _sample_doc_row("doc-1")
     passage_row = {
-        "idx": 0,
-        "modality": "text",
-        "text": "Oracle vector search",
-        "page": None,
-        "start_ms": None,
-        "end_ms": None,
-        "media_key": None,
-        "view_of": None,
-        **{k: v for k, v in doc_row.items()},
+        **_sample_passage_row(0, "Oracle vector search"),
+        **doc_row,
         "score": 0.91,
     }
     conn.fetchval_responses.extend([1, 20])
@@ -684,87 +694,9 @@ async def test_oracle_store_search_breaks_equal_score_ties_deterministically():
             ],
             [],  # extra vectors arm
             [  # hydrated rows returned out of order
-                {
-                    "document_id": "doc-b",
-                    "idx": 1,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "view_of": None,
-                    "filename": "b.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "hb",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 1,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
-                {
-                    "document_id": "doc-a",
-                    "idx": 2,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "view_of": None,
-                    "filename": "a.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "ha",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 2,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
-                {
-                    "document_id": "doc-a",
-                    "idx": 0,
-                    "modality": "text",
-                    "text": "same content",
-                    "page": None,
-                    "start_ms": None,
-                    "end_ms": None,
-                    "media_key": None,
-                    "view_of": None,
-                    "filename": "a.txt",
-                    "content_type": "text/plain",
-                    "media_type": "text",
-                    "language": None,
-                    "size_bytes": 12,
-                    "storage_key": None,
-                    "content_hash": "ha",
-                    "status": "ready",
-                    "error": None,
-                    "passage_count": 2,
-                    "tags": "[]",
-                    "source_document_id": None,
-                    "content_tokens": 2,
-                    "created_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "updated_at": datetime(2026, 11, 22, tzinfo=timezone.utc),
-                    "score": 0.9,
-                },
+                _tied_passage("b", 1, passage_count=1),
+                _tied_passage("a", 2, passage_count=2),
+                _tied_passage("a", 0, passage_count=2),
             ],
             [],  # role scores
         ]
