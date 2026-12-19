@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
@@ -145,6 +146,20 @@ async def insert_facts(
     )
 
 
+_TEXT_WHERE_PREFIX_RE = re.compile(r"^\s*(?:document_id|chunk_id|fact_type)\b", re.IGNORECASE)
+
+
+def _oracle_where_arg(where: str, arg: Any) -> Any:
+    """Keep text predicate values literal on Oracle so UUID-shaped IDs stay VARCHAR2."""
+    if not _TEXT_WHERE_PREFIX_RE.match(where) and "::text" not in where.lower():
+        return arg
+    if isinstance(arg, str):
+        return OracleLiteralStr(arg)
+    if isinstance(arg, (list, tuple)) and all(isinstance(item, str) for item in arg):
+        return [OracleLiteralStr(item) for item in arg]
+    return arg
+
+
 async def lock_memories_for_delete(*, conn, fq_table: Callable[[str], str], bank_id: str, where: str, arg) -> None:
     """Lock, in id order, the memory rows a DELETE or FK cascade is about to remove.
 
@@ -154,8 +169,19 @@ async def lock_memories_for_delete(*, conn, fq_table: Callable[[str], str], bank
     is the lock the delete takes on each row anyway; taking it here only fixes the order.
     ``where`` selects the rows, with ``$2`` bound to ``arg``.
     """
+    mu_table = fq_table("memory_units")
+    if is_oracle_conn(conn):
+        from ...db._oracle_helpers import lock_rows_in_id_order
+
+        rows = await conn.fetch(
+            f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND {where} ORDER BY id",
+            _bank_param(conn, bank_id),
+            _oracle_where_arg(where, arg),
+        )
+        await lock_rows_in_id_order(conn, mu_table, sorted({str(row["id"]) for row in rows}))
+        return
     await conn.execute(
-        f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND {where} ORDER BY id FOR UPDATE",
+        f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND {where} ORDER BY id FOR UPDATE",
         bank_id,
         arg,
     )

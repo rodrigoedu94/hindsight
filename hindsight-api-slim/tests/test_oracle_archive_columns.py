@@ -24,7 +24,7 @@ from hindsight_api.engine.memories.pg import writes
 ORACLE_COLUMNS = (
     "ID BANK_ID DOCUMENT_ID CHUNK_ID TEXT EMBEDDING CONTEXT EVENT_DATE OCCURRED_START OCCURRED_END MENTIONED_AT "
     "FACT_TYPE CONFIDENCE_SCORE CONSOLIDATED_AT OBSERVATION_SCOPES METADATA PROOF_COUNT SOURCE_MEMORY_IDS "
-    "TEXT_SIGNALS CONSOLIDATION_FAILED_AT EDITED_AT CREATED_AT UPDATED_AT ATTACHMENT_IDS "
+    "TEXT_SIGNALS CONSOLIDATION_FAILED_AT SEARCH_VECTOR EDITED_AT CREATED_AT UPDATED_AT ATTACHMENT_IDS "
     "CONSOLIDATION_OUTAGE_FAILURES CONSOLIDATION_OUTAGE_AT TAGS"
 ).split()
 
@@ -63,11 +63,13 @@ class _OracleConn:
         if "all_tab_columns" in self._run(sql).lower():
             return [{"attname": name} for name in ORACLE_COLUMNS]
         if "SELECT id FROM" in sql:
-            return [{"id": unit_id} for unit_id in args[0]]
+            unit_ids = args[1] if "WHERE bank_id = $1 AND" in sql else args[0]
+            return [{"id": unit_id} for unit_id in unit_ids]
         return []
 
     async def executemany(self, sql: str, rows: list[tuple]) -> None:
-        self.archive_rows = rows
+        if "INSERT INTO invalidated_memory_units" in sql:
+            self.archive_rows = rows
         self._run(sql)
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
@@ -126,8 +128,9 @@ async def test_oracle_archive_columns_come_from_all_tab_columns_without_the_two_
     assert "pg_attribute" not in conn.statements[0].lower()
     listed = [c.strip('"') for c in cols.split(", ")]
     # Oracle stores the names upper case; the archive has no embedding and no search_vector.
+    assert "SEARCH_VECTOR" in ORACLE_COLUMNS
     assert "EMBEDDING" not in listed and "SEARCH_VECTOR" not in listed
-    assert listed == [c for c in ORACLE_COLUMNS if c != "EMBEDDING"]
+    assert listed == [c for c in ORACLE_COLUMNS if c not in {"EMBEDDING", "SEARCH_VECTOR"}]
 
 
 @pytest.mark.asyncio
@@ -161,7 +164,7 @@ async def test_oracle_invalidate_memory_sends_no_postgres_sql() -> None:
     insert = next(sql for sql in conn.statements if sql.startswith("INSERT INTO invalidated_memory_units"))
     assert "RETURNING" not in insert.upper()
     assert any("JSON_TABLE" in sql.upper() and "causal_links" in sql for sql in conn.statements)
-    assert '"EMBEDDING"' not in insert
+    assert '"EMBEDDING"' not in insert and '"SEARCH_VECTOR"' not in insert
     assert _no_pg_residue(conn.statements) == []
 
 

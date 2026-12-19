@@ -22101,8 +22101,8 @@ class MemoryEngine(MemoryEngineInterface):
                 await conn.execute(
                     f"UPDATE {fq_table('mental_models')} SET last_refresh_failed_at = now() "
                     "WHERE bank_id = $1 AND id = $2",
-                    bank_id,
-                    mental_model_id,
+                    OracleLiteralStr(bank_id) if conn.backend_type == "oracle" else bank_id,
+                    OracleLiteralStr(mental_model_id) if conn.backend_type == "oracle" else mental_model_id,
                 )
         except Exception as e:
             logger.warning(f"Failed to pause automatic refresh for mental model {mental_model_id}: {e}")
