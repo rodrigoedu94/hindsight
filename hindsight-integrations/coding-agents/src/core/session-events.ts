@@ -9,6 +9,8 @@
  * message would be a lost one. Tool output is the exception — it is only read to spot failures, and
  * is never saved.
  */
+import { queuedPrompt, unwrapChannel } from "./transcript";
+import { fallbackUserText, isPrivateMessage, parseArgs } from "./transcript-codex";
 import { stripInjectedMemory } from "./transcript-util";
 
 /** One message of a session append. */
@@ -138,11 +140,26 @@ const toolCall = (
   ],
 });
 
+function claudePrompt(line: Record<string, unknown>) {
+  if (line.isSidechain === true || line.isCompactSummary === true) return;
+  const channel =
+    line.type === "user" && (line.origin as { kind?: string } | undefined)?.kind === "channel";
+  const queued = queuedPrompt(line);
+  if (queued) return { channel: false, queued };
+  if (line.isMeta === true && !channel) return;
+  return { channel, queued };
+}
+
+function textBlock(b: Record<string, unknown>): b is { type: "text"; text: string } {
+  return b.type === "text" && typeof b.text === "string" && !!b.text.trim();
+}
+
 /** Claude Code: user prompts, assistant text and tool calls, tool results. Meta lines, subagents'
  *  lines and compaction summaries are not the conversation. */
 export const claudeEventsOf: EventsOf = (line, offset) => {
-  if (line.isMeta === true || line.isSidechain === true || line.isCompactSummary === true)
-    return [];
+  const prompt = claudePrompt(line);
+  if (!prompt) return [];
+  const { channel, queued } = prompt;
   const msg = line.message as { content?: unknown; usage?: unknown } | undefined;
   const content = msg && typeof msg === "object" ? msg.content : undefined;
   const base = typeof line.uuid === "string" && line.uuid ? line.uuid : `o${offset}`;
@@ -162,12 +179,13 @@ export const claudeEventsOf: EventsOf = (line, offset) => {
   // once that is stripped: it is not something the user said, so it is not sent at all. It used
   // to be sent as an empty user turn, thousands of them per long session.
   const said = (role: "user" | "assistant", text: string) => {
-    const kept = stripInjectedMemory(text);
+    const kept = stripInjectedMemory(channel ? unwrapChannel(text) : text);
     if (kept.trim()) push({ role, content: cap(kept, MESSAGE_CAP) });
   };
-  if (line.type === "assistant" && Array.isArray(content)) {
+  if (queued) said("user", queued);
+  else if (line.type === "assistant" && Array.isArray(content)) {
     for (const b of content as Record<string, unknown>[]) {
-      if (b.type === "text" && typeof b.text === "string" && b.text.trim())
+      if (textBlock(b))
         said("assistant", b.text);
       else if (b.type === "tool_use")
         push(toolCall(String(b.id ?? ""), String(b.name ?? ""), compactInput(b.input)));
@@ -175,7 +193,7 @@ export const claudeEventsOf: EventsOf = (line, offset) => {
   } else if (line.type === "user") {
     if (typeof content === "string" && content.trim()) said("user", content);
     for (const b of Array.isArray(content) ? (content as Record<string, unknown>[]) : []) {
-      if (b.type === "text" && typeof b.text === "string" && b.text.trim()) said("user", b.text);
+      if (textBlock(b)) said("user", b.text);
       else if (b.type === "tool_result")
         push({
           role: "tool",
@@ -196,10 +214,37 @@ function codexCommand(item: Record<string, unknown>): string {
   return c.length === 3 && /^-[a-z]*c$/.test(String(c[1])) ? String(c[2]) : c.join(" ");
 }
 
+function codexMessage(
+  item: Record<string, unknown>,
+  id: string,
+  role: unknown
+): SessionMessage[] {
+  if (role !== "user" && role !== "assistant") return [];
+  if (isPrivateMessage(item)) return [];
+  const text = item.role === "user" ? fallbackUserText(item) : textOf(item.content);
+  const content = stripInjectedMemory(text);
+  return content.trim() ? [{ id, role, content: cap(content, MESSAGE_CAP) }] : [];
+}
+
+function codexResponse(p: Record<string, unknown>, offset: number): SessionMessage[] {
+  const id = `o${offset}:0`;
+  if (p.type === "message") return codexMessage(p, id, p.role);
+  if (p.type !== "function_call" && p.type !== "custom_tool_call") return [];
+  if (typeof p.name !== "string" || !p.name) return [];
+  const callId = String(p.call_id ?? p.id ?? id);
+  const args = compactInput(parseArgs(p.type === "function_call" ? p.arguments : p.input));
+  const action =
+    p.name === "exec_command"
+      ? toolCall(callId, "Bash", { command: codexCommand(args) })
+      : toolCall(callId, p.name, args);
+  return [{ id, ...action }];
+}
+
 /** Codex: the finished items of its rollout (prompt, agent message, shell command, file change),
  *  read as Claude's Bash and Edit so the live session judges both with one set of rules. */
 export const codexEventsOf: EventsOf = (line, offset) => {
   const p = (line.payload ?? {}) as Record<string, unknown>;
+  if (line.type === "response_item") return codexResponse(p, offset);
   if (line.type !== "event_msg" || p.type !== "item_completed") return [];
   const item = (p.item ?? {}) as Record<string, unknown>;
   const callId = String(item.id ?? `o${offset}`);
@@ -216,14 +261,9 @@ export const codexEventsOf: EventsOf = (line, offset) => {
       ...(failed ? { is_error: true } : {}),
     });
   switch (item.type) {
-    case "UserMessage": {
-      const said = stripInjectedMemory(textOf(item.content));
-      return said.trim() ? [msg(0, { role: "user", content: cap(said, MESSAGE_CAP) })] : [];
-    }
-    case "AgentMessage": {
-      const said = textOf(item.content);
-      return said.trim() ? [msg(0, { role: "assistant", content: cap(said, MESSAGE_CAP) })] : [];
-    }
+    case "UserMessage":
+    case "AgentMessage":
+      return codexMessage(item, `${base}:0`, item.type === "UserMessage" ? "user" : "assistant");
     case "CommandExecution":
       return [
         msg(0, toolCall(callId, "Bash", { command: codexCommand(item) })),

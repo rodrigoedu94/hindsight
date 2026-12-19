@@ -149,16 +149,11 @@ export function readClaudeTranscript(path: string): TransportTurn[] {
     // their position; other origins (e.g. `task-notification`) are not the human speaking (#6480).
     // A Channels message sent while the agent was busy is queued the same way, still wrapped in its
     // `<channel …>` tag (#6481).
-    const queued = line.type === "attachment" ? line.attachment : undefined;
-    const kind = queued?.origin?.kind;
-    if (queued?.type === "queued_command" && (kind === "human" || kind === "channel")) {
-      const prompt = typeof queued.prompt === "string" ? queued.prompt : "";
-      const text = stripInjectedMemory(kind === "channel" ? unwrapChannel(prompt) : prompt).trim();
-      if (text) {
-        const turn: TransportTurn = { role: "user", content: text };
-        if (typeof line.timestamp === "string") turn.timestamp = line.timestamp;
-        turns.push(turn);
-      }
+    const queued = queuedPrompt(line);
+    if (queued) {
+      const turn: TransportTurn = { role: "user", content: queued };
+      if (typeof line.timestamp === "string") turn.timestamp = line.timestamp;
+      turns.push(turn);
       continue;
     }
 
@@ -189,6 +184,19 @@ export function readClaudeTranscript(path: string): TransportTurn[] {
   return turns;
 }
 
+export function queuedPrompt(line: TranscriptLine): string {
+  const queued = line.type === "attachment" ? line.attachment : undefined;
+  if (queued?.type !== "queued_command" || typeof queued.prompt !== "string") return "";
+  switch (queued.origin?.kind) {
+    case "human":
+      return stripInjectedMemory(queued.prompt).trim();
+    case "channel":
+      return stripInjectedMemory(unwrapChannel(queued.prompt)).trim();
+    default:
+      return "";
+  }
+}
+
 /** The message inside a Channels line: Claude Code wraps it in `<channel source="…" …>…</channel>`. */
 function channelText(
   content: string | ContentBlock[] | undefined
@@ -202,7 +210,7 @@ function channelText(
 
 /** One `<channel …>…</channel>` text without its tag. The sender is kept in front (`alice: …`):
  *  in a group chat it is who said it. */
-function unwrapChannel(t: string): string {
+export function unwrapChannel(t: string): string {
   return t
     .replace(/^\s*<channel\b([^>]*)>\s*/, (_, attrs: string) => {
       const user = /\buser="([^"]*)"/.exec(attrs)?.[1];

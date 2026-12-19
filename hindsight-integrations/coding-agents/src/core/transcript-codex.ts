@@ -119,7 +119,11 @@ const startupKinds = new Set([
   "plugins.usage_instructions",
 ]);
 
-function fallbackUserText(payload: Payload): string {
+export function isPrivateMessage(payload: Payload): boolean {
+  return [payload.channel, payload.phase].some((v) => v === "analysis" || v === "reasoning");
+}
+
+export function fallbackUserText(payload: Payload): string {
   const content = payload.content;
   const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
   // Validate against ALL content positions before removing images or joining text. Unknown
@@ -157,7 +161,7 @@ function isToolItemEvent(line: RolloutLine): boolean {
   );
 }
 
-function parseArgs(raw: unknown): unknown {
+export function parseArgs(raw: unknown): unknown {
   if (typeof raw !== "string") return raw;
   try {
     return JSON.parse(raw);
@@ -247,13 +251,7 @@ export function readCodexTranscript(path: string): TransportTurn[] {
       if (p.role === "assistant") {
         // analysis/reasoning is the model thinking out loud, not what it told the user; retaining it
         // would extract facts from discarded hypotheses. Either field may carry the marker.
-        if (
-          p.channel === "analysis" ||
-          p.channel === "reasoning" ||
-          p.phase === "analysis" ||
-          p.phase === "reasoning"
-        )
-          continue;
+        if (isPrivateMessage(p)) continue;
         push("assistant", contentText(p.content), stampOf(line));
       } else if (p.role === "user") {
         push("user", fallbackUserText(p), stampOf(line), "userEvents");

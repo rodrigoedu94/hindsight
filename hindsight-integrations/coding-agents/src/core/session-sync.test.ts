@@ -610,3 +610,112 @@ describe("sessionOptions", () => {
     expect(appends[1].messages.map((m) => m.content)).toEqual(["Thanks."]);
   });
 });
+
+describe("live transcript formats", () => {
+  it("keeps human and channel prompts but excludes notifications and copied summaries", () => {
+    const origin = { kind: "channel" };
+    const prompt = '<channel source="chat" user="Ana">fix it</channel>';
+    const user = {
+      type: "user",
+      isMeta: true,
+      origin,
+      message: { content: [{ type: "text", text: prompt }] },
+    };
+    const queued = (kind: "human" | "channel" | "task-notification", text: string) => ({
+      type: "attachment",
+      attachment: { type: "queued_command", origin: { kind }, prompt: text },
+    });
+    expect(claudeEventsOf(user, 1)).toMatchObject([{ role: "user", content: "Ana: fix it" }]);
+    expect(claudeEventsOf(queued("channel", prompt), 2)).toMatchObject([
+      { content: "Ana: fix it" },
+    ]);
+    expect(claudeEventsOf(queued("human", "wait"), 3)).toMatchObject([{ content: "wait" }]);
+    expect(claudeEventsOf(queued("task-notification", "hidden"), 4)).toEqual([]);
+    expect(claudeEventsOf({ ...user, isCompactSummary: true }, 5)).toEqual([]);
+    expect(claudeEventsOf({ ...user, isSidechain: true }, 6)).toEqual([]);
+  });
+
+  const response = (role: "user" | "assistant" | "developer", text: string) => ({
+    type: "response_item",
+    payload: { type: "message", role, content: [{ text }] },
+  });
+  const completed = (type: "UserMessage" | "AgentMessage", text: string) => ({
+    type: "event_msg",
+    payload: { type: "item_completed", item: { type, content: [{ text }] } },
+  });
+
+  it("keeps response messages and calls without startup context, developer or reasoning text", () => {
+    const request = response("user", "keep");
+    const payload = {
+      ...request.payload,
+      content: [{ text: "internal" }, { text: "keep" }],
+      internal_chat_message_metadata_passthrough: {
+        content_item_kinds: ["agents_md.instructions", "user"],
+      },
+    };
+    expect(codexEventsOf({ ...request, payload }, 1)).toMatchObject([
+      { role: "user", content: "keep" },
+    ]);
+    expect(codexEventsOf(response("assistant", "done"), 2)).toMatchObject([
+      { role: "assistant", content: "done" },
+    ]);
+    expect(codexEventsOf(response("developer", "hidden"), 3)).toEqual([]);
+    expect(
+      codexEventsOf(response("user", "<environment_context>x</environment_context>"), 4)
+    ).toEqual([]);
+    expect(
+      codexEventsOf(
+        {
+          ...request,
+          payload: { ...payload, role: "assistant", channel: "analysis" },
+        },
+        5
+      )
+    ).toEqual([]);
+    const fn = {
+      type: "response_item",
+      payload: {
+        type: "function_call",
+        call_id: "c",
+        name: "exec_command",
+        arguments: '{"cmd":"ls"}',
+      },
+    };
+    expect(codexEventsOf(fn, 6)[0].tool_calls?.[0]).toMatchObject({
+      id: "c",
+      function: { name: "Bash" },
+    });
+    expect(codexEventsOf(fn, 6)[0].id).toBe("o6:0");
+  });
+
+  it("sends overlapping Codex formats only once, even across hook reads", async () => {
+    const s = session();
+    const { client, appends } = server();
+    const options = {
+      ...base(s, client),
+      harness: "codex",
+      eventsOf: codexEventsOf,
+    };
+    appendFileSync(
+      s.transcript,
+      line(response("user", "one")) +
+        line(completed("UserMessage", "one")) +
+        line(response("assistant", "ok"))
+    );
+    await syncSession(options);
+    appendFileSync(
+      s.transcript,
+      line(completed("AgentMessage", "ok")) +
+        line(response("user", "two")) +
+        line(completed("UserMessage", "two")) +
+        line(response("assistant", "ok"))
+    );
+    await syncSession(options);
+    expect(appends.flatMap((a) => a.messages.map((m) => m.content))).toEqual([
+      "one",
+      "ok",
+      "two",
+      "ok",
+    ]);
+  });
+});

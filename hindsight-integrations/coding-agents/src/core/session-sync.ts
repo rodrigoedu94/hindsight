@@ -83,6 +83,8 @@ export interface SessionSyncState {
   prompts: string[];
   /** Final replies the Stop hook already sent, by hash, likewise. */
   replies: string[];
+  /** A rollout can report the same item twice, on either side of a hook read. */
+  codexMirror?: { response: boolean; key: string };
 }
 
 export const emptySyncState = (): SessionSyncState => ({
@@ -137,6 +139,66 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
   }
 }
 
+interface TranscriptEvents {
+  sessionId?: unknown;
+  requestSessionId?: unknown;
+  forkedFrom?: unknown;
+  response: boolean;
+  events: SessionMessage[];
+}
+
+function mirrorKey(message: SessionMessage): string {
+  const call = message.tool_calls?.[0];
+  return call ? `call:${call.id}` : `${message.role}:${textHash(message.content ?? "")}`;
+}
+
+/** Completed items are authoritative for user prompts and the tools inside a code-mode exec. */
+function codexSources(lines: TranscriptEvents[]) {
+  const completed = lines.filter((line) => !line.response);
+  return {
+    users: completed.some((line) => line.events[0]?.role === "user"),
+    actions: completed.some((line) => line.events[0]?.tool_calls),
+  };
+}
+
+function fallbackCovered(line: TranscriptEvents, sources: ReturnType<typeof codexSources>): boolean {
+  if (!line.response) return false;
+  const message = line.events[0];
+  if (message.role === "user") return sources.users;
+  return sources.actions && message.tool_calls?.[0]?.function.name === "exec";
+}
+
+function isMirror(state: SessionSyncState, line: TranscriptEvents): boolean {
+  const previous = state.codexMirror;
+  const key = mirrorKey(line.events[0]);
+  if (previous?.key === key && previous.response !== line.response) {
+    delete state.codexMirror;
+    return true;
+  }
+  state.codexMirror = { response: line.response, key };
+  return false;
+}
+
+interface TranscriptSource {
+  harness: string;
+  sessionId: string;
+  transcriptPath?: string;
+  eventsOf: EventsOf;
+  /** Tests only: a smaller line cap than jsonl's 64MB. */
+  maxLineBytes?: number;
+}
+
+function sessionLines(lines: TranscriptEvents[], state: SessionSyncState, source: TranscriptSource) {
+  if (source.harness !== "codex") return ownSessionLines(lines, source.sessionId);
+  const sources = codexSources(lines);
+  for (const line of lines) {
+    if (!line.events.length) continue;
+    // Keep the tool result even when the call was already sent with the response.
+    if (fallbackCovered(line, sources) || isMirror(state, line)) line.events.shift();
+  }
+  return lines;
+}
+
 /**
  * The transcript's new complete lines as messages; a half-written last line waits for next time.
  *
@@ -147,13 +209,10 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
  * past it, so one bad record can not block the session either.
  */
 function readNew(
-  transcript: string | undefined,
-  state: SessionSyncState,
-  eventsOf: EventsOf,
-  sessionId: string,
-  harness: string,
-  maxLineBytes?: number
+  source: TranscriptSource,
+  state: SessionSyncState
 ): { messages: SessionMessage[]; offset: number } {
+  const { transcriptPath: transcript, eventsOf, harness, maxLineBytes } = source;
   if (!transcript) return { messages: [], offset: state.offset };
   let from: number;
   try {
@@ -166,12 +225,7 @@ function readNew(
   let offset = from;
   // Per line, only what the fork rule below reads and the line's messages: keeping the parsed lines
   // would keep every huge tool output in memory until the read ends.
-  const lines: {
-    sessionId?: unknown;
-    requestSessionId?: unknown;
-    forkedFrom?: unknown;
-    events: SessionMessage[];
-  }[] = [];
+  const lines: TranscriptEvents[] = [];
   try {
     for (const { text, at, end } of jsonlLines(transcript, { from, maxLineBytes })) {
       offset = end;
@@ -195,6 +249,7 @@ function readNew(
         continue;
       }
       lines.push({
+        response: l.type === "response_item",
         sessionId: l.sessionId,
         requestSessionId: l.requestSessionId,
         forkedFrom: l.forkedFrom,
@@ -211,7 +266,7 @@ function readNew(
   // may hold only a continuation's copied lines, all under the old id. Claude Code names its
   // transcript lines with the same session_id it hands the hook (checked on 2.1.351, forks included).
   const messages: SessionMessage[] = [];
-  for (const { events } of ownSessionLines(lines, sessionId)) {
+  for (const { events } of sessionLines(lines, state, source)) {
     for (const m of events) {
       // The prompt hook sent this request already, under its own id; the Stop hook this reply.
       const seen =
@@ -247,17 +302,12 @@ export interface SyncResult {
  * The prompt being submitted and the turn's end are what this hook knows and the transcript may
  * not have yet (the prompt is also recorded so its transcript copy is skipped).
  */
-export async function syncSession(args: {
-  /** Names the harness in diag lines. */
-  harness: string;
-  sessionId: string;
-  transcriptPath?: string;
+export async function syncSession(args: TranscriptSource & {
   cwd: string;
   dir: string;
   /** The bank this append goes to (the client's); a change reopens the session there. */
   bankId?: string;
   client: SessionClient;
-  eventsOf: EventsOf;
   /** How the session is set up; built only for the append that opens it. */
   options: () => SessionOptions;
   prompt?: { text: string };
@@ -269,8 +319,6 @@ export async function syncSession(args: {
   /** false = tool calls and their output are not sent (`retainActions`, #7588): the server would
    *  save each call as an action line. The files they changed still go as `state`. */
   sendTools?: boolean;
-  /** Tests only: a smaller line cap than jsonl's 64MB. */
-  maxLineBytes?: number;
 }): Promise<SyncResult> {
   const none: SyncResult = { notes: [], unsupported: false };
   mkdirSync(args.dir, { recursive: true });
@@ -287,17 +335,11 @@ export async function syncSession(args: {
         state.opened = false;
         state.ack = 0;
         state.filesHash = "";
+        delete state.codexMirror;
       }
       state.bank = args.bankId;
     }
-    const read = readNew(
-      args.transcriptPath,
-      state,
-      args.eventsOf,
-      args.sessionId,
-      args.harness,
-      args.maxLineBytes
-    );
+    const read = readNew(args, state);
     const messages = read.messages;
     // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
     // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
