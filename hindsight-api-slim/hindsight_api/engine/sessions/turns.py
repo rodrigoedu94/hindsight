@@ -178,6 +178,24 @@ def turn_snippet(text: str, query: str) -> str:
     return " ".join(words[start : start + _SNIPPET_WORDS])
 
 
+def _search_filters(conn: Any, search: TurnSearch, args: list[Any]) -> str:
+    """Append filter values in placeholder order after the ranking parameters."""
+    where = ""
+    if search.session_ids is not None:
+        args.append(_lit_list(conn, search.session_ids))
+        where += f" AND t.session_id = ANY(${len(args)}::text[])"
+    if search.start is not None:
+        args.append(search.start)
+        where += f" AND t.created_at >= ${len(args)}"
+    if search.end is not None:
+        args.append(search.end)
+        where += f" AND t.created_at < ${len(args)}"
+    if search.role is not None:
+        args.append(search.role)
+        where += f" AND t.role = ${len(args)}"
+    return where
+
+
 class PostgresTurnStore(TurnStore):
     def __init__(self, backend_getter: Any) -> None:
         self._backend = backend_getter
@@ -311,19 +329,7 @@ class PostgresTurnStore(TurnStore):
                     index_name=fq_table(text_search_index_name("session_turns")),
                 )
                 order_by, match_filter = bm25.order_by, bm25.match_filter
-            where = ""
-            if search.session_ids is not None:
-                args.append(_lit_list(conn, search.session_ids))
-                where += f" AND t.session_id = ANY(${len(args)}::text[])"
-            if search.start is not None:
-                args.append(search.start)
-                where += f" AND t.created_at >= ${len(args)}"
-            if search.end is not None:
-                args.append(search.end)
-                where += f" AND t.created_at < ${len(args)}"
-            if search.role is not None:
-                args.append(search.role)
-                where += f" AND t.role = ${len(args)}"
+            where = _search_filters(conn, search, args)
             # Oracle cuts its snippet here (CLOB, by character); Postgres reads the page's text whole and
             # cuts it below, in Python, around the query's words.
             snippet = f"DBMS_LOB.SUBSTR(t.text, {_SNIPPET_CHARS}, 1)" if backend_type == "oracle" else "t.text"
@@ -531,23 +537,24 @@ async def iter_store_turn_rows(store: TurnStore, conn_or_backend: Any, bank_id: 
         from_seq = 1
         while True:
             turns = await store.read(bank_id, s["session_id"], from_seq=from_seq, to_seq=None, limit=_EXPORT_PAGE)
-            if turns:
-                rows = []
-                for t in turns:
-                    stored = stored_turn(t, index_tool_output)
-                    rows.append(
-                        {
-                            "bank_id": bank_id,
-                            "session_id": s["session_id"],
-                            "seq": t.seq,
-                            "role": t.role,
-                            "created_at": t.at,
-                            "text": stored.text,
-                            "data": stored.data,
-                            "message_id": t.id,
-                        }
-                    )
-                yield rows
+            if not turns:
+                break
+            rows = []
+            for t in turns:
+                stored = stored_turn(t, index_tool_output)
+                rows.append(
+                    {
+                        "bank_id": bank_id,
+                        "session_id": s["session_id"],
+                        "seq": t.seq,
+                        "role": t.role,
+                        "created_at": t.at,
+                        "text": stored.text,
+                        "data": stored.data,
+                        "message_id": t.id,
+                    }
+                )
+            yield rows
             if len(turns) < _EXPORT_PAGE:
                 break
             from_seq = turns[-1].seq + 1

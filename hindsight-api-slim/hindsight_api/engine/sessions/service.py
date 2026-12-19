@@ -424,6 +424,32 @@ def _seen_at(m: W.Moment) -> datetime | None:
     return datetime.fromisoformat(m.seen_at) if m.seen_at else None
 
 
+def _mark_delivered(notes: list[ThoughtLog], at: datetime) -> list[ThoughtLog]:
+    handed = [note for note in notes if note.delivered_at is None]
+    for note in handed:
+        note.delivered_at = at
+    return handed
+
+
+async def _next_thought_number(conn: Any, bank_id: str) -> int:
+    # Lock the bank so two sessions cannot take the same number. Removing the session
+    # with the highest number still allows reuse until the bank owns a counter.
+    await conn.fetchval(f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", bank_id)
+    return int(
+        await conn.fetchval(
+            f"SELECT COALESCE(MAX(last_thought_number), 0) + 1 FROM {fq_table('sessions')} WHERE bank_id = $1", bank_id
+        )
+    )
+
+
+def _document_lines(turns: list[SessionTurn], document_id: str, *, first: bool) -> list[SavedTurn]:
+    lines = [line for turn in turns for line in _saved_lines(turn)]
+    if first and lines:
+        # Identify the source document once, using the conversation's own time.
+        lines.insert(0, SavedTurn(role="system", content=f"REF-ID: {document_id}", timestamp=lines[0].timestamp))
+    return lines
+
+
 def _thoughts_after(notes: list[ThoughtLog], after: int) -> list[SessionThought]:
     return [SessionThought(seq=n.seq, number=n.number, text=n.text, source=n.source) for n in notes if n.seq > after]
 
@@ -754,10 +780,7 @@ class SessionService:
             # ack never reached the server, so the note is still after `acked`.
             waiting = await _thoughts(conn, bank_id, session_id, after=acked)
             out = _thoughts_after(waiting, acked)
-            handed = [n for n in waiting if n.delivered_at is None]
-            for n in handed:
-                n.delivered_at = at
-            await _save_thoughts(conn, bank_id, session_id, handed)
+            await _save_thoughts(conn, bank_id, session_id, _mark_delivered(waiting, at))
             # Both CASE branches must be CLOBs on Oracle, even for a short or null bind.
             watch_bind, file_bind = ("TO_CLOB($3)", "TO_CLOB($15)") if _oracle(conn) else ("$3::jsonb", "$15")
             await conn.execute(
@@ -919,15 +942,11 @@ class SessionService:
         async with acquire_with_retry(backend) as conn:
             lit_bank_id = _lit(conn, bank_id)
             lit_session_id = _lit(conn, session_id)
-            row = await conn.fetchrow(
-                f"""
+            query = f"""
                 SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
                        checking_since
-                FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2
-                """,
-                lit_bank_id,
-                lit_session_id,
-            )
+                FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2"""
+            row = await conn.fetchrow(query, lit_bank_id, lit_session_id)
             if row is None:
                 return SessionAppendResponse(thoughts=[], checking=False)
             acked = max(int(row["acked_thought"]), ack or 0)  # the highest ack: see append
@@ -935,24 +954,12 @@ class SessionService:
             if acked != int(row["acked_thought"]) or any(n.delivered_at is None for n in notes):
                 async with conn.transaction():
                     # Lock the session row before session_moments to match append()'s lock order.
-                    row = await conn.fetchrow(
-                        f"""
-                        SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
-                               checking_since
-                        FROM {fq_table("sessions")} WHERE bank_id = $1 AND session_id = $2 FOR UPDATE
-                        """,
-                        lit_bank_id,
-                        lit_session_id,
-                    )
+                    row = await conn.fetchrow(query + " FOR UPDATE", lit_bank_id, lit_session_id)
                     if row is None:
                         return SessionAppendResponse(thoughts=[], checking=False)
                     acked = max(int(row["acked_thought"]), ack or 0)
                     notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True)
-                    handed = [n for n in notes if n.delivered_at is None]
-                    at = _now()
-                    for n in handed:
-                        n.delivered_at = at
-                    await _save_thoughts(conn, bank_id, session_id, handed)
+                    await _save_thoughts(conn, bank_id, session_id, _mark_delivered(notes, _now()))
                     await conn.execute(
                         f"""
                         UPDATE {fq_table("sessions")} SET acked_thought = GREATEST(acked_thought, $3)
@@ -1320,19 +1327,7 @@ class SessionService:
                     )
                 if outcome == "thought":
                     W.record_note(state, text, memory_ids)
-                    # A note's number counts the bank's notes, so "#123" names one note in the bank.
-                    # The bank row lock keeps two sessions from taking the same number at once.
-                    # ponytail: deleting the session that holds the highest number lets it be given
-                    # again; keep a counter on the bank if numbers must never repeat.
-                    await conn.fetchval(
-                        f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", lit_bank_id
-                    )
-                    number = int(
-                        await conn.fetchval(
-                            f"SELECT COALESCE(MAX(last_thought_number), 0) + 1 FROM {fq_table('sessions')} WHERE bank_id = $1",
-                            lit_bank_id,
-                        )
-                    )
+                    number = await _next_thought_number(conn, lit_bank_id)
                     record.thought_number = number
                     # Numbered on from the session's count: rows past the retention period are gone,
                     # and a client acknowledges notes by this number.
@@ -1554,16 +1549,9 @@ class SessionService:
         turns = await self.turns.read(
             bank_id, session_id, from_seq=saved_seq + 1, to_seq=plan.to_seq, limit=SAVE_MAX_TURNS
         )
-        lines = [line for t in turns for line in _saved_lines(t)]
         document_id: str = row["document_id"]
+        lines = _document_lines(turns, document_id, first=saved_seq == 0)
         if lines:
-            # Nothing saved yet (saved_seq 0): the header goes first, written once.
-            if saved_seq == 0:
-                # The document names itself, as the coding-agents transcripts always have: a reader of
-                # a memory's source can find the session it came from.
-                lines.insert(
-                    0, SavedTurn(role="system", content=f"REF-ID: {document_id}", timestamp=lines[0].timestamp)
-                )
             item: dict[str, Any] = {
                 "content": "\n".join(json.dumps(t.model_dump(), ensure_ascii=False) for t in lines),
                 "context": settings.context or DEFAULT_SAVE_CONTEXT,

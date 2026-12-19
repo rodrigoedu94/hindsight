@@ -230,9 +230,7 @@ def _messages_to_prompt(messages: list[dict[str, Any]]) -> str:
         content = msg.get("content", "")
         if not content:
             continue
-        if role == "system":
-            parts.append(str(content))
-        elif role == "assistant":
+        if role == "assistant":
             parts.append(f"[Previous assistant response: {content}]")
         else:
             parts.append(str(content))
@@ -244,26 +242,27 @@ def _last_result(stdout: str) -> _CliResult | None:
     # The CLI prints unrelated diagnostics ("cursor-retrieval: tracing to ...")
     # alongside its JSON, so scan for the single `type: "result"` object rather
     # than parsing the whole stream.
-    result: _CliResult | None = None
-    for line in stdout.splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
+    for line in reversed(stdout.splitlines()):
+        if not line.lstrip().startswith("{"):
             continue
         try:
-            result = _CliResult.model_validate_json(line)
+            return _CliResult.model_validate_json(line.strip())
         except ValidationError:
-            # A `type` other than "result" (stream-json progress events) or a
-            # truncated line — both are noise, not a failure.
+            # Ignore partial lines and stream-json progress events.
             continue
-    return result
+    return None
+
+
+def _cli_failure(returncode: int | None, stdout: str, stderr: bytes) -> Exception:
+    output = stderr.decode(errors="replace").strip() or stdout.strip()
+    return _cli_error(f"cursor-agent exited with {returncode}: {redact_url_queries(output)[-2000:]}")
 
 
 def _turn_from_output(returncode: int | None, stdout: bytes, stderr: bytes, scope: str) -> _CliTurn:
     """Turn a finished ``cursor-agent`` process into a reply, or raise with URL queries redacted."""
     out = stdout.decode(errors="replace")
     if returncode != 0:
-        output = stderr.decode(errors="replace").strip() or out.strip()
-        raise _cli_error(f"cursor-agent exited with {returncode}: {redact_url_queries(output)[-2000:]}")
+        raise _cli_failure(returncode, out, stderr)
 
     result = _last_result(out)
     if result is None:
