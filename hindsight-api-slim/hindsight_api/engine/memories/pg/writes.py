@@ -199,7 +199,7 @@ async def lock_memory_ids_for_delete(
     In sorted groups of 1,000, each above the one before, so the order holds across them
     (Oracle caps an IN list at 1,000).
     """
-    ids = sorted({uuid.UUID(str(uid)) for uid in unit_ids})
+    ids = sorted(set(_unit_uuids(unit_ids)))
     for start in range(0, len(ids), 1000):
         await lock_memories_for_delete(
             conn=conn, fq_table=fq_table, bank_id=bank_id, where="id = ANY($2::uuid[])", arg=ids[start : start + 1000]
@@ -243,6 +243,10 @@ async def delete_observations(*, conn, fq_table: Callable[[str], str], bank_id: 
     )
 
 
+def _unit_uuids(ids: Sequence[str | uuid.UUID]) -> list[uuid.UUID]:
+    return [uid if isinstance(uid, uuid.UUID) else uuid.UUID(str(uid)) for uid in ids]
+
+
 async def observations_for_sources(
     *,
     conn,
@@ -262,7 +266,7 @@ async def observations_for_sources(
     if not unit_ids:
         return []
 
-    fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in unit_ids]
+    fact_uuids = _unit_uuids(unit_ids)
 
     if ops is not None and not ops.uses_observation_sources_table:
         # PG: use native array overlap operator
@@ -361,7 +365,7 @@ async def delete_stale_observations(
     if not fact_ids and not also_lock:
         return 0
 
-    fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in fact_ids]
+    fact_uuids = _unit_uuids(fact_ids)
 
     deleted_set = {str(uid) for uid in fact_uuids}
     locked: set[uuid.UUID] = set()
@@ -528,6 +532,26 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     )
 
 
+def _reason_param(conn, reason: str | None) -> str | None:
+    return OracleLiteralStr(reason) if reason is not None and is_oracle_conn(conn) else reason
+
+
+async def _matching_ids(conn, table: str, bank_id: str, ids: list[uuid.UUID]) -> list[str]:
+    rows = await conn.fetch(f"SELECT id FROM {table} WHERE id = ANY($1::uuid[]) AND bank_id = $2", ids, bank_id)
+    return sorted(str(row["id"]) for row in rows)
+
+
+async def _snapshot_entities(conn, table: str, ids: list[uuid.UUID]) -> dict[str, list]:
+    """Preserve entity postings before the delete cascade removes them."""
+    entities: dict[str, list] = {}
+    rows = await conn.fetch(
+        f"SELECT unit_id, entity_id FROM {table} WHERE unit_id = ANY($1::uuid[]) ORDER BY unit_id, entity_id", ids
+    )
+    for row in rows:
+        entities.setdefault(str(row["unit_id"]), []).append(row["entity_id"])
+    return entities
+
+
 async def invalidate_memories(
     *, conn, fq_table, bank_id: str, unit_ids: Sequence[str], reason: str | None
 ) -> list[str]:
@@ -538,32 +562,22 @@ async def invalidate_memories(
     Each step is one statement for the whole batch (the archive insert one executemany).
     """
     bank_id = _bank_param(conn, bank_id)
-    if reason is not None and is_oracle_conn(conn):
-        reason = OracleLiteralStr(reason)
+    reason = _reason_param(conn, reason)
     mu = fq_table("memory_units")
     arch = fq_table("invalidated_memory_units")
-    ue = fq_table("unit_entities")
     arch_cols = await _archive_columns(conn, fq_table)
     from .links import snapshot_causal_links
 
-    ids = sorted({str(u) for u in unit_ids})
-    id_list = [uuid.UUID(u) for u in ids]
+    id_list = _unit_uuids(sorted({str(u) for u in unit_ids}))
     # Lock the rows (in id order, before any link — see delete_unit_links) and only then read
     # which are live, so none can vanish between this read and the archive insert. The single
     # form used to learn that from INSERT ... RETURNING; executemany returns nothing.
     await lock_memory_ids_for_delete(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=id_list)
-    live_rows = await conn.fetch(f"SELECT id FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2", id_list, bank_id)
-    moved = sorted(str(r["id"]) for r in live_rows)
+    moved = await _matching_ids(conn, mu, bank_id, id_list)
     if not moved:
         return []
-    # Snapshot the entity ids before the delete cascade takes `unit_entities`, so
-    # revert can restore the postings the move is about to drop.
-    entity_ids: dict[str, list] = {u: [] for u in moved}
-    for r in await conn.fetch(
-        f"SELECT unit_id, entity_id FROM {ue} WHERE unit_id = ANY($1::uuid[]) ORDER BY unit_id, entity_id",
-        [uuid.UUID(u) for u in moved],
-    ):
-        entity_ids[str(r["unit_id"])].append(r["entity_id"])
+    moved_ids = _unit_uuids(moved)
+    entity_ids = await _snapshot_entities(conn, fq_table("unit_entities"), moved_ids)
     # Causal edges are retain-time extraction output the FK cascade would destroy for good —
     # unlike temporal/semantic links they can't be recomputed, so snapshot their descriptors onto
     # the archive row and revert rematerializes them (#2864).
@@ -578,7 +592,7 @@ async def invalidate_memories(
             (
                 u,
                 reason,
-                entity_ids[u],
+                entity_ids.get(u, []),
                 bank_id,
                 json.dumps([descriptor.as_json_dict() for descriptor in causal_links[u]]),
             )
@@ -587,21 +601,14 @@ async def invalidate_memories(
     )
     if is_oracle_conn(conn):
         # Array DML can succeed with zero rows for one input. Fail inside the transaction before deleting.
-        archived = await conn.fetch(
-            f"SELECT id FROM {arch} WHERE id = ANY($1::uuid[]) AND bank_id = $2",
-            [uuid.UUID(u) for u in moved],
-            bank_id,
-        )
-        if sorted(str(row["id"]) for row in archived) != moved:
+        if await _matching_ids(conn, arch, bank_id, moved_ids) != moved:
             raise RuntimeError("Incomplete archive batch; refusing to delete live memories")
     # The links go after the causal snapshots above read them.
     from .graph import _ops_for
 
     await _ops_for(conn).delete_unit_links(conn, fq_table("memory_links"), bank_id, moved)
     # The cascade prunes `unit_entities` with the rows.
-    await conn.execute(
-        f"DELETE FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2", [uuid.UUID(u) for u in moved], bank_id
-    )
+    await conn.execute(f"DELETE FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2", moved_ids, bank_id)
     return moved
 
 
@@ -612,7 +619,7 @@ async def set_invalidation_reason(*, conn, fq_table, bank_id: str, unit_id: str,
         f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
-        OracleLiteralStr(reason) if reason is not None and is_oracle_conn(conn) else reason,
+        _reason_param(conn, reason),
     )
 
 
