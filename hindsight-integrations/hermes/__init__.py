@@ -60,6 +60,7 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
+from .session_labels import label_speakers
 from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
 from .settings import (
     _DEFAULT_API_URL,
@@ -2787,6 +2788,12 @@ class HindsightMemoryProvider(MemoryProvider):
             self._session_link_target = target
         return self._session_link
 
+    def _session_batch(self, messages: list[dict[str, Any]], bot_label: str | None) -> list[dict[str, Any]]:
+        if self._auto_retain and not self._uses_multibank_retain():
+            user_prefix = None if bot_label else self._retain_user_prefix
+            messages = label_speakers(messages, user_prefix, self._retain_assistant_prefix)
+        return _stamped(messages)
+
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         """The prompt goes into the session as soon as the turn starts, so the live session's heads-up check
         runs while the agent reads it; a thought it writes reaches the agent on a later tool result or turn."""
@@ -2797,9 +2804,10 @@ class HindsightMemoryProvider(MemoryProvider):
         self._turn_started = True
         link.start_turn()
         # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
-        prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}])
+        bot_label = _bot_label(kwargs.get("turn_author"))
+        prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}], bot_label)
         try:
-            link.append(_stamped(prompt))
+            link.append(self._session_batch(prompt, bot_label))
         except Exception as exc:
             logger.warning("Hindsight session: prompt not sent: %s", exc)
 
@@ -2828,7 +2836,7 @@ class HindsightMemoryProvider(MemoryProvider):
         if turn.skipped:
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
-        batch = [] if turn.skipped else _stamped(turn.messages)
+        batch = [] if turn.skipped else self._session_batch(turn.messages, bot_label)
         handled = link.finish_turn(batch)
         # Multi-bank sessions run with document=False (thoughts only), so retain still fans out to all banks.
         return handled and not self._uses_multibank_retain()
