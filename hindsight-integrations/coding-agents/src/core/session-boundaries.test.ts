@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
 import { HindsightClient } from "./hindsight";
-import { sessionStateDir, syncHarnessSession } from "./live-entry";
+import { retrying, sessionStateDir, syncHarnessSession } from "./live-entry";
 import { claudeEventsOf, codexEventsOf, type SessionAppend } from "./session-events";
 import { syncSession } from "./session-sync";
 
@@ -122,4 +122,35 @@ it("resumes inside split text after a confirmed batch and keeps the next block's
   expect(retry).toEqual(second);
   expect(retry.at(-1)).toMatchObject({ id: "a:200", content: "after" });
   expect([first.at(-1), ...retry.slice(0, -1)].map((m) => m?.content).join("")).toBe(long);
+});
+
+it("retries a Stop that timed out behind another sync without stealing the lock", async () => {
+  const { args, appendSession } = fixture("claude-code", "");
+  const lock = join(args.dir, "session.lock");
+  writeFileSync(lock, "other sync");
+  vi.useFakeTimers();
+  try {
+    const background = syncSession(args);
+    const stop = () => syncSession({ ...args, turnEnd: true, reply: "only on Stop" });
+    const attempt = vi.fn(stop);
+    const result = retrying(attempt, Date.now() + 30_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(background).resolves.toEqual({ notes: [], unsupported: false });
+    expect(readFileSync(lock, "utf8")).toBe("other sync");
+    expect(existsSync(join(args.dir, "session.json"))).toBe(false);
+    expect(appendSession).not.toHaveBeenCalled();
+    rmSync(lock);
+    await vi.advanceTimersByTimeAsync(15_000);
+    await result;
+    expect(attempt).toHaveBeenCalledTimes(2);
+    expect(appendSession).toHaveBeenCalledTimes(1);
+    expect(appendSession.mock.calls[0][1]).toMatchObject({
+      messages: [{ role: "assistant", content: "only on Stop" }],
+      turn_end: true,
+    });
+    expect(existsSync(lock)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    rmSync(args.dir, { recursive: true, force: true });
+  }
 });

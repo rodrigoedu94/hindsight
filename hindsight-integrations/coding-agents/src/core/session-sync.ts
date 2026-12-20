@@ -421,7 +421,11 @@ export async function syncSession(
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
   const stateFile = join(args.dir, "session.json");
-  if (!(await lock(lockFile, LOCK_WAIT_MS))) return none;
+  if (!(await lock(lockFile, LOCK_WAIT_MS))) {
+    // Only Stop may carry the final reply. Its caller retries failures in the background.
+    if (args.turnEnd) throw new Error("Session lock timed out at turn end");
+    return none;
+  }
   try {
     const state = loadState(stateFile);
     if (state.unsupported) return { ...none, unsupported: true };
