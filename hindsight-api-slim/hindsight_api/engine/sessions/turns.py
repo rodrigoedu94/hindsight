@@ -570,12 +570,13 @@ async def restore_store_turns(store: TurnStore, bank_id: str, rows: Iterable[dic
             batch = [turn_from_stored(r["seq"], r["role"], r["created_at"], r["text"], _json(r["data"])) for r in group]
             for start in range(0, len(batch), _RESTORE_BATCH):
                 chunk = batch[start : start + _RESTORE_BATCH]
-                await _restore_chunk(store, bank_id, session_id, chunk, searchable)
+                await _restore_chunk(store, (bank_id, session_id), chunk, searchable)
 
 
 async def _restore_chunk(
-    store: TurnStore, bank_id: str, session_id: str, chunk: list[SessionTurn], searchable: bool
+    store: TurnStore, session_key: tuple[str, str], chunk: list[SessionTurn], searchable: bool
 ) -> None:
+    bank_id, session_id = session_key
     # External stores can retain an earlier batch even if the SQL import rolled back.
     stored = await store.stored_ids(None, bank_id, session_id, [turn.id for turn in chunk])
     fresh = [turn for turn in chunk if turn.id not in stored]
