@@ -5,6 +5,9 @@ from __future__ import annotations
 import array
 import asyncio
 import json
+import subprocess
+import sys
+from dataclasses import replace
 from typing import Any
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -14,7 +17,12 @@ import pytest
 from hindsight_api.config import HindsightConfig
 from hindsight_api.engine import oracle_indb
 from hindsight_api.engine.cross_encoder import OracleInDbCrossEncoder, create_cross_encoder_from_env
-from hindsight_api.engine.embeddings import OracleInDbEmbeddings, create_embeddings_from_env
+from hindsight_api.engine.embeddings import (
+    OracleInDbEmbeddings,
+    RemoteTEIEmbeddings,
+    SplitEmbeddings,
+    create_embeddings_from_env,
+)
 from hindsight_api.engine.oracle_indb import (
     ORACLE_EMBED_MAX_BYTES,
     ORACLE_RERANK_MAX_BYTES,
@@ -100,6 +108,52 @@ def test_factories_select_oracle_providers(monkeypatch):
     assert ce.provider_name == "oracle"
     assert ce.model_name == "HS_RERANK_1"
     assert ce.retry_policy is not None
+
+
+def test_only_selecting_oracle_loads_oracle_indb():
+    probe = """
+import sys
+from dataclasses import replace
+from hindsight_api.config import HindsightConfig
+from hindsight_api.engine.embeddings import _create_embeddings
+
+config = replace(HindsightConfig.from_env(), embeddings_provider="tei", embeddings_tei_url="http://tei")
+assert _create_embeddings(config).provider_name == "tei"
+assert "hindsight_api.engine.oracle_indb" not in sys.modules
+oracle = replace(config, embeddings_provider="oracle", embeddings_oracle_database_url="oracle://u:p@localhost:1521/FREEPDB1")
+assert _create_embeddings(oracle).provider_name == "oracle"
+assert "hindsight_api.engine.oracle_indb" in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True, timeout=60)
+
+
+def test_unknown_provider_still_lists_oracle():
+    config = replace(
+        HindsightConfig.from_env(), embeddings_provider="unknown", query_embeddings=None, passage_embeddings=None
+    )
+    with patch("hindsight_api.config.get_config", return_value=config):
+        with pytest.raises(ValueError, match="Unknown embeddings provider: unknown.*'oracle'"):
+            create_embeddings_from_env()
+
+
+def test_oracle_query_provider_keeps_its_prefixes_with_a_tei_passage_provider():
+    config = replace(HindsightConfig.from_env(), embeddings_provider="tei", embeddings_tei_url="http://tei")
+    query = replace(
+        config,
+        embeddings_provider="OrAcLe",
+        embeddings_oracle_database_url="oracle://u:p@localhost:1521/FREEPDB1",
+        embeddings_query_prefix="query: ",
+        embeddings_passage_prefix="passage: ",
+    )
+    with patch(
+        "hindsight_api.config.get_config", return_value=replace(config, query_embeddings=query, passage_embeddings=None)
+    ):
+        split = create_embeddings_from_env()
+    assert isinstance(split, SplitEmbeddings)
+    assert isinstance(split.query, OracleInDbEmbeddings)
+    assert split.query.query_prefix == "query: "
+    assert split.query.passage_prefix == "passage: "
+    assert isinstance(split.passage, RemoteTEIEmbeddings)
 
 
 @pytest.mark.asyncio

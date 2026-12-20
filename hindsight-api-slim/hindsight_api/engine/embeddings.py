@@ -2661,10 +2661,6 @@ def _create_embeddings(config: "ConfigLike") -> Embeddings:
             device=config.embeddings_onnx_device,
             cuda_device_id=config.embeddings_onnx_cuda_device_id,
         )
-    elif provider == "oracle":
-        from .oracle_indb import create_oracle_embeddings
-
-        return create_oracle_embeddings(config, query_prefix=query_prefix, passage_prefix=passage_prefix)
     elif provider == "openai":
         # Use dedicated embeddings API key, or fall back to LLM API key
         api_key = config.embeddings_openai_api_key
@@ -2874,11 +2870,21 @@ def _create_embeddings(config: "ConfigLike") -> Embeddings:
             config,
         )
     else:
-        raise ValueError(
-            f"Unknown embeddings provider: {provider}. "
-            f"Supported: 'local', 'onnx', 'oracle', 'tei', 'openai', 'openai-codex', 'openrouter', 'requesty', 'cohere', 'google', "
-            f"'zeroentropy', 'hindsight', 'nvidia', 'litellm', 'litellm-sdk'"
-        )
+        return _create_fork_embeddings(config, provider, query_prefix=query_prefix, passage_prefix=passage_prefix)
+
+
+def _create_fork_embeddings(
+    config: "ConfigLike", provider: str, *, query_prefix: str, passage_prefix: str
+) -> Embeddings:
+    if provider == "oracle":
+        from .oracle_indb import create_oracle_embeddings
+
+        return create_oracle_embeddings(config, query_prefix=query_prefix, passage_prefix=passage_prefix)
+    raise ValueError(
+        f"Unknown embeddings provider: {provider}. "
+        f"Supported: 'local', 'onnx', 'oracle', 'tei', 'openai', 'openai-codex', 'openrouter', 'requesty', 'cohere', 'google', "
+        f"'zeroentropy', 'hindsight', 'nvidia', 'litellm', 'litellm-sdk'"
+    )
 
 
 def __getattr__(name: str) -> Any:
