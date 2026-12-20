@@ -2767,6 +2767,10 @@ class HindsightMemoryProvider(MemoryProvider):
         api_url, api_key = self._session_endpoint_and_key()
         if not api_url:
             return None
+        link = self._session_for_target(api_url, api_key, session_document)
+        return link if link.supported else None
+
+    def _session_for_target(self, api_url: str, api_key: str, session_document: bool) -> SessionLink:
         kanban_document_id = self._kanban_document_id()
         document_id = kanban_document_id or self._document_id
         target = (api_url, api_key, self._bank_id, self._session_id, session_document, document_id)
@@ -2781,7 +2785,7 @@ class HindsightMemoryProvider(MemoryProvider):
                 retry_dir=get_hermes_home() / "hindsight" / "unsent-sessions",
             )
             self._session_link_target = target
-        return self._session_link if self._session_link.supported else None
+        return self._session_link
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:
         """The prompt goes into the session as soon as the turn starts, so the live session's heads-up check
