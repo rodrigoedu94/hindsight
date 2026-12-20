@@ -29,6 +29,15 @@ from .session_retry import SessionRetries
 logger = logging.getLogger(__name__)
 
 
+class _RejectSessionRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs) -> None:
+        # A redirected GET can leak the bearer token and falsely acknowledge an unsaved turn.
+        return None
+
+
+_session_http = urllib.request.build_opener(_RejectSessionRedirects)
+
+
 @dataclass
 class SessionThought:
     seq: int
@@ -142,9 +151,9 @@ class SessionLink:
         req = urllib.request.Request(self._url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
         if self._api_key:
-            req.add_header("Authorization", f"Bearer {self._api_key}")
+            req.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout if timeout is None else timeout) as resp:
+            with _session_http.open(req, timeout=self._timeout if timeout is None else timeout) as resp:
                 reply = _AppendReply.model_validate_json(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             if e.code in (404, 405):
