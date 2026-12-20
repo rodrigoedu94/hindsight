@@ -81,6 +81,72 @@ describe("Codex replies delivered through tools", () => {
     return { add, sync, messages, prose };
   }
 
+  it.each(["function_call_output", "custom_tool_call_output"])(
+    "sends %s failures with call id, timestamp and bounded output without reply settings",
+    async (type) => {
+      setKeptToolInputs({});
+      const { add, sync, messages } = session();
+      const result = "Process exited with code 2\nOutput:\n" + "x".repeat(9000);
+      add(direct("test"));
+      add({ type: "response_item", timestamp, payload: { type, call_id: "c", output: result } });
+      await sync();
+      await sync();
+      expect(messages()).toHaveLength(2);
+      expect(messages()[1]).toMatchObject({
+        role: "tool",
+        tool_call_id: "c",
+        content: result.slice(0, 8000),
+        is_error: true,
+        timestamp,
+      });
+    }
+  );
+
+  it("keeps structured failures separate from successful output quoting an error", async () => {
+    const { add, sync, messages } = session();
+    const got = { isError: true, content: [{ type: "text", text: "failure" }] };
+    add({
+      type: "response_item",
+      payload: { type: "function_call_output", call_id: "other", output: got },
+    });
+    add(output("Process exited with code 0\nOutput:\nExit code: 1"));
+    await sync();
+    expect(messages()[0]).toMatchObject({ tool_call_id: "other", is_error: true });
+    expect(messages()[0].content).toContain("failure");
+    expect(messages()[1].is_error).not.toBe(true);
+  });
+
+  it("does not mask a later failure or merge different calls with identical output", async () => {
+    const { add, sync, messages } = session();
+    add(completed("pwd", { stdout: "receipt" }));
+    add({ type: "response_item", payload: { ...output("receipt").payload, is_error: true } });
+    add({ type: "response_item", payload: { ...output("receipt").payload, call_id: "second" } });
+    await sync();
+    expect(
+      messages()
+        .filter((m) => m.role === "tool")
+        .map((m) => [m.tool_call_id, !!m.is_error])
+    ).toEqual([
+      ["c", false],
+      ["c", true],
+      ["second", false],
+    ]);
+  });
+
+  it.each([true, false])(
+    "keeps one tool result across mirrored reads (completed first: %s)",
+    async (first) => {
+      const { add, sync, messages } = session();
+      const done = completed("pwd", { stdout: "receipt" });
+      const result = output("receipt");
+      add(first ? done : result);
+      await sync();
+      add(first ? result : done);
+      await sync();
+      expect(messages().filter((m) => m.role === "tool")).toHaveLength(1);
+    }
+  );
+
   it.each([true, false])(
     "saves completed MCP replies once with sendTools=%s",
     async (sendTools) => {

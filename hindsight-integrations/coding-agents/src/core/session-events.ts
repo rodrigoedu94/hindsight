@@ -18,7 +18,7 @@ import {
   parseArgs,
 } from "./transcript-codex";
 import { keptToolText, stripInjectedMemory } from "./transcript-util";
-import { commandFailed, mcpFailed, responseCallId } from "./session-codex-tools";
+import { commandFailed, mcpFailed, responseCallId, responseResult } from "./session-codex-tools";
 
 /** One message of a session append. */
 export interface SessionMessage {
@@ -222,6 +222,22 @@ function codexMessage(item: Record<string, unknown>, id: string, role: unknown):
 function codexResponse(p: Record<string, unknown>, offset: number): SessionMessage[] {
   const id = `o${offset}:0`;
   if (p.type === "message") return codexMessage(p, id, p.role);
+  const result = responseResult(p);
+  if (result) {
+    return [
+      {
+        id,
+        role: "tool",
+        tool_call_id: responseCallId(p, offset),
+        content: cap(result.text, RESULT_CAP),
+        is_error: result.failed,
+      },
+    ];
+  }
+  return codexCall(p, offset);
+}
+
+function codexCall(p: Record<string, unknown>, offset: number): SessionMessage[] {
   if (p.type !== "function_call" && p.type !== "custom_tool_call") return [];
   if (typeof p.name !== "string" || !p.name) return [];
   const callId = responseCallId(p, offset);
@@ -230,7 +246,7 @@ function codexResponse(p: Record<string, unknown>, offset: number): SessionMessa
     p.name === "exec_command"
       ? toolCall(callId, "Bash", { command: commandText(args.cmd ?? args.command) })
       : toolCall(callId, p.name, args);
-  return [{ id, ...action }];
+  return [{ id: `o${offset}:0`, ...action }];
 }
 
 /** Codex: the finished items of its rollout (prompt, agent message, shell command, file change),

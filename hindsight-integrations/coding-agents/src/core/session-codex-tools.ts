@@ -23,6 +23,7 @@ type Call = { id: string; kind: "call"; content: string };
 type Result = { id: string; kind: "result"; failed: boolean };
 type Delivery = Call | Result;
 interface Line {
+  response: boolean;
   at: number;
   events: SessionMessage[];
   delivery?: Delivery;
@@ -59,6 +60,38 @@ function resultFailed(payload: RecordData): boolean {
   const header = String(payload.output ?? "").split(/\r?\nOutput:/, 1)[0];
   const exit = /^(?:Process exited with code |Exit code:\s*)(-?\d+)\s*$/m.exec(header);
   return Number(exit?.[1] ?? 0) !== 0;
+}
+
+export function responseResult(payload: RecordData) {
+  if (!outputTypes.has(String(payload.type))) return;
+  const output = payload.output ?? "";
+  return {
+    text: typeof output === "string" ? output : JSON.stringify(output),
+    failed: resultFailed(payload),
+  };
+}
+
+type ResultSource = [id: string, response: boolean, failed: boolean];
+
+/** A completed item and a response can report the same result on separate hook reads.
+ * Match by call id, never by output text. Keep new evidence of failure. */
+export function distinctResults(lines: Line[], previous: ResultSource[] = []): ResultSource[] {
+  const recent = new Map(previous.map((item) => [item[0], item]));
+  for (const line of lines) {
+    line.events = line.events.filter((message) => {
+      const id = message.tool_call_id;
+      if (!id) return true;
+      const earlier = recent.get(id);
+      const failed = message.is_error === true;
+      if (earlier && earlier[1] !== line.response) {
+        recent.delete(id);
+        return failed && !earlier[2];
+      }
+      recent.set(id, [id, line.response, failed]);
+      return true;
+    });
+  }
+  return [...recent.values()].slice(-100);
 }
 
 function responseDelivery(p: RecordData, id: string): Delivery | undefined {
@@ -166,6 +199,7 @@ class CommandReplies {
 function completedCalls(lines: Line[], commands: Map<string, CommandState>): Set<string> {
   const completed = new Set<string>();
   for (const line of lines) {
+    if (line.response) continue;
     const id = line.events.find((m) => m.role === "tool")?.tool_call_id;
     if (!id) continue;
     completed.add(id);

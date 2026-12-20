@@ -30,6 +30,7 @@ import type {
 } from "./session-events";
 import {
   addCodexToolMessages,
+  distinctResults,
   codexDelivery,
   type PendingCodexCommands,
 } from "./session-codex-tools";
@@ -99,6 +100,7 @@ export interface SessionSyncState {
   claudeTools?: PendingClaudeTools;
   codexCommands?: PendingCodexCommands;
   /** A rollout can report the same item twice, on either side of a hook read. */
+  codexResults?: ReturnType<typeof distinctResults>;
   codexMirror?: { response: boolean; key: string };
 }
 
@@ -241,13 +243,14 @@ function codexSessionLines(
 ) {
   const sources = codexSources(lines);
   for (const line of lines) {
-    if (!line.events.length) continue;
+    if (!line.events.length || line.events[0].role === "tool") continue;
     // Keep the tool result even when the call was already sent with the response.
     if (fallbackCovered(line, sources) || isMirror(state, line)) line.events.shift();
   }
   // Stop can arrive after the last line was read. Give any outstanding reply a batch position.
   if (source.turnEnd) ensureFinalLine(lines, state);
   state.codexCommands = addCodexToolMessages(lines, source, state.codexCommands);
+  state.codexResults = distinctResults(lines, state.codexResults);
   return lines;
 }
 
@@ -263,6 +266,7 @@ function transcriptStart(path: string, state: SessionSyncState): number | undefi
   delete state.codexCommands;
   delete state.claudeTools;
   delete state.codexMirror;
+  delete state.codexResults;
   return 0;
 }
 
@@ -429,6 +433,7 @@ export async function syncSession(
         state.ack = 0;
         state.filesHash = "";
         delete state.codexMirror;
+        delete state.codexResults;
         delete state.codexCommands;
         delete state.claudeTools;
       }
