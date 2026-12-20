@@ -23,7 +23,8 @@ logger = logging.getLogger(__name__)
 
 def _refused(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
-        return exc.code not in (408, 502, 504)
+        # A server error can occur after the append committed, while waking the sync.
+        return exc.code < 500 and exc.code != 408
     reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
     return isinstance(reason, ConnectionRefusedError)
 

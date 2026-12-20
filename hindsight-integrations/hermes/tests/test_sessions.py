@@ -196,8 +196,8 @@ def test_with_sessions_api_off_nothing_reaches_the_sessions_endpoint(provider, s
     assert server.bodies == [] and len(fake.retains) == 1
 
 
-def test_a_turn_whose_session_send_fails_is_retained_per_turn(provider, server):
-    server.status = 500
+def test_a_turn_whose_session_send_is_rejected_is_retained_per_turn(provider, server):
+    server.status = 422
     instance, fake = _session_provider(provider, server)
     instance.on_turn_start(1, "hello")
     instance.sync_turn("hello", "hi")
@@ -206,6 +206,23 @@ def test_a_turn_whose_session_send_fails_is_retained_per_turn(provider, server):
     attempts = [body["messages"] for body in server.bodies if body.get("turn_end")]
     assert len(attempts) == 2
     assert attempts[0] == attempts[1]
+
+
+@pytest.mark.parametrize("status", [500, 503])
+def test_session_server_error_replays_original_batch_before_next_turn(provider, server, status):
+    server.status = status
+    instance, fake = _session_provider(provider, server)
+    instance.sync_turn("first", "reply")
+    instance.shutdown()
+    assert not fake.retains
+    assert len(server.bodies) == 2
+    server.status = 200
+    instance, fake = _session_provider(provider, server)
+    instance.sync_turn("second", "next")
+    instance.shutdown()
+    assert server.bodies[0] == server.bodies[1] == server.bodies[2]
+    assert server.bodies[3]["messages"][0]["content"] == "second"
+    assert not fake.retains
 
 
 def _lose_responses(monkeypatch, *, stored=False, failures=2):
