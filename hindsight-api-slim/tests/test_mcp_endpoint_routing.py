@@ -371,3 +371,50 @@ async def test_mcp_rejects_wrong_mcp_token_even_if_matches_tenant_key(memory):
                     json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
                 )
                 assert response.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_mcp_send_wrapper_discards_duplicate_response_after_completion(caplog):
+    """Regression test for LIN-722 / HINDSIGHT-ORACLE-E.
+
+    mcp 1.x sends 202 before writer.send and can attempt a second 500 response
+    after ClosedResourceError. send_wrapper must discard the duplicate start and
+    its body messages instead of forwarding them to uvicorn.
+    """
+    import logging
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.api.mcp import MCPMiddleware
+
+    async def target_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 202, "headers": []})
+        await send({"type": "http.response.body", "body": b"", "more_body": False})
+        await send({"type": "http.response.start", "status": 500, "headers": []})
+        await send({"type": "http.response.body", "body": b"Internal Server Error", "more_body": False})
+
+    fake_memory = SimpleNamespace(
+        _tenant_extension=SimpleNamespace(authenticate_mcp=AsyncMock(return_value=None)),
+        resolve_bank_alias=AsyncMock(side_effect=lambda bank_id, request_context=None: bank_id),
+    )
+    middleware = MCPMiddleware(
+        app=AsyncMock(), memory=fake_memory, multi_bank_app=target_app, single_bank_app=target_app
+    )
+
+    sent_messages: list[dict] = []
+
+    async def strict_send(message):
+        if len(sent_messages) >= 2:
+            raise RuntimeError(f"Unexpected ASGI message {message['type']!r} sent, after response already completed")
+        sent_messages.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.api.mcp"):
+        await middleware(scope, AsyncMock(), strict_send)
+
+    assert [m["type"] for m in sent_messages] == ["http.response.start", "http.response.body"]
+    assert sent_messages[0]["status"] == 202
+    assert any(
+        "500" in r.getMessage() and "test-bank" in r.getMessage() and "/mcp/test-bank/" in r.getMessage()
+        for r in caplog.records
+    )

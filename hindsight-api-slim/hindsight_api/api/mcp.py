@@ -618,27 +618,14 @@ class MCPMiddleware:
                 headers.append((b"accept", b"application/json, text/event-stream"))
                 new_scope["headers"] = headers
 
-            # Wrap send to rewrite the SSE endpoint URL to include bank_id if using path-based routing.
-            # Only rewrite SSE (text/event-stream) responses to avoid corrupting tool results
-            # that might contain the literal string "data: /messages".
-            is_sse_response = False
             endpoint_prefix = "/kb" if knowledge_path else ""
-
-            async def send_wrapper(message):
-                nonlocal is_sse_response
-                if message["type"] == "http.response.start":
-                    for header_name, header_value in message.get("headers", []):
-                        if header_name == b"content-type" and b"text/event-stream" in header_value:
-                            is_sse_response = True
-                            break
-                if message["type"] == "http.response.body" and bank_id_from_path and is_sse_response:
-                    body = message.get("body", b"")
-                    if body and b"/messages" in body:
-                        # Rewrite /messages to /{bank_id}/messages in SSE endpoint event
-                        body = body.replace(b"data: /messages", f"data: {endpoint_prefix}/{bank_id}/messages".encode())
-                        message = {**message, "body": body}
-                await send(message)
-
+            sse_messages_prefix = f"{endpoint_prefix}/{bank_id}/messages" if bank_id_from_path else None
+            send_wrapper = self._make_send_wrapper(
+                send=send,
+                bank_id=bank_id,
+                request_path=scope.get("path", ""),
+                sse_messages_prefix=sse_messages_prefix,
+            )
             await target_app(new_scope, receive, send_wrapper)
         finally:
             _current_bank_id.reset(bank_id_token)
@@ -652,6 +639,61 @@ class MCPMiddleware:
             _current_extra_headers.reset(extra_headers_token)
             if schema_token is not None:
                 _current_schema.reset(schema_token)
+
+    def _rewrite_sse_body(self, message: dict, sse_messages_prefix: str | None, is_sse: bool) -> dict:
+        # Only rewrite SSE (text/event-stream) responses to avoid corrupting tool results
+        # that might contain the literal string "data: /messages".
+        if not (sse_messages_prefix and is_sse):
+            return message
+        body = message.get("body", b"")
+        if body and b"/messages" in body:
+            return {**message, "body": body.replace(b"data: /messages", f"data: {sse_messages_prefix}".encode())}
+        return message
+
+    def _is_sse_response(self, message: dict) -> bool:
+        return any(k == b"content-type" and b"text/event-stream" in v for k, v in message.get("headers", []))
+
+    def _make_send_wrapper(
+        self,
+        send,
+        bank_id: str | None,
+        request_path: str,
+        sse_messages_prefix: str | None,
+    ):
+        """Wrap ASGI send to rewrite SSE endpoint URLs and drop duplicate responses."""
+        state = {"is_sse": False, "started": False, "completed": False, "discarding": False}
+
+        def _handle_start(message: dict) -> bool:
+            if state["completed"]:
+                # mcp 1.x sends 202 before writer.send and can attempt a second 500
+                # response after ClosedResourceError; mcp 2.x handles this, but
+                # fastmcp<4 pins the 1.x SDK.
+                state["discarding"] = True
+                logger.warning(
+                    "Discarding duplicate ASGI http.response.start (status=%s, bank_id=%s, path=%s)",
+                    message.get("status"),
+                    bank_id,
+                    request_path,
+                )
+                return False
+            state["started"] = True
+            state["discarding"] = False
+            state["is_sse"] = self._is_sse_response(message)
+            return True
+
+        async def send_wrapper(message):
+            msg_type = message["type"]
+            if msg_type == "http.response.start" and not _handle_start(message):
+                return
+            if msg_type == "http.response.body":
+                if state["discarding"]:
+                    return
+                message = self._rewrite_sse_body(message, sse_messages_prefix, state["is_sse"])
+                if state["started"] and not message.get("more_body", False):
+                    state["completed"] = True
+            await send(message)
+
+        return send_wrapper
 
     async def _send_ok(self, send):
         """Send a 200 OK response with empty body (used for GET probes without session)."""
