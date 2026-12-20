@@ -39,6 +39,7 @@ from pydantic import BaseModel, ValidationError, field_validator
 from tools.registry import tool_error
 from utils import read_json_or_empty
 
+from . import api_http
 from .embedded import (
     _CLIENT_MODULES,
     _LOCAL_RUNTIME_MODULES,
@@ -451,8 +452,8 @@ def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None, timeo
     to whatever else it fronts, whose 404 read as "no version" (same order as coding-agents, #5286).
     ``/api/version`` last: a proxy that fronts the control plane at the root answers there with the
     API's own version, which it relays (#6137).
-    Raises ``_VersionProbeUnreachable`` when no version came back and either path failed to answer
-    (connection error, timeout, 5xx), so the caller can tell "unknown" from "old": only a 4xx or a
+    Raises ``_VersionProbeUnreachable`` when no version came back and any path failed to answer
+    (connection error, timeout, redirect, 5xx), so the caller can tell "unknown" from "old": only a 4xx or a
     versionless body from every path means the server is old.
     """
     import urllib.error
@@ -461,16 +462,16 @@ def _fetch_hindsight_api_version(api_url: str, api_key: str | None = None, timeo
     if not api_url:
         return None
     headers = {"User-Agent": _USER_AGENT}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
     unanswered = False
     for path in ("/v1/version", "/version", "/api/version"):
         url = api_url.rstrip("/") + path
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout) as resp:  # noqa: S310
+            req = urllib.request.Request(url, headers=headers)
+            with api_http.open_request(req, api_key=api_key, timeout=timeout) as resp:
                 data = json.loads(resp.read(65536).decode("utf-8", errors="replace"))  # capped (#5598)
         except urllib.error.HTTPError as exc:
-            unanswered = unanswered or exc.code >= 500  # a 4xx is an answer: this path is not served
+            exc.close()
+            unanswered = unanswered or not 400 <= exc.code < 500  # A redirect does not establish API age.
             logger.debug("Hindsight version probe %s answered %s", url, exc.code)
             continue
         except ValueError as exc:  # not our JSON (an HTML page behind a proxy): an answer, not an outage

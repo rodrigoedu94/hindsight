@@ -13,7 +13,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
-from hindsight_hermes import sessions
+from hindsight_hermes import api_http
 
 
 class _Sessions:
@@ -209,7 +209,7 @@ def test_a_turn_whose_session_send_fails_is_retained_per_turn(provider, server):
 
 
 def _lose_responses(monkeypatch, *, stored=False, failures=2):
-    send = sessions._session_http.open
+    send = api_http._opener.open
     attempts = []
 
     def unreliable(req, **kwargs):
@@ -221,7 +221,7 @@ def _lose_responses(monkeypatch, *, stored=False, failures=2):
                 response.read()
         raise urllib.error.URLError(TimeoutError("response lost"))
 
-    monkeypatch.setattr(sessions._session_http, "open", unreliable)
+    monkeypatch.setattr(api_http._opener, "open", unreliable)
     return attempts
 
 
@@ -248,7 +248,7 @@ def test_session_retries_unconfirmed_turn_with_original_ids(provider, server, mo
 
 def test_session_retry_keeps_first_timeout_ambiguous_after_connection_refused(provider, server, monkeypatch):
     instance, fake = _session_provider(provider, server)
-    send = sessions._session_http.open
+    send = api_http._opener.open
     failures = iter([TimeoutError(), ConnectionRefusedError()])
 
     def unreliable(req, **kwargs):
@@ -256,7 +256,7 @@ def test_session_retry_keeps_first_timeout_ambiguous_after_connection_refused(pr
             raise urllib.error.URLError(error)
         return send(req, **kwargs)
 
-    monkeypatch.setattr(sessions._session_http, "open", unreliable)
+    monkeypatch.setattr(api_http._opener, "open", unreliable)
     instance.sync_turn("first", "reply")
     instance.on_turn_start(2, "second")
     instance.on_tool_result("terminal", {"command": "ls"}, "ok", tool_call_id="call")
@@ -316,7 +316,7 @@ def test_session_retry_keeps_turn_in_memory_if_spool_is_unwritable(provider, ser
 
 def test_session_retry_isolates_rejected_batch_without_blocking_later_turns(provider, server, monkeypatch, hermes_env):
     instance, fake = provider({"sessions_api": True, "api_url": server.url, "bank_id": "team"})
-    send = sessions._session_http.open
+    send = api_http._opener.open
     failures = iter([TimeoutError(), TimeoutError(), urllib.error.HTTPError(server.url, 422, "invalid", {}, None)])
 
     def unreliable(req, **kwargs):
@@ -324,7 +324,7 @@ def test_session_retry_isolates_rejected_batch_without_blocking_later_turns(prov
             raise error
         return send(req, **kwargs)
 
-    monkeypatch.setattr(sessions._session_http, "open", unreliable)
+    monkeypatch.setattr(api_http._opener, "open", unreliable)
     instance.sync_turn("rejected", "one")
     instance.sync_turn("valid", "two")
     instance.shutdown()

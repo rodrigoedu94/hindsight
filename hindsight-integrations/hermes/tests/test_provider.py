@@ -10,9 +10,8 @@ import threading
 import time
 from types import SimpleNamespace
 
-import pytest
-
 import hindsight_hermes as plugin
+import pytest
 from conftest import FakeClient, FakeRecallResponse, FakeReflectResponse, FakeResult
 from hindsight_client_api.exceptions import NotFoundException
 
@@ -715,15 +714,13 @@ def test_retain_strategy_is_exposed_as_a_setting(provider):
 
 
 def test_version_probe_sends_plugin_user_agent(monkeypatch):
-    import urllib.request
-
     sent = {}
 
     def fake_urlopen(req, timeout):
         sent.update(req.headers)
         raise OSError("offline")
 
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(plugin.api_http._opener, "open", fake_urlopen)
     with pytest.raises(plugin._VersionProbeUnreachable):
         plugin._fetch_hindsight_api_version("http://hs.test")
     assert sent["User-agent"] == plugin._USER_AGENT
@@ -733,7 +730,6 @@ def test_version_probe_sends_plugin_user_agent(monkeypatch):
 def test_version_probe_reads_a_bounded_body(monkeypatch):
     """#5598: a misconfigured URL serving a huge page must not be read whole."""
     import io
-    import urllib.request
 
     body = io.BytesIO(b'{"version": "0.10.3"}' + b" " * 200_000)
     reads = []
@@ -749,7 +745,7 @@ def test_version_probe_reads_a_bounded_body(monkeypatch):
             reads.append(size)
             return body.read(size)
 
-    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout: _Resp())
+    monkeypatch.setattr(plugin.api_http._opener, "open", lambda req, timeout: _Resp())
     plugin._fetch_hindsight_api_version("http://hs.test")
     assert reads and all(0 < size <= 65536 for size in reads)
 
@@ -776,15 +772,13 @@ class _VersionServer:
 
 @pytest.fixture
 def version_probe(monkeypatch):
-    import urllib.request
-
     monkeypatch.setitem(sys.modules, "agent.credential_persistence", SimpleNamespace(fingerprint_secret_value=str))
     monkeypatch.setattr(plugin, "_append_capability_cache", {})
     monkeypatch.setattr(plugin, "_append_probe_unreachable_at", {})
 
     def _serve(routes):
         server = _VersionServer(routes)
-        monkeypatch.setattr(urllib.request, "urlopen", server)
+        monkeypatch.setattr(plugin.api_http._opener, "open", server)
         return server
 
     return _serve

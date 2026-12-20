@@ -24,18 +24,10 @@ from urllib.parse import quote
 
 from pydantic import BaseModel
 
+from . import api_http
 from .session_retry import SessionRetries
 
 logger = logging.getLogger(__name__)
-
-
-class _RejectSessionRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs) -> None:
-        # A redirected GET can leak the bearer token and falsely acknowledge an unsaved turn.
-        return None
-
-
-_session_http = urllib.request.build_opener(_RejectSessionRedirects)
 
 
 @dataclass
@@ -150,10 +142,9 @@ class SessionLink:
     def _post(self, data: bytes, timeout: float | None = None) -> AppendResult:
         req = urllib.request.Request(self._url, data=data, method="POST")
         req.add_header("Content-Type", "application/json")
-        if self._api_key:
-            req.add_unredirected_header("Authorization", f"Bearer {self._api_key}")
+        request_timeout = self._timeout if timeout is None else timeout
         try:
-            with _session_http.open(req, timeout=self._timeout if timeout is None else timeout) as resp:
+            with api_http.open_request(req, api_key=self._api_key, timeout=request_timeout) as resp:
                 reply = _AppendReply.model_validate_json(resp.read() or b"{}")
         except urllib.error.HTTPError as e:
             if e.code in (404, 405):
