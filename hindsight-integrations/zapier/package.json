@@ -28,7 +28,7 @@
     "mocha": "^10.7.0",
     "nock": "^13.5.0",
     "should": "^13.2.3",
-    "zapier-platform-cli": "^19.0.0"
+    "zapier-platform-cli": "^19.4.0"
   },
   "overrides": {
     "cross-spawn": ">=7.1.2 <8.0.0",
@@ -91,10 +91,16 @@
     },
     "mocha": {
       "glob": ">=14.0.7 <15.0.0"
+    },
+    "zapier-platform-core": {
+      "semver": "^7.8.6"
+    },
+    "zapier-platform-cli": {
+      "semver": "^7.8.6"
     }
   },
   "engines": {
-    "node": ">=20",
+    "node": ">=22",
     "npm": ">=9"
   }
 }
