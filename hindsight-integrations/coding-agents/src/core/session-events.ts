@@ -107,7 +107,6 @@ export type AppendResult =
 /** One transcript line, and where it starts in the file (the id when the line has none). */
 export type EventsOf = (line: Record<string, unknown>, offset: number) => SessionMessage[];
 
-const MESSAGE_CAP = 50_000;
 const RESULT_CAP = 8_000;
 /** Tool inputs keep every key; a long value (a file a Write creates) is cut, it is never saved. */
 const INPUT_VALUE_CAP = 2_000;
@@ -187,7 +186,7 @@ export const claudeEventsOf: EventsOf = (line, offset) => {
   // to be sent as an empty user turn, thousands of them per long session.
   const said = (role: "user" | "assistant", text: string) => {
     const kept = stripInjectedMemory(channel ? unwrapChannel(text) : text);
-    if (kept.trim()) push({ role, content: cap(kept, MESSAGE_CAP) });
+    if (kept.trim()) push({ role, content: kept });
   };
   if (queued) said("user", queued);
   else if (line.type === "assistant" && Array.isArray(content)) {
@@ -217,7 +216,7 @@ function codexMessage(item: Record<string, unknown>, id: string, role: unknown):
   if (isPrivateMessage(item)) return [];
   const text = item.role === "user" ? fallbackUserText(item) : textOf(item.content);
   const content = stripInjectedMemory(text);
-  return content.trim() ? [{ id, role, content: cap(content, MESSAGE_CAP) }] : [];
+  return content.trim() ? [{ id, role, content }] : [];
 }
 
 function codexResponse(p: Record<string, unknown>, offset: number): SessionMessage[] {

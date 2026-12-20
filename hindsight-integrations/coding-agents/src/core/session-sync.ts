@@ -15,6 +15,7 @@
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
+import { messageParts } from "./session-boundaries";
 import { writeFileAtomic } from "./session-cache";
 import { conversationDocument } from "./chat";
 import { isLive, type Config } from "./config";
@@ -345,8 +346,9 @@ function* pendingMessages(lines: TranscriptEvents[], through?: BatchPosition) {
   for (const { at, end, events } of lines) {
     if (through && at < through.at) continue;
     const start = at === through?.at ? through.index + 1 : 0;
-    for (let index = start; index < events.length; index++) {
-      yield { message: events[index], position: { at, end, index } };
+    const parts = events.flatMap(messageParts);
+    for (let index = start; index < parts.length; index++) {
+      yield { message: parts[index], position: { at, end, index } };
     }
   }
 }
@@ -484,7 +486,8 @@ export async function syncSession(
     let checking = false;
     // At least one append, even with nothing new: it is also how notes written since are fetched.
     // The files and the turn end go with the last one, after every message they follow.
-    for (const batch of appendBatches(own, hooks, state.through, args.sendTools)) {
+    const hookParts = hooks.flatMap(messageParts);
+    for (const batch of appendBatches(own, hookParts, state.through, args.sendTools)) {
       const last = !batch.through;
       const r = await args.client.appendSession(
         args.sessionId,

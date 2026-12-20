@@ -27,6 +27,7 @@ import { diag, readHookEvent } from "./diag";
 import { HindsightClient } from "./hindsight";
 import { describeError } from "./log";
 import { sessionRootDir, stashPendingContext, takePendingContext } from "./session-cache";
+import { sessionDecoder } from "./session-boundaries";
 import { SESSION_HARNESSES } from "./session-events";
 import { sessionOptions, sessionsUnsupported, syncSession, type SyncResult } from "./session-sync";
 import { commandHeaders } from "./header-command";
@@ -105,7 +106,7 @@ export async function syncHarnessSession(
   resolved: { cfg: Config; bankId: string },
   turnEnd = false
 ): Promise<SyncResult | null> {
-  const eventsOf = SESSION_HARNESSES[harness]?.eventsOf;
+  const eventsOf = sessionDecoder(harness, ev.transcript_path, resolved.cfg.skipOriginators);
   const sessionId = ev.session_id;
   if (!eventsOf || !sessionId) return null;
   const cwd = ev.cwd ?? process.cwd();
