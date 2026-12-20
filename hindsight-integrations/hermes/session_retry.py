@@ -21,7 +21,7 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 
-def _refused(exc: Exception) -> bool:
+def delivery_refused(exc: Exception) -> bool:
     if isinstance(exc, urllib.error.HTTPError):
         # A server error can occur after the append committed, while waking the sync.
         return exc.code < 500 and exc.code != 408
@@ -119,7 +119,7 @@ class SessionRetries:
                     return True
                 break  # unsupported
             except Exception as exc:
-                uncertain |= not _refused(exc)
+                uncertain |= not delivery_refused(exc)
                 logger.warning("Hindsight session: turn append failed: %s", exc)
         # A refusal on the second attempt cannot rule out success on the first.
         if uncertain:

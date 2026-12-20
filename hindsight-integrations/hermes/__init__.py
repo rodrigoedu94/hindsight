@@ -1025,7 +1025,6 @@ class HindsightMemoryProvider(MemoryProvider):
         # The server deduplicates across resumes. Mint once per turn, reuse for live events and retries.
         self._session_turn = 0
         self._turn_started = False
-        self._sent_calls: set[str] = set()  # tool calls this turn already sent live
         self._retain_source = _DEFAULT_RETAIN_SOURCE
         self._retain_strategy = _DEFAULT_RETAIN_STRATEGY
         self._retain_user_prefix, self._retain_assistant_prefix = "User", "Assistant"
@@ -2796,6 +2795,7 @@ class HindsightMemoryProvider(MemoryProvider):
             return
         self._session_turn = uuid.uuid4().int
         self._turn_started = True
+        link.start_turn()
         # Cleaned like the turn's end sends it: the server keeps the first copy of an id.
         prompt = _clean_messages([{"id": f"t{self._session_turn}:0", "role": "user", "content": message}])
         try:
@@ -2824,8 +2824,7 @@ class HindsightMemoryProvider(MemoryProvider):
         self._turn_started = False
         # Ids first, then the shared cleanup (as the per-turn retain does): a dropped row must not
         # shift the ids of the rows after it.
-        turn = _clean_turn(turn_messages(transcript, self._session_turn, self._sent_calls), bot_label)
-        self._sent_calls = set()
+        turn = _clean_turn(link.remaining_messages(transcript, self._session_turn), bot_label)
         if turn.skipped:
             logger.debug("sync_turn: nothing of the turn sent to the session (%s)", turn.skipped)
         # A skipped turn still ends: the session closes it with nothing more saved.
@@ -2846,16 +2845,16 @@ class HindsightMemoryProvider(MemoryProvider):
         try:
             # Short: Hermes waits on this hook before the agent sees the result. A call not sent now
             # still reaches the session with the turn's end.
-            link.append(
+            link.append_tool(
+                tool_call_id,
                 _stamped(
                     _clean_messages(tool_call_messages(self._session_turn, tool_call_id, tool_name, args, result))
                 ),
                 timeout=_TOOL_RESULT_SEND_TIMEOUT_S,
             )
-            self._sent_calls.add(tool_call_id)
             thoughts = link.pop_thoughts()
         except Exception as exc:
-            logger.warning("Hindsight session: tool call not sent: %s", exc)
+            logger.warning("Hindsight session: tool call not confirmed: %s", exc)
             return None
         return f"{result}\n\n{thoughts_block(thoughts)}" if thoughts else None
 
@@ -3454,7 +3453,6 @@ class HindsightMemoryProvider(MemoryProvider):
         self._session_context_block = None
         # The new Hermes session is a new Hindsight session; the old one goes idle and saves itself.
         self._session_link, self._session_link_target, self._session_turn, self._turn_started = None, None, 0, False
-        self._sent_calls = set()
         logger.debug(
             "Hindsight on_session_switch: new_session=%s parent=%s reset=%s doc=%s",
             self._session_id,

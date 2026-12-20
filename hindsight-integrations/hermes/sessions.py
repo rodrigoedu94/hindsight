@@ -25,7 +25,7 @@ from urllib.parse import quote
 from pydantic import BaseModel, Field
 
 from . import api_http
-from .session_retry import SessionRetries
+from .session_retry import SessionRetries, delivery_refused
 
 logger = logging.getLogger(__name__)
 
@@ -116,7 +116,39 @@ class SessionLink:
         self._lock = threading.Lock()
         self._turn_lock = threading.Lock()
         self._retries = SessionRetries(options.retry_dir if options.document else None, self._url, api_key)
+        # Per turn and target. Confirmed calls need only their keys, uncertain ones keep the exact pair.
+        self._live_calls: dict[str, list[dict[str, Any]]] = {}
         self.supported = True
+
+    def start_turn(self) -> None:
+        self._live_calls = {}
+
+    def append_tool(self, call_id: str, messages: list[dict[str, Any]], *, timeout: float) -> None:
+        live = self._live_calls
+        if self._retries or call_id in live:
+            return
+        data = self._body(messages, False)
+        live[call_id] = messages
+        try:
+            self._post(data, timeout)
+        except Exception as exc:
+            if delivery_refused(exc):
+                live.pop(call_id, None)  # Let the transcript supply a definitively rejected call.
+            raise
+        live[call_id] = []
+
+    def remaining_messages(self, transcript: list[dict[str, Any]], turn: int) -> list[dict[str, Any]]:
+        return turn_messages(transcript, turn, set(self._live_calls))
+
+    def _include_unconfirmed_tools(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        live, self._live_calls = self._live_calls, {}
+        if not messages:
+            return messages  # A skipped turn sends only its end marker.
+        # Replay in live order after the prompt and before the final transcript. The original
+        # messages are already cleaned and stamped, even when the transcript has since changed.
+        pending = [message for pair in live.values() for message in pair]
+        start = 1 if messages[0]["role"] == "user" else 0
+        return messages[:start] + pending + messages[start:]
 
     def append(
         self, messages: list[dict[str, Any]] | None = None, *, turn_end: bool = False, timeout: float | None = None
@@ -134,6 +166,7 @@ class SessionLink:
 
     def finish_turn(self, messages: list[dict[str, Any]]) -> bool:
         with self._turn_lock:
+            messages = self._include_unconfirmed_tools(messages)
             try:
                 return self._retries.submit(lambda: self._body(messages, True), lambda data: self._post(data).supported)
             except ValueError:
