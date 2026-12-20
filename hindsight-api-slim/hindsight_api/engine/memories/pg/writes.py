@@ -760,7 +760,7 @@ async def apply_edit(
     # spares a store whose write is not a row update a second write of this row.
     params: list = [
         str(unit_id),
-        bank_id,
+        _bank_param(conn, bank_id),
         text,
         context,
         fact_type,

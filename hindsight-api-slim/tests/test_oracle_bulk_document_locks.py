@@ -353,6 +353,34 @@ async def test_delete_binds_uuid_shaped_bank_and_document_as_text(backend: str) 
         assert all(type(arg) is str for event in deletes for arg in event[2])
 
 
+@pytest.mark.parametrize("backend", ["oracle", "postgresql"])
+async def test_edit_keeps_uuid_shaped_bank_textual_for_update_and_link_cleanup(backend, monkeypatch):
+    conn = _RecordingConn(backend)
+    monkeypatch.setattr("hindsight_api.engine.schema._is_oracle", lambda: backend == "oracle")
+    await writes.apply_edit(
+        conn=conn,
+        fq_table=str,
+        bank_id=UUID_BANK,
+        unit_id=_LOW_MEM,
+        text="updated",
+        context=None,
+        fact_type="world",
+        occurred_start=None,
+        occurred_end=None,
+        event_date=None,
+        mentioned_at=None,
+        entity_ids=None,
+    )
+    update, links = conn.events
+    if backend == "oracle":
+        assert update[3]["1"] == uuid.UUID(_LOW_MEM).bytes
+        assert update[3]["2"] == links[3]["2"] == UUID_BANK
+    else:
+        assert update[2][:2] == (_LOW_MEM, UUID_BANK)
+        assert links[2][1] == UUID_BANK
+        assert type(update[2][1]) is str
+
+
 async def test_oracle_stale_observation_sweep_keeps_bank_text_and_memory_ids_raw() -> None:
     source, observation = uuid.UUID(_LOW_MEM), uuid.UUID(_HIGH_MEM)
     conn = _RecordingConn("oracle", lambda *_: [{"id": observation, "source_memory_ids": [source]}])
