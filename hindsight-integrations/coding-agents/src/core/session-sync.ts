@@ -30,6 +30,7 @@ import type {
 } from "./session-events";
 import {
   addCodexToolMessages,
+  applyCommandFailures,
   distinctResults,
   codexDelivery,
   type PendingCodexCommands,
@@ -99,6 +100,7 @@ export interface SessionSyncState {
   replies: string[];
   claudeTools?: PendingClaudeTools;
   codexCommands?: PendingCodexCommands;
+  codexFailed?: string[];
   /** A rollout can report the same item twice, on either side of a hook read. */
   codexResults?: ReturnType<typeof distinctResults>;
   codexMirror?: { response: boolean; key: string };
@@ -249,6 +251,7 @@ function codexSessionLines(
   }
   // Stop can arrive after the last line was read. Give any outstanding reply a batch position.
   if (source.turnEnd) ensureFinalLine(lines, state);
+  state.codexFailed = applyCommandFailures(lines, state.codexFailed);
   state.codexCommands = addCodexToolMessages(lines, source, state.codexCommands);
   state.codexResults = distinctResults(lines, state.codexResults);
   return lines;
@@ -264,6 +267,7 @@ function transcriptStart(path: string, state: SessionSyncState): number | undefi
   state.offset = 0;
   delete state.through;
   delete state.codexCommands;
+  delete state.codexFailed;
   delete state.claudeTools;
   delete state.codexMirror;
   delete state.codexResults;
@@ -439,6 +443,7 @@ export async function syncSession(
         delete state.codexMirror;
         delete state.codexResults;
         delete state.codexCommands;
+        delete state.codexFailed;
         delete state.claudeTools;
       }
       state.bank = args.bankId;

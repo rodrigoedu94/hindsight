@@ -54,12 +54,26 @@ export function mcpFailed(item: RecordData, result: unknown): boolean {
   return commandFailed(item) || !!item.error || reportedError(result as RecordData | undefined);
 }
 
-function resultFailed(payload: RecordData): boolean {
-  if (mcpFailed(payload, payload.output)) return true;
-  // Only the command runner's envelope reports its exit status. Output can quote another run.
-  const header = String(payload.output ?? "").split(/\r?\nOutput:/, 1)[0];
-  const exit = /^(?:Process exited with code |Exit code:\s*)(-?\d+)\s*$/m.exec(header);
+function runnerFailed(text: string): boolean {
+  // A file or a tool reply can quote an exit status. Only read the runner's header.
+  const end = text.search(/\r?\nOutput:/);
+  if (end < 0) return false;
+  const exit = /^(?:Process exited with code |Exit code:[ \t]*)(-?\d+)[ \t]*\r?$/m.exec(
+    text.slice(0, end)
+  );
   return Number(exit?.[1] ?? 0) !== 0;
+}
+
+function outputFailed(output: unknown): boolean {
+  if (typeof output === "string" && !output.trimStart().startsWith("{"))
+    return runnerFailed(output);
+  const result = parseArgs(output) as RecordData | undefined;
+  const metadata = result?.metadata as RecordData | undefined;
+  return reportedError(result) || commandFailed(metadata ?? {});
+}
+
+function resultFailed(payload: RecordData): boolean {
+  return commandFailed(payload) || !!payload.error || outputFailed(payload.output);
 }
 
 export function responseResult(payload: RecordData) {
@@ -104,7 +118,7 @@ function responseDelivery(p: RecordData, id: string): Delivery | undefined {
 }
 
 export function codexDelivery(source: Source, line: RecordData, at: number): Delivery | undefined {
-  if (source.harness !== "codex" || !hasKeptToolInput()) return;
+  if (source.harness !== "codex") return;
   return deliveryOf(line, at);
 }
 
@@ -116,10 +130,39 @@ function deliveryOf(line: RecordData, at: number): Delivery | undefined {
   const p = line.payload as RecordData | undefined;
   if (!p) return;
   const id = responseCallId(p, at);
-  if (line.type === "response_item") return responseDelivery(p, id);
+  if (line.type === "response_item" && hasKeptToolInput()) return responseDelivery(p, id);
   if (line.type === "event_msg" && p.type === "exec_command_end") {
     return { id, kind: "result", failed: commandFailed(p) };
   }
+}
+
+function commandFailure({ response, delivery }: Line): string[] {
+  if (response || delivery?.kind !== "result") return [];
+  return delivery.failed ? [delivery.id] : [];
+}
+
+function isAction(message: SessionMessage): boolean {
+  return message.role === "tool" || !!message.tool_calls;
+}
+
+function markFailed(line: Line, failed: Set<string>): string[] {
+  const result = line.events.find((m) => m.role === "tool");
+  if (!result?.tool_call_id || !failed.has(result.tool_call_id)) return [];
+  result.is_error = true;
+  if (line.delivery?.kind === "result") line.delivery.failed = true;
+  // A completed item can also contain a synthesized reply. A failed call never delivered it.
+  line.events = line.events.filter(isAction);
+  return [result.tool_call_id];
+}
+
+/** The runner reports the exit code separately from the response text, sometimes
+ * on an earlier hook. Carry only unmatched failure ids between reads. */
+export function applyCommandFailures(lines: Line[], previous: string[] = []): string[] {
+  const failed = new Set([...previous, ...lines.flatMap(commandFailure)]);
+  if (!failed.size) return [];
+  const matched = lines.flatMap((line) => markFailed(line, failed));
+  for (const id of matched) failed.delete(id);
+  return [...failed].slice(-100);
 }
 
 function replyMessage(line: { at: number }, call: Call, timestamp: unknown): SessionMessage {
@@ -204,7 +247,7 @@ function completedCalls(lines: Line[], commands: Map<string, CommandState>): Set
     if (!id) continue;
     completed.add(id);
     if (commands.get(id) === "settled") {
-      line.events = line.events.filter((m) => m.tool_calls || m.role === "tool");
+      line.events = line.events.filter(isAction);
     }
     commands.delete(id);
   }

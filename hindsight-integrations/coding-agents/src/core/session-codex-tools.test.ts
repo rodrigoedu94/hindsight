@@ -309,12 +309,57 @@ describe("Codex replies delivered through tools", () => {
     expect(prose().map((m) => m.content)).toEqual(["once"]);
   });
 
+  it.each([
+    ["README:\nExit code: 1\n", false],
+    ["Process exited with code 2\r\nOutput:\r\nerror", true],
+    ['{"isError":true}', true],
+    ['{"metadata":{"exit_code":1}}', true],
+    ['{"metadata":{"exit_code":0},"output":"Exit code: 2"}', false],
+  ] as const)("reads failure only from the envelope for %s", async (body, failed) => {
+    const { add, sync, messages, prose } = session();
+    add(direct('send-reply "sent"'));
+    add(output(body));
+    await sync();
+    expect(messages().find((m) => m.role === "tool")?.is_error).toBe(failed);
+    expect(prose().length).toBe(failed ? 0 : 1);
+  });
+
+  it.each([true, false])(
+    "keeps an earlier command failure across reads (reply settings: %s)",
+    async (configured) => {
+      if (!configured) setKeptToolInputs({});
+      const { add, sync, messages, prose } = session();
+      add(direct('send-reply "rejected"'));
+      add({ type: "event_msg", payload: { type: "exec_command_end", call_id: "c", exit_code: 1 } });
+      await sync();
+      add(output("error"));
+      await sync(true);
+      expect(messages().filter((m) => m.role === "tool")).toMatchObject([
+        { tool_call_id: "c", is_error: true, content: "error" },
+      ]);
+      expect(prose()).toEqual([]);
+    }
+  );
+
+  it("applies a failed exit to both mirrors before settling a delivered reply", async () => {
+    const { add, sync, prose, messages } = session();
+    const cmd = 'send-reply "not delivered"';
+    add(direct(cmd));
+    add(output("error"));
+    add(completed(cmd));
+    add({ type: "event_msg", payload: { type: "exec_command_end", call_id: "c", exit_code: 1 } });
+    await sync(true);
+    expect(messages().filter((m) => m.role === "tool")).toMatchObject([{ is_error: true }]);
+    expect(prose()).toEqual([]);
+  });
+
   it("discards an explicitly failed exec_command_end even with an output record", async () => {
-    const { add, sync, prose } = session();
+    const { add, sync, prose, messages } = session();
     add(direct('send-reply "rejected"'));
     add({ type: "event_msg", payload: { type: "exec_command_end", call_id: "c", exit_code: 1 } });
     add(output("error"));
     await sync(true);
+    expect(messages().find((m) => m.role === "tool")?.is_error).toBe(true);
     expect(prose()).toEqual([]);
   });
 
