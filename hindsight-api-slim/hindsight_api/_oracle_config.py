@@ -48,7 +48,8 @@ DEFAULT_RERANKER_ORACLE_MAX_CONCURRENT = 4
 DEFAULT_RERANKER_ORACLE_MAX_CHARS = 4000
 DEFAULT_RERANKER_ORACLE_TIMEOUT = 60.0
 DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW = True
-DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS = 0
+# -1 selects automatic prewarm (min(max_concurrent, 2)); explicit 0 disables prewarming.
+DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS = -1
 # Temperature scaling for Oracle in-DB cross-encoder logits (e.g. HS_RERANK_1):
 # T=3.5 prevents +3.5..+7.0 logits from saturating at 0.97..0.999 where recency
 # boosts can override semantic ranking while keeping strict monotonicity.
@@ -104,6 +105,13 @@ def _env_bool(base: str, suffix: str, default: bool) -> bool:
     raise ValueError(f"Invalid {base}{suffix}: expected a boolean, got {raw!r}")
 
 
+def _env_opt_bool(base: str, suffix: str) -> bool | None:
+    raw = os.getenv(f"{base}{suffix}")
+    if not raw or not raw.strip():
+        return None
+    return _env_bool(base, suffix, False)
+
+
 def _env_positive_float(base: str, suffix: str, default: float) -> float:
     val = _env_float(base, suffix, default)
     if not math.isfinite(val) or val <= 0.0:
@@ -124,6 +132,7 @@ class OracleRerankerConfig:
     query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW
     prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS
     sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE
+    outputs_raw_logits: bool | None = None
 
     @classmethod
     def from_env(cls, base: str) -> "OracleRerankerConfig":
@@ -150,4 +159,5 @@ class OracleRerankerConfig:
                 "ORACLE_SIGMOID_TEMPERATURE",
                 DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
             ),
+            outputs_raw_logits=_env_opt_bool(base, "ORACLE_OUTPUTS_RAW_LOGITS"),
         )

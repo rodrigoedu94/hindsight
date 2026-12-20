@@ -51,6 +51,11 @@ _PGQ_UNAVAILABLE_CODES = ("ORA-00942", "ORA-42404", "ORA-49022", "ORA-40998", "O
 _PGQ_LOGGER = logging.getLogger(__name__)
 
 
+def _lit_opt(value: Any) -> Any:
+    """Keep VARCHAR2/CLOB string binds literal even when shaped like a UUID."""
+    return OracleLiteralStr(value) if isinstance(value, str) else value
+
+
 class OracleOps(DataAccessOps):
     """Oracle-specific data access operations."""
 
@@ -119,12 +124,12 @@ class OracleOps(DataAccessOps):
             table,
             ["chunk_id", "document_id", "bank_id", "chunk_text", "chunk_index", "content_hash"],
             [
-                chunk_ids,
-                document_ids,
-                bank_ids,
-                chunk_texts,
+                [_lit_opt(v) for v in chunk_ids],
+                [_lit_opt(v) for v in document_ids],
+                [_lit_opt(v) for v in bank_ids],
+                [_lit_opt(v) for v in chunk_texts],
                 chunk_indices,
-                content_hashes,
+                [_lit_opt(v) for v in content_hashes],
             ],
             column_types=["text[]", "text[]", "text[]", "text[]", "integer[]", "text[]"],
         )
@@ -147,17 +152,19 @@ class OracleOps(DataAccessOps):
         #   2. SELECT ... FOR UPDATE to take the row lock and read the hash
         #      ('__pending__' for a row we just inserted, the stored hash for an
         #      existing one).
+        lit_doc_id = OracleLiteralStr(doc_id)
+        lit_bank_id = OracleLiteralStr(bank_id)
         await conn.execute(
             f"INSERT /*+ IGNORE_ROW_ON_DUPKEY_INDEX({table}, pk_documents) */ "
             f"INTO {table} (id, bank_id, original_text, content_hash) "
             f"VALUES ($1, $2, '', '__pending__')",
-            doc_id,
-            bank_id,
+            lit_doc_id,
+            lit_bank_id,
         )
         return await conn.fetchval(
             f"SELECT content_hash FROM {table} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
-            doc_id,
-            bank_id,
+            lit_doc_id,
+            lit_bank_id,
         )
 
     async def insert_facts_batch(
@@ -185,27 +192,28 @@ class OracleOps(DataAccessOps):
         # Generate UUIDs client-side so we can use executemany (single network
         # round-trip) instead of N individual INSERT+RETURNING calls.
         unit_ids = [str(uuid_mod.uuid4()) for _ in range(len(fact_texts))]
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows_data = []
         for i in range(len(fact_texts)):
             tags_value = json.loads(tags_list[i]) if tags_list[i] else []
             rows_data.append(
                 (
                     unit_ids[i],
-                    bank_id,
-                    fact_texts[i],
+                    lit_bank_id,
+                    _lit_opt(fact_texts[i]),
                     embeddings[i],
                     event_dates[i],
                     occurred_starts[i],
                     occurred_ends[i],
                     mentioned_ats[i],
-                    contexts[i],
-                    fact_types[i],
+                    _lit_opt(contexts[i]),
+                    _lit_opt(fact_types[i]),
                     metadata_jsons[i],
-                    chunk_ids[i],
-                    document_ids[i],
+                    _lit_opt(chunk_ids[i]),
+                    _lit_opt(document_ids[i]),
                     tags_value,
                     observation_scopes_list[i],
-                    text_signals_list[i],
+                    _lit_opt(text_signals_list[i]),
                     # Already a JSON string from the writes layer (the same
                     # convention `tags_list` uses), and the column's IS JSON
                     # check wants exactly that — pass it through rather than
@@ -277,12 +285,13 @@ class OracleOps(DataAccessOps):
                          COALESCE(entity_id, '{nil_entity_uuid}'::uuid))
             DO NOTHING
             """
+        lit_bank_id = OracleLiteralStr(bank_id)
         if isinstance(conn, OracleConnection):
             step = max(1, chunk_size)
             for start in range(0, len(sorted_links), step):
                 chunk = sorted_links[start : start + step]
                 rows = [
-                    (from_id, to_id, link_type, weight, entity_id, bank_id)
+                    (from_id, to_id, _lit_opt(link_type), weight, entity_id, lit_bank_id)
                     for from_id, to_id, link_type, weight, entity_id in chunk
                 ]
                 await conn.executemany_filtered(
@@ -295,7 +304,7 @@ class OracleOps(DataAccessOps):
         # Any other DatabaseConnection has no batcherrors: one statement per link.
         for from_id, to_id, link_type, weight, entity_id in sorted_links:
             try:
-                await conn.execute(query, from_id, to_id, link_type, weight, entity_id, bank_id)
+                await conn.execute(query, from_id, to_id, _lit_opt(link_type), weight, entity_id, lit_bank_id)
             except Exception as e:
                 if not _VANISHED_UNIT_FK.search(str(e)):
                     raise
@@ -348,7 +357,8 @@ class OracleOps(DataAccessOps):
             key=lambda item: item[0].lower(),
         )
         rows_data = [
-            (lit_bank_id, name, event_date if event_date else now, kind) for name, event_date, kind in sorted_entries
+            (lit_bank_id, OracleLiteralStr(name), event_date if event_date else now, _lit_opt(kind))
+            for name, event_date, kind in sorted_entries
         ]
         insert_query = f"""
             INSERT INTO {table} (bank_id, canonical_name, first_seen, last_seen, mention_count, entity_kind)
@@ -387,7 +397,10 @@ class OracleOps(DataAccessOps):
         sorted_items = dedup_sorted_reassert_items(entity_ids, canonical_names, entity_kinds)
         lit_bank_id = OracleLiteralStr(bank_id)
         plsql = build_reassert_entity_plsql(table)
-        rows = [(item.entity_id, lit_bank_id, item.canonical_name, item.entity_kind) for item in sorted_items]
+        rows = [
+            (item.entity_id, lit_bank_id, OracleLiteralStr(item.canonical_name), _lit_opt(item.entity_kind))
+            for item in sorted_items
+        ]
         for start in range(0, len(rows), _BATCH_INSERT_CHUNK_SIZE):
             await conn.executemany(plsql, rows[start : start + _BATCH_INSERT_CHUNK_SIZE])
 
@@ -425,6 +438,7 @@ class OracleOps(DataAccessOps):
         # Sorted, so overlapping enqueues take the shared row locks ascending —
         # the order the claim and the finishing delete use too — and cannot cycle.
         sorted_unit_ids = sorted(unit_ids)
+        lit_bank_id = OracleLiteralStr(bank_id)
         await conn.executemany(
             f"""
             MERGE INTO {table} q
@@ -433,7 +447,7 @@ class OracleOps(DataAccessOps):
             WHEN MATCHED THEN UPDATE SET q.claimed_at = NULL
             WHEN NOT MATCHED THEN INSERT (bank_id, unit_id) VALUES (s.bank_id, s.unit_id)
             """,
-            [(bank_id, uid) for uid in sorted_unit_ids],
+            [(lit_bank_id, uid) for uid in sorted_unit_ids],
         )
 
     async def claim_graph_maintenance_batch(
@@ -449,6 +463,7 @@ class OracleOps(DataAccessOps):
         # ascending unit_id order (an Oracle multi-row UPDATE locks in no set
         # order). The stamp re-checks claimability, so a row another worker took
         # in between is skipped; reading back by stamp returns what we got.
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows = await conn.fetch(
             f"""
             SELECT unit_id FROM {table}
@@ -456,7 +471,7 @@ class OracleOps(DataAccessOps):
             ORDER BY enqueued_at
             FETCH FIRST $2 ROWS ONLY
             """,
-            bank_id,
+            lit_bank_id,
             limit,
             stale_before,
         )
@@ -467,11 +482,11 @@ class OracleOps(DataAccessOps):
             UPDATE {table} SET claimed_at = $1
             WHERE bank_id = $2 AND unit_id = $3 AND (claimed_at IS NULL OR claimed_at < $4)
             """,
-            [(claimed_at, bank_id, uid, stale_before) for uid in sorted(str(r["unit_id"]) for r in rows)],
+            [(claimed_at, lit_bank_id, uid, stale_before) for uid in sorted(str(r["unit_id"]) for r in rows)],
         )
         claimed = await conn.fetch(
             f"SELECT unit_id FROM {table} WHERE bank_id = $1 AND claimed_at = $2",
-            bank_id,
+            lit_bank_id,
             claimed_at,
         )
         return sorted(str(r["unit_id"]) for r in claimed)
@@ -485,9 +500,10 @@ class OracleOps(DataAccessOps):
         claimed_at: datetime,
     ) -> None:
         # One row per statement, ascending — the enqueue MERGE's lock order.
+        lit_bank_id = OracleLiteralStr(bank_id)
         await conn.executemany(
             f"DELETE FROM {table} WHERE bank_id = $1 AND unit_id = $2 AND claimed_at = $3",
-            [(bank_id, uid, claimed_at) for uid in sorted(unit_ids)],
+            [(lit_bank_id, uid, claimed_at) for uid in sorted(unit_ids)],
         )
 
     async def release_entity_postings(
@@ -581,9 +597,10 @@ class OracleOps(DataAccessOps):
         # swept as orphans while the memory sat archived — and only what is
         # actually posted may be credited, so the surviving set is read first
         # and drives both writes.
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows = await conn.fetch(
             f"SELECT id FROM {entities_table} WHERE bank_id = $1 AND id = ANY($2::uuid[])",
-            bank_id,
+            lit_bank_id,
             entity_ids,
         )
         survivors = sorted(str(row["id"]) for row in rows)
@@ -600,7 +617,7 @@ class OracleOps(DataAccessOps):
         )
         await conn.executemany(
             f"UPDATE {entities_table} SET mention_count = mention_count + 1 WHERE id = $1 AND bank_id = $2",
-            [(eid, bank_id) for eid in survivors],
+            [(eid, lit_bank_id) for eid in survivors],
         )
         return len(survivors)
 
@@ -613,6 +630,7 @@ class OracleOps(DataAccessOps):
     ) -> list:
         # Two-step claim, same as claim_graph_maintenance_batch: Oracle's
         # DELETE ... RETURNING doesn't accept a multi-row subquery.
+        lit_bank_id = OracleLiteralStr(bank_id)
         rows = await conn.fetch(
             f"""
             SELECT entity_id FROM {table}
@@ -620,14 +638,14 @@ class OracleOps(DataAccessOps):
             ORDER BY enqueued_at
             FETCH FIRST $2 ROWS ONLY
             """,
-            bank_id,
+            lit_bank_id,
             limit,
         )
         claimed = sorted(str(row["entity_id"]) for row in rows)
         if claimed:
             await conn.executemany(
                 f"DELETE FROM {table} WHERE bank_id = $1 AND entity_id = $2",
-                [(bank_id, eid) for eid in claimed],
+                [(lit_bank_id, eid) for eid in claimed],
             )
         return claimed
 
@@ -651,7 +669,7 @@ class OracleOps(DataAccessOps):
               AND id = ANY($2::uuid[])
               AND id NOT IN (SELECT DISTINCT entity_id FROM {ue_table})
             """,
-            bank_id,
+            OracleLiteralStr(bank_id),
             entity_ids,
         )
         return int(deleted.split()[-1]) if isinstance(deleted, str) and deleted.startswith("DELETE") else 0
@@ -1834,7 +1852,7 @@ class OracleOps(DataAccessOps):
             SET status = 'processing', worker_id = $1, claimed_at = now(), updated_at = now()
             WHERE operation_id = ANY($2)
             """,
-            worker_id,
+            OracleLiteralStr(worker_id),
             operation_ids,
         )
 
@@ -1865,7 +1883,7 @@ class OracleOps(DataAccessOps):
             LIMIT $3
             FOR UPDATE SKIP LOCKED
             """,
-            bank_id,
-            serialization_key,
+            OracleLiteralStr(bank_id),
+            OracleLiteralStr(serialization_key),
             limit,
         )

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import secrets
 import sys
@@ -32,6 +33,8 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_EMBED_REPO = "hindsight-ai/hs-embed-1"
 DEFAULT_RERANK_REPO = "hindsight-ai/hs-rerank-1"
@@ -611,14 +614,14 @@ def _staging_model_name(target_name: str) -> str:
     return f"{prefix}{suffix}"
 
 
-def _drop_oracle_model_quietly(cur: Any, model_name: str, db_error_cls: type[BaseException]) -> None:
+def _drop_oracle_model_quietly(
+    cur: Any, model_name: str, db_error_cls: type[BaseException], *, warn_on_error: bool = False
+) -> None:
     try:
-        cur.execute(
-            "BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :m, force => TRUE); END;",
-            {"m": model_name},
-        )
-    except db_error_cls:
-        pass
+        cur.execute("BEGIN DBMS_VECTOR.DROP_ONNX_MODEL(model_name => :m, force => TRUE); END;", {"m": model_name})
+    except db_error_cls as exc:
+        if warn_on_error:
+            logger.warning("Failed to drop Oracle ONNX model %s: %s", model_name, exc)
 
 
 def _load_oracle_model_blob(cur: Any, model_name: str, blob_bytes: bytes, kind: str) -> None:
@@ -674,17 +677,22 @@ def load_into_oracle(onnx_path: Path, upload: OracleUploadSpec) -> None:
     try:
         cur = conn.cursor()
         try:
+            staging_loaded, failed = False, False
             try:
                 _load_oracle_model_blob(cur, staging, blob_bytes, upload.kind)
+                staging_loaded = True
                 _smoke_probe_oracle_model(cur, staging, upload.kind, upload.expected_dim)
-            except BaseException:
-                _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
+                _drop_oracle_model_quietly(cur, validated, oracledb.DatabaseError)
+                _load_oracle_model_blob(cur, validated, blob_bytes, upload.kind)
+                _smoke_probe_oracle_model(cur, validated, upload.kind, upload.expected_dim)
+            except BaseException as exc:
+                failed = True
+                if staging_loaded:
+                    logger.warning("Oracle upload failed for %s; dropping staging %s: %s", validated, staging, exc)
                 raise
-
-            _drop_oracle_model_quietly(cur, validated, oracledb.DatabaseError)
-            _load_oracle_model_blob(cur, validated, blob_bytes, upload.kind)
-            _smoke_probe_oracle_model(cur, validated, upload.kind, upload.expected_dim)
-            _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError)
+            finally:
+                if staging_loaded or failed:
+                    _drop_oracle_model_quietly(cur, staging, oracledb.DatabaseError, warn_on_error=staging_loaded)
         finally:
             cur.close()
     finally:

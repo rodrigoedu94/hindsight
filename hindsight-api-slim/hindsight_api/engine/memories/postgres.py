@@ -694,6 +694,12 @@ class PostgresMemories(MemoriesExtension):
         return await counts.consolidation_freshness(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
 
     async def has_pending_consolidation(self, *, conn, fq_table, bank_id: str) -> bool:
+        if is_oracle_conn(conn):
+            from .ora import counts as oracle_counts
+
+            return await oracle_counts.has_pending_consolidation_ora(
+                conn=conn, fq_table=fq_store_table, bank_id=bank_id
+            )
         return await counts.has_pending_consolidation(conn=conn, fq_table=fq_store_table, bank_id=bank_id)
 
     async def document_memory_counts(self, *, conn, fq_table, bank_id: str, document_ids: list[str]) -> dict[str, int]:
@@ -1980,6 +1986,10 @@ class PostgresMemories(MemoriesExtension):
     async def count_consolidation_backlog(
         self, *, conn, schema: str, per_bank: bool, bank_ids: Callable[[], Awaitable[list[str]]]
     ) -> dict[str | None, int]:
+        if is_oracle_conn(conn):
+            from .ora import counts as oracle_counts
+
+            return await oracle_counts.count_consolidation_backlog_ora(conn=conn, schema=schema, per_bank=per_bank)
         return await pg_admin.count_consolidation_backlog(conn=conn, schema=schema, per_bank=per_bank)
 
     async def count_consolidation_failed(

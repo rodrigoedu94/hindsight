@@ -4,21 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
+from typing import Any
 
 from ....config import get_config
 from ...db._oracle_helpers import is_oracle_timeout
 from ...db.ops import LinkExpansionRows, UpdatedWindow
-from ...db.oracle import OracleConnection
+from ...db.oracle import OracleConnection, OracleLiteralStr
 from ...schema import fq_store_table as fq_table
 from ..pg.link_expansion import LinkExpansionRetriever
 from .pgq import (
     build_pgq_entity_expansion_cte,
+    build_pgq_seed_ids_cte,
     build_pgq_semantic_causal_cte,
     expand_observations_pgq,
 )
+from .slim_recall import active_pgq_projection
 
 logger = logging.getLogger(__name__)
+
+_PGQ_ACTIVE_BANK_ID: ContextVar[str | None] = ContextVar("pgq_active_bank_id", default=None)
 
 _PGQ_ORACLE_ERROR_CODES = ("ORA-49022", "ORA-42404", "ORA-40998", "ORA-00942")
 
@@ -74,7 +81,8 @@ async def _use_pgq(conn, ops) -> bool:
 async def _fetch_pgq_fallback_rows(conn, semantic_causal_cte: str, params: list, timeout: float) -> list | None:
     """Run semantic+causal PGQ query after timeout; return ``[]`` on timeout or ``None`` for relational."""
     fallback_query = f"""
-        WITH {semantic_causal_cte}
+        WITH {build_pgq_seed_ids_cte()},
+        {semantic_causal_cte}
         SELECT * FROM semantic_expanded
         UNION ALL
         SELECT * FROM causal_expanded
@@ -87,20 +95,51 @@ async def _fetch_pgq_fallback_rows(conn, semantic_causal_cte: str, params: list,
         return [] if kind == "timeout" else None
 
 
+@dataclass(frozen=True, slots=True)
+class _PgqCombinedQuery:
+    full_query: str
+    semantic_causal_cte: str
+    trailing_params: list[Any]
+
+
+@dataclass(frozen=True, slots=True)
+class _BankBind:
+    placeholder: str | None
+    params: list[Any]
+
+
+def _resolve_bank_bind(base_params: list[Any], first_param_index: int) -> _BankBind:
+    """Bind ``bank_id`` for post-Top-K hydration unless slim id-only projection skips the table join."""
+    bank_id = _PGQ_ACTIVE_BANK_ID.get()
+    if bank_id is None or active_pgq_projection().is_id_only:
+        return _BankBind(placeholder=None, params=list(base_params))
+    placeholder = f"${first_param_index + len(base_params)}"
+    return _BankBind(placeholder=placeholder, params=[*base_params, OracleLiteralStr(bank_id)])
+
+
 def _build_pgq_combined_queries(
-    created_after: datetime | None, created_before: datetime | None
-) -> tuple[str, str, list]:
-    """Build combined SQL/PGQ query, semantic+causal fallback CTE, and trailing window params."""
+    created_after: datetime | None,
+    created_before: datetime | None,
+) -> _PgqCombinedQuery:
+    """Build combined SQL/PGQ query, semantic+causal fallback CTE, and trailing params."""
     config = get_config()
     mu = fq_table("memory_units")
     graph_name = fq_table("hindsight_memory_graph")
     window = UpdatedWindow(after=created_after, before=created_before, first_param_index=4)
-    entity_cte = build_pgq_entity_expansion_cte(graph_name, mu, config.link_expansion_per_entity_limit, window)
+    bank_bind = _resolve_bank_bind(window.params, 4)
+    entity_cte = build_pgq_entity_expansion_cte(
+        graph_name, mu, config.link_expansion_per_entity_limit, window, bank_id_bind=bank_bind.placeholder
+    )
     semantic_causal_cte = build_pgq_semantic_causal_cte(
-        graph_name, mu, window, max_causal_hops=getattr(config, "oracle_pgq_max_hops", 2)
+        graph_name,
+        mu,
+        window,
+        max_causal_hops=getattr(config, "oracle_pgq_max_hops", 2),
+        bank_id_bind=bank_bind.placeholder,
     )
     full_query = f"""
-        WITH {entity_cte},
+        WITH {build_pgq_seed_ids_cte()},
+        {entity_cte},
         {semantic_causal_cte}
         SELECT * FROM entity_expanded
         UNION ALL
@@ -108,11 +147,22 @@ def _build_pgq_combined_queries(
         UNION ALL
         SELECT * FROM causal_expanded
         """
-    return full_query, semantic_causal_cte, window.params
+    return _PgqCombinedQuery(
+        full_query=full_query,
+        semantic_causal_cte=semantic_causal_cte,
+        trailing_params=bank_bind.params,
+    )
 
 
 class OracleLinkExpansionRetriever(LinkExpansionRetriever):
     """LinkExpansionRetriever that uses Oracle 26ai SQL/PGQ when available, with relational fallback."""
+
+    async def retrieve(self, pool, query_embedding_str: str, bank_id: str, *args: Any, **kwargs: Any):
+        token = _PGQ_ACTIVE_BANK_ID.set(bank_id)
+        try:
+            return await super().retrieve(pool, query_embedding_str, bank_id, *args, **kwargs)
+        finally:
+            _PGQ_ACTIVE_BANK_ID.reset(token)
 
     async def _expand_combined(
         self,
@@ -130,14 +180,14 @@ class OracleLinkExpansionRetriever(LinkExpansionRetriever):
 
         if await _use_pgq(conn, ops):
             timeout = get_config().link_expansion_timeout
-            full_query, semantic_causal_cte, window_params = _build_pgq_combined_queries(created_after, created_before)
-            params = [seed_ids, fact_type, budget, *window_params]
+            built = _build_pgq_combined_queries(created_after, created_before)
+            params = [seed_ids, fact_type, budget, *built.trailing_params]
             try:
-                return _split_expansion_rows(await conn.fetch(full_query, *params, timeout=timeout))
+                return _split_expansion_rows(await conn.fetch(built.full_query, *params, timeout=timeout))
             except Exception as pgq_err:
                 kind = _classify_pgq_error(pgq_err, f"Oracle SQL/PGQ entity expansion (fact_type={fact_type})", timeout)
                 if kind == "timeout":
-                    rows = await _fetch_pgq_fallback_rows(conn, semantic_causal_cte, params, timeout)
+                    rows = await _fetch_pgq_fallback_rows(conn, built.semantic_causal_cte, params, timeout)
                     if rows is not None:
                         return _split_expansion_rows(rows)
 
@@ -180,6 +230,7 @@ class OracleLinkExpansionRetriever(LinkExpansionRetriever):
                     os_table=fq_table("observation_sources"),
                     ue_table=fq_table("unit_entities"),
                     timeout=config.link_expansion_timeout,
+                    bank_id=_PGQ_ACTIVE_BANK_ID.get(),
                 )
             except Exception as pgq_err:
                 if (

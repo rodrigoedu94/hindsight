@@ -122,8 +122,8 @@ async def test_oracle_bank_watermark_reads_the_utc_index() -> None:
     await list_bank_rows(conn=conn, fq_table=lambda t: t, where_clause="", params=[])
     await bank_page_rows(conn=conn, fq_table=lambda t: t, bank_ids=["b"], sql_owned=["b"])
     for query, _ in conn.calls:
-        assert "/*+ INDEX(m idx_mu_bank_updated_at) */" in query
-        assert "ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY" in query
+        assert "SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM memory_units m WHERE m.bank_id = b.bank_id" in query
+        assert "ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC" not in query
         assert "MAX(m.updated_at)" not in query
 
 

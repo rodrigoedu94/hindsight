@@ -12,7 +12,7 @@ import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from ._oracle_tag_predicates import OracleScalarVarchar, expand_tag_array_predicates
 
@@ -189,6 +189,41 @@ def close_cursor_safely(wrapper: Any, cursor: Any) -> None:
         cursor.close()
     except Exception:
         pass
+
+
+_T = TypeVar("_T")
+
+
+@overload
+def ensure_utc_datetime(value: datetime) -> datetime: ...
+
+
+@overload
+def ensure_utc_datetime(value: None) -> None: ...
+
+
+@overload
+def ensure_utc_datetime(value: _T) -> _T: ...
+
+
+def ensure_utc_datetime(value: Any) -> Any:
+    """Attach UTC tzinfo to naive ``datetime`` values returned by Oracle.
+
+    ``python-oracledb`` strips timezone metadata when fetching ``TIMESTAMP WITH
+    TIME ZONE``, ``TIMESTAMP``, and ``SYS_EXTRACT_UTC(...)`` columns, yielding
+    offset-naive ``datetime`` objects even though Hindsight stores UTC instants
+    and PostgreSQL (``asyncpg``) returns offset-aware UTC datetimes. Already-aware
+    datetimes, ``date`` values, ``None``, and non-datetime scalars pass through
+    unchanged.
+    """
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def coerce_oracle_scalar(val: Any) -> Any:
+    """Coerce a scalar returned by ``OracleConnection.fetchval`` to PG-parity Python types."""
+    return ensure_utc_datetime(coerce_uuid_value(val))
 
 
 def coerce_uuid_value(val: Any) -> Any:

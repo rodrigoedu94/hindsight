@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import weakref
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import TYPE_CHECKING, Any
@@ -29,13 +30,11 @@ from ._oracle_indb_perf import (
     QueryEmbeddingCache,
     _call_if_present,
     _cap_prewarm_target,
-    _close_pool_safely,
     _loop_pools,
     _pool_init_locks,
     _pool_prewarm_locks,
     _PrewarmProbe,
     _raise_prewarm_release_outcome,
-    _release_loop_pool_user,
     _track_loop_pool_user,
     dedupe_pairs,
     extract_query_focused_window,
@@ -46,6 +45,7 @@ from ._oracle_indb_perf import (
 from ._oracle_indb_perf import (
     close_pools_for_loop as close_pools_for_loop,
 )
+from ._provider_lifecycle import close_oracle_client_loop_pools
 from .aiohttp_session import LoopLocal
 from .cross_encoder import CrossEncoderModel
 from .db._oracle_helpers import apply_call_timeout, restore_call_timeout
@@ -68,6 +68,7 @@ ORACLE_EMBED_MAX_BYTES = 32000
 # Conservative default (2 rerank + 1 embed = 3 warmed sessions) fits comfortably
 # within Oracle Always Free's 30-session limit alongside the primary DB pool.
 _MAX_AUTO_PREWARM_SESSIONS = 2
+_AUTO_PREWARM_SENTINEL = -1
 _DEFAULT_PREWARM_ACQUIRE_TIMEOUT = 30.0
 
 
@@ -86,11 +87,7 @@ def _resolve_indb_statement_cache_size() -> int:
     from ..config import get_config
 
     configured = getattr(get_config(), "oracle_statement_cache_size", None)
-    if isinstance(configured, bool):
-        return 50
-    if not isinstance(configured, int):
-        return 50
-    return configured if configured > 0 else 50
+    return configured if isinstance(configured, int) and not isinstance(configured, bool) and configured > 0 else 50
 
 
 class OracleInDbClient:
@@ -109,60 +106,54 @@ class OracleInDbClient:
         self.schema = schema if schema and schema.lower() != "public" else None
         self.max_concurrent = max(1, max_concurrent)
         self.pool_key = spec.pool_key
-        self.min_sessions = max(1, spec.min_sessions)
-        self._pool_cache_key = f"{database_url}\0{spec.pool_key}" if spec.pool_key else database_url
+        resolved = spec.resolve(database_url, self.max_concurrent)
+        self.min_sessions = resolved.min_sessions
+        self._pool_min = resolved.min_sessions
+        self._pool_max = resolved.max_sessions
+        self._pool_cache_key = resolved.pool_cache_key
         self._drcp_enabled = _is_drcp_dsn(_oracle_connect_params(database_url)["dsn"])
         self._default_schema: str | None = None
+        self._pool_loops: weakref.WeakSet[asyncio.AbstractEventLoop] = weakref.WeakSet()
+        self._pending_close_pools: list[tuple[asyncio.AbstractEventLoop, Any]] = []
+        self._pool_close_handles: dict[int, Any] = {}
 
     async def _get_pool(self) -> Any:
         loop = asyncio.get_running_loop()
         pools = _loop_pools.setdefault(loop, {})
         if self._pool_cache_key in pools:
+            self._pool_loops.add(loop)
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             return pools[self._pool_cache_key]
 
         lock = _pool_init_locks.setdefault(loop, asyncio.Lock())
         async with lock:
             if self._pool_cache_key in pools:
+                self._pool_loops.add(loop)
                 _track_loop_pool_user(loop, self._pool_cache_key, self)
                 return pools[self._pool_cache_key]
             oracledb = _import_oracledb()
             kwargs = _apply_drcp_pool_kwargs(_oracle_connect_params(self.database_url), oracledb)
-            stmtcachesize = _resolve_indb_statement_cache_size()
-            pool_max = max(self.min_sessions, self.max_concurrent) if self.pool_key else max(4, self.max_concurrent)
-            pool_min = min(self.min_sessions, pool_max)
             pool = oracledb.create_pool_async(
                 **kwargs,
-                min=pool_min,
-                max=pool_max,
-                stmtcachesize=stmtcachesize,
+                min=self._pool_min,
+                max=self._pool_max,
+                stmtcachesize=_resolve_indb_statement_cache_size(),
             )
             pools[self._pool_cache_key] = pool
+            self._pool_close_handles.pop(id(pool), None)
+            self._pool_loops.add(loop)
             _track_loop_pool_user(loop, self._pool_cache_key, self)
             logger.info(
                 "OracleInDbClient: created async pool (key=%s, min=%d, max=%d)",
                 self.pool_key or "default",
-                pool_min,
-                pool_max,
+                self._pool_min,
+                self._pool_max,
             )
             return pool
 
     async def aclose(self, *, force: bool = False) -> None:
-        """Close and deregister this client's pool on the running event loop if no other client owns it."""
-        loop = asyncio.get_running_loop()
-        if not _release_loop_pool_user(loop, self._pool_cache_key, self):
-            return
-        pools = _loop_pools.get(loop)
-        pool = pools.pop(self._pool_cache_key, None) if pools is not None else None
-        if pools is not None and not pools:
-            _loop_pools.pop(loop, None)
-        prewarm_locks = _pool_prewarm_locks.get(loop)
-        if prewarm_locks is not None:
-            prewarm_locks.pop(self._pool_cache_key, None)
-            if not prewarm_locks:
-                _pool_prewarm_locks.pop(loop, None)
-        if pool is not None:
-            await _close_pool_safely(pool, force=force)
+        """Close and deregister this client's pool on the running loop and any tracked owner loops."""
+        await close_oracle_client_loop_pools(asyncio.get_running_loop(), self, force=force)
 
     async def _resolve_default_schema(self, conn: Any) -> str:
         if self._default_schema is None:
@@ -430,8 +421,9 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         max_chars: int = 4000,
         timeout: float = 60.0,
         query_focus_window: bool = DEFAULT_RERANKER_ORACLE_QUERY_FOCUS_WINDOW,
-        prewarm_sessions: int = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
+        prewarm_sessions: int | None = DEFAULT_RERANKER_ORACLE_PREWARM_SESSIONS,
         sigmoid_temperature: float = DEFAULT_RERANKER_ORACLE_SIGMOID_TEMPERATURE,
+        outputs_raw_logits: bool | None = None,
     ) -> None:
         if not math.isfinite(sigmoid_temperature) or sigmoid_temperature <= 0.0:
             raise ValueError(f"sigmoid_temperature must be finite and > 0, got {sigmoid_temperature!r}")
@@ -441,8 +433,14 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self.max_chars = max(1, max_chars)
         self.timeout = timeout
         self.query_focus_window = query_focus_window
-        self.prewarm_sessions = max(0, prewarm_sessions)
+        # Sentinel -1 (or None / any negative value) means automatic prewarm sizing;
+        # explicit 0 disables prewarming instead of falling back to auto.
+        self.prewarm_sessions = (
+            _AUTO_PREWARM_SENTINEL if prewarm_sessions is None or prewarm_sessions < 0 else prewarm_sessions
+        )
         self.sigmoid_temperature = float(sigmoid_temperature)
+        # Output semantics: True=raw logits, False=[0,1] probs, None=latch True on finite out-of-range.
+        self.outputs_raw_logits: bool | None = outputs_raw_logits
         self._database_url = database_url
         self._schema = schema
         self._client: OracleInDbClient | None = (
@@ -451,8 +449,7 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
                 schema=schema,
                 max_concurrent=self.max_concurrent,
                 pool_spec=OraclePoolSpec(
-                    pool_key=f"rerank:{self.model_name}",
-                    min_sessions=self._target_prewarm_sessions(),
+                    pool_key=f"rerank:{self.model_name}", min_sessions=self._target_prewarm_sessions()
                 ),
             )
             if database_url
@@ -462,6 +459,8 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         self._initialized = False
 
     def _target_prewarm_sessions(self) -> int:
+        if self.prewarm_sessions == 0:
+            return 0
         if self.prewarm_sessions > 0:
             return min(self.prewarm_sessions, self.max_concurrent)
         return min(self.max_concurrent, _MAX_AUTO_PREWARM_SESSIONS)
@@ -478,9 +477,17 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
 
     async def _maybe_prewarm(self, probe_sql: str, probe_params: dict[str, Any]) -> int:
         target = self._target_prewarm_sessions()
-        if target <= 1 or not isinstance(self._client, OracleInDbClient):
+        if target <= 0 or not isinstance(self._client, OracleInDbClient):
+            return 0
+        if target == 1:
             return 1
         return await self._client.prewarm_sessions(target, probe_sql, probe_params, timeout=self.timeout)
+
+    def _observe_raw_scores(self, scores: Sequence[float]) -> None:
+        if self.outputs_raw_logits is not None:
+            return
+        if any(s < 0.0 or s > 1.0 for s in scores if math.isfinite(s)):
+            self.outputs_raw_logits = True
 
     async def initialize(self) -> None:
         if self._initialized:
@@ -496,14 +503,12 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         probe = await self._client.fetch_single(probe_sql, probe_params)
         if probe is None:
             raise RuntimeError(f"Oracle PREDICTION({self.model_name}) probe returned NULL")
+        probe_value = float(probe)
+        self._observe_raw_scores((probe_value,))
         warmed = await self._maybe_prewarm(probe_sql, probe_params)
         self._initialized = True
-        logger.info(
-            "Reranker: Oracle in-DB model %s initialized (probe=%.4f, warmed_sessions=%d)",
-            self.model_name,
-            float(probe),
-            warmed,
-        )
+        msg = "Reranker: Oracle in-DB model %s initialized (probe=%.4f, raw_logits=%s, warmed_sessions=%d)"
+        logger.info(msg, self.model_name, probe_value, self.outputs_raw_logits, warmed)
 
     async def aclose(self, *, force: bool = False) -> None:
         """Close this reranker's dedicated Oracle connection pool on the active event loop."""
@@ -572,7 +577,9 @@ class OracleInDbCrossEncoder(CrossEncoderModel):
         unique_pairs, index_map = dedupe_pairs(clipped)
         batches = partition_balanced_batches(unique_pairs, self.batch_size, self.max_concurrent)
         results = list(await asyncio.gather(*(self._score_clipped_batch(batch) for batch in batches)))
-        return self._scatter_scores(results, index_map)
+        scores = self._scatter_scores(results, index_map)
+        self._observe_raw_scores(scores)
+        return scores
 
 
 class OracleInDbEmbeddings(Embeddings):
@@ -715,6 +722,7 @@ def create_oracle_cross_encoder(member: RerankerMemberConfig) -> OracleInDbCross
         query_focus_window=oracle_cfg.query_focus_window,
         prewarm_sessions=oracle_cfg.prewarm_sessions,
         sigmoid_temperature=oracle_cfg.sigmoid_temperature,
+        outputs_raw_logits=oracle_cfg.outputs_raw_logits,
     )
 
 
