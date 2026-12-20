@@ -49,8 +49,17 @@ test_search_finds_turns_by_their_words_with_hatchery_filters = (
 
 @pytest.mark.asyncio
 async def test_uuid_message_retry_preserves_the_id_and_turn_end(oracle_bank, request_context):
+    await _assert_turn_end_retry(oracle_bank, request_context, str(uuid.uuid4()))
+
+
+@pytest.mark.asyncio
+async def test_multibyte_turn_end_retry(oracle_bank, request_context):
+    # 256 characters, 1024 bytes on AL32UTF8. The turn marker must fit the same id as the turn.
+    await _assert_turn_end_retry(oracle_bank, request_context, "🌍" * 256)
+
+
+async def _assert_turn_end_retry(oracle_bank, request_context, message_id):
     engine, backend, bank = oracle_bank
-    message_id = str(uuid.uuid4())
     content = str(uuid.uuid4()).upper()
     request = SessionAppendRequest(
         session=SessionOptions(document=False, thoughts=False),
