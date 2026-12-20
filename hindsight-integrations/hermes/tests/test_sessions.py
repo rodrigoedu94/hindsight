@@ -196,8 +196,9 @@ def test_with_sessions_api_off_nothing_reaches_the_sessions_endpoint(provider, s
     assert server.bodies == [] and len(fake.retains) == 1
 
 
-def test_a_turn_whose_session_send_is_rejected_is_retained_per_turn(provider, server):
-    server.status = 422
+@pytest.mark.parametrize("status", [400, 422])
+def test_a_turn_whose_session_send_is_rejected_is_retained_per_turn(provider, server, status):
+    server.status = status
     instance, fake = _session_provider(provider, server)
     instance.on_turn_start(1, "hello")
     instance.sync_turn("hello", "hi")
@@ -206,9 +207,17 @@ def test_a_turn_whose_session_send_is_rejected_is_retained_per_turn(provider, se
     attempts = [body["messages"] for body in server.bodies if body.get("turn_end")]
     assert len(attempts) == 2
     assert attempts[0] == attempts[1]
+    server.bodies.clear()
+    server.status = 200
+    instance, fake = _session_provider(provider, server)
+    instance.sync_turn("second", "next")
+    instance.shutdown()
+    (next_turn,) = server.bodies
+    assert next_turn["messages"][0]["content"] == "second"
+    assert not fake.retains
 
 
-@pytest.mark.parametrize("status", [500, 503])
+@pytest.mark.parametrize("status", [408, 500, 502, 503, 504])
 def test_session_server_error_replays_original_batch_before_next_turn(provider, server, status):
     server.status = status
     instance, fake = _session_provider(provider, server)
@@ -220,7 +229,10 @@ def test_session_server_error_replays_original_batch_before_next_turn(provider, 
     instance, fake = _session_provider(provider, server)
     instance.sync_turn("second", "next")
     instance.shutdown()
+    assert len(server.bodies) == 4
     assert server.bodies[0] == server.bodies[1] == server.bodies[2]
+    ids = [message["id"] for message in server.bodies[0]["messages"]]
+    assert len(set(ids)) == len(ids) == 2
     assert server.bodies[3]["messages"][0]["content"] == "second"
     assert not fake.retains
 

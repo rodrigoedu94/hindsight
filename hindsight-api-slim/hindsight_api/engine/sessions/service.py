@@ -607,8 +607,6 @@ class SavePlan(BaseModel):
 class _Appended:
     """What an append's transaction leaves for the work after its commit."""
 
-    fresh: list[SessionMessage]
-    turns: list[SessionTurn]
     settings: SessionSettings
     state: W.WatchState
     last_seq: int
@@ -837,8 +835,6 @@ class SessionService:
                 )
             checking = settings.thoughts and _checking(state.pending is not None, row["checking_since"])
             return _Appended(
-                fresh=fresh,
-                turns=turns,
                 settings=settings,
                 state=state,
                 last_seq=last_seq,
@@ -851,16 +847,14 @@ class SessionService:
         # Through _write_in_bank: a session's first append may create the bank, and that transaction
         # is retried whole when the new bank's index DDL loses a deadlock (#5830).
         done = await engine._write_in_bank(bank_id, request_context, _write)
-        fresh, turns, settings, state = done.fresh, done.turns, done.settings, done.state
-        last_seq, turns_since_save, out, checking = done.last_seq, done.turns_since_save, done.out, done.checking
-        # Only when this append brought something: a new moment to check, or turns to save. Either one
-        # that cannot wait (a moment, a save due by turns) wakes a sync parked until the idle save.
-        moment = bool(fresh) and settings.thoughts and state.pending is not None
-        unsaved = last_seq - done.saved_seq
-        due = _save_due(turns_since_save, unsaved)
-        if moment or (settings.document and unsaved and (turns or due)):
-            await self._queue_sync(bank_id, session_id, request_context, now=moment or (settings.document and due))
-        return SessionAppendResponse(thoughts=out, checking=checking)
+        # A retry can have no fresh messages after the previous commit lost its sync.
+        # Requeue from persisted work, leaving an idle save parked until it is due.
+        moment = done.settings.thoughts and done.state.pending is not None
+        unsaved = done.last_seq - done.saved_seq
+        if moment or (done.settings.document and unsaved):
+            now = moment or _save_due(done.turns_since_save, unsaved)
+            await self._queue_sync(bank_id, session_id, request_context, now=now)
+        return SessionAppendResponse(thoughts=done.out, checking=done.checking)
 
     @staticmethod
     def _apply_feedback(
@@ -983,10 +977,6 @@ class SessionService:
             payload["_api_key_id"] = request_context.api_key_id
         # An async operation the worker runs, at most one waiting per session (a waiting one reads the
         # session when it runs, so it covers everything since it was queued), and one running at a time.
-        #
-        # A failure here does not fail the request: what the client sent is already stored, and the
-        # work is queued again by the session's next append (a pending moment, or turns not yet saved,
-        # stay in the session until a check or save takes them).
         try:
             await self._engine._submit_async_operation(
                 bank_id=bank_id,
@@ -998,7 +988,8 @@ class SessionService:
                 serialization_key=f"{key}:{session_id}",
             )
         except Exception as e:
-            logger.warning(f"could not queue {task} for {bank_id}/{session_id}: {e}")
+            # The append committed. Do not acknowledge delivery until the sync is recoverable.
+            raise RuntimeError("Could not queue session sync. Retry with the same message IDs.") from e
 
     async def _queue_sync(
         self, bank_id: str, session_id: str, request_context: RequestContext, *, now: bool = False
