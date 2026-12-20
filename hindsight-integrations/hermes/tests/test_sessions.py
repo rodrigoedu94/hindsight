@@ -278,7 +278,10 @@ def test_session_retry_is_private_ordered_and_scoped_to_the_original_target(prov
     files = list(folder.rglob("*.json"))
     assert len(files) == 2
     for path in files:
-        assert "test-key" not in path.read_text()
+        payload = path.read_text()
+        assert "test-key" not in payload
+        assert "retry_dir" not in json.loads(payload)["session"]
+        assert "unsent-sessions" not in payload
         assert not path.stat().st_mode & 0o077
     for override in [{"bank_id": "other"}, {"apiKey": "other-key"}]:
         other, _ = provider({**config, **override})
@@ -299,6 +302,7 @@ def test_session_retry_is_private_ordered_and_scoped_to_the_original_target(prov
         "third",
     ]
     assert attempts[0] == attempts[1] == attempts[2] == attempts[-3]
+    assert all("retry_dir" not in body.get("session", {}) for body in server.bodies)
     assert not list(folder.rglob("*.json"))
 
 

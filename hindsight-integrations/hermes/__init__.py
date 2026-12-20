@@ -2750,6 +2750,7 @@ class HindsightMemoryProvider(MemoryProvider):
             document_id=document_id,
             thoughts=self._thoughts,
             document=session_document,
+            retry_dir=get_hermes_home() / "hindsight" / "unsent-sessions",
             metadata={"harness": "hermes", "session_id": self._session_id},
             context=self._retain_context,
             strategy=self._retain_strategy or None,
@@ -2783,7 +2784,6 @@ class HindsightMemoryProvider(MemoryProvider):
                 session_id=self._session_id,
                 options=self._session_options(document_id, session_document, kanban=bool(kanban_document_id)),
                 timeout=float(self._timeout),
-                retry_dir=get_hermes_home() / "hindsight" / "unsent-sessions",
             )
             self._session_link_target = target
         return self._session_link

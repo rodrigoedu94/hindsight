@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from . import api_http
 from .session_retry import SessionRetries
@@ -57,6 +57,8 @@ class SessionOptions(BaseModel):
     # thought, and ``auto_retain: false`` still saved every turn.
     thoughts: bool = False
     document: bool = True
+    # Local to Hermes. Never include the retry path in the API payload or its on-disk replay.
+    retry_dir: Path | None = Field(default=None, exclude=True, repr=False)
     metadata: dict[str, str] = {}
     context: str | None = None
     strategy: str | None = None
@@ -102,7 +104,6 @@ class SessionLink:
         session_id: str,
         options: SessionOptions,
         timeout: float = 10.0,
-        retry_dir: Path | None = None,
     ) -> None:
         self._url = (
             f"{api_url.rstrip('/')}/v1/default/banks/{quote(bank_id, safe='')}/sessions/{quote(session_id, safe='')}"
@@ -114,7 +115,7 @@ class SessionLink:
         self._pending: list[SessionThought] = []
         self._lock = threading.Lock()
         self._turn_lock = threading.Lock()
-        self._retries = SessionRetries(retry_dir if options.document else None, self._url, api_key)
+        self._retries = SessionRetries(options.retry_dir if options.document else None, self._url, api_key)
         self.supported = True
 
     def append(
