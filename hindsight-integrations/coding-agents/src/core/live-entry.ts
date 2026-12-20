@@ -21,7 +21,14 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deriveBankIdOrSkip } from "./bank";
-import { applyBankConfig, loadConfig, isLive, type Config, asksForThoughts } from "./config";
+import {
+  applyBankConfig,
+  loadConfig,
+  isLive,
+  type Config,
+  asksForThoughts,
+  usesSessionsApi,
+} from "./config";
 import { DAEMON_WAIT_RETAIN_MS, ensureDaemon } from "./daemon";
 import { diag, readHookEvent } from "./diag";
 import { HindsightClient } from "./hindsight";
@@ -84,19 +91,27 @@ export function startSync(harness: string, ev: LiveEvent): void {
  *  (or outside `optInOnly`) gets neither the notes nor a detached sync per tool call. */
 export function liveConfig(
   harness: string,
-  ev: LiveEvent
+  ev: LiveEvent,
+  stopRetry = false
 ): { cfg: Config; bankId: string } | null {
   const base = loadConfig({ harness });
   // The hook runs on every tool call of every Claude Code and Codex session, live or not. Nothing
   // asks for "thoughts" anywhere (globally, per bank or per path): exit before working out the
   // bank, which can run git, so a default install pays only for loading its config.
-  if (!asksForThoughts(base)) return null;
+  if (!stopRetry && !asksForThoughts(base)) return null;
+  const resolved = sessionBank(base, harness, ev);
+  if (!resolved || resolved.cfg.disabled) return null;
+  // A failed Stop still owns the session write-back when live notes are off.
+  const eligible = stopRetry ? usesSessionsApi : isLive;
+  return eligible(resolved.cfg, harness) ? resolved : null;
+}
+
+function sessionBank(base: Config, harness: string, ev: LiveEvent) {
   const cwd = ev.cwd ?? process.cwd();
   const sessionRoot = sessionRootDir(harness, ev.session_id, cwd);
   const derived = deriveBankIdOrSkip(base, cwd, harness, sessionRoot);
   if (derived === null) return null;
-  const resolved = applyBankConfig(base, derived, sessionRoot);
-  return resolved.cfg.disabled || !isLive(resolved.cfg, harness) ? null : resolved;
+  return applyBankConfig(base, derived, sessionRoot);
 }
 
 /** The session's sync, or null when the server has no sessions (the plugin then writes back itself). */
@@ -163,7 +178,7 @@ export async function retrying<T>(
 /** The background half: send what the session did, and leave its notes for the next tool call. */
 async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
   if (!ev.session_id) return;
-  const resolved = liveConfig(harness, ev);
+  const resolved = liveConfig(harness, ev, ev.turn_end === true);
   if (!resolved) return;
   await ensureDaemon(resolved.cfg, harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
   // A Stop hook whose sync failed (the server restarting) hands it here with a deadline: the turn's

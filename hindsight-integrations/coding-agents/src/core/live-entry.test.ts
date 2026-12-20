@@ -96,6 +96,32 @@ describe("liveConfig: the per-repo override decides whether this session is live
   });
 });
 
+describe("background Stop retry", () => {
+  it.each([
+    [{}, true],
+    [{ sessionsApi: false }, false],
+    [{ retainSessions: false }, false],
+    [{ banks: { b1: { disabled: true } } }, false],
+    [{ optInOnly: true, optInPaths: [] }, false],
+  ] as const)(
+    "respects session write-back settings in reflect mode (%j)",
+    async (overrides, allowed) => {
+      const ordinary = await liveConfigWith({
+        autoInject: "reflect",
+        bankId: "b1",
+        sessionsApi: true,
+        retainSessions: true,
+        ...overrides,
+      });
+      expect(ordinary).toBeNull();
+      const { liveConfig } = await import("./live-entry");
+      const ev = { cwd: root, turn_end: true, retry_until: Date.now() + 60_000 };
+      const retry = liveConfig("claude-code", ev, true);
+      expect(retry?.bankId === "b1").toBe(allowed);
+    }
+  );
+});
+
 describe("every live harness is wired to its session", () => {
   it("has a PostToolUse live hook and a Stop hook that ends the session's turn", async () => {
     const { LIVE_HARNESSES } = await import("./config");
