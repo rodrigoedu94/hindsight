@@ -70,9 +70,10 @@ class OracleSessionRetention:
             token = _current_schema.set(schema)
             try:
                 for table, column in (("session_moments", "at"), ("session_turns", "created_at")):
-                    await self.purge(table, column, cutoff)
-            except Exception:
-                logger.exception("Session retention failed for Oracle schema %s", schema)
+                    try:
+                        await self.purge(table, column, cutoff)
+                    except Exception:
+                        logger.exception("Session retention failed for Oracle table %s.%s", schema, table)
             finally:
                 _current_schema.reset(token)
 

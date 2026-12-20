@@ -700,3 +700,34 @@ async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
     await loop._oracle_retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
     assert visited == [("lab", "session_moments"), ("lab", "session_turns")]
     assert _current_schema.get() == before
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_continues_after_one_table_fails(caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.schema_context import _current_schema
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = [SimpleNamespace(schema="second")]
+    retention = MaintenanceLoop(engine)._oracle_retention
+    visited = []
+
+    async def purge(table, column, cutoff):
+        schema = _current_schema.get()
+        visited.append((schema, table))
+        if (schema, table) == ("lab", "session_moments"):
+            raise RuntimeError("moments unavailable")
+
+    retention.purge = purge
+    before = _current_schema.get()
+    await retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
+    assert visited == [
+        ("lab", "session_moments"),
+        ("lab", "session_turns"),
+        ("second", "session_moments"),
+        ("second", "session_turns"),
+    ]
+    assert _current_schema.get() == before
+    assert "lab.session_moments" in caplog.text
