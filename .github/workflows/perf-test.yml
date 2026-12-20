@@ -1,9 +1,12 @@
 name: Performance Tests
 
 on:
-  schedule:
-    # Run daily at 06:00 UTC
-    - cron: "0 6 * * *"
+  # Fork note (LIN-515): the daily schedule is disabled in this fork. The
+  # jobs need upstream secrets/variables that are not configured here
+  # (GCP_VERTEXAI_CREDENTIALS / Vertex project id, GEMINI_API_KEY,
+  # PERF_DASHBOARD_TOKEN), so scheduled runs failed every day before
+  # measuring anything. Re-enable the schedule only after configuring them
+  # (and accepting the daily Gemini/Vertex cost). Manual runs stay available.
   workflow_dispatch:
     inputs:
       scale:
