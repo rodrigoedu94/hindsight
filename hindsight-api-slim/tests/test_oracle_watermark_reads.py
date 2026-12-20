@@ -43,8 +43,9 @@ async def test_newest_memory_updated_at_keeps_postgres_max_query_unchanged() -> 
 
 @pytest.mark.asyncio
 async def test_newest_memory_updated_at_uses_utc_index_ordering_on_oracle() -> None:
+    naive_utc = datetime(2026, 11, 13, 12, 30)
     expected = datetime(2026, 11, 13, 12, 30, tzinfo=timezone.utc)
-    conn = _make_conn("oracle", expected)
+    conn = _make_conn("oracle", naive_utc)
 
     result = await newest_memory_updated_at(
         conn=conn,
@@ -55,13 +56,14 @@ async def test_newest_memory_updated_at_uses_utc_index_ordering_on_oracle() -> N
     )
 
     assert result == expected
+    assert result is not None and result.tzinfo == timezone.utc
     query = conn.fetchval.await_args.args[0]
-    assert "SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM" in query
+    assert "SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM" in query
     assert "SYS_EXTRACT_UTC(updated_at) <= SYS_EXTRACT_UTC(CAST($2 AS TIMESTAMP WITH TIME ZONE))" in query
     assert "SYS_EXTRACT_UTC(updated_at) > SYS_EXTRACT_UTC(CAST($3 AS TIMESTAMP WITH TIME ZONE))" in query
-    assert "ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY" in query
+    assert "FETCH FIRST 1 ROW ONLY" not in query
     rewritten, _, _ = _rewrite_pg_to_oracle(query)
-    assert "FETCH FIRST 1 ROW ONLY" in rewritten
+    assert "MAX(SYS_EXTRACT_UTC(m.updated_at))" in rewritten
     assert "LIMIT" not in rewritten
 
 
@@ -141,8 +143,9 @@ async def test_latest_memory_write_at_keeps_postgres_max_query_unchanged() -> No
 
 @pytest.mark.asyncio
 async def test_latest_memory_write_at_uses_utc_index_ordering_on_oracle() -> None:
+    naive_utc = datetime(2026, 11, 13, 12, 30)
     expected = datetime(2026, 11, 13, 12, 30, tzinfo=timezone.utc)
-    conn = _make_conn("oracle", expected)
+    conn = _make_conn("oracle", naive_utc)
 
     result = await latest_memory_write_at(
         conn=conn,
@@ -151,11 +154,12 @@ async def test_latest_memory_write_at_uses_utc_index_ordering_on_oracle() -> Non
     )
 
     assert result == expected
+    assert result is not None and result.tzinfo == timezone.utc
     query = conn.fetchval.await_args.args[0]
-    assert "SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ updated_at FROM" in query
-    assert "ORDER BY SYS_EXTRACT_UTC(updated_at) DESC FETCH FIRST 1 ROW ONLY" in query
+    assert "SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM" in query
+    assert "FETCH FIRST 1 ROW ONLY" not in query
     rewritten, _, _ = _rewrite_pg_to_oracle(query)
-    assert "FETCH FIRST 1 ROW ONLY" in rewritten
+    assert "MAX(SYS_EXTRACT_UTC(m.updated_at))" in rewritten
     assert "LIMIT" not in rewritten
 
 

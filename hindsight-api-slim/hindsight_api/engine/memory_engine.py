@@ -60,7 +60,7 @@ from ..config import (
     DEFAULT_STORE_DOCUMENT_TEXT,
     ENV_MODEL_INIT_TIMEOUT,
     LLM_STRATEGY_METADATA,
-    SYSTEM_ONE_DECISION_MODEL_PROVIDERS,
+    REFLECT_DECISION_MODEL_PROVIDERS,
     ConfigLike,
     HindsightConfig,
     LLMMemberConfig,
@@ -116,6 +116,15 @@ from ..utils import mask_network_location
 from ..worker.backpressure import is_store_backpressure
 from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
 from ..worker.stage import set_stage
+from ._provider_lifecycle import (
+    ProviderRefState,
+    close_engine_provider_refs,
+    current_loop_ref,
+    finalize_provider_refs,
+    register_provider_refs,
+    schedule_or_close_provider_targets,
+    sync_provider_refs,
+)
 from .audit import AuditLogger, audit_context
 from .bank_stats_cache import BankStatsCache, DistributedBankStatsCache
 from .chunk_ids import parse_chunk_id
@@ -3169,10 +3178,6 @@ def _stored_embedding_vector(value: Any) -> np.ndarray:
     return np.asarray(value, dtype=np.float32)
 
 
-_provider_refcounts_lock = threading.Lock()
-_provider_refcounts: dict[int, int] = {}
-
-
 def _expand_model_provider(provider: Any) -> list[Any]:
     if provider is None:
         return []
@@ -3182,50 +3187,6 @@ def _expand_model_provider(provider: Any) -> list[Any]:
     elif isinstance(provider, MultiCrossEncoder):
         items.extend(provider._members)
     return items
-
-
-def _register_provider_refs(providers: list[Any]) -> dict[str, Any]:
-    ids = [id(p) for p in providers]
-    with _provider_refcounts_lock:
-        for pid in ids:
-            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
-    return {"ids": ids, "providers": providers, "released": False}
-
-
-def _sync_provider_refs(state: dict[str, Any], providers: list[Any]) -> None:
-    new_ids = [id(p) for p in providers]
-    with _provider_refcounts_lock:
-        if state["released"] or state["ids"] == new_ids:
-            return
-        old_set = set(state["ids"])
-        new_set = set(new_ids)
-        for pid in old_set - new_set:
-            remaining = _provider_refcounts.get(pid, 0) - 1
-            if remaining <= 0:
-                _provider_refcounts.pop(pid, None)
-            else:
-                _provider_refcounts[pid] = remaining
-        for pid in new_set - old_set:
-            _provider_refcounts[pid] = _provider_refcounts.get(pid, 0) + 1
-        state["ids"] = new_ids
-        state["providers"] = providers
-
-
-def _release_provider_refs(state: dict[str, Any]) -> list[Any]:
-    with _provider_refcounts_lock:
-        if state["released"]:
-            return []
-        state["released"] = True
-        to_close: list[Any] = []
-        for pid, provider in zip(state["ids"], state["providers"], strict=True):
-            remaining = _provider_refcounts.get(pid, 0) - 1
-            if remaining <= 0:
-                _provider_refcounts.pop(pid, None)
-                to_close.append(provider)
-            else:
-                _provider_refcounts[pid] = remaining
-        state["providers"] = []
-        return to_close
 
 
 class MemoryEngine(MemoryEngineInterface):
@@ -3823,8 +3784,11 @@ class MemoryEngine(MemoryEngineInterface):
         # Per-bank LLM request tracer (disabled by default). Registered as a
         # GenAI span recorder so it captures the same record_llm_call(...) events
         # providers already emit, alongside the OpenTelemetry exporter.
+        # Hold only a weakref to self so the global composite recorder never pins
+        # an unclosed MemoryEngine and blocks its weakref.finalize cleanup.
+        engine_ref = weakref.ref(self)
         self._llm_recorder = LLMTraceRecorder(
-            pool_getter=lambda: self._backend,
+            pool_getter=lambda: eng._backend if (eng := engine_ref()) is not None else None,
             schema_getter=get_current_schema,
             enabled=config.llm_trace_enabled,
             allowed_scopes=config.llm_trace_scopes,
@@ -3956,8 +3920,15 @@ class MemoryEngine(MemoryEngineInterface):
                 max_entries=config.bank_stats_cache_max_entries,
             )
 
-        self._provider_ref_state = _register_provider_refs(self._collect_model_providers())
-        self._provider_ref_finalizer = weakref.finalize(self, _release_provider_refs, self._provider_ref_state)
+        self._init_provider_lifecycle()
+
+    def _init_provider_lifecycle(self) -> None:
+        state = register_provider_refs(self._collect_model_providers())
+        llm_rec = getattr(self, "_llm_recorder", None)
+        mc_rec = getattr(self, "_model_call_recorder", None)
+        state.span_recorder_refs = tuple(weakref.ref(r) for r in (llm_rec, mc_rec) if r is not None)
+        self._provider_ref_state = state
+        self._provider_ref_finalizer = weakref.finalize(self, finalize_provider_refs, state)
 
     def _collect_model_providers(self) -> list[Any]:
         reranker = getattr(self, "_cross_encoder_reranker", None)
@@ -3979,12 +3950,15 @@ class MemoryEngine(MemoryEngineInterface):
         return unique
 
     def _ensure_model_providers_registered(self) -> None:
-        state = getattr(self, "_provider_ref_state", None)
-        if state is None or state["released"]:
-            self._provider_ref_state = _register_provider_refs(self._collect_model_providers())
-            self._provider_ref_finalizer = weakref.finalize(self, _release_provider_refs, self._provider_ref_state)
-        else:
-            _sync_provider_refs(state, self._collect_model_providers())
+        state: ProviderRefState | None = getattr(self, "_provider_ref_state", None)
+        if state is None or state.released:
+            self._init_provider_lifecycle()
+            return
+        if state.loop_ref is None or state.loop_ref() is None:
+            state.loop_ref = current_loop_ref()
+        dropped = sync_provider_refs(state, self._collect_model_providers())
+        if dropped:
+            schedule_or_close_provider_targets(dropped, state.loop_ref)
 
     @property
     def audit_logger(self) -> AuditLogger:
@@ -7456,21 +7430,11 @@ class MemoryEngine(MemoryEngineInterface):
         state = getattr(self, "_provider_ref_state", None)
         if state is None:
             return
-        _sync_provider_refs(state, self._collect_model_providers())
-        to_close = _release_provider_refs(state)
-        finalizer = getattr(self, "_provider_ref_finalizer", None)
-        if finalizer is not None:
-            finalizer.detach()
-        for target in to_close:
-            aclose_fn = getattr(target, "aclose", None)
-            if not callable(aclose_fn):
-                continue
-            try:
-                result = aclose_fn()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception as e:
-                logger.warning(f"Error closing model provider {type(target).__name__}: {e}")
+        await close_engine_provider_refs(
+            state,
+            self._collect_model_providers(),
+            getattr(self, "_provider_ref_finalizer", None),
+        )
 
     async def close(self):
         """Close the connection pool and shutdown background workers."""
@@ -16911,17 +16875,17 @@ class MemoryEngine(MemoryEngineInterface):
         verdict. Its questions are sized to the configured window, counted in the setup's
         tokenizer (#6659); with no window (Hindsight Inference) at the Jev-sized default.
 
-        Reflect runs on the System One providers (typesafe, hindsight) only, as measured; another
+        Reflect runs on the providers it was measured on (REFLECT_DECISION_MODEL_PROVIDERS); another
         provider (cloudflare, openai) leaves reflect on agent turns.
         """
         model = self._decision_engine_for("reflect")
         if model is None:
             return None
-        if model.provider not in SYSTEM_ONE_DECISION_MODEL_PROVIDERS:
+        if model.provider not in REFLECT_DECISION_MODEL_PROVIDERS:
             if not self._reflect_decision_model_unsupported_logged:
                 self._reflect_decision_model_unsupported_logged = True
                 logger.warning(
-                    "Reflect's decision model supports only the typesafe and hindsight providers, not %r: "
+                    "Reflect's decision model supports only the hindsight, typesafe and gemini providers, not %r: "
                     "reflect keeps agent turns.",
                     model.provider,
                 )

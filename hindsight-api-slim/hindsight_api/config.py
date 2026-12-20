@@ -1870,11 +1870,22 @@ DECISION_MODEL_PROVIDER_DEFAULTS = {
     "typesafe": _DecisionProviderDefaults(model="jev-latest", base_url="https://api.typesafe.ai", tokenizer="jev"),
     "cloudflare": _DecisionProviderDefaults(model="clef", base_url=None),
     "openai": _DecisionProviderDefaults(model="gpt-6-luna", base_url="https://api.openai.com"),
+    # Gemini's Decisions API: a 262,144-token window, less a margin for counting it with another
+    # vocabulary; up to 1,000 questions a request, so the System One default (700) already fits.
+    "gemini": _DecisionProviderDefaults(
+        model="gemini-decision-1",
+        base_url="https://generativelanguage.googleapis.com",
+        max_request_tokens=220_000,
+    ),
+    # An OmniRoute gateway's /v1/decisions (LIN-537): the URL is the gateway's own, so it must be
+    # configured. Gemini Decision 1 by default, with the same window as on Google's API.
+    "omniroute": _DecisionProviderDefaults(model="gemini-decision-1", base_url=None, max_request_tokens=220_000),
 }
 DECISION_MODEL_PROVIDERS = ("none", *DECISION_MODEL_PROVIDER_DEFAULTS)
-# Providers whose endpoint is System One itself (<base_url>/v1/systemone): the ones reflect's
-# decision-orchestrated mode runs on (MemoryEngine._reflect_decision_model).
-SYSTEM_ONE_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe"})
+# The providers reflect's decision-orchestrated mode and the delta page gate run on
+# (MemoryEngine._reflect_decision_model): the ones measured there. Every provider speaks the same
+# questions through DecisionModel, so this is a list of what was checked, not of what can work.
+REFLECT_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe", "gemini"})
 DEFAULT_DECISION_MODEL_PROVIDER = "none"
 DEFAULT_DECISION_MODEL_TIMEOUT = 60.0
 DEFAULT_DECISION_MODEL_MAX_CONCURRENT = 24
@@ -6774,6 +6785,10 @@ class HindsightConfig:
             if f.name.startswith("mental_model_refresh_llm_")
         )
 
+    def _shared_gemini_key(self, provider: str) -> str | None:
+        """One Google key for both: the LLM's, when the decision model and the LLM are both Gemini."""
+        return self.llm_api_key if provider == self.llm_provider == "gemini" else None
+
     def decision_model_config(self, operation: DecisionModelOperation) -> DecisionModelConfig | None:
         """The decision model ``operation`` uses, or None when it has none.
 
@@ -6845,7 +6860,7 @@ class HindsightConfig:
                 check_encoding(tokenizer)
             except ValueError as err:
                 raise ValueError(f"{ENV_DECISION_MODEL_TOKENIZER}: {err}") from err
-        api_key = setting("api_key")
+        api_key = setting("api_key") or self._shared_gemini_key(provider)
         if not api_key and provider == "hindsight":
             # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
             from .engine.providers.cloud_auth import saved_api_key

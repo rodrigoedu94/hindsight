@@ -39,6 +39,7 @@ from ..pg0 import parse_pg0_url, resolve_database_url
 from ..schema_context import _current_schema
 from ..utils import configure_stdio, mask_network_location
 from .reembed import SchemaReembed, finish_schema, reembed_schema
+from .rename_oracle import OracleRenameRequest, RenameBankError, run_rename_bank_oracle
 
 # Setup logging
 logging.basicConfig(
@@ -1080,10 +1081,6 @@ def repair_bank(
         raise typer.Exit(1)
 
 
-class RenameBankError(Exception):
-    """A rename-bank precondition failed; nothing was changed."""
-
-
 # FKs whose own columns include bank_id and that cannot be deferred as declared.
 _RIGID_BANK_ID_FKS_SQL = """
     SELECT c.conrelid::regclass::text AS tbl, c.conname
@@ -1327,6 +1324,16 @@ async def _run_rename_bank(
         ) from exc
     if old_is_store_owned:
         raise RenameBankError(f"bank '{old_bank_id}' keeps its memories outside SQL; rename is not supported for it")
+    if is_oracle_url(db_url):
+        return await run_rename_bank_oracle(
+            OracleRenameRequest(
+                db_url=db_url,
+                schema=schema,
+                old_bank_id=old_bank_id,
+                new_bank_id=new_bank_id,
+                dry_run=dry_run,
+            )
+        )
     conn = await _admin_connect(db_url)
     try:
         moved = await _rename_bank(conn, schema, old_bank_id, new_bank_id, dry_run=dry_run)
@@ -1389,13 +1396,6 @@ def rename_bank(
     if not config.database_url:
         typer.echo("Error: Database URL not configured.", err=True)
         typer.echo("Set HINDSIGHT_API_DATABASE_URL environment variable.", err=True)
-        raise typer.Exit(1)
-
-    # The rename flips FK deferrability with PostgreSQL's ALTER CONSTRAINT and runs
-    # over asyncpg; Oracle can only change deferrability by recreating the
-    # constraint. Refuse before connecting rather than fail halfway.
-    if is_oracle_url(config.database_url):
-        typer.echo("Error: rename-bank is PostgreSQL-only; Oracle backends are not supported.", err=True)
         raise typer.Exit(1)
 
     target_schema = schema or config.database_schema or DEFAULT_DATABASE_SCHEMA

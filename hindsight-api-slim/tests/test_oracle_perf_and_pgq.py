@@ -268,12 +268,12 @@ class TestOracleQueryPlansAndRecall:
         oracle_conn.fetch = AsyncMock(return_value=[])
         await store.list_bank_rows(conn=oracle_conn, fq_table=lambda t: t, where_clause="", params=[])
         q_list = oracle_conn.fetch.await_args.args[0]
-        assert "/*+ INDEX(m idx_mu_bank_updated_at) */" in q_list
-        assert "ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY" in q_list
+        assert "MAX(SYS_EXTRACT_UTC(m.updated_at))" in q_list
+        assert "ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC" not in q_list
 
         await store.bank_page_rows(conn=oracle_conn, fq_table=lambda t: t, bank_ids=["b1"], sql_owned=["b1"])
         q_page = oracle_conn.fetch.await_args.args[0]
-        assert "/*+ INDEX(m idx_mu_bank_updated_at) */" in q_page
+        assert "MAX(SYS_EXTRACT_UTC(m.updated_at))" in q_page
 
         pg_conn = MagicMock()
         pg_conn.backend_type = "postgresql"

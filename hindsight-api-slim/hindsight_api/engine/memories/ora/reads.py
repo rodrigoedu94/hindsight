@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
 
+from ...db._oracle_helpers import ensure_utc_datetime
 from ...db.oracle import OracleLiteralStr
 from ...search.tags import TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
 from ..base import StoredMemory
@@ -62,13 +63,18 @@ async def newest_memory_updated_at(
     tags_match: TagsMatch = "any",
     tag_groups: list | None = None,
 ) -> datetime | None:
-    """Return the newest ``updated_at`` in scope using ``idx_mu_bank_updated_at``."""
+    """Return the newest ``updated_at`` (UTC) via index-only ``MAX(SYS_EXTRACT_UTC(updated_at))``.
+
+    Avoids ``TABLE ACCESS BY GLOBAL INDEX ROWID`` + ``SORT ORDER BY STOPKEY`` from selecting
+    ``updated_at`` off the ``SYS_EXTRACT_UTC``-keyed index, and unlocks ``INDEX RANGE SCAN (MIN/MAX)``
+    once ``idx_mu_bank_updated_at`` is recreated without ``DESC``.
+    """
     scope = _refresh_scope_where(bank_id, until, since, fact_types, tags, tags_match, tag_groups)
-    return await conn.fetchval(
-        f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ m.updated_at FROM {fq_table('memory_units')} m "
-        f"WHERE {scope.sql} ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY",
+    result = await conn.fetchval(
+        f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE {scope.sql}",
         *scope.params,
     )
+    return ensure_utc_datetime(result)
 
 
 async def memories_updated_between(
@@ -101,9 +107,9 @@ async def latest_memory_write_at(
     fq_table: Callable[[str], str],
     bank_id: str,
 ) -> datetime | None:
-    """Return the newest ``updated_at`` for ``bank_id`` via backward index probe."""
-    return await conn.fetchval(
-        f"SELECT /*+ INDEX(m idx_mu_bank_updated_at) */ m.updated_at FROM {fq_table('memory_units')} m "
-        "WHERE m.bank_id = $1 ORDER BY SYS_EXTRACT_UTC(m.updated_at) DESC FETCH FIRST 1 ROW ONLY",
+    """Return the newest ``updated_at`` (UTC) for ``bank_id`` via index-only ``MIN/MAX`` probe."""
+    result = await conn.fetchval(
+        f"SELECT MAX(SYS_EXTRACT_UTC(m.updated_at)) FROM {fq_table('memory_units')} m WHERE m.bank_id = $1",
         OracleLiteralStr(bank_id),
     )
+    return ensure_utc_datetime(result)

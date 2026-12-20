@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -11,15 +12,78 @@ import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar, overload
 
 from ._oracle_tag_predicates import OracleScalarVarchar, expand_tag_array_predicates
 
 logger = logging.getLogger(__name__)
 
 ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
+_EQ_TRUE_RE = re.compile(r"(?<![<>:=])=\s*TRUE\b", re.IGNORECASE)
+_EQ_FALSE_RE = re.compile(r"(?<![<>:=])=\s*FALSE\b", re.IGNORECASE)
+_UUID_STR_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+_SQL_PROTECTED_SPAN_RE = re.compile(
+    r"(?<![\w$#])[nN]?[qQ]'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|([^\s\[{(<]).*?\1)'"
+    r"|'(?:''|[^'])*'"
+    r'|"(?:""|[^"])*"'
+    r"|--[^\n]*"
+    r"|/\*.*?\*/",
+    re.DOTALL,
+)
+# $N placeholders, or one protected span: group 2 is the placeholder number.
+_PG_PARAM_OR_SPAN_RE = re.compile(_SQL_PROTECTED_SPAN_RE.pattern + r"|\$(\d+)", re.DOTALL)
 
 __all__ = ["OracleScalarVarchar", "expand_tag_array_predicates"]
+
+
+class OracleLiteralList(str):
+    """JSON-serialized list whose string elements stay VARCHAR2 during ANY() expansion."""
+
+
+def rewrite_boolean_eq_literals(query: str) -> str:
+    """Rewrite ``= TRUE`` / ``= FALSE`` to ``= 1`` / ``= 0`` outside literals, quoted identifiers and comments."""
+    lowered = query.lower()
+    if "true" not in lowered and "false" not in lowered:
+        return query
+    parts: list[str] = []
+    pos = 0
+    for match in _SQL_PROTECTED_SPAN_RE.finditer(query):
+        segment = query[pos : match.start()]
+        if segment:
+            parts.append(_EQ_FALSE_RE.sub("= 0", _EQ_TRUE_RE.sub("= 1", segment)))
+        parts.append(match.group(0))
+        pos = match.end()
+    tail = query[pos:]
+    if tail:
+        parts.append(_EQ_FALSE_RE.sub("= 0", _EQ_TRUE_RE.sub("= 1", tail)))
+    return "".join(parts)
+
+
+def _pg_param_or_span(match: re.Match[str]) -> str:
+    if match.group(2) is not None:
+        return f":{match.group(2)}"
+    return match.group(0)
+
+
+def rewrite_pg_params(query: str) -> str:
+    """Rewrite ``$N`` placeholders to ``:N`` outside literals, quoted identifiers and comments.
+
+    A blind ``$N`` rewrite turned the valid owner ``"OTHER$1"`` into ``"OTHER:1"`` and the
+    literal ``'cost is $1'`` into ``'cost is :1'``. Scanning every protected span in one
+    left-to-right pass also keeps an apostrophe in a comment from opening a fake literal.
+    """
+    return _PG_PARAM_OR_SPAN_RE.sub(_pg_param_or_span, query) if "$" in query else query
+
+
+def serialize_oracle_list_arg(
+    value: list[Any], *, literal_str_type: type[str], json_encoder: type[json.JSONEncoder]
+) -> str:
+    """Serialize a Python list bind to JSON, preserving ``OracleLiteralStr`` elements for ANY() expansion."""
+    if value and any(isinstance(v, literal_str_type) for v in value):
+        return OracleLiteralList(json.dumps([str(v) for v in value]))
+    if value and (isinstance(value[0], _uuid_mod.UUID) or (isinstance(value[0], str) and _UUID_STR_RE.match(value[0]))):
+        return json.dumps([str(v) for v in value])
+    return json.dumps(value, cls=json_encoder)
 
 
 def is_oracle_timeout(exc: BaseException) -> bool:
@@ -127,6 +191,41 @@ def close_cursor_safely(wrapper: Any, cursor: Any) -> None:
         pass
 
 
+_T = TypeVar("_T")
+
+
+@overload
+def ensure_utc_datetime(value: datetime) -> datetime: ...
+
+
+@overload
+def ensure_utc_datetime(value: None) -> None: ...
+
+
+@overload
+def ensure_utc_datetime(value: _T) -> _T: ...
+
+
+def ensure_utc_datetime(value: Any) -> Any:
+    """Attach UTC tzinfo to naive ``datetime`` values returned by Oracle.
+
+    ``python-oracledb`` strips timezone metadata when fetching ``TIMESTAMP WITH
+    TIME ZONE``, ``TIMESTAMP``, and ``SYS_EXTRACT_UTC(...)`` columns, yielding
+    offset-naive ``datetime`` objects even though Hindsight stores UTC instants
+    and PostgreSQL (``asyncpg``) returns offset-aware UTC datetimes. Already-aware
+    datetimes, ``date`` values, ``None``, and non-datetime scalars pass through
+    unchanged.
+    """
+    if isinstance(value, datetime) and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+def coerce_oracle_scalar(val: Any) -> Any:
+    """Coerce a scalar returned by ``OracleConnection.fetchval`` to PG-parity Python types."""
+    return ensure_utc_datetime(coerce_uuid_value(val))
+
+
 def coerce_uuid_value(val: Any) -> Any:
     """Convert 32-char hex strings or 16-byte RAW values to ``UUID`` when valid."""
     if isinstance(val, str) and len(val) == 32:
@@ -144,10 +243,11 @@ def _safe_uuid(*, fallback: Any, **kwargs: Any) -> Any:
 
 
 async def execute_ignoring_dup(cursor: Any, query: str, params: dict[str, Any]) -> bool:
-    """Execute a dup-ignoring INSERT; return False when ORA-00001 suppresses the row."""
+    """Execute a dup-ignoring INSERT; return False when ORA-00001 or zero rowcount suppresses the row."""
     try:
         await cursor.execute(query, params)
-        return True
+        rowcount = getattr(cursor, "rowcount", None)
+        return True if rowcount is None else bool(rowcount)
     except Exception as e:
         if "ORA-00001" in str(e):
             return False

@@ -13,6 +13,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from ...db.oracle import OracleLiteralStr
 from .writes import delete_stale_observations
 
 # --------------------------------------------------------------- consolidation gauges
@@ -124,6 +125,25 @@ async def truncate_tables(*, conn: Any, fq_table_explicit: Callable[..., str], s
         await conn.execute(f"TRUNCATE TABLE {qualified_table} CASCADE")
 
 
+def _oracle_table_ref(table: str) -> str:
+    """Format an Oracle table reference preserving quoted mixed-case catalog names."""
+    if table.isidentifier() and table == table.lower():
+        return table
+    return '"' + table.replace('"', '""') + '"'
+
+
+def _moved_table_key(table: str, *, is_oracle: bool) -> str:
+    """Normalize uppercase Oracle catalog table names to lowercase for output parity with PostgreSQL."""
+    if is_oracle and table == table.upper():
+        return table.lower()
+    return table
+
+
+def _oracle_escape_like_prefix(prefix: str) -> str:
+    """Escape LIKE wildcards (``%``, ``_``, ``\\``) for an Oracle prefix match."""
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
 async def move_bank_id(
     *,
     conn: Any,
@@ -134,16 +154,20 @@ async def move_bank_id(
     new_bank_id: str,
 ) -> dict[str, int]:
     """Rewrite ``bank_id`` from old to new in each table, in order; rows moved per table (zeros omitted)."""
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    new_param: Any = OracleLiteralStr(new_bank_id) if is_oracle else new_bank_id
+    old_param: Any = OracleLiteralStr(old_bank_id) if is_oracle else old_bank_id
     moved: dict[str, int] = {}
     for table in tables:
+        table_ref = _oracle_table_ref(table) if is_oracle else fq_table_explicit(table, schema)
         status = await conn.execute(
-            f"UPDATE {fq_table_explicit(table, schema)} SET bank_id = $1 WHERE bank_id = $2",
-            new_bank_id,
-            old_bank_id,
+            f"UPDATE {table_ref} SET bank_id = $1 WHERE bank_id = $2",
+            new_param,
+            old_param,
         )
         count = int(status.split()[-1])
         if count:
-            moved[table] = count
+            moved[_moved_table_key(table, is_oracle=is_oracle)] = count
     return moved
 
 
@@ -152,9 +176,19 @@ async def bank_file_keys(
 ) -> list:
     """The bank's stored-file keys under ``prefix``: ``(table_name, key)`` rows from attachments and documents.
 
-    starts_with, not LIKE: key segments are percent-encoded, so a prefix can contain
-    '%' and would read as a wildcard.
+    starts_with on PostgreSQL, ESCAPE-quoted LIKE on Oracle: key segments are
+    percent-encoded, so a prefix can contain '%' and would read as a wildcard.
     """
+    if getattr(conn, "backend_type", None) == "oracle":
+        return await conn.fetch(
+            "SELECT 'attachments' AS table_name, storage_key AS key FROM attachments "
+            "WHERE bank_id = $1 AND storage_key LIKE $2 ESCAPE '\\' "
+            "UNION ALL "
+            "SELECT 'documents', file_storage_key FROM documents "
+            "WHERE bank_id = $1 AND file_storage_key IS NOT NULL AND file_storage_key LIKE $2 ESCAPE '\\'",
+            OracleLiteralStr(bank_id),
+            OracleLiteralStr(_oracle_escape_like_prefix(prefix)),
+        )
     return await conn.fetch(
         f"SELECT 'attachments' AS table_name, storage_key AS key FROM {fq_table_explicit('attachments', schema)} "
         f"WHERE bank_id = $1 AND starts_with(storage_key, $2) "
@@ -178,11 +212,16 @@ async def repoint_file_key(
     new_key: str,
 ) -> None:
     """Point one row of ``table`` from its old stored-file key to the new one."""
+    is_oracle = getattr(conn, "backend_type", None) == "oracle"
+    table_ref = _oracle_table_ref(table) if is_oracle else fq_table_explicit(table, schema)
+    new_param: Any = OracleLiteralStr(new_key) if is_oracle else new_key
+    bank_param: Any = OracleLiteralStr(bank_id) if is_oracle else bank_id
+    old_param: Any = OracleLiteralStr(old_key) if is_oracle else old_key
     await conn.execute(
-        f"UPDATE {fq_table_explicit(table, schema)} SET {column} = $1 WHERE bank_id = $2 AND {column} = $3",
-        new_key,
-        bank_id,
-        old_key,
+        f"UPDATE {table_ref} SET {column} = $1 WHERE bank_id = $2 AND {column} = $3",
+        new_param,
+        bank_param,
+        old_param,
     )
 
 
