@@ -270,6 +270,7 @@ async def observations_for_sources(
     if not unit_ids:
         return []
 
+    bank_id = _bank_param(conn, bank_id)
     fact_uuids = _unit_uuids(unit_ids)
 
     if ops is not None and not ops.uses_observation_sources_table:
@@ -427,7 +428,7 @@ async def delete_stale_observations(
     # deleted observations' snapshots explicitly rather than leaving them to accumulate.
     await conn.execute(
         f"DELETE FROM {fq_table('observation_history')} WHERE bank_id = $1 AND observation_id = ANY($2::uuid[])",
-        bank_id,
+        _bank_param(conn, bank_id),
         obs_ids,
     )
 

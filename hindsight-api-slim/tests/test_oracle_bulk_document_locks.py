@@ -351,3 +351,18 @@ async def test_delete_binds_uuid_shaped_bank_and_document_as_text(backend: str) 
         assert deletes[0][2] == (doc_id, UUID_BANK)
         assert deletes[1][2] == (UUID_BANK,)
         assert all(type(arg) is str for event in deletes for arg in event[2])
+
+
+async def test_oracle_stale_observation_sweep_keeps_bank_text_and_memory_ids_raw() -> None:
+    source, observation = uuid.UUID(_LOW_MEM), uuid.UUID(_HIGH_MEM)
+    conn = _RecordingConn("oracle", lambda *_: [{"id": observation, "source_memory_ids": [source]}])
+    count = await writes.delete_stale_observations(
+        conn=conn, ops=None, fq_table=str, bank_id=UUID_BANK, fact_ids=[source]
+    )
+    assert count == 1
+    reads = [params for kind, _, _, params in conn.events if kind == "fetch"]
+    history = [params for _, sql, _, params in conn.events if "observation_history" in sql.lower()]
+    assert len(reads) == 2
+    assert all(set(params.values()) == {UUID_BANK, source.bytes} for params in reads)
+    assert len(history) == 1
+    assert set(history[0].values()) == {UUID_BANK, observation.bytes}
