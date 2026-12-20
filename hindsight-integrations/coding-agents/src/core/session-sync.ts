@@ -13,7 +13,7 @@
  * conversation back itself (core/retain-hook.ts), and there is no live session.
  */
 import { createHash } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { messageParts } from "./session-boundaries";
 import { writeFileAtomic } from "./session-cache";
@@ -44,11 +44,9 @@ import { ownSessionLines, stripInjectedMemory } from "./transcript-util";
 import { diag } from "./diag";
 import { jsonlLines } from "./jsonl";
 import { describeError } from "./log";
-import { sleep } from "./util";
+import { sessionLock } from "./session-lock";
 import { renderNote, sourceFiles } from "./live";
 
-/** A crashed or killed holder leaves its lock behind; past this age anyone may take it. */
-const STALE_LOCK_MS = 60_000;
 /** How long a sync waits for another one to finish: the prompt and turn end it carries
  *  exist only in this process, so it waits rather than drop them. */
 const LOCK_WAIT_MS = 5_000;
@@ -135,27 +133,6 @@ function loadState(file: string): SessionSyncState {
 /** Whether this session already found the server without sessions (read without the lock). */
 export function sessionsUnsupported(dir: string): boolean {
   return loadState(join(dir, "session.json")).unsupported;
-}
-
-async function lock(path: string, waitMs: number): Promise<boolean> {
-  const deadline = Date.now() + waitMs;
-  for (;;) {
-    try {
-      closeSync(openSync(path, "wx"));
-      return true;
-    } catch {
-      try {
-        if (Date.now() - statSync(path).mtimeMs > STALE_LOCK_MS) {
-          rmSync(path, { force: true });
-          continue;
-        }
-      } catch {
-        continue; // released between our two calls: try again at once
-      }
-      if (Date.now() >= deadline) return false;
-      await sleep(50);
-    }
-  }
 }
 
 interface TranscriptEvents {
@@ -425,7 +402,8 @@ export async function syncSession(
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
   const stateFile = join(args.dir, "session.json");
-  if (!(await lock(lockFile, LOCK_WAIT_MS))) {
+  const lock = await sessionLock(lockFile, LOCK_WAIT_MS);
+  if (!lock) {
     // Only Stop may carry the final reply. Its caller retries failures in the background.
     if (args.turnEnd) throw new Error("Session lock timed out at turn end");
     return none;
@@ -502,6 +480,7 @@ export async function syncSession(
     // The files and the turn end go with the last one, after every message they follow.
     const hookParts = hooks.flatMap(messageParts);
     for (const batch of appendBatches(own, hookParts, state.through, args.sendTools)) {
+      lock.check();
       const last = !batch.through;
       const r = await args.client.appendSession(
         args.sessionId,
@@ -522,6 +501,7 @@ export async function syncSession(
         },
         APPEND_TIMEOUT_MS
       );
+      lock.check();
       if (!r.supported) {
         state.unsupported = true;
         writeFileAtomic(stateFile, JSON.stringify(state));
@@ -546,7 +526,7 @@ export async function syncSession(
     writeFileAtomic(stateFile, JSON.stringify(state));
     return { notes: notes.map((n) => renderNote(n, args.cwd)), unsupported: false, checking };
   } finally {
-    rmSync(lockFile, { force: true });
+    lock.release();
   }
 }
 
