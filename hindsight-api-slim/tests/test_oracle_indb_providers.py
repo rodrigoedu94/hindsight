@@ -5,6 +5,7 @@ from __future__ import annotations
 import array
 import asyncio
 import json
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -16,7 +17,7 @@ import pytest
 
 from hindsight_api.config import HindsightConfig
 from hindsight_api.engine import oracle_indb
-from hindsight_api.engine.cross_encoder import OracleInDbCrossEncoder, create_cross_encoder_from_env
+from hindsight_api.engine.cross_encoder import MultiCrossEncoder, OracleInDbCrossEncoder, create_cross_encoder_from_env
 from hindsight_api.engine.embeddings import (
     OracleInDbEmbeddings,
     RemoteTEIEmbeddings,
@@ -108,6 +109,56 @@ def test_factories_select_oracle_providers(monkeypatch):
     assert ce.provider_name == "oracle"
     assert ce.model_name == "HS_RERANK_1"
     assert ce.retry_policy is not None
+
+
+def test_reranker_loads_oracle_only_when_selected():
+    probe = """
+import sys
+from dataclasses import replace
+from hindsight_api.config import HindsightConfig
+from hindsight_api.engine.cross_encoder import create_cross_encoder
+
+member = HindsightConfig.from_env().reranker_chain()[0]
+assert create_cross_encoder(replace(member, provider="rrf")).provider_name == "rrf"
+try:
+    create_cross_encoder(replace(member, provider="unknown"))
+except ValueError as exc:
+    assert "Unknown reranker provider: unknown" in str(exc) and "'oracle'" in str(exc)
+else:
+    raise AssertionError("unknown reranker accepted")
+assert "hindsight_api.engine.oracle_indb" not in sys.modules
+assert create_cross_encoder(replace(member, provider="OrAcLe")).provider_name == "oracle"
+assert "hindsight_api.engine.oracle_indb" in sys.modules
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("HINDSIGHT_API_")}
+    subprocess.run([sys.executable, "-c", probe], env=env, check=True, timeout=60)
+
+
+@pytest.mark.asyncio
+async def test_indexed_oracle_reranker_can_take_over_and_fail_over_to_rrf(monkeypatch):
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_PROVIDER", "tei")
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_TEI_URL", "http://tei")
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_1_PROVIDER", "oracle")
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_1_ORACLE_MODEL", "HS_BACKUP")
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_1_MAX_TOKENS_PER_CANDIDATE", "96")
+    monkeypatch.setenv("HINDSIGHT_API_RERANKER_2_PROVIDER", "rrf")
+    monkeypatch.delenv("HINDSIGHT_API_RERANKER_3_PROVIDER", raising=False)
+    with patch("hindsight_api.config.get_config", return_value=HindsightConfig.from_env()):
+        chain = create_cross_encoder_from_env()
+    assert isinstance(chain, MultiCrossEncoder)
+    primary, oracle, _ = chain._members
+    assert isinstance(oracle, OracleInDbCrossEncoder)
+    assert oracle.model_name == "HS_BACKUP"
+    assert oracle.max_tokens_per_candidate == 96
+    assert oracle.retry_policy is not None
+    monkeypatch.setattr(primary, "initialize", AsyncMock(side_effect=ConnectionError("TEI unavailable")))
+    monkeypatch.setattr(oracle, "initialize", AsyncMock())
+    monkeypatch.setattr(oracle, "predict", AsyncMock(side_effect=[[0.9, 0.1], ConnectionError("Oracle unavailable")]))
+    pairs = [("q", "a"), ("q", "b")]
+    assert await chain.predict(pairs) == [0.9, 0.1]
+    assert chain.provider_name == "oracle"
+    assert await chain.predict(pairs) == [0.5, 0.5]
+    assert chain.provider_name == "rrf"
 
 
 def test_only_selecting_oracle_loads_oracle_indb():

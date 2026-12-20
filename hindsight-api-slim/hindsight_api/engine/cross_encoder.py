@@ -2668,14 +2668,18 @@ def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderM
         return RRFPassthroughCrossEncoder()
     elif provider == "jina-mlx":
         return JinaMLXCrossEncoder()
-    elif provider == "oracle":
+    else:
+        return _create_fork_cross_encoder_backend(member, provider)
+
+
+def _create_fork_cross_encoder_backend(member: RerankerMemberConfig, provider: str) -> CrossEncoderModel:
+    if provider == "oracle":
         from .oracle_indb import create_oracle_cross_encoder
 
         return create_oracle_cross_encoder(member)
-    else:
-        raise ValueError(
-            f"Unknown reranker provider: {provider}. Supported: 'local', 'tei', 'cohere', 'zeroentropy', 'siliconflow', 'nvidia', 'typesafe', 'hindsight', 'alibaba', 'google', 'flashrank', 'onnx', 'oracle', 'litellm', 'litellm-sdk', 'rrf', 'jina-mlx'"
-        )
+    raise ValueError(
+        f"Unknown reranker provider: {provider}. Supported: 'local', 'tei', 'cohere', 'zeroentropy', 'siliconflow', 'nvidia', 'typesafe', 'hindsight', 'alibaba', 'google', 'flashrank', 'onnx', 'oracle', 'litellm', 'litellm-sdk', 'rrf', 'jina-mlx'"
+    )
 
 
 def create_cross_encoder_from_env() -> CrossEncoderModel:
