@@ -223,6 +223,9 @@ async def delete_document(*, conn, fq_table: Callable[[str], str], bank_id: str,
     await lock_memories_for_delete(
         conn=conn, fq_table=fq_table, bank_id=bank_id, where="document_id = $2", arg=document_id
     )
+    bank_id = _bank_param(conn, bank_id)
+    if is_oracle_conn(conn):
+        document_id = OracleLiteralStr(document_id)
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE document_id = $1 AND bank_id = $2",
         document_id,
@@ -237,6 +240,7 @@ async def delete_observations(*, conn, fq_table: Callable[[str], str], bank_id: 
     ``consolidated_at``) and resetting the bank's consolidation timestamp belong
     to the caller, which owns the bank row.
     """
+    bank_id = _bank_param(conn, bank_id)
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE bank_id = $1 AND fact_type = 'observation'",
         bank_id,

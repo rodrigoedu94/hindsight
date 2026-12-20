@@ -659,7 +659,18 @@ def test_retraction_schema_allows_only_subtraction_and_replacement():
             parse_delta_operation_list({"operations": [forbidden_op]}, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
 
 
-async def test_request_delta_operations_retraction_schema_retries_forbidden_append():
+def test_retraction_revalidates_typed_deltas_before_accepting_them():
+    remove = RemoveBlockOp(section_id="s", block_id="b1")
+    for reply in (RetractionOperationList(operations=[remove]), DeltaOperationList(operations=[remove])):
+        parsed = parse_delta_operation_list(reply, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
+        assert parsed == DeltaOperationList(operations=[remove])
+
+    mixed = DeltaOperationList(operations=[remove, AppendBlockOp(section_id="s", text="new")])
+    with pytest.raises(DeltaOperationsInvalidError):
+        parse_delta_operation_list(mixed, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
+
+
+async def test_request_delta_operations_retraction_schema_retries_forbidden_append(caplog):
     bad_retraction = '{"operations": [{"op": "append_block", "section_id": "prefs", "text": "Note: removed."}]}'
     good_retraction = '{"operations": [{"op": "remove_block", "section_id": "prefs", "block_id": "b1"}]}'
     llm = _ScriptedLLM(bad_retraction, good_retraction)
@@ -673,3 +684,9 @@ async def test_request_delta_operations_retraction_schema_retries_forbidden_appe
     assert len(llm.calls) == 2
     assert len(op_list.operations) == 1
     assert isinstance(op_list.operations[0], RemoveBlockOp)
+    assert "mental_model_retraction_ops reply refused" in caplog.text
+    caplog.clear()
+    accept = llm.kwargs[0]["accept_reply"]
+    assert not accept(LLMCallResult(content=bad_retraction))
+    assert accept(LLMCallResult(content=good_retraction))
+    assert "reply refused" not in caplog.text

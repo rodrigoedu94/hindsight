@@ -333,3 +333,21 @@ async def test_lock_memories_for_delete_oracle_literal_binds_and_ordered_lock(mo
     assert len(fetch_events) == 1
     _assert_memory_predicate_binds(mode, fetch_events[0][2], fetch_events[0][3])
     _assert_oracle_memory_lock(conn, [_LOW_MEM, _HIGH_MEM])
+
+
+@pytest.mark.parametrize("backend", ["oracle", "postgresql"])
+async def test_delete_binds_uuid_shaped_bank_and_document_as_text(backend: str) -> None:
+    conn = _RecordingConn(backend)
+    doc_id = _uuid_doc_ids(1)[0]
+    await writes.delete_document(conn=conn, fq_table=str, bank_id=UUID_BANK, document_id=doc_id)
+    await writes.delete_observations(conn=conn, fq_table=str, bank_id=UUID_BANK)
+
+    deletes = [event for event in conn.events if event[1].startswith("DELETE")]
+    assert len(deletes) == 2
+    if backend == "oracle":
+        assert deletes[0][3] == {"1": doc_id, "2": UUID_BANK}
+        assert deletes[1][3] == {"1": UUID_BANK}
+    else:
+        assert deletes[0][2] == (doc_id, UUID_BANK)
+        assert deletes[1][2] == (UUID_BANK,)
+        assert all(type(arg) is str for event in deletes for arg in event[2])

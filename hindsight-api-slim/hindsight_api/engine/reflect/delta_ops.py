@@ -390,19 +390,21 @@ def _operations_of(payload: dict[str, Any]) -> Any:
     return payload["operations"]
 
 
+def _normalize_delta_reply(raw: Any, adapter: TypeAdapter[Any]) -> Any:
+    """Revalidate a full delta against the narrower schema on a retraction pass."""
+    if isinstance(raw, RetractionOperationList):
+        return DeltaOperationList(operations=list(raw.operations))
+    if isinstance(raw, DeltaOperationList) and adapter is not _OPERATION_ADAPTER:
+        return [op.model_dump() for op in raw.operations]
+    return raw
+
+
 def parse_delta_operation_list(
     raw: Any, *, operation_adapter: TypeAdapter[Any] = _OPERATION_ADAPTER
 ) -> DeltaOperationList:
     """Parse structured-delta LLM output into a validated operation list."""
-    if isinstance(raw, RetractionOperationList):
-        return DeltaOperationList(operations=list(raw.operations))
+    raw = _normalize_delta_reply(raw, operation_adapter)
     if isinstance(raw, DeltaOperationList):
-        if operation_adapter is not _OPERATION_ADAPTER:
-            return DeltaOperationList(
-                operations=_validate_operations_list(
-                    [op.model_dump() for op in raw.operations], adapter=operation_adapter
-                )
-            )
         return raw
     if isinstance(raw, dict):
         return DeltaOperationList(operations=_validate_operations_list(_operations_of(raw), adapter=operation_adapter))
@@ -622,10 +624,10 @@ async def request_delta_operations(
     # On a fallback chain, a reply this would refuse goes to the next member first
     # (#7313); only when every member's reply is refused does the re-ask below run.
     call_kwargs["accept_reply"] = (
-        lambda result: _refusal(result.content, document, scope, operation_adapter=op_adapter) is None
+        lambda result: _refusal(result.content, document, operation_adapter=op_adapter) is None
     )
     first = await _call_resampling_a_runaway(llm, messages, scope, **call_kwargs)
-    correction = _refusal(first.content, document, scope, log=True, operation_adapter=op_adapter)
+    correction = _refusal(first.content, document, scope, operation_adapter=op_adapter)
     if correction is None:
         return parse_delta_operation_list(first.content, operation_adapter=op_adapter)
     second = await _call_resampling_a_runaway(
@@ -637,9 +639,8 @@ async def request_delta_operations(
 def _refusal(
     content: str | None,
     document: StructuredDocument | None,
-    scope: str,
+    scope: str | None = None,
     *,
-    log: bool = False,
     operation_adapter: TypeAdapter[Any] = _OPERATION_ADAPTER,
 ) -> str | None:
     """The correction to send back for a reply that cannot be used, or ``None`` if it can.
@@ -648,6 +649,7 @@ def _refusal(
     operation names a section or block the document does not have (see
     ``request_delta_operations``).
     """
+    log = scope is not None
     try:
         op_list = parse_delta_operation_list(content, operation_adapter=operation_adapter)
     except (ValueError, TypeError) as exc:  # DeltaOperationsInvalidError and JSON errors are ValueErrors
