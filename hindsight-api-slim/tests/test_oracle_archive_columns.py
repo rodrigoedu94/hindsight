@@ -5,8 +5,8 @@ that is ``pg_attribute`` with a ``::regclass`` cast; the Oracle SQL rewriter doe
 reached the driver as an unbound ``:REGCLASS`` placeholder (DPY-4010) and every invalidation of a fact failed. The
 revert path had a second leak of the same kind: ``::regconfig`` inside the native ``search_vector`` expression.
 
-The fake connection below pushes every statement through the real PostgreSQL-to-Oracle rewriter and raises what
-oracledb raises when a named placeholder has no value, so these tests fail on the original code without a database.
+The fake connection runs every statement through the real PostgreSQL-to-Oracle rewriter, checks its binds and models
+a session user different from CURRENT_SCHEMA. It does not contact a database.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import pytest
 from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
 from hindsight_api.engine.memories.pg import writes
 
-# USER_TAB_COLUMNS of production ``memory_units`` (hidden function-index columns are not listed there).
+# Synthetic visible columns in schema order; ALL_TAB_COLUMNS omits system-generated hidden columns.
 ORACLE_COLUMNS = (
     "ID BANK_ID DOCUMENT_ID CHUNK_ID TEXT EMBEDDING CONTEXT EVENT_DATE OCCURRED_START OCCURRED_END MENTIONED_AT "
     "FACT_TYPE CONFIDENCE_SCORE CONSOLIDATED_AT OBSERVATION_SCOPES METADATA PROOF_COUNT SOURCE_MEMORY_IDS "
@@ -31,49 +31,67 @@ ORACLE_COLUMNS = (
 UNIT_ID = "00000000-0000-0000-0000-000000000001"
 
 _STRING_LITERAL = re.compile(r"'(?:[^']|'')*'")
-_NAMED_BIND = re.compile(r":([A-Za-z_]\w*)")
+_BIND = re.compile(r":(\w+)")
 # What is left of PostgreSQL once the rewriter ran: casts, ``$n`` binds, catalog names, ``now()``.
 _PG_RESIDUE = re.compile(r"::\w+|\$\d+|\bpg_\w+|\bnow\(\)|\bregclass\b|\bregconfig\b|\bto_tsvector\b", re.IGNORECASE)
-
-
-def _unbound_named_binds(sql: str) -> list[str]:
-    """Named placeholders oracledb would reject; ``:ret_N`` is the RETURNING out-bind the connection layer supplies."""
-    names = _NAMED_BIND.findall(_STRING_LITERAL.sub("''", sql))
-    return [n for n in names if not re.fullmatch(r"ret_\d+", n)]
 
 
 class _OracleConn:
     backend_type = "oracle"
 
-    def __init__(self, archive_row: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        archive_row: dict[str, Any] | None = None,
+        *,
+        catalog_visible: bool = True,
+        archive_inserted: bool = True,
+    ) -> None:
         self.statements: list[str] = []
+        self.archive_args: tuple[Any, ...] | None = None
         self._archive_row = archive_row
+        self._catalog_visible = catalog_visible
+        self._archive_inserted = archive_inserted
 
-    def _run(self, sql: str) -> str:
-        rewritten = _rewrite_pg_to_oracle(sql).query
+    def _run(self, sql: str, args: tuple[Any, ...]) -> str:
+        result = _rewrite_pg_to_oracle(sql)
+        rewritten = result.query
         self.statements.append(rewritten)
-        unbound = _unbound_named_binds(rewritten)
-        if unbound:
-            raise RuntimeError(
-                f'DPY-4010: a bind variable replacement value for placeholder ":{unbound[0].upper()}" was not provided'
-            )
+        binds = set(_BIND.findall(_STRING_LITERAL.sub("''", rewritten)))
+        expected = {str(i + 1) for i in range(len(args))}
+        expected.update(f"ret_{i}" for i in range(len(result.returning_cols or ())))
+        assert binds == expected
+        if rewritten.lstrip().lower().startswith("insert into invalidated_memory_units"):
+            assert result.returning_cols is None, "Oracle forbids RETURNING on INSERT ... SELECT"
         return rewritten
 
     async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
-        if "user_tab_columns" in self._run(sql).lower():
-            return [{"attname": name} for name in ORACLE_COLUMNS]
+        rewritten = self._run(sql, args)
+        if "user_tab_columns" in rewritten.lower():
+            # The login owns a different table with the same name.
+            return [{"attname": "LOGIN_ONLY"}]
+        if "all_tab_columns" in rewritten.lower():
+            assert "owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')" in rewritten
+            assert "table_name = 'MEMORY_UNITS' ORDER BY column_id" in rewritten
+            return [{"attname": name} for name in ORACLE_COLUMNS] if self._catalog_visible else []
         return []
 
     async def fetchval(self, sql: str, *args: Any) -> Any:
-        rewritten = self._run(sql)
-        return None if rewritten.lstrip().lower().startswith("select causal_links") else UNIT_ID
+        rewritten = self._run(sql, args).lstrip().lower()
+        if rewritten.startswith("select id from invalidated_memory_units"):
+            assert rewritten == "select id from invalidated_memory_units where id = :1 and bank_id = :2"
+            assert args == (UNIT_ID, "bank-1")
+            assert self.archive_args is not None
+            return UNIT_ID if self._archive_inserted else None
+        return None if rewritten.startswith("select causal_links") else UNIT_ID
 
     async def fetchrow(self, sql: str, *args: Any) -> Any:
-        self._run(sql)
+        self._run(sql, args)
         return self._archive_row
 
     async def execute(self, sql: str, *args: Any) -> str:
-        self._run(sql)
+        rewritten = self._run(sql, args)
+        if rewritten.startswith("INSERT INTO invalidated_memory_units"):
+            self.archive_args = args
         return "OK"
 
 
@@ -110,12 +128,12 @@ def _no_pg_residue(statements: list[str]) -> list[tuple[int, list[str]]]:
 
 
 @pytest.mark.asyncio
-async def test_oracle_archive_columns_come_from_user_tab_columns_without_the_two_omitted() -> None:
+async def test_oracle_archive_columns_come_from_current_schema_without_the_two_omitted() -> None:
     conn = _OracleConn()
 
     cols = await writes._archive_columns(conn, lambda name: name)
 
-    assert "user_tab_columns" in conn.statements[0].lower()
+    assert "all_tab_columns" in conn.statements[0].lower()
     assert "pg_attribute" not in conn.statements[0].lower()
     listed = [c.strip('"') for c in cols.split(", ")]
     # Oracle stores the names upper case; the archive has no embedding and no search_vector.
@@ -153,10 +171,39 @@ async def test_oracle_invalidate_memory_sends_no_postgres_sql() -> None:
         )
 
     assert ok is True
-    assert "user_tab_columns" in conn.statements[0].lower()
+    assert "all_tab_columns" in conn.statements[0].lower()
     insert = next(sql for sql in conn.statements if sql.startswith("INSERT INTO invalidated_memory_units"))
     assert '"EMBEDDING"' not in insert
+    assert conn.archive_args == (UNIT_ID, "retired", [], "bank-1", "[]")
+    verified = next(sql for sql in conn.statements if sql.startswith("SELECT id FROM invalidated_memory_units"))
+    deleted = next(sql for sql in conn.statements if sql.startswith("DELETE FROM memory_units"))
+    assert conn.statements.index(insert) < conn.statements.index(verified) < conn.statements.index(deleted)
     assert _no_pg_residue(conn.statements) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("catalog_visible", "archive_inserted", "error"),
+    [(False, True, "No archive columns found"), (True, False, "Incomplete archive insert")],
+)
+async def test_oracle_invalidate_preserves_live_memory_when_archive_cannot_be_verified(
+    catalog_visible: bool, archive_inserted: bool, error: str
+) -> None:
+    conn = _OracleConn(catalog_visible=catalog_visible, archive_inserted=archive_inserted)
+    ops = _FakeOps()
+    with (
+        patch("hindsight_api.engine.memories.pg.links.snapshot_causal_links", AsyncMock(return_value=[])),
+        patch("hindsight_api.engine.memories.pg.graph._ops_for", return_value=ops),
+        patch.object(ops, "delete_unit_links", new_callable=AsyncMock) as delete_links,
+        pytest.raises(RuntimeError, match=error),
+    ):
+        await writes.invalidate_memory(
+            conn=conn, fq_table=lambda name: name, bank_id="bank-1", unit_id=UNIT_ID, reason="retired"
+        )
+    delete_links.assert_not_awaited()
+    assert not any(sql.startswith("DELETE") for sql in conn.statements)
+    if not catalog_visible:
+        assert len(conn.statements) == 1
 
 
 @pytest.mark.asyncio

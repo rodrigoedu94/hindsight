@@ -412,16 +412,15 @@ async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
     ``LIKE memory_units``, so the lists line up).
     """
     if is_oracle_conn(conn):
-        # Oracle has no pg_attribute, and ``::regclass`` is not in the SQL rewriter's cast list, so it
-        # reached the driver as an unbound ``:REGCLASS`` placeholder (DPY-4010). USER_TAB_COLUMNS, unlike
-        # USER_TAB_COLS, leaves out the hidden virtual columns that function-based indexes and the JSON
-        # in-memory store add to ``memory_units``. The DDL is unquoted, so the names come back upper case
-        # and quoting them below keeps them exact.
-        table = fq_table("memory_units").rsplit(".", 1)[-1].strip('"')
+        # The pool can set CURRENT_SCHEMA to a different owner than the session user.
+        # ALL_TAB_COLUMNS still omits system-generated hidden columns.
         rows = await conn.fetch(
-            "SELECT column_name AS attname FROM user_tab_columns WHERE table_name = UPPER($1) ORDER BY column_id",
-            table,
+            "SELECT column_name AS attname FROM all_tab_columns "
+            "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+            "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
         )
+        if not rows:
+            raise RuntimeError("No archive columns found for memory_units in the active schema")
     else:
         rows = await conn.fetch(
             f"SELECT a.attname FROM pg_attribute a "
@@ -510,17 +509,26 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     from .links import snapshot_causal_links
 
     causal_links = await snapshot_causal_links(conn, bank_id, str(unit_id))
-    inserted = await conn.fetchval(
+    archive_sql = (
         f"INSERT INTO {arch} ({arch_cols}, invalidation_reason, invalidated_at, entity_ids, causal_links) "
-        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4 "
-        f"RETURNING id",
+        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4"
+    )
+    archive_args = (
         str(unit_id),
         reason,
         entity_ids,
         bank_id,
         json.dumps([descriptor.as_json_dict() for descriptor in causal_links]),
     )
-    if inserted is None:
+    if is_oracle_conn(conn):
+        # Oracle does not accept INSERT ... SELECT ... RETURNING.
+        await conn.execute(archive_sql, *archive_args)
+        archived_id = await conn.fetchval(
+            f"SELECT id FROM {arch} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id
+        )
+        if archived_id is None:
+            raise RuntimeError("Incomplete archive insert; refusing to delete the live memory")
+    elif await conn.fetchval(f"{archive_sql} RETURNING id", *archive_args) is None:
         return False
     # Links in lock order (see delete_unit_links) — after the causal snapshot above reads them.
     from .graph import _ops_for
