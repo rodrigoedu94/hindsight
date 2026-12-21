@@ -70,6 +70,32 @@ jobs:
         working-directory: ./hindsight-api-slim
         run: uv sync --frozen --extra oracle
 
+      - name: Size vector pool for local HNSW tests
+        env:
+          ORACLE_CONTAINER_ID: ${{ job.services.oracle.id }}
+        run: |
+          docker exec -i --user oracle "$ORACLE_CONTAINER_ID" sqlplus -L -s "/ as sysdba" <<'SQL'
+          WHENEVER OSERROR EXIT FAILURE
+          WHENEVER SQLERROR EXIT SQL.SQLCODE
+          ALTER SYSTEM SET vector_memory_size=128M SCOPE=SPFILE;
+          STARTUP FORCE
+          SHOW PARAMETER vector_memory_size
+          ALTER SYSTEM REGISTER;
+          ALTER SESSION SET CONTAINER=FREEPDB1;
+          ALTER SYSTEM SET vector_memory_size=64M SCOPE=MEMORY;
+          SHOW PARAMETER vector_memory_size
+          DECLARE
+              pool_bytes NUMBER;
+          BEGIN
+              SELECT TO_NUMBER(value) INTO pool_bytes FROM v$parameter WHERE name = 'vector_memory_size';
+              IF pool_bytes < 64 * 1024 * 1024 THEN
+                  raise_application_error(-20000, 'Oracle Free PDB vector pool is below 64 MiB');
+              END IF;
+          END;
+          /
+          EXIT SUCCESS
+          SQL
+
       - name: Setup Oracle test user
         working-directory: ./hindsight-api-slim
         run: |
