@@ -60,7 +60,11 @@ class MCPResponse:
         if self.is_sse and not self.body_finished:
             await self.send({"type": "http.response.body", "body": b"", "more_body": False})
             self.body_finished = True
+        await self._close_trailers()
+
+    async def _close_trailers(self) -> None:
         if self.trailers_pending and self.body_finished:
+            self.trailers_pending = False
             await self.send({"type": "http.response.trailers", "headers": []})
 
     async def _after_body(self, message: Message) -> None:
@@ -75,6 +79,7 @@ class MCPResponse:
             self.bank_id,
             self.request_path,
         )
+        await self._close_trailers()
 
     def _rewrite_endpoint(self, message: Message) -> Message:
         if not self.is_sse or not self.sse_messages_prefix:

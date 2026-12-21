@@ -624,3 +624,32 @@ async def test_mcp_send_wrapper_closes_announced_sse_trailers_on_duplicate_start
         {"type": "http.response.body", "body": b"", "more_body": False},
         {"type": "http.response.trailers", "headers": []},
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("partial_trailers", [False, True])
+async def test_mcp_send_wrapper_closes_pending_trailers_after_stray_body(partial_trailers):
+    from unittest.mock import AsyncMock
+
+    messages = [
+        {"type": "http.response.start", "status": 200, "headers": [], "trailers": True},
+        {"type": "http.response.body", "body": b"response"},
+    ]
+    if partial_trailers:
+        messages.append({"type": "http.response.trailers", "headers": [(b"sent", b"yes")], "more_trailers": True})
+
+    async def target_app(scope, receive, send):
+        for message in messages:
+            await send(message)
+        await send({"type": "http.response.body", "body": b"unexpected"})
+        await send({"type": "http.response.trailers", "headers": [(b"late", b"value")]})
+        await send({"type": "http.response.body", "body": b"extra"})
+
+    send = AsyncMock()
+    middleware = _make_test_middleware(target_app)
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    await middleware(scope, AsyncMock(), send)
+    assert [call.args[0] for call in send.await_args_list] == [
+        *messages,
+        {"type": "http.response.trailers", "headers": []},
+    ]
