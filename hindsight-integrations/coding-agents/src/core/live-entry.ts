@@ -56,6 +56,7 @@ interface LiveEvent {
   prompt?: string;
   /** The turn's final reply, when the Stop hook started this sync. */
   reply?: string;
+  stop_id?: string;
   /** The turn ended (a Stop hook's sync handed over to the background). */
   turn_end?: boolean;
   /** Retry a failed sync until this time (ms since epoch): a Stop whose sync failed hands it over. */
@@ -138,6 +139,7 @@ export async function syncHarnessSession(
     cwd,
     dir: sessionStateDir(sessionId),
     bankId,
+    endpoint: cfg.apiUrl,
     client: new HindsightClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
@@ -157,7 +159,7 @@ export async function syncHarnessSession(
       }),
     ...(ev.prompt ? { prompt: { text: ev.prompt } } : {}),
     turnEnd,
-    ...(ev.reply ? { reply: ev.reply } : {}),
+    ...(ev.reply ? { reply: ev.reply, stopId: ev.stop_id } : {}),
     // The live session follows the tool calls, so "thoughts" keeps sending them.
     sendTools: cfg.retainActions || isLive(cfg, harness),
   });

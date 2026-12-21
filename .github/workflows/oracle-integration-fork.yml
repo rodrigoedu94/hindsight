@@ -142,4 +142,5 @@ jobs:
             tests/test_oracle_vector_search.py \
             tests/test_oracle_knowledge_banks.py \
             tests/test_oracle_backend_integration.py \
+            tests/test_curation_archive_roundtrip.py \
             -v -m oracle -n0

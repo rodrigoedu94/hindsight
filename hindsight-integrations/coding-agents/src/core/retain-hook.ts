@@ -13,6 +13,7 @@
  * without stdin; `runRetainHook` is thin plumbing around it, mirroring `runHook`/`buildHookOutput`
  * in core/hook.ts.
  */
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { deriveBankIdOrSkip } from "./bank";
 import { REQUEST_BUDGET_MS, retainLiveSession } from "./chat";
@@ -388,6 +389,9 @@ export async function runRetainHook(
     !sessionsUnsupported(sessionStateDir(sessionId))
   ) {
     await ensureDaemon(cfg, spec.harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
+    const stopReply = reply
+      ? { reply: spec.readReply?.(reply) ?? reply, stop_id: randomUUID() }
+      : {};
     let synced: SyncResult | null = null;
     let failed = false;
     try {
@@ -397,7 +401,7 @@ export async function runRetainHook(
           session_id: sessionId,
           transcript_path: transcriptPath,
           cwd,
-          ...(reply ? { reply: spec.readReply?.(reply) ?? reply } : {}),
+          ...stopReply,
         },
         { cfg, bankId },
         true
@@ -411,7 +415,7 @@ export async function runRetainHook(
         session_id: sessionId,
         transcript_path: transcriptPath,
         cwd,
-        ...(reply ? { reply: spec.readReply?.(reply) ?? reply } : {}),
+        ...stopReply,
         turn_end: true,
         retry_until: Date.now() + STOP_RETRY_MS,
       });

@@ -22,8 +22,10 @@ import { isLive, type Config } from "./config";
 import { resolveRetainScopes, type HindsightClient } from "./hindsight";
 import { buildRetainStamp } from "./retain-stamp";
 import type {
+  AppendResult,
   EventsOf,
   FileChange,
+  SessionAppend,
   SessionMessage,
   SessionThought,
   SessionOptions,
@@ -51,6 +53,8 @@ import { renderNote, sourceFiles } from "./live";
  *  exist only in this process, so it waits rather than drop them. */
 const LOCK_WAIT_MS = 5_000;
 const APPEND_TIMEOUT_MS = 10_000;
+/** The detached Stop retries for 15 min; wait that long for a missing transcript reply. */
+const STOP_RECOVERY_MS = 15 * 60_000;
 /** Messages per append: a long transcript read for the first time goes in a few requests. */
 const BATCH = 200;
 /** What memory must mind in a coding session, added to the server's own question at every check
@@ -96,12 +100,24 @@ export interface SessionSyncState {
   prompts: string[];
   /** Final replies the Stop hook already sent, by hash, likewise. */
   replies: string[];
+  /** Recent acknowledged Stop events, independent of a moving transcript cursor. */
+  stops?: string[];
+  /** One unconfirmed append containing a reply that the transcript did not yet have. */
+  pendingStop?: PendingStop;
   claudeTools?: PendingClaudeTools;
   codexCommands?: PendingCodexCommands;
   codexFailed?: string[];
   /** A rollout can report the same item twice, on either side of a hook read. */
   codexResults?: ReturnType<typeof distinctResults>;
   codexMirror?: { response: boolean; key: string };
+}
+
+interface PendingStop {
+  id: string;
+  replyHash: string;
+  eventId?: string;
+  endpoint?: string;
+  stagedAt: number;
 }
 
 export const emptySyncState = (): SessionSyncState => ({
@@ -118,6 +134,17 @@ const hash = (s: string): string => createHash("sha1").update(s).digest("hex");
 /** A prompt or reply as both its hook and the transcript see it: a hook gets it trimmed, the
  *  transcript keeps its newline. */
 const textHash = (s: string): string => hash(s.trim());
+
+function saveState(file: string, state: SessionSyncState): void {
+  writeFileAtomic(file, JSON.stringify(state));
+}
+
+function confirmedRead(state: SessionSyncState, offset: number): SessionSyncState {
+  const confirmed = { ...state, offset };
+  if (offset >= (confirmed.through?.end ?? 0)) delete confirmed.through;
+  delete confirmed.pendingStop;
+  return confirmed;
+}
 
 function loadState(file: string): SessionSyncState {
   try {
@@ -316,6 +343,50 @@ function readNew(
   return { lines, offset };
 }
 
+function stopAppend(
+  pending: PendingStop,
+  reply: string,
+  state: SessionSyncState,
+  options: () => SessionOptions
+): SessionAppend {
+  return {
+    messages: messageParts({ id: pending.id, role: "assistant", content: reply }),
+    turn_end: true,
+    acked_thought: state.ack,
+    ...(state.opened ? {} : { state: { thought_query: THOUGHT_QUERY }, session: options() }),
+  };
+}
+
+function confirmStop(state: SessionSyncState, pending: PendingStop): void {
+  state.opened = true;
+  state.replies = [...state.replies, pending.replyHash].slice(-20);
+  if (pending.eventId) state.stops = [...(state.stops ?? []), pending.eventId].slice(-20);
+  delete state.pendingStop;
+}
+
+function pendingStopText(
+  source: TranscriptSource,
+  state: SessionSyncState,
+  pending: PendingStop,
+  reply: string | undefined,
+  eventId: string | undefined
+): string | undefined {
+  if (reply && pending.eventId === eventId && textHash(reply) === pending.replyHash) return reply;
+  // The content is already in the transcript or still with the detached Stop. Never persist a
+  // second copy of the conversation solely to handle a lost response.
+  const read = readNew(source, structuredClone(state));
+  const own = ownSessionLines(read.lines, source.sessionId);
+  return own
+    .flatMap((line) => line.events)
+    .find(
+      (m) =>
+        m.role === "assistant" &&
+        m.content !== undefined &&
+        textHash(m.content) === pending.replyHash
+    )
+    ?.content?.trim();
+}
+
 function sentByHook(message: SessionMessage, state: SessionSyncState): boolean {
   if (message.content === undefined) return false;
   const seen =
@@ -385,6 +456,8 @@ export async function syncSession(
     dir: string;
     /** The bank this append goes to (the client's); a change reopens the session there. */
     bankId?: string;
+    /** The transport target, used to scope unconfirmed appends when the config changes. */
+    endpoint?: string;
     client: SessionClient;
     /** How the session is set up; built only for the append that opens it. */
     options: () => SessionOptions;
@@ -392,6 +465,7 @@ export async function syncSession(
     /** The turn's final reply, from the Stop hook: the transcript may not hold it yet when the turn
      *  ends (Claude Code writes it after Stop runs), and it is the message that credits memory. */
     reply?: string;
+    stopId?: string;
     files?: (cwd: string) => FileChange[];
     /** false = tool calls and their output are not sent (`retainActions`, #7588): the server would
      *  save each call as an action line. The files they changed still go as `state`. */
@@ -409,8 +483,54 @@ export async function syncSession(
     return none;
   }
   try {
-    const state = loadState(stateFile);
+    let state = loadState(stateFile);
     if (state.unsupported) return { ...none, unsupported: true };
+    const notes: SessionThought[] = [];
+    let checking = false;
+    const receive = (result: AppendResult) => {
+      checking = result.checking === true;
+      for (const note of result.thoughts)
+        if (note.seq > state.ack && !notes.some((n) => n.seq === note.seq)) notes.push(note);
+    };
+    const unsupported = (): SyncResult => {
+      state.unsupported = true;
+      delete state.pendingStop;
+      saveState(stateFile, state);
+      return { ...none, unsupported: true };
+    };
+
+    // A server that saved and dropped a turn keeps only a bounded set of recent ids.
+    // Reconcile the unconfirmed reply before sending new transcript messages that could evict it.
+    let replayedReply: string | undefined;
+    const endpoint = args.endpoint === undefined ? undefined : hash(args.endpoint);
+    const reply = args.turnEnd ? args.reply?.trim() : undefined;
+    const pending = state.pendingStop;
+    if (pending && pending.endpoint === endpoint && state.bank === (args.bankId ?? state.bank)) {
+      const content = pendingStopText(args, state, pending, reply, args.stopId);
+      if (content) {
+        lock.check();
+        const result = await args.client.appendSession(
+          args.sessionId,
+          stopAppend(pending, content, state, args.options),
+          APPEND_TIMEOUT_MS
+        );
+        lock.check();
+        if (!result.supported) return unsupported();
+        confirmStop(state, pending);
+        replayedReply = pending.replyHash;
+        saveState(stateFile, state);
+        receive(result);
+      } else if (Date.now() - pending.stagedAt < STOP_RECOVERY_MS) {
+        if (args.turnEnd) throw new Error("Previous Stop reply is still awaiting its transcript");
+        return none;
+      } else {
+        diag(args.harness, "session_stop_replay_unavailable", { offset: state.offset });
+      }
+    }
+    if (state.pendingStop) {
+      delete state.pendingStop;
+      saveState(stateFile, state);
+    }
     if (args.bankId && state.bank !== args.bankId) {
       // Only what happens from here on goes to the new bank: the offset stays, so the transcript
       // already sent is not sent (and saved, and paid for) a second time.
@@ -431,12 +551,24 @@ export async function syncSession(
     const read = readNew(args, state);
     const checkpoint = structuredClone(state);
     const own = sessionLines(read.lines, state, args);
+    const replyHash = reply ? textHash(reply) : undefined;
     for (const line of own) line.events = line.events.filter((m) => !sentByHook(m, state));
     const messages = own.flatMap((line) => line.events);
+    const inTranscript =
+      replyHash !== undefined &&
+      messages.some(
+        (m) =>
+          m.role === "assistant" && m.content !== undefined && textHash(m.content) === replyHash
+      );
+    const replayedStop = args.stopId
+      ? state.stops?.includes(args.stopId)
+      : replayedReply !== undefined &&
+        replyHash === replayedReply &&
+        !messages.some((m) => m.role === "user");
     const hooks: SessionMessage[] = [];
     // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
     // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
-    const said = stripInjectedMemory(args.prompt?.text ?? "");
+    const said = replayedStop ? "" : stripInjectedMemory(args.prompt?.text ?? "");
     if (said.trim()) {
       const h = textHash(said);
       state.prompts = [...state.prompts, h].slice(-20);
@@ -458,72 +590,65 @@ export async function syncSession(
         state.filesHash = h;
       }
     }
-    const reply = args.turnEnd ? args.reply?.trim() : undefined;
-    if (reply) {
-      const h = textHash(reply);
-      const inTranscript = messages.some(
-        (m) => m.role === "assistant" && m.content !== undefined && textHash(m.content) === h
-      );
-      if (!inTranscript) {
-        state.replies = [...state.replies, h].slice(-20);
-        hooks.push({
-          id: `reply:${h.slice(0, 16)}:${read.offset}`,
-          role: "assistant",
-          content: reply,
-        });
-      }
-    }
+    const hookReplyHash =
+      reply && replyHash && !inTranscript && !replayedStop ? replyHash : undefined;
 
-    const notes: SessionThought[] = [];
-    let checking = false;
-    // At least one append, even with nothing new: it is also how notes written since are fetched.
-    // The files and the turn end go with the last one, after every message they follow.
+    // A synthetic Stop reply gets its own idempotent append, after transcript progress is confirmed.
+    // The files and a normal turn end still go with the last transcript append.
     const hookParts = hooks.flatMap(messageParts);
     for (const batch of appendBatches(own, hookParts, state.through, args.sendTools)) {
       lock.check();
       const last = !batch.through;
-      const r = await args.client.appendSession(
+      if (last && hookReplyHash && !filesState && !batch.messages.length) break;
+      const append: SessionAppend = {
+        messages: batch.messages,
+        // The thought query goes with the session's first append; the server keeps it from then on.
+        ...((last && filesState) || !state.opened
+          ? {
+              state: {
+                ...(last ? filesState : {}),
+                ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
+              },
+            }
+          : {}),
+        ...(last && args.turnEnd && !replayedStop && !hookReplyHash ? { turn_end: true } : {}),
+        acked_thought: state.ack,
+        ...(state.opened ? {} : { session: args.options() }),
+      };
+      const result = await args.client.appendSession(args.sessionId, append, APPEND_TIMEOUT_MS);
+      lock.check();
+      if (!result.supported) return unsupported();
+      state.opened = true;
+      if (batch.through)
+        saveState(stateFile, { ...checkpoint, opened: true, through: batch.through });
+      receive(result);
+    }
+    // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
+    state = confirmedRead(state, read.offset);
+    if (reply && hookReplyHash) {
+      const stop: PendingStop = {
+        id: `reply:${hookReplyHash.slice(0, 16)}:${args.stopId ?? read.offset}`,
+        eventId: args.stopId,
+        replyHash: hookReplyHash,
+        endpoint,
+        stagedAt: Date.now(),
+      };
+      state.pendingStop = stop;
+      saveState(stateFile, state);
+      lock.check();
+      const result = await args.client.appendSession(
         args.sessionId,
-        {
-          messages: batch.messages,
-          // The thought query goes with the session's first append; the server keeps it from then on.
-          ...((last && filesState) || !state.opened
-            ? {
-                state: {
-                  ...(last ? filesState : {}),
-                  ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
-                },
-              }
-            : {}),
-          ...(last && args.turnEnd ? { turn_end: true } : {}),
-          acked_thought: state.ack,
-          ...(state.opened ? {} : { session: args.options() }),
-        },
+        stopAppend(stop, reply, state, args.options),
         APPEND_TIMEOUT_MS
       );
       lock.check();
-      if (!r.supported) {
-        state.unsupported = true;
-        writeFileAtomic(stateFile, JSON.stringify(state));
-        return { ...none, unsupported: true };
-      }
-      state.opened = true;
-      if (batch.through) {
-        writeFileAtomic(
-          stateFile,
-          JSON.stringify({ ...checkpoint, opened: true, through: batch.through })
-        );
-      }
-      checking = r.checking === true;
-      for (const n of r.thoughts)
-        if (n.seq > state.ack && !notes.some((x) => x.seq === n.seq)) notes.push(n);
+      if (!result.supported) return unsupported();
+      receive(result);
+      confirmStop(state, stop);
     }
-    // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
-    if (read.offset >= (state.through?.end ?? 0)) delete state.through;
-    state.offset = read.offset;
     notes.sort((a, b) => a.seq - b.seq);
     if (notes.length) state.ack = notes[notes.length - 1].seq;
-    writeFileAtomic(stateFile, JSON.stringify(state));
+    saveState(stateFile, state);
     return { notes: notes.map((n) => renderNote(n, args.cwd)), unsupported: false, checking };
   } finally {
     lock.release();

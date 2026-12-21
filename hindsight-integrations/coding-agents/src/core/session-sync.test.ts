@@ -1,4 +1,7 @@
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +21,7 @@ import {
 } from "./session-sync";
 import { NOTE_CREDIT, NOTE_DISMISS, NOTE_LEAD, noteCredit, noteDismiss } from "./live";
 import type { Config } from "./config";
+import { HindsightClient } from "./hindsight";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -409,9 +413,10 @@ describe("syncSession", () => {
     await syncSession({ ...base(s, client), turnEnd: true, reply: "Done." });
     appendFileSync(s.transcript, prompt("u2", "Second task."));
     await syncSession({ ...base(s, client), turnEnd: true, reply: "Done." });
-    const replyIds = appends.map(
-      (a) => a.messages.find((m) => m.role === "assistant" && m.content === "Done.")?.id
-    );
+    const replyIds = appends
+      .flatMap((a) => a.messages)
+      .filter((m) => m.role === "assistant" && m.content === "Done.")
+      .map((m) => m.id);
     expect(replyIds[0]).toMatch(/^reply:[0-9a-f]{16}:\d+$/);
     expect(replyIds[1]).toMatch(/^reply:[0-9a-f]{16}:\d+$/);
     expect(replyIds[0]).not.toBe(replyIds[1]);
@@ -419,7 +424,10 @@ describe("syncSession", () => {
     // Retrying a failed append at the same offset reuses the exact same reply id.
     const s2 = session();
     const failing: SessionClient = {
-      appendSession: vi.fn(async () => Promise.reject(new Error("down"))),
+      appendSession: vi.fn(async (_, body) => {
+        if (body.turn_end) throw new Error("down");
+        return { supported: true, thoughts: [] };
+      }),
     };
     const retry = server();
     appendFileSync(s2.transcript, prompt("u1", "Only task."));
@@ -429,10 +437,83 @@ describe("syncSession", () => {
     await syncSession({ ...base(s2, retry.client), turnEnd: true, reply: "Done." });
     const firstAttempt = vi
       .mocked(failing.appendSession)
-      .mock.calls[0][1].messages.find((m) => m.role === "assistant")?.id;
+      .mock.calls.find(([, body]) => body.turn_end)?.[1]
+      .messages.find((m) => m.role === "assistant")?.id;
     const secondAttempt = retry.appends[0].messages.find((m) => m.role === "assistant")?.id;
     expect(secondAttempt).toBe(firstAttempt);
   });
+
+  it.each([true, false])(
+    "replays a Stop append over HTTP before ingesting new transcript lines (first request committed: %s)",
+    async (committed) => {
+      const s = session();
+      const appends: SessionAppend[] = [];
+      const retained: string[] = [];
+      let known = new Set<string>();
+      let droppedIndex: number | undefined;
+      const endpoint = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk as Buffer);
+        const append = JSON.parse(Buffer.concat(chunks).toString("utf8")) as SessionAppend;
+        appends.push(append);
+        const drop = droppedIndex === undefined && append.turn_end === true;
+        if (!drop || committed) {
+          for (const m of append.messages)
+            if (!known.has(m.id) && m.content !== undefined) retained.push(m.content);
+          // The server can prune the prior batch's ids once a new batch is accepted.
+          if (append.messages.length) known = new Set(append.messages.map((m) => m.id));
+        }
+        if (drop) {
+          droppedIndex = appends.length - 1;
+          req.socket.destroy();
+          return;
+        }
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ thoughts: [] }));
+      });
+      endpoint.listen(0, "127.0.0.1");
+      await once(endpoint, "listening");
+      try {
+        const address = endpoint.address() as AddressInfo;
+        const apiUrl = `http://127.0.0.1:${address.port}`;
+        const client = new HindsightClient({ apiUrl, bank: "test-bank" });
+        const input = { ...base(s, client), bankId: "test-bank", endpoint: apiUrl };
+        const stop = { ...input, stopId: "ending-1", turnEnd: true, reply: "Done." };
+        appendFileSync(s.transcript, prompt("u1", "First task."));
+        await expect(syncSession(stop)).rejects.toThrow();
+        expect(droppedIndex).toBeDefined();
+        const firstStop = appends[droppedIndex!];
+        const stateFile = join(s.dir, "session.json");
+        const staged = existsSync(stateFile) ? readFileSync(stateFile, "utf8") : "";
+        expect(staged).not.toContain("Done.");
+        expect(staged).not.toContain("First task.");
+        // A different hook may get the lock before the detached Stop retry. Make its transcript
+        // longer than one append so sending it first could also evict the old synthetic id.
+        appendFileSync(
+          s.transcript,
+          reply("transcript-copy", "Done.") +
+            Array.from({ length: 205 }, (_, i) => prompt(`next-${i}`, `Prompt ${i}`)).join("")
+        );
+        await syncSession(input);
+        await syncSession(stop);
+        expect(retained.filter((text) => text === "Done.")).toHaveLength(1);
+        expect(appends[droppedIndex! + 1]).toEqual(firstStop);
+        expect(
+          appends.flatMap((body) => body.messages).some((m) => m.id === "transcript-copy:0")
+        ).toBe(false);
+        expect(retained).toHaveLength(207);
+        expect(JSON.parse(readFileSync(stateFile, "utf8"))).not.toHaveProperty("pendingStop");
+        expect(appends.filter((body) => body.turn_end)).toHaveLength(2); // exact retry of one turn end
+
+        // Equal text in a genuinely new turn remains a different reply.
+        await syncSession({ ...stop, stopId: "ending-2" });
+        expect(retained.filter((text) => text === "Done.")).toHaveLength(2);
+      } finally {
+        endpoint.closeAllConnections();
+        await new Promise<void>((resolve) => endpoint.close(() => resolve()));
+      }
+    }
+  );
 
   it("returns new notes rendered for the agent, and acknowledges them on the next append", async () => {
     const s = session();
@@ -526,7 +607,7 @@ describe("syncSession", () => {
       .mockRejectedValueOnce(new Error("down"));
     await expect(sync()).rejects.toThrow("down");
     await sync();
-    expect(appends[0].messages.map((m) => m.content)).toEqual(["Question", "Done"]);
+    expect(appends[0].messages.map((m) => m.content)).toEqual(["Done"]);
     appendFileSync(s.transcript, prompt("new", "Question") + reply("end", "Done"));
     await syncSession(base(s, client));
     expect(appends[1].messages).toEqual([]);
@@ -693,14 +774,13 @@ describe("sessionOptions", () => {
     appendFileSync(s.transcript, prompt("u1", "Fix it."));
     const credit = "> 🧠 **From Hindsight memory (live session)** — K is 1024.";
     await syncSession({ ...base(s, client), turnEnd: true, reply: credit });
-    expect(appends[0].messages.map((m) => [m.role, m.content])).toEqual([
-      ["user", "Fix it."],
-      ["assistant", credit],
-    ]);
-    expect(appends[0].turn_end).toBe(true);
+    expect(appends[0].messages.map((m) => [m.role, m.content])).toEqual([["user", "Fix it."]]);
+    expect(appends[0].turn_end).toBeUndefined();
+    expect(appends[1].messages.map((m) => [m.role, m.content])).toEqual([["assistant", credit]]);
+    expect(appends[1].turn_end).toBe(true);
     appendFileSync(s.transcript, reply("a1", credit) + prompt("u2", "Thanks."));
     await syncSession(base(s, client));
-    expect(appends[1].messages.map((m) => m.content)).toEqual(["Thanks."]);
+    expect(appends[2].messages.map((m) => m.content)).toEqual(["Thanks."]);
   });
 });
 
