@@ -66,8 +66,9 @@ def test_legacy_main_document_accepts_null_metadata_but_batches_require_provenan
     assert not is_session_unit({"document_id": batch}, session_id="s1", base_document_id=batch)
 
 
-def test_saved_batch_id_is_not_an_append_target_for_a_legacy_session() -> None:
-    existing = batch_document_id(str(uuid.uuid4()))
+@pytest.mark.parametrize("contaminant", ["", "\x01", "\x00", "\x7f", "\ud800"])
+def test_saved_batch_id_is_not_an_append_target_for_a_legacy_session(contaminant: str) -> None:
+    existing = batch_document_id(str(uuid.uuid4())) + contaminant
     new_op = str(uuid.uuid4())
     target = resolve_save_target(existing, saved_seq=9, operation_id=new_op, store_document_text=True)
     assert target.document_id == batch_document_id(new_op)

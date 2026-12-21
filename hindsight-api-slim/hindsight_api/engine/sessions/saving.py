@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from ..llm_wrapper import sanitize_text
 from .models import SavedTurn, SessionSettings
 
 BATCH_DOCUMENT_ID_PREFIX = "session-batch:"
@@ -52,8 +53,8 @@ def _batch_operation_id(document_id: str) -> str | None:
 
 
 def is_batch_document_id(document_id: str) -> bool:
-    """Reserve only canonical IDs created by the session writer."""
-    return _batch_operation_id(document_id) is not None
+    """Reserve the ID that retain will actually write after text sanitization."""
+    return _batch_operation_id(sanitize_text(document_id) or "") is not None
 
 
 def resolve_save_target(
@@ -94,7 +95,7 @@ def _matches_batch(document_id: str, metadata: Mapping[str, Any], session_id: st
         return False
     expected = {
         "session_id": session_id,
-        "session_document_id": base_document_id,
+        "session_document_id": sanitize_text(base_document_id),
         "session_batch_operation_id": operation_id,
     }
     return all(metadata.get(key) == value for key, value in expected.items())

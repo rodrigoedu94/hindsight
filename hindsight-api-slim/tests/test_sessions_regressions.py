@@ -571,9 +571,10 @@ async def test_copied_batch_id_cannot_overwrite_another_session_after_enabling_d
         alice_ids = unit_ids(await bank.units(batch_id))
         assert alice_ids
         await bank.set_document_text(True)
-        with pytest.raises(OperationValidationError) as exc:
-            await bank.save_turn(TurnSpec("s2", "bob", _BOB_TEXT, batch_id))
-        assert exc.value.status_code == 422
+        for alias in (batch_id, batch_id + "\x01", batch_id.replace(":", ":\x7f")):
+            with pytest.raises(OperationValidationError) as exc:
+                await bank.save_turn(TurnSpec("s2", "bob", _BOB_TEXT, alias))
+            assert exc.value.status_code == 422
         await bank.assert_units_preserved({batch_id: alice_ids})
         await bank.assert_no_raw_text(batch_id)
         custom = f"{BATCH_DOCUMENT_ID_PREFIX}my-notes"
