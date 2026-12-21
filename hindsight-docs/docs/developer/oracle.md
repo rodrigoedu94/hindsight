@@ -23,7 +23,7 @@ deployment.
 
 | Requirement | Details |
 |-------------|---------|
-| Oracle Database | **23ai** (23.4+) or **Oracle AI Database 26ai** (23.26). [Oracle Database Free](https://www.oracle.com/database/free/) works for development; Oracle Autonomous AI Database (including the Always Free tier) works for production — see [Autonomous AI Database](#autonomous-ai-database). |
+| Oracle Database | **23ai** (23.4+) or **Oracle AI Database 26ai** (23.26). [Oracle Database Free](https://www.oracle.com/database/free/) is the local development and CI regression target. For Autonomous deployments, use a separate instance for [backend acceptance](#oracle-validation-policy). |
 | `VECTOR` type | Used for embeddings. Requires the schema to live in an **ASSM tablespace** (see below). |
 | Oracle Text | Full-text search uses Oracle Text indexes. The schema user needs the `CTXAPP` role. |
 | Driver | [`python-oracledb`](https://python-oracledb.readthedocs.io/) ≥ 2.5.0, running in **thin mode** — pure Python, no Oracle Instant Client required. |
@@ -55,7 +55,7 @@ If the driver is missing at startup, Hindsight fails with:
 ## Quick start (local Oracle)
 
 The fastest way to try Hindsight on Oracle is the bundled helper script, which
-starts a local **Oracle Database Free 23ai** container, provisions the test
+starts a local **Oracle Database Free** container, provisions the test
 user with the correct tablespace and grants, and prints a ready-to-use
 connection URL:
 
@@ -83,8 +83,43 @@ export HINDSIGHT_API_DATABASE_SCHEMA=HINDSIGHT_TEST
 ```
 
 Then run migrations and start the API (see the steps below). Setting the schema
-is required on Oracle — see [step 3](#3-configure-hindsight). This is the same
-setup Hindsight's CI uses to test the Oracle backend.
+is required on Oracle — see [step 3](#3-configure-hindsight). The local helper is
+a quick start, not a substitute for the CI workflow or Autonomous acceptance.
+
+## Oracle validation policy
+
+| Stage | Target | What a pass establishes |
+|-------|--------|-------------------------|
+| CI regression | Disposable Oracle Free container with synthetic data. The fork's `oracle-integration-fork` workflow currently runs with `oracle-tests` on the PR or by manual dispatch. | The selected Oracle regression tests passed on that commit. Unit tests, skips and cancelled checks do not count as live results. |
+| Backend acceptance | Dedicated non-production Oracle Autonomous AI Database, separate from production and other workloads. | The candidate API image works with the Autonomous profile expected at rollout. Oracle Free results do not transfer to this stage. |
+
+For Oracle-relevant changes, require the Free regression result and record the
+container image digest and database version as well as the commit. Qualify a
+versioned image on the architectures in use before pinning it in both CI and
+the local helper. Do not apply Free-specific bootstrap settings to Autonomous.
+
+For Autonomous acceptance:
+
+1. Verify the target's identity against the approved staging instance before
+   migrations or writes. A temporary schema in production, a shared instance
+   or a copy containing production data is not an acceptance target. If a
+   dedicated instance cannot be verified, record **Autonomous acceptance: not
+   run**; it blocks rollout. Do not connect to production as a fallback.
+2. Test the API image identified by digest, with the same Oracle release,
+   `python-oracledb` version and Thin mode, TCPS or mTLS profile, service class,
+   and relevant pool and runtime grants planned for rollout. Run migrations
+   separately with the staging schema owner; use a [runtime user without DDL
+   privileges](#runtime-user-without-ddl-privileges) for the application.
+3. Execute the applicable regression scenarios through the API, worker and
+   database using synthetic data only. Check stored results and replay after a
+   retry. If migrations or restoration are affected, exercise upgrade and
+   restore against synthetic data as well; booting on an empty schema does not
+   prove upgrade safety.
+4. Remove only the test-owned data and objects and verify cleanup. Record the
+   Git SHA, API image digest, staging target label, database and driver versions,
+   cases executed and results, evidence links, and cleanup outcome. Never
+   publish DSNs, passwords, wallets or other credentials. A missing, skipped or
+   failed acceptance result is not approval to deploy.
 
 ## Production setup
 
@@ -194,12 +229,16 @@ becomes
 export HINDSIGHT_API_DATABASE_URL="oracle+oracledb://hindsight:s3cret@/?dsn=$(python3 -c 'import urllib.parse,sys;print(urllib.parse.quote(sys.stdin.read().strip()))' <<< '(description=(retry_count=20)(address=(protocol=tcps)(port=1522)(host=adb.example.com))(connect_data=(service_name=abc_low))(security=(ssl_server_dn_match=yes)))')"
 ```
 
-:::warning Wallet-based mTLS is still not supported
-Hindsight passes no wallet directory or wallet password to the driver, so
-connections that require a wallet (mTLS) do not work. TCPS with
-`ssl_server_dn_match` does. Otherwise secure the connection at the network layer
-(private networking, VPN, or a TLS-terminating proxy).
-:::
+For wallet-based mTLS in Thin mode, use the approved TCPS descriptor or TNS
+alias. Set `HINDSIGHT_API_ORACLE_CONFIG_DIR` to the directory containing
+`tnsnames.ora` when using an alias,
+`HINDSIGHT_API_ORACLE_WALLET_LOCATION` to the directory containing
+`ewallet.pem`, and `HINDSIGHT_API_ORACLE_WALLET_PASSWORD` through your secret
+store. The wallet password is separate from the database user's password.
+See [python-oracledb connection handling](https://python-oracledb.readthedocs.io/en/latest/user_guide/connection_handling.html)
+for the Thin mTLS file format. Do not put wallet material or connection
+credentials in Git or logs. Keep server certificate verification enabled; do
+not disable mTLS to work around a connection failure.
 
 ### 3. Configure Hindsight
 
@@ -292,10 +331,10 @@ Hindsight runs on Oracle Autonomous AI Database, including the Always Free tier
 (verified on Oracle AI Database 26ai 23.26.3). Oracle manages the instance; you
 manage the schema, users, grants and the connection.
 
-- **Connection.** Use a TLS connect descriptor (see [Full connect descriptors](#full-connect-descriptors-and-tns-aliases)):
-  wallet-based mTLS is not supported, so set *Mutual TLS (mTLS) authentication*
-  to *Not required* and restrict access with an access control list or a private
-  endpoint. The `_low` or `_tp` service suits the API.
+- **Connection.** Use the approved TCPS profile, with mTLS when required (see
+  [Full connect descriptors and TNS aliases](#full-connect-descriptors-and-tns-aliases)).
+  Restrict access with an access control list or a private endpoint. The
+  `_low` or `_tp` service suits the API; test the service class planned for rollout.
 - **Sessions.** Always Free instances accept 30 concurrent sessions, shared with
   every other client of the database. `HINDSIGHT_API_DB_POOL_MAX_SIZE`
   (default `100`) is a per-process limit; budget all API/worker replicas and any separate
