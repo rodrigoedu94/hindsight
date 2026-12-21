@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from ....config import get_config
 from ...document_history import note_observations_removed
 from ..base import StoredMemory
+from ..ora import is_oracle_conn
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ...retain.types import ProcessedFact
@@ -400,7 +401,20 @@ async def delete_stale_observations(
 # (embedding dimension, search backend), so keeping them out of the INSERT…SELECT
 # round-trip makes a model or text-backend switch structurally unable to trip a
 # type/dimension mismatch (#2209, #2503); each is recomputed on revert.
-_ARCHIVE_OMITTED = ('"embedding"', '"search_vector"')
+_ARCHIVE_OMITTED = frozenset({"embedding", "search_vector"})
+
+
+async def _oracle_archive_catalog(conn) -> list[Any]:
+    # The pool can set CURRENT_SCHEMA to a different owner than the session user.
+    # ALL_TAB_COLUMNS still omits system-generated hidden columns.
+    rows = await conn.fetch(
+        "SELECT column_name AS attname FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+        "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
+    )
+    if not rows:
+        raise RuntimeError("No archive columns found for memory_units in the active schema")
+    return rows
 
 
 async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
@@ -410,18 +424,23 @@ async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
     the archive round-trip drift from the live table (the archive is created via
     ``LIKE memory_units``, so the lists line up).
     """
-    rows = await conn.fetch(
-        f"SELECT a.attname FROM pg_attribute a "
-        f"WHERE a.attrelid = '{fq_table('memory_units')}'::regclass "
-        f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
-    )
+    if is_oracle_conn(conn):
+        rows = await _oracle_archive_catalog(conn)
+    else:
+        rows = await conn.fetch(
+            f"SELECT a.attname FROM pg_attribute a "
+            f"WHERE a.attrelid = '{fq_table('memory_units')}'::regclass "
+            f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
+        )
     return ", ".join(f'"{r["attname"]}"' for r in rows)
 
 
 async def _archive_columns(conn, fq_table: Callable[[str], str]) -> str:
     """`_memory_unit_columns` minus the two the archive does not carry."""
     collist = await _memory_unit_columns(conn, fq_table)
-    return ", ".join(c for c in (s.strip() for s in collist.split(",")) if c not in _ARCHIVE_OMITTED)
+    cols = (s.strip() for s in collist.split(","))
+    # Compare unquoted and case-folded: Oracle stores the names upper case, PostgreSQL lower case.
+    return ", ".join(c for c in cols if c.strip('"').lower() not in _ARCHIVE_OMITTED)
 
 
 _ARCHIVE_SELECT = (
@@ -462,6 +481,18 @@ async def get_archived_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> 
     return _archived_stored(row) if row else None
 
 
+async def _archive_oracle_row(
+    conn, archive_table: str, sql: str, params: tuple[str, str | None, list[Any], str, str]
+) -> None:
+    # Oracle does not accept INSERT ... SELECT ... RETURNING. Prove the copy exists before
+    # the caller removes the live row, while its row lock is still held.
+    unit_id, _, _, bank_id, _ = params
+    await conn.execute(sql, *params)
+    archived = await conn.fetchval(f"SELECT id FROM {archive_table} WHERE id = $1 AND bank_id = $2", unit_id, bank_id)
+    if archived is None:
+        raise RuntimeError("Incomplete archive insert; refusing to delete the live memory")
+
+
 async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> bool:
     mu = fq_table("memory_units")
     arch = fq_table("invalidated_memory_units")
@@ -495,17 +526,20 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
     from .links import snapshot_causal_links
 
     causal_links = await snapshot_causal_links(conn, bank_id, str(unit_id))
-    inserted = await conn.fetchval(
+    archive_sql = (
         f"INSERT INTO {arch} ({arch_cols}, invalidation_reason, invalidated_at, entity_ids, causal_links) "
-        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4 "
-        f"RETURNING id",
+        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4"
+    )
+    archive_args = (
         str(unit_id),
         reason,
         entity_ids,
         bank_id,
         json.dumps([descriptor.as_json_dict() for descriptor in causal_links]),
     )
-    if inserted is None:
+    if is_oracle_conn(conn):
+        await _archive_oracle_row(conn, arch, archive_sql, archive_args)
+    elif await conn.fetchval(f"{archive_sql} RETURNING id", *archive_args) is None:
         return False
     # Links in lock order (see delete_unit_links) — after the causal snapshot above reads them.
     from .graph import _ops_for
@@ -551,7 +585,10 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
     # means the backend indexes base columns directly and leaves it empty.
     from ...db.ops_postgresql import pg_search_vector_expr
 
-    sv_expr = pg_search_vector_expr(get_config())
+    # PostgreSQL only: Oracle's ``memory_units`` has no ``search_vector`` column (its text index sits on the
+    # base columns), and the native expression's ``::regconfig`` cast would reach the driver as an unbound
+    # ``:REGCONFIG`` placeholder (DPY-4010). Same guard as ``apply_edit`` (#3021).
+    sv_expr = None if is_oracle_conn(conn) else pg_search_vector_expr(get_config())
     if sv_expr is not None:
         await conn.execute(
             f"UPDATE {mu} SET search_vector = {sv_expr} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id
