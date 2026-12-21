@@ -243,12 +243,12 @@ class AsyncOperationsReader:
             FROM {me.fq_table("async_operations")}
             WHERE bank_id = $1
             AND result_metadata::jsonb @> $2::jsonb
-            ORDER BY (result_metadata->>'sub_batch_index')::int
+            ORDER BY CAST(result_metadata->>'sub_batch_index' AS INTEGER)
             """,
             me.OracleLiteralStr(lookup.bank_id),
             json.dumps({"parent_operation_id": lookup.operation_id}),
         )
-        child_statuses, correct_status = summarize_child_statuses(child_rows, conn.parse_json)
+        child_statuses, correct_status = summarize_child_statuses(child_rows, conn.parse_json, result_metadata)
         started_at = min((c["claimed_at"] for c in child_rows if c["claimed_at"]), default=None)
         if correct_status is not None and api_status == "pending":
             api_status = await self._engine._self_heal_parent_operation_status(

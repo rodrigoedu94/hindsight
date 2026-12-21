@@ -51,10 +51,10 @@ class AsyncOperationSubmitter:
         backend = await self._engine._get_backend()
         operation_id = uuid.uuid4()
         full_payload = {
+            **req.task_payload,
             "type": req.task_type,
             "operation_id": str(operation_id),
             "bank_id": req.bank_id,
-            **req.task_payload,
         }
 
         async with me.acquire_with_retry(backend) as conn:

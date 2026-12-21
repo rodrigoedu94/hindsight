@@ -29,8 +29,10 @@ class SaveTarget:
     include_header: bool
     batch_operation_id: str | None = None
 
-    def matches_pending_retain(self, metadata: Mapping[str, Any] | None) -> bool:
-        return metadata is not None and metadata.get("document_id") == self.document_id
+    def matches_pending_retain(self, metadata: Mapping[str, Any]) -> bool:
+        # A queued per-batch replacement remains valid if text storage is enabled later.
+        # A queued append cannot be resumed once the bank stops retaining text.
+        return self.update_mode == "append" or metadata.get("document_id") == self.document_id
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,9 @@ async def _batch_receipt(conn: Any, bank_id: str, operation_id: str, target: Sav
 async def require_save_receipt(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> None:
     """Only completed work may release turns, even after an explicit retry."""
     status, metadata = await _batch_receipt(conn, bank_id, operation_id, target)
-    if status == "completed":
+    # A batch parent is a cached aggregate. Only a standalone receipt is authoritative.
+    is_batch = metadata.get("is_parent") or "num_sub_batches" in metadata
+    if status == "completed" and not is_batch:
         return
     children = await _child_statuses(conn, bank_id, operation_id, metadata.get("num_sub_batches", 1))
     # A cancelled parent stays cancelled when its last child finishes. The

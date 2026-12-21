@@ -31,6 +31,7 @@ from ..config import (
     get_config,
 )
 from ..engine.db.oracle import OracleLiteralStr
+from ..engine.operation_metadata import batch_is_terminal, has_all_children
 from ..engine.permit_wait import excluding_permit_wait
 from ..engine.schema import fq_table_explicit as fq_table
 from ..metrics import OperationOutcome, get_metrics_collector
@@ -1189,7 +1190,7 @@ class WorkerPoller:
             # is left alone: the operator cancelled the whole batch, and a child
             # that finished afterwards must not flip it back to completed/failed.
             parent_row = await conn.fetchrow(
-                f"SELECT operation_id FROM {table} WHERE operation_id = $1 AND bank_id = $2 "
+                f"SELECT operation_id, result_metadata FROM {table} WHERE operation_id = $1 AND bank_id = $2 "
                 f"AND status <> 'cancelled' FOR UPDATE",
                 uuid.UUID(parent_operation_id),
                 lit_bank_id,
@@ -1214,7 +1215,7 @@ class WorkerPoller:
             # 'cancelled' counts as done (issue #4131): an operator can cancel an
             # individual child, and leaving it out of this set strands the parent in
             # 'processing' forever. Mirrors MemoryEngine._maybe_update_parent_operation.
-            if not siblings or not all(s["status"] in ("completed", "failed", "cancelled") for s in siblings):
+            if not batch_is_terminal(siblings, parent_row.get("result_metadata")):
                 return
 
             parent_status = await _finalize_parent_from_siblings(conn, table, uuid.UUID(parent_operation_id), siblings)
@@ -2346,7 +2347,7 @@ class WorkerPoller:
 
           * children present, all terminal -> completed / failed (mirrors the
             aggregator, inheriting a representative child error on failure),
-          * no children at all -> failed, with an explicit reason so an operator
+          * missing children -> failed, with an explicit reason so an operator
             can see the loss and resubmit the source documents.
 
         Parents with at least one still-live child are left untouched — the
@@ -2372,7 +2373,7 @@ class WorkerPoller:
                         # Re-read under a row lock: skip if the normal aggregation
                         # path (or another worker) already moved it off 'pending'.
                         locked = await conn.fetchrow(
-                            f"SELECT status FROM {table} WHERE operation_id = $1 FOR UPDATE",
+                            f"SELECT status, result_metadata FROM {table} WHERE operation_id = $1 FOR UPDATE",
                             parent_id,
                         )
                         if locked is None or locked["status"] != "pending":
@@ -2392,7 +2393,7 @@ class WorkerPoller:
                         if any(s["status"] not in ("completed", "failed", "cancelled") for s in siblings):
                             continue
 
-                        if not siblings:
+                        if not has_all_children(siblings, locked.get("result_metadata")):
                             await conn.execute(
                                 f"""
                                 UPDATE {table}
@@ -2401,9 +2402,7 @@ class WorkerPoller:
                                 WHERE operation_id = $1
                                 """,
                                 parent_id,
-                                "orphaned batch_retain parent: no child sub-batches were "
-                                "persisted (worker crashed mid-submission); resubmit the "
-                                "source documents",
+                                "orphaned batch_retain parent: missing child sub-batches; resubmit the source documents",
                             )
                         else:
                             await _finalize_parent_from_siblings(conn, table, parent_id, siblings)

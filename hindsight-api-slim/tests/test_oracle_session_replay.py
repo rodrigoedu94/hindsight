@@ -5,16 +5,49 @@ import os
 import pytest
 import pytest_asyncio
 
+from tests.test_operation_payload_identity import test_submission_keeps_persisted_and_dispatched_identity_in_sync
+from tests.test_parent_retry_atomicity import (
+    test_concurrent_retries_and_worker_completion_only_requeue_missing_work,
+    test_interrupted_parent_retry_never_exposes_or_keeps_a_partial_requeue,
+    test_retry_of_completed_parent_rolls_back_all_child_updates,
+)
+from tests.test_session_receipt_integrity import (
+    test_deleted_child_cannot_confirm_an_unwritten_session,
+    test_new_turn_respects_failure_backoff_but_can_wake_an_idle_save,
+    test_partial_batch_stays_pending_until_all_twelve_children_finish,
+    test_reenabling_text_keeps_a_pending_replace_executable,
+    test_stale_completed_parent_cannot_discard_pending_turn,
+    test_worker_recovery_rejects_an_incomplete_terminal_batch,
+)
 from tests.test_session_save_policy_replay import (
-    test_replay_marks_turns_saved_only_if_old_target_completed,  # noqa: F401
-    test_save_keeps_turns_if_retain_returns_without_a_receipt,  # noqa: F401
+    test_replay_marks_turns_saved_only_if_old_target_completed,
+    test_save_keeps_turns_if_retain_returns_without_a_receipt,
 )
 from tests.test_session_terminal_replay import (
-    test_cancelled_child_without_rollup_preserves_turns_until_explicit_retry,  # noqa: F401
-    test_cancelled_parent_does_not_strand_already_materialized_child,  # noqa: F401
-    test_concurrent_syncs_after_lost_reply_share_one_committed_batch,  # noqa: F401
-    test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn,  # noqa: F401
+    test_cancelled_child_without_rollup_preserves_turns_until_explicit_retry,
+    test_cancelled_parent_does_not_strand_already_materialized_child,
+    test_concurrent_syncs_after_lost_reply_share_one_committed_batch,
+    test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn,
 )
+
+__all__ = [
+    "test_cancelled_child_without_rollup_preserves_turns_until_explicit_retry",
+    "test_cancelled_parent_does_not_strand_already_materialized_child",
+    "test_concurrent_retries_and_worker_completion_only_requeue_missing_work",
+    "test_concurrent_syncs_after_lost_reply_share_one_committed_batch",
+    "test_deleted_child_cannot_confirm_an_unwritten_session",
+    "test_interrupted_parent_retry_never_exposes_or_keeps_a_partial_requeue",
+    "test_new_turn_respects_failure_backoff_but_can_wake_an_idle_save",
+    "test_partial_batch_stays_pending_until_all_twelve_children_finish",
+    "test_reenabling_text_keeps_a_pending_replace_executable",
+    "test_replay_marks_turns_saved_only_if_old_target_completed",
+    "test_retry_of_completed_parent_rolls_back_all_child_updates",
+    "test_save_keeps_turns_if_retain_returns_without_a_receipt",
+    "test_stale_completed_parent_cannot_discard_pending_turn",
+    "test_submission_keeps_persisted_and_dispatched_identity_in_sync",
+    "test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn",
+    "test_worker_recovery_rejects_an_incomplete_terminal_batch",
+]
 
 pytestmark = [pytest.mark.oracle, pytest.mark.memory_backend_incompatible]
 

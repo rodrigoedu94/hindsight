@@ -5,6 +5,7 @@ These dataclasses define the structure of result_metadata for different operatio
 The metadata is exposed in the API for debugging purposes and may change without notice.
 """
 
+import json
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Mapping
 
@@ -275,11 +276,28 @@ def is_parent_operation_row(operation_type: str | None, result_metadata: Mapping
     return "num_sub_batches" in result_metadata or "document_ids" in result_metadata
 
 
-def summarize_child_statuses(child_rows: Any, parse_json: Any) -> tuple[list[dict[str, Any]], str | None]:
+def has_all_children(rows: Any, parent_metadata: Any) -> bool:
+    """A missing child is not a successful save. Legacy batches may omit their count."""
+    if not rows:
+        return False
+    if isinstance(parent_metadata, str):
+        parent_metadata = json.loads(parent_metadata)
+    metadata = parent_metadata or {}
+    return len(rows) == metadata.get("num_sub_batches", len(rows))
+
+
+def batch_is_terminal(rows: Any, parent_metadata: Any) -> bool:
+    return has_all_children(rows, parent_metadata) and all(
+        row["status"] in ("completed", "failed", "cancelled") for row in rows
+    )
+
+
+def summarize_child_statuses(
+    child_rows: Any, parse_json: Any, parent_metadata: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], str | None]:
     """Build serialized child status entries and compute target parent status if all children are terminal."""
     child_statuses: list[dict[str, Any]] = []
     statuses_seen: set[str] = set()
-    all_done = True
 
     for child_row in child_rows:
         child_metadata = parse_json(child_row["result_metadata"]) or {}
@@ -294,10 +312,10 @@ def summarize_child_statuses(child_rows: Any, parse_json: Any) -> tuple[list[dic
             }
         )
         statuses_seen.add(child_status)
-        if child_status not in ("completed", "failed", "cancelled"):
-            all_done = False
 
-    if not all_done:
+    if not batch_is_terminal(child_statuses, parent_metadata):
         return child_statuses, None
-    target_status = "failed" if "failed" in statuses_seen else ("cancelled" if "cancelled" in statuses_seen else "completed")
+    target_status = (
+        "failed" if "failed" in statuses_seen else ("cancelled" if "cancelled" in statuses_seen else "completed")
+    )
     return child_statuses, target_status

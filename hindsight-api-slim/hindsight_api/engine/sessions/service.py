@@ -364,6 +364,7 @@ class SessionService:
                 UPDATE {fq_table("async_operations")} SET next_retry_at = NULL
                 WHERE bank_id = $1 AND operation_type = '{SYNC_TASK}' AND status = 'pending'
                   AND task_payload->>'session_id' = $2 AND next_retry_at IS NOT NULL
+                  AND COALESCE(retry_count, 0) = 0
                 """,
                 *lit_pair(conn, bank_id, session_id),
             )

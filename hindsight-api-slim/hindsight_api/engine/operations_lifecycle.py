@@ -8,14 +8,11 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import memory_engine as me
-from .operation_metadata import RetainOutcomeAggregate
+from .operation_metadata import RetainOutcomeAggregate, batch_is_terminal
 
 if TYPE_CHECKING:
     from ..extensions.tenant import RequestContext
     from .memory_engine import MemoryEngine
-
-
-_TERMINAL_CHILD_STATUSES = ("completed", "failed", "cancelled")
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,10 +106,11 @@ class AsyncOperationsLifecycle:
         if parent_ref is None:
             return
         parent_operation_id, lit_bank_id = parent_ref
-        if not await self._lock_non_cancelled_parent(conn, parent_operation_id, lit_bank_id):
+        parent = await self._lock_non_cancelled_parent(conn, parent_operation_id, lit_bank_id)
+        if not parent:
             return
         siblings = await self._fetch_parent_siblings(conn, parent_operation_id, lit_bank_id)
-        if not self._all_siblings_terminal(siblings):
+        if not batch_is_terminal(siblings, parent.get("result_metadata")):
             return
         new_status = await self._apply_parent_terminal_status(conn, parent_operation_id, siblings)
         if new_status is not None:
@@ -144,9 +142,6 @@ class AsyncOperationsLifecycle:
             lit_bank_id,
             json.dumps({"parent_operation_id": parent_operation_id}),
         )
-
-    def _all_siblings_terminal(self, siblings: list[Any]) -> bool:
-        return bool(siblings) and all(sib["status"] in _TERMINAL_CHILD_STATUSES for sib in siblings)
 
     async def _authorize_bank_write(self, mutation: OperationMutation, operation: Any, scope_action: str) -> str | None:
         await self._engine._authenticate_tenant(mutation.request_context)
@@ -265,6 +260,38 @@ class AsyncOperationsLifecycle:
         self, conn: Any, op_uuid: uuid.UUID, operation_id: str, lit_bank_id: Any
     ) -> dict[str, Any]:
         child_filter = json.dumps({"parent_operation_id": operation_id})
+        async with conn.transaction():
+            await self._lock_incomplete_batch_children(conn, lit_bank_id, child_filter)
+            await self._requeue_retryable_batch_children(conn, lit_bank_id, child_filter)
+            revived = await self._revive_parent_batch_row(conn, op_uuid, lit_bank_id, child_filter)
+            if revived is None:
+                raise me.OperationValidationError(
+                    f"Operation {operation_id} is a batch_retain parent with no incomplete sub-batches "
+                    f"to retry (its children have all completed, or it has none). Resubmit the source "
+                    f"documents to re-ingest them, then delete this record via "
+                    f"DELETE /operations/{operation_id}/delete.",
+                    409,
+                )
+        return self._retry_queued_response(operation_id)
+
+    async def _lock_incomplete_batch_children(self, conn: Any, lit_bank_id: Any, child_filter: str) -> None:
+        # Lock children before touching the parent to match worker completion's child -> parent lock order.
+        await conn.fetch(
+            f"""
+            SELECT operation_id
+            FROM {me.fq_table("async_operations")}
+            WHERE bank_id = $1
+              AND result_metadata::jsonb @> $2::jsonb
+              AND task_payload IS NOT NULL
+              AND status <> 'completed'
+            ORDER BY operation_id
+            FOR UPDATE
+            """,
+            lit_bank_id,
+            child_filter,
+        )
+
+    async def _requeue_retryable_batch_children(self, conn: Any, lit_bank_id: Any, child_filter: str) -> None:
         await conn.execute(
             f"""
             UPDATE {me.fq_table("async_operations")}
@@ -287,9 +314,12 @@ class AsyncOperationsLifecycle:
             lit_bank_id,
             child_filter,
         )
-        revived = await conn.fetchrow(
+
+    async def _revive_parent_batch_row(self, conn: Any, op_uuid: uuid.UUID, lit_bank_id: Any, child_filter: str) -> Any:
+        table = me.fq_table("async_operations")
+        return await conn.fetchrow(
             f"""
-            UPDATE {me.fq_table("async_operations")}
+            UPDATE {table}
             SET status = 'pending',
                 error_message = NULL,
                 completed_at = NULL,
@@ -300,8 +330,9 @@ class AsyncOperationsLifecycle:
                 updated_at = NOW()
             WHERE operation_id = $1
               AND bank_id = $2
+              AND status <> 'completed'
               AND EXISTS (
-                  SELECT 1 FROM {me.fq_table("async_operations")} child
+                  SELECT 1 FROM {table} child
                   WHERE child.bank_id = $2
                     AND child.result_metadata::jsonb @> $3::jsonb
                     AND child.status <> 'completed'
@@ -312,15 +343,6 @@ class AsyncOperationsLifecycle:
             op_uuid,
             lit_bank_id,
             child_filter,
-        )
-        if revived is not None:
-            return self._retry_queued_response(operation_id)
-        raise me.OperationValidationError(
-            f"Operation {operation_id} is a batch_retain parent with no incomplete sub-batches "
-            f"to retry (its children have all completed, or it has none). Resubmit the source "
-            f"documents to re-ingest them, then delete this record via "
-            f"DELETE /operations/{operation_id}/delete.",
-            409,
         )
 
     def _retry_queued_response(self, operation_id: str) -> dict[str, Any]:
@@ -374,7 +396,7 @@ class AsyncOperationsLifecycle:
     async def _lock_non_cancelled_parent(self, conn: Any, parent_operation_id: str, lit_bank_id: Any) -> Any:
         return await conn.fetchrow(
             f"""
-            SELECT operation_id
+            SELECT operation_id, result_metadata
             FROM {me.fq_table("async_operations")}
             WHERE operation_id = $1 AND bank_id = $2 AND status <> 'cancelled'
             FOR UPDATE
