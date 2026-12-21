@@ -7953,7 +7953,7 @@ class MemoryEngine(MemoryEngineInterface):
         if document_tags is None:
             await self._carry_document_tags_onto_appends(bank_id, contents)
 
-        await self._validate_retain_update_modes(bank_id, contents, request_context)
+        await self._validate_retain_update_modes(bank_id, contents, request_context, strategy)
 
         # Fold items that share an explicit document_id into one document. On the
         # synchronous in-process path this is safe — sub-batches run sequentially,
@@ -25890,30 +25890,35 @@ class MemoryEngine(MemoryEngineInterface):
                 item["tags"] = list(tags)
 
     async def _validate_retain_update_modes(
-        self, bank_id: str, contents: "Sequence[Mapping[str, Any]]", request_context: "RequestContext"
+        self,
+        bank_id: str,
+        contents: "Sequence[Mapping[str, Any]]",
+        request_context: "RequestContext",
+        strategy: str | None,
     ) -> None:
         """Reject ``update_mode='append'`` items that can never succeed.
 
         Shared by the synchronous path and ``submit_async_retain``, so a queued
         retain is refused at submit time instead of failing after its retries.
         """
-        for item in contents:
-            if item.get("update_mode") == "append" and not item.get("document_id"):
-                raise InvalidRetainRequestError("update_mode='append' requires a document_id")
+        appends = [item for item in contents if item.get("update_mode") == "append"]
+        if not appends:
+            return
+        if any(not item.get("document_id") for item in appends):
+            raise InvalidRetainRequestError("update_mode='append' requires a document_id")
 
         # Append mode rebuilds the full document by reading back the previously
         # stored original_text and prepending it. With store_document_text
         # disabled there is no stored text to read, so the append would silently
         # drop all prior content — reject it explicitly instead. Resolve the
         # per-bank setting only when an append is actually requested.
-        if any(item.get("update_mode") == "append" for item in contents):
-            bank_cfg = await self._config_resolver.get_bank_config(bank_id, request_context)
-            if not bank_cfg.get("store_document_text", DEFAULT_STORE_DOCUMENT_TEXT):
-                raise InvalidRetainRequestError(
-                    "update_mode='append' is not supported when document text storage "
-                    "(store_document_text / HINDSIGHT_API_STORE_DOCUMENT_TEXT) is disabled: the prior "
-                    "document text is not stored and cannot be appended to. Use update_mode='replace' instead."
-                )
+        config = await self._resolve_retain_config(bank_id, request_context, strategy)
+        if not config.store_document_text:
+            raise InvalidRetainRequestError(
+                "update_mode='append' is not supported when document text storage "
+                "(store_document_text / HINDSIGHT_API_STORE_DOCUMENT_TEXT) is disabled: the prior "
+                "document text is not stored and cannot be appended to. Use update_mode='replace' instead."
+            )
 
     async def submit_async_retain(
         self,
@@ -25982,7 +25987,7 @@ class MemoryEngine(MemoryEngineInterface):
         contents = cast(list[dict[str, Any]], sanitize_value(contents))
         document_tags = sanitize_value(document_tags)
         strategy = sanitize_value(strategy)
-        await self._validate_retain_update_modes(bank_id, contents, request_context)
+        await self._validate_retain_update_modes(bank_id, contents, request_context, strategy)
 
         # Idempotency fast path: a caller-supplied id that already resolves to a
         # prior submission is a retried request — return the original operation.

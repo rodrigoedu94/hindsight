@@ -8,7 +8,8 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from ..llm_wrapper import sanitize_text
+from ...extensions import OperationValidationError
+from ..llm_wrapper import sanitize_text, sanitize_value
 from .models import SavedTurn, SessionSettings
 
 BATCH_DOCUMENT_ID_PREFIX = "session-batch:"
@@ -55,6 +56,15 @@ def _batch_operation_id(document_id: str) -> str | None:
 def is_batch_document_id(document_id: str) -> bool:
     """Reserve the ID that retain will actually write after text sanitization."""
     return _batch_operation_id(sanitize_text(document_id) or "") is not None
+
+
+def validate_save_ids(session_id: str, document_id: str) -> None:
+    if sanitize_text(session_id) != session_id:
+        raise OperationValidationError("session_id contains unsupported characters", status_code=422)
+    if is_batch_document_id(document_id):
+        raise OperationValidationError("document_id is reserved for an internal session batch", status_code=422)
+    if sanitize_text(document_id) != document_id:
+        raise OperationValidationError("document_id contains unsupported characters", status_code=422)
 
 
 def resolve_save_target(
@@ -147,6 +157,17 @@ async def is_session_memory(
     return True
 
 
+def _save_metadata(target: SaveTarget, context: SaveItemContext) -> dict[str, str]:
+    metadata: dict[str, str] = {
+        **{k: str(v) for k, v in sanitize_value(context.metadata).items()},
+        "session_id": context.session_id,
+    }
+    if target.batch_operation_id is not None:
+        metadata["session_document_id"] = target.base_document_id
+        metadata["session_batch_operation_id"] = target.batch_operation_id
+    return metadata
+
+
 def build_save_retain_item(
     target: SaveTarget,
     lines: list[SavedTurn],
@@ -154,20 +175,13 @@ def build_save_retain_item(
 ) -> dict[str, Any]:
     """Build the retain content item for a planned session save batch."""
     settings = context.settings
-    metadata: dict[str, str] = {
-        **{k: str(v) for k, v in context.metadata.items()},
-        "session_id": context.session_id,
-    }
-    if target.batch_operation_id is not None:
-        metadata["session_document_id"] = target.base_document_id
-        metadata["session_batch_operation_id"] = target.batch_operation_id
     item: dict[str, Any] = {
         "content": "\n".join(json.dumps(line.model_dump(), ensure_ascii=False) for line in lines),
         "context": settings.context or context.default_context,
         "document_id": target.document_id,
         "event_date": lines[0].timestamp,
         "update_mode": target.update_mode,
-        "metadata": metadata,
+        "metadata": _save_metadata(target, context),
     }
     if settings.tags:
         item["tags"] = settings.tags

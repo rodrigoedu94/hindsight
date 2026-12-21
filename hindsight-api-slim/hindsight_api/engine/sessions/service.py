@@ -89,9 +89,9 @@ from .models import (
 from .saving import (
     SaveItemContext,
     build_save_retain_item,
-    is_batch_document_id,
     is_session_memory,
     resolve_save_target,
+    validate_save_ids,
 )
 from .turns import PostgresTurnStore, RoutedTurnStore, TurnSearch, TurnStore
 from .watch import RepeatReason
@@ -281,8 +281,7 @@ async def _validate_session_ids(conn: Any, session_id: str, document_id: str) ->
 
 async def _session_insert_ids(conn: Any, session_id: str, opts: SessionOptions | None) -> tuple[str, str]:
     document_id = opts.document_id if opts and opts.document_id else default_document_id(session_id)
-    if is_batch_document_id(document_id):
-        raise OperationValidationError("document_id is reserved for an internal session batch", status_code=422)
+    validate_save_ids(session_id, document_id)
     await _validate_session_ids(conn, session_id, document_id)
     return _lit(conn, session_id), _lit(conn, document_id)
 
@@ -1547,12 +1546,12 @@ class SessionService:
         turns = await self.turns.read(
             bank_id, session_id, from_seq=saved_seq + 1, to_seq=plan.to_seq, limit=SAVE_MAX_TURNS
         )
-        store_document_text = (await self._engine._config_resolver.resolve_full_config(bank_id, rc)).store_document_text
+        config = await self._engine._resolve_retain_config(bank_id, rc, settings.strategy)
         target = resolve_save_target(
             row["document_id"],
             saved_seq=saved_seq,
             operation_id=plan.operation_id,
-            store_document_text=store_document_text,
+            store_document_text=config.store_document_text,
         )
         lines = _document_lines(turns, target.document_id, first=target.include_header)
         if lines:

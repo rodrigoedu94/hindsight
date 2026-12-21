@@ -104,6 +104,24 @@ def _detached(value: Any) -> Any:
     return value
 
 
+def _validate_strategy_limits(resolved: HindsightConfig) -> None:
+    validate_retain_chunking_config(
+        resolved.retain_chunk_size,
+        resolved.retain_structured_chunk_size,
+    )
+    validate_retain_image_chunking_config(
+        resolved.retain_max_attachments_per_chunk,
+    )
+    validate_retain_completion_token_budget(
+        llm_provider=resolved.llm_provider,
+        retain_max_completion_tokens=resolved.retain_max_completion_tokens,
+        retain_chunk_size=resolved.retain_chunk_size,
+        retain_llm_model=resolved.retain_llm_model,
+        llm_model=resolved.llm_model,
+        retain_llm_provider=resolved.retain_llm_provider,
+    )
+
+
 def _validate_retain_strategy_chunking(base_config: HindsightConfig, strategies: Any) -> None:
     """Validate retain strategy chunking with the same semantics as apply_strategy()."""
     if not isinstance(strategies, dict):
@@ -117,21 +135,7 @@ def _validate_retain_strategy_chunking(base_config: HindsightConfig, strategies:
             continue
         try:
             resolved = replace(base_config, **filtered)
-            validate_retain_chunking_config(
-                resolved.retain_chunk_size,
-                resolved.retain_structured_chunk_size,
-            )
-            validate_retain_image_chunking_config(
-                resolved.retain_max_attachments_per_chunk,
-            )
-            validate_retain_completion_token_budget(
-                llm_provider=resolved.llm_provider,
-                retain_max_completion_tokens=resolved.retain_max_completion_tokens,
-                retain_chunk_size=resolved.retain_chunk_size,
-                retain_llm_model=resolved.retain_llm_model,
-                llm_model=resolved.llm_model,
-                retain_llm_provider=resolved.retain_llm_provider,
-            )
+            _validate_strategy_limits(resolved)
         except ValueError as e:
             raise ValueError(f"Invalid retain strategy {strategy_name!r}: {e}") from e
 
@@ -1075,6 +1079,8 @@ def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConf
     retain_structured_chunk_size, entity_labels,
     entities_allow_free_form, etc.
 
+    A strategy may disable storage of document text, but cannot enable it when
+    the resolved bank config forbids it.
     Unknown strategy names log a warning and return config unchanged.
     Unknown or non-hierarchical fields in the strategy are silently ignored.
     """
@@ -1090,25 +1096,13 @@ def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConf
 
     configurable = HindsightConfig.get_configurable_fields()
     filtered = {k: v for k, v in overrides.items() if k in configurable}
+    if not config.store_document_text:
+        filtered.pop("store_document_text", None)
 
     if not filtered:
         return config
 
     logger.debug(f"Applying retain strategy '{strategy_name}': {list(filtered.keys())}")
     resolved = replace(config, **filtered)
-    validate_retain_chunking_config(
-        resolved.retain_chunk_size,
-        resolved.retain_structured_chunk_size,
-    )
-    validate_retain_image_chunking_config(
-        resolved.retain_max_attachments_per_chunk,
-    )
-    validate_retain_completion_token_budget(
-        llm_provider=resolved.llm_provider,
-        retain_max_completion_tokens=resolved.retain_max_completion_tokens,
-        retain_chunk_size=resolved.retain_chunk_size,
-        retain_llm_model=resolved.retain_llm_model,
-        llm_model=resolved.llm_model,
-        retain_llm_provider=resolved.retain_llm_provider,
-    )
+    _validate_strategy_limits(resolved)
     return resolved

@@ -583,3 +583,68 @@ async def test_copied_batch_id_cannot_overwrite_another_session_after_enabling_d
         assert other["id"] == custom
         assert "Carol" in other["original_text"]
         await bank.assert_units_preserved({batch_id: alice_ids})
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+@pytest.mark.parametrize("policy", [(False, False), (False, True), (True, False), (True, True)])
+async def test_session_saves_respect_the_stricter_text_policy(
+    memory: Any, request_context: Any, monkeypatch: pytest.MonkeyPatch, policy: tuple[bool, bool]
+) -> None:
+    bank_stores, as_default = policy
+    set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
+    async with temp_bank(memory, request_context, "sdt-strategy") as env:
+        await env.set_document_text(bank_stores)
+        strategy = "alternate"
+        await memory._config_resolver.update_bank_config(
+            env.bank_id,
+            {
+                "retain_strategies": {strategy: {"store_document_text": not bank_stores}},
+                "retain_default_strategy": strategy if as_default else None,
+            },
+        )
+        opts = SessionOptions(document=True, thoughts=False, strategy=None if as_default else strategy)
+        for index, text in enumerate((_ALICE_TEXT, _BOB_TEXT)):
+            message = SessionMessage(id=f"m{index}", role="user", content=text)
+            await env.append_turn("client", [message], None if index else opts)
+        docs = await env.documents()
+        assert len(docs) == 2
+        assert_batch_docs_provenance(docs, "client")
+        for doc in docs:
+            assert await env.units(doc["id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+@pytest.mark.parametrize("submit", ["submit_async_retain", "retain_batch_async"])
+async def test_append_rejects_a_strategy_that_disables_text(memory: Any, request_context: Any, submit: str) -> None:
+    from hindsight_api.engine.memory_engine import InvalidRetainRequestError
+
+    async with temp_bank(memory, request_context, "sdt-append") as env:
+        await env.set_document_text(True)
+        await memory._config_resolver.update_bank_config(
+            env.bank_id, {"retain_strategies": {"private": {"store_document_text": False}}}
+        )
+        item = {"document_id": "journal", "content": _ALICE_TEXT, "update_mode": "append"}
+        with pytest.raises(InvalidRetainRequestError, match="store_document_text"):
+            await getattr(memory, submit)(env.bank_id, [item], request_context=request_context, strategy="private")
+        assert await env.documents() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.memory_backend_incompatible
+async def test_session_identity_cannot_alias_another_after_retain_sanitization(
+    memory: Any, request_context: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
+    async with temp_bank(memory, request_context, "sdt-identity") as env:
+        await env.set_document_text(False)
+        opts = SessionOptions(document=True, thoughts=False, metadata={"session_id\x01": "other"})
+        message = SessionMessage(id="m", role="user", content=_ALICE_TEXT)
+        await env.append_turn("client", [message], opts)
+        with pytest.raises(OperationValidationError, match="session_id") as exc:
+            await env.append_turn("client\x01", [message], opts)
+        assert exc.value.status_code == 422
+        docs = await env.documents()
+        assert len(docs) == 1
+        assert_batch_docs_provenance(docs, "client")
