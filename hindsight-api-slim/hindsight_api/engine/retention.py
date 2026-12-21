@@ -42,6 +42,38 @@ MAX_BATCHES = 1000
 # pods sweeping at once multiply that, which is still orders of magnitude gentler
 # than the unbounded delete this replaces.
 BATCH_PAUSE_SECONDS = 0.25
+# Retention tables keyed by (bank_id, session_id, seq) instead of an id.
+SESSION_TABLES = ("session_moments", "session_turns")
+
+
+def purge_table_sql(table: str, ts_col: str) -> tuple[str, str]:
+    """Return ``(expired_sql, delete_sql)`` for a PostgreSQL retention batch delete."""
+    schema, sep, name = table.rpartition(".")
+    if name not in SESSION_TABLES:
+        expired_sql = f"SELECT id FROM {table} WHERE {ts_col} < $1 ORDER BY {ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+        delete_sql = f"DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1"
+        return expired_sql, delete_sql
+    # Keyed by (bank_id, session_id, seq), not an id. A turn not saved into the session's
+    # document yet is never removed, however old: it would be lost from memory. A session
+    # with `document` off never saves, so its turns expire like any other row (they were
+    # kept forever before: saved_seq never moves there).
+    prefix = f"{schema}{sep}"
+    unsaved = (
+        f" AND EXISTS (SELECT 1 FROM {prefix}sessions s"
+        " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
+        " AND (x.seq <= s.saved_seq OR s.settings->>'document' = 'false'))"
+        if name == "session_turns"
+        else ""
+    )
+    expired_sql = (
+        f"SELECT x.bank_id, x.session_id, x.seq FROM {table} x WHERE x.{ts_col} < $1{unsaved} "
+        f"ORDER BY x.{ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
+    )
+    delete_sql = (
+        f"DELETE FROM {table} t USING expired e "
+        "WHERE t.bank_id = e.bank_id AND t.session_id = e.session_id AND t.seq = e.seq RETURNING 1"
+    )
+    return expired_sql, delete_sql
 
 
 class OracleSessionRetention:

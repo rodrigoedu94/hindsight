@@ -636,6 +636,24 @@ class BankNotFoundError(LookupError):
     """The bank to export has no row: a typo'd id or the wrong instance, not an empty bank."""
 
 
+def _data_export_sections(conn_or_backend: Any, bank_id: str, memories: Any) -> dict[str, AsyncIterator[list[dict]]]:
+    """Lazy row-page streams for each ``data/*.json`` bank archive entry."""
+    return {
+        "data/async_operations.json": _iter_bank_row_pages(conn_or_backend, "async_operations", bank_id),
+        # Keyed by units the import regenerates: each row's `unit_id` stays the source id,
+        # which the importer maps to the replayed unit (a row whose unit did not come back
+        # is dropped there).
+        "data/graph_maintenance_queue.json": _iter_bank_row_pages(conn_or_backend, "graph_maintenance_queue", bank_id),
+        "data/entity_maintenance_queue.json": memories.iter_entity_maintenance_queue(
+            backend=conn_or_backend, fq_table=fq_table, bank_id=bank_id, page_size=_ROW_PAGE
+        ),
+        "data/invalidated_memory_units.json": _iter_invalidated_units(conn_or_backend, bank_id, memories),
+        "data/sessions.json": _iter_bank_row_pages(conn_or_backend, "sessions", bank_id),
+        "data/session_turns.json": _session_turn_pages(conn_or_backend, bank_id),
+        "data/session_moments.json": _iter_session_seq_pages(conn_or_backend, bank_id, "session_moments"),
+    }
+
+
 async def stream_export_bank(
     conn_or_backend: Any,
     bank_id: str,
@@ -740,22 +758,7 @@ async def stream_export_bank(
             yield chunk
 
         # Lazy: each table is read only as its entry is written.
-        data_sections = {
-            "data/async_operations.json": _iter_bank_row_pages(conn_or_backend, "async_operations", bank_id),
-            # Keyed by units the import regenerates: each row's `unit_id` stays the source id,
-            # which the importer maps to the replayed unit (a row whose unit did not come back
-            # is dropped there).
-            "data/graph_maintenance_queue.json": _iter_bank_row_pages(
-                conn_or_backend, "graph_maintenance_queue", bank_id
-            ),
-            "data/entity_maintenance_queue.json": memories.iter_entity_maintenance_queue(
-                backend=conn_or_backend, fq_table=fq_table, bank_id=bank_id, page_size=_ROW_PAGE
-            ),
-            "data/invalidated_memory_units.json": _iter_invalidated_units(conn_or_backend, bank_id, memories),
-            "data/sessions.json": _iter_bank_row_pages(conn_or_backend, "sessions", bank_id),
-            "data/session_turns.json": _session_turn_pages(conn_or_backend, bank_id),
-            "data/session_moments.json": _iter_session_seq_pages(conn_or_backend, bank_id, "session_moments"),
-        }
+        data_sections = _data_export_sections(conn_or_backend, bank_id, memories)
         for entry, row_pages in data_sections.items():
             async for chunk in write_row_pages(entry, row_pages):
                 yield chunk

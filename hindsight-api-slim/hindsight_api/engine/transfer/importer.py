@@ -1752,47 +1752,64 @@ async def import_bank(
     return result
 
 
-async def _restore_sessions(
-    target: Any,
-    zf: zipfile.ZipFile,
-    bank_id: str,
-    document_id_map: dict[str, str],
-    unit_id_map: dict[str, str],
-    bank_rows_json_encoding: BankRowsJSONEncoding,
-) -> int:
+@dataclass(frozen=True, slots=True)
+class _SessionRestore:
+    """Identifiers and cancellation check for restoring one bank's sessions."""
+
+    bank_id: str
+    document_id_map: dict[str, str]
+    unit_id_map: dict[str, str]
+    bank_rows_json_encoding: BankRowsJSONEncoding
+    check_alive: Callable[[], Awaitable[bool]] | None = None
+
+
+def _keep_unit_ids(parsed: ParsedBankArchive, zf: zipfile.ZipFile) -> set[str]:
+    """Every unit id cited by rows restored after replay, including sessions."""
+    return _referenced_ids(
+        parsed.bank_rows.get("mental_models", []),
+        _iter_json_array(zf, "mental_model_history.json"),
+        _iter_json_array(zf, "data/graph_maintenance_queue.json"),
+        _iter_json_array(zf, "data/invalidated_memory_units.json"),
+        _iter_json_array(zf, "data/sessions.json"),
+        _iter_json_array(zf, "data/session_moments.json"),
+    )
+
+
+async def _restore_sessions(target: Any, zf: zipfile.ZipFile, ctx: _SessionRestore) -> int:
     """Restore session metadata and moments together with their remapped turns."""
+    await _ensure_restore_active(target, ctx.bank_id, ctx.check_alive)
     # After the documents they save into.
     count = await _restore_rows(
         target,
         "sessions",
         _imported_sessions(
-            _iter_data_rows(zf, "sessions", bank_id),
-            document_id_map,
-            unit_id_map=unit_id_map,
+            _iter_data_rows(zf, "sessions", ctx.bank_id),
+            ctx.document_id_map,
+            unit_id_map=ctx.unit_id_map,
         ),
-        bank_rows_json_encoding=bank_rows_json_encoding,
+        bank_rows_json_encoding=ctx.bank_rows_json_encoding,
     )
     # Into wherever the bank keeps its turns: the table, or its memories store.
-    turn_store = store_turn_store(bank_id)
+    turn_store = store_turn_store(ctx.bank_id)
     if turn_store is None:
         await _restore_rows(
             target,
             "session_turns",
-            _iter_data_rows(zf, "session_turns", bank_id),
-            bank_rows_json_encoding=bank_rows_json_encoding,
+            _iter_data_rows(zf, "session_turns", ctx.bank_id),
+            bank_rows_json_encoding=ctx.bank_rows_json_encoding,
         )
-        await index_restored_turns(target, bank_id)
+        await index_restored_turns(target, ctx.bank_id)
     else:
-        await restore_store_turns(turn_store, bank_id, _iter_data_rows(zf, "session_turns", bank_id))
+        await restore_store_turns(turn_store, ctx.bank_id, _iter_data_rows(zf, "session_turns", ctx.bank_id))
     await _restore_rows(
         target,
         "session_moments",
         _imported_session_moments(
-            _iter_data_rows(zf, "session_moments", bank_id),
-            unit_id_map,
-            document_id_map,
+            _iter_data_rows(zf, "session_moments", ctx.bank_id),
+            ctx.unit_id_map,
+            ctx.document_id_map,
         ),
-        bank_rows_json_encoding=bank_rows_json_encoding,
+        bank_rows_json_encoding=ctx.bank_rows_json_encoding,
     )
     return count
 
@@ -1961,14 +1978,7 @@ async def _restore_bank(
                 ops=ops,
                 outbox_callback_factory=None,
                 # Every unit id the rows restored below can cite, so only those are remapped.
-                keep_unit_ids=_referenced_ids(
-                    parsed.bank_rows.get("mental_models", []),
-                    _iter_json_array(zf, "mental_model_history.json"),
-                    _iter_json_array(zf, "data/graph_maintenance_queue.json"),
-                    _iter_json_array(zf, "data/invalidated_memory_units.json"),
-                    _iter_json_array(zf, "data/sessions.json"),
-                    _iter_json_array(zf, "data/session_moments.json"),
-                ),
+                keep_unit_ids=_keep_unit_ids(parsed, zf),
                 check_alive=check_alive,
             )
             result.documents_imported = doc_result.documents_imported
@@ -2046,10 +2056,10 @@ async def _restore_bank(
                             bank_rows_json_encoding=bank_rows_json_encoding,
                         )
 
-                        await _ensure_restore_active(target, bank_id, check_alive)
-                        result.sessions_imported = await _restore_sessions(
-                            target, zf, bank_id, document_id_map, unit_id_map, bank_rows_json_encoding
+                        session_ctx = _SessionRestore(
+                            bank_id, document_id_map, unit_id_map, bank_rows_json_encoding, check_alive
                         )
+                        result.sessions_imported = await _restore_sessions(target, zf, session_ctx)
 
                         # Synthesized knowledge rides with the memories: the evidence remapped
                         # just above points at the facts the replay has now written, so these

@@ -97,8 +97,6 @@ _STOP_GRACE_SECONDS = 5.0
 # cancellation (a call that does not yield, a cleanup that catches CancelledError) is
 # left behind after this rather than waited on.
 _STOP_CANCEL_GRACE_SECONDS = 5.0
-# Retention tables keyed by (bank_id, session_id, seq) instead of an id.
-_SESSION_TABLES = ("session_moments", "session_turns")
 # ── attachment sweep ──────────────────────────────────────────────────────────
 # A retain's attachments are stored before the retain runs; one its document
 # still does not reference a day later — the document was never created, or an
@@ -382,7 +380,7 @@ class MaintenanceLoop:
 
         For the retention tables: ``audit_log`` and ``llm_requests`` (chunked by
         their ``id``), and the sessions' ``session_moments`` and ``session_turns``
-        (keyed by session and ``seq``; see ``_SESSION_TABLES``).
+        (keyed by session and ``seq``; see ``retention.SESSION_TABLES``).
         Returns the number of rows deleted by *this* process.
         """
         backend = self._engine._backend
@@ -425,33 +423,7 @@ class MaintenanceLoop:
         """
         backend = self._engine._backend
         deleted = 0
-        name = table.rsplit(".", 1)[-1]
-        if name in _SESSION_TABLES:
-            schema = table.rsplit(".", 1)[0] + "." if "." in table else ""
-            # Keyed by (bank_id, session_id, seq), not an id. A turn not saved into the session's
-            # document yet is never removed, however old: it would be lost from memory. A session
-            # with `document` off never saves, so its turns expire like any other row (they were
-            # kept forever before: saved_seq never moves there).
-            unsaved = (
-                f" AND EXISTS (SELECT 1 FROM {schema}sessions s"
-                " WHERE s.bank_id = x.bank_id AND s.session_id = x.session_id"
-                " AND (x.seq <= s.saved_seq OR s.settings->>'document' = 'false'))"
-                if name == "session_turns"
-                else ""
-            )
-            expired_sql = (
-                f"SELECT x.bank_id, x.session_id, x.seq FROM {table} x WHERE x.{ts_col} < $1{unsaved} "
-                f"ORDER BY x.{ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
-            )
-            delete_sql = (
-                f"DELETE FROM {table} t USING expired e "
-                "WHERE t.bank_id = e.bank_id AND t.session_id = e.session_id AND t.seq = e.seq RETURNING 1"
-            )
-        else:
-            expired_sql = (
-                f"SELECT id FROM {table} WHERE {ts_col} < $1 ORDER BY {ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
-            )
-            delete_sql = f"DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1"
+        expired_sql, delete_sql = retention.purge_table_sql(table, ts_col)
         for batch in range(retention.MAX_BATCHES):
             if self._stop.is_set():
                 break
