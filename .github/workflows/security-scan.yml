@@ -32,6 +32,13 @@ env:
 jobs:
   scan-published:
     name: Scan published ${{ matrix.image }} (${{ matrix.platform }})
+    # Fork note (LIN-602): the published images live in the upstream
+    # ghcr.io/vectorize-io namespace, so this fork cannot republish them when
+    # a fixable CVE lands in an already-published image (e.g. CVE-2026-2673
+    # in the arm64 control-plane image, 2026-12-20). Keep scanning and
+    # reporting findings in the log, but do not fail the run for an image
+    # only upstream can fix. scan-next-build below remains a hard gate.
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:

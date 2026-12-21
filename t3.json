@@ -25,17 +25,17 @@
     },
     {
       "name": "DiffStat",
-      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 761de6b0242745c33f86e8a1d5f195ac762327b2 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight diffstat",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 7e84b5c0d8af661a65fb92ef82295faed0d509c3 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight diffstat",
       "icon": "test"
     },
     {
       "name": "NoProse",
-      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 761de6b0242745c33f86e8a1d5f195ac762327b2 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight no-prose",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 7e84b5c0d8af661a65fb92ef82295faed0d509c3 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight no-prose",
       "icon": "test"
     },
     {
       "name": "Folha de revisão",
-      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 761de6b0242745c33f86e8a1d5f195ac762327b2 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight folha",
+      "command": "hub=${AI_HUB_ROOT:-\"$HOME/ai-hub\"}; test \"$(git -C \"$hub\" rev-parse HEAD)\" = 7e84b5c0d8af661a65fb92ef82295faed0d509c3 && changes=$(git -C \"$hub\" status --porcelain) && test -z \"$changes\" || { echo \"Confira a versão e a limpeza do ai-hub (AGENTS.md)\" >&2; exit 1; }; python3 -I -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else \"Python 3.11+ requerido\")' && python3 -I \"$hub/scripts/ops/revisar-pr.py\" hindsight folha",
       "icon": "play"
     }
   ]

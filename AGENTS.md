@@ -7,6 +7,6 @@ After changing code, run `code_health_review` on the changed files. If Code Heal
 
 ## Revisão de PR no T3
 
-Atualizado em 2026-12-19 01:46 UTC por Codex, LIN-594.
+Atualizado em 2026-12-21 06:42 UTC por Codex, LIN-594 e LIN-660.
 
-Use shell POSIX e Python 3.11+. Aponte `AI_HUB_ROOT` para uma cópia confiável e limpa do [ai-hub desta revisão](https://github.com/rodrigoedu94/ai-hub/tree/761de6b0242745c33f86e8a1d5f195ac762327b2). DiffStat, NoProse e Folha de revisão conferem o SHA e recusam edições locais no hub. Siga `docs/governance/folha-revisao-pr.md` dessa cópia. Após o gate, execute as três ações na worktree do SHA revisado. Consulte o índice da issue no Linear.
+Use shell POSIX e Python 3.11+. Aponte `AI_HUB_ROOT` para uma cópia confiável e limpa do [ai-hub desta revisão](https://github.com/rodrigoedu94/ai-hub/tree/7e84b5c0d8af661a65fb92ef82295faed0d509c3). DiffStat, NoProse e Folha de revisão conferem o SHA e recusam edições locais no hub. Siga `docs/governance/folha-revisao-pr.md` dessa cópia. Após o gate, execute as três ações na worktree do SHA revisado. Consulte o índice da issue no Linear.
