@@ -404,6 +404,19 @@ async def delete_stale_observations(
 _ARCHIVE_OMITTED = frozenset({"embedding", "search_vector"})
 
 
+async def _oracle_archive_catalog(conn) -> list[Any]:
+    # The pool can set CURRENT_SCHEMA to a different owner than the session user.
+    # ALL_TAB_COLUMNS still omits system-generated hidden columns.
+    rows = await conn.fetch(
+        "SELECT column_name AS attname FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+        "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
+    )
+    if not rows:
+        raise RuntimeError("No archive columns found for memory_units in the active schema")
+    return rows
+
+
 async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
     """The quoted, ordinal column list of `memory_units`.
 
@@ -412,15 +425,7 @@ async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
     ``LIKE memory_units``, so the lists line up).
     """
     if is_oracle_conn(conn):
-        # The pool can set CURRENT_SCHEMA to a different owner than the session user.
-        # ALL_TAB_COLUMNS still omits system-generated hidden columns.
-        rows = await conn.fetch(
-            "SELECT column_name AS attname FROM all_tab_columns "
-            "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
-            "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
-        )
-        if not rows:
-            raise RuntimeError("No archive columns found for memory_units in the active schema")
+        rows = await _oracle_archive_catalog(conn)
     else:
         rows = await conn.fetch(
             f"SELECT a.attname FROM pg_attribute a "
@@ -476,6 +481,18 @@ async def get_archived_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> 
     return _archived_stored(row) if row else None
 
 
+async def _archive_oracle_row(
+    conn, archive_table: str, sql: str, params: tuple[str, str | None, list[Any], str, str]
+) -> None:
+    # Oracle does not accept INSERT ... SELECT ... RETURNING. Prove the copy exists before
+    # the caller removes the live row, while its row lock is still held.
+    unit_id, _, _, bank_id, _ = params
+    await conn.execute(sql, *params)
+    archived = await conn.fetchval(f"SELECT id FROM {archive_table} WHERE id = $1 AND bank_id = $2", unit_id, bank_id)
+    if archived is None:
+        raise RuntimeError("Incomplete archive insert; refusing to delete the live memory")
+
+
 async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> bool:
     mu = fq_table("memory_units")
     arch = fq_table("invalidated_memory_units")
@@ -521,13 +538,7 @@ async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reaso
         json.dumps([descriptor.as_json_dict() for descriptor in causal_links]),
     )
     if is_oracle_conn(conn):
-        # Oracle does not accept INSERT ... SELECT ... RETURNING.
-        await conn.execute(archive_sql, *archive_args)
-        archived_id = await conn.fetchval(
-            f"SELECT id FROM {arch} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id
-        )
-        if archived_id is None:
-            raise RuntimeError("Incomplete archive insert; refusing to delete the live memory")
+        await _archive_oracle_row(conn, arch, archive_sql, archive_args)
     elif await conn.fetchval(f"{archive_sql} RETURNING id", *archive_args) is None:
         return False
     # Links in lock order (see delete_unit_links) — after the causal snapshot above reads them.
