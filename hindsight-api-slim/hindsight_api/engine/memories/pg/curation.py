@@ -21,7 +21,7 @@ import json
 from datetime import datetime
 from typing import Any
 
-from ...db_utils import escape_like
+from ...db_utils import escape_like, text_param
 from ...search.tags import (
     TagGroup,
     TagsMatch,
@@ -117,7 +117,7 @@ async def list_memory_units(
     if bank_id:
         param_count += 1
         query_conditions.append(f"bank_id = ${param_count}")
-        query_params.append(bank_id)
+        query_params.append(text_param(conn, bank_id))
 
     if fact_type:
         param_count += 1
@@ -133,7 +133,7 @@ async def list_memory_units(
     if document_id:
         param_count += 1
         query_conditions.append(f"document_id = ${param_count}")
-        query_params.append(document_id)
+        query_params.append(text_param(conn, document_id))
 
     if entity_id:
         # Reverse lookup via the stored entity links. Entity links reference live memory units, so
@@ -343,7 +343,7 @@ async def get_memory_unit(*, conn, ops, fq_table, bank_id: str, unit_id: str) ->
         f"SELECT {select_cols}, NULL::text AS invalidation_reason, NULL::timestamptz AS invalidated_at "
         f"FROM {fq_table('memory_units')} WHERE id = $1 AND bank_id = $2",
         unit_id,
-        bank_id,
+        text_param(conn, bank_id),
     )
     unit_state = "valid"
     if not row:
@@ -351,7 +351,7 @@ async def get_memory_unit(*, conn, ops, fq_table, bank_id: str, unit_id: str) ->
             f"SELECT {select_cols}, invalidation_reason, invalidated_at "
             f"FROM {fq_table('invalidated_memory_units')} WHERE id = $1 AND bank_id = $2",
             unit_id,
-            bank_id,
+            text_param(conn, bank_id),
         )
         unit_state = "invalidated"
 
@@ -474,7 +474,7 @@ async def list_entities(
         )
 
     conditions = ["bank_id = $1"]
-    params: list[Any] = [bank_id]
+    params: list[Any] = [text_param(conn, bank_id)]
     if search:
         # Substring match, same ILIKE shape entity lookup uses elsewhere. Applied
         # to the count too, so the UI pages over the filtered set.
@@ -682,7 +682,7 @@ async def _list_entities_tag_filtered(
     the fast path. A name search counts only the entities it matches.
     """
     built = build_tag_filter_clause(tags, tags_match, tag_groups, param_offset=2)
-    params: list[Any] = [bank_id, *built.params]
+    params: list[Any] = [text_param(conn, bank_id), *built.params]
     search_clause = ""
     matching_ids_sql = None
     if search:

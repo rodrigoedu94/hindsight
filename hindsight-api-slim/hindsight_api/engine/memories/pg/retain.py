@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from ...db_utils import text_param
 from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult
 from . import writes
 
@@ -28,8 +29,8 @@ async def read_document_base(
     """The stored body and content_hash an append concatenates onto; ``None`` if no row."""
     base_row = await conn.fetchrow(
         f"SELECT original_text, content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
     if base_row is None:
         return None
@@ -45,8 +46,8 @@ async def document_updated_at(
     async with acquire_with_retry(pool) as conn:
         doc_row = await conn.fetchrow(
             f"SELECT updated_at FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            text_param(conn, document_id),
+            text_param(conn, bank_id),
         )
     return doc_row["updated_at"] if doc_row else None
 
@@ -71,8 +72,8 @@ async def load_existing_chunks(
         WHERE document_id = $1 AND bank_id = $2 {only_indices}
         ORDER BY chunk_index
         """,
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
         *([] if chunk_indices is None else [chunk_indices]),
     )
     return [
@@ -104,8 +105,8 @@ async def recovery_chunk_hashes(
     async with acquire_with_retry(pool) as conn:
         doc_row = await conn.fetchrow(
             f"SELECT content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            text_param(conn, document_id),
+            text_param(conn, bank_id),
         )
         if doc_row and doc_row["content_hash"] == content_hash:
             existing_rows = await load_existing_chunks(
@@ -133,13 +134,13 @@ async def lock_pending_document(*, conn, fq_table: Callable[[str], str], bank_id
         f"INSERT INTO {fq_table('documents')} (id, bank_id, original_text, content_hash) "
         f"VALUES ($1, $2, '', '__pending__') "
         f"ON CONFLICT (id, bank_id) DO NOTHING",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
     await conn.fetchval(
         f"SELECT content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
 
 
@@ -147,8 +148,8 @@ async def lock_document_hash(*, conn, fq_table: Callable[[str], str], bank_id: s
     """Row-lock the document and read its content_hash; ``None`` if there is no row."""
     return await conn.fetchval(
         f"SELECT content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
 
 
@@ -162,8 +163,8 @@ async def load_document_chunks(
         doc_row_at_load = await conn.fetchrow(
             f"SELECT content_hash, tags{', original_text' if include_text else ''} "
             f"FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            text_param(conn, document_id),
+            text_param(conn, bank_id),
         )
         doc_hash_at_load = doc_row_at_load["content_hash"] if doc_row_at_load else None
         original_text_at_load = doc_row_at_load["original_text"] if doc_row_at_load and include_text else None
@@ -187,8 +188,8 @@ async def current_document_hash(*, pool, fq_table: Callable[[str], str], bank_id
     async with acquire_with_retry(pool) as conn:
         return await conn.fetchval(
             f"SELECT content_hash FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            text_param(conn, document_id),
+            text_param(conn, bank_id),
         )
 
 
@@ -196,8 +197,8 @@ async def document_original_text(*, conn, fq_table: Callable[[str], str], bank_i
     """The document's ``original_text``; ``None`` if it does not exist."""
     return await conn.fetchval(
         f"SELECT original_text FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
 
 
@@ -205,8 +206,8 @@ async def count_document_memories(*, conn, fq_table: Callable[[str], str], bank_
     """How many memory units the document owns."""
     count = await conn.fetchval(
         f"SELECT COUNT(*) FROM {fq_table('memory_units')} WHERE bank_id = $1 AND document_id = $2",
-        bank_id,
-        document_id,
+        text_param(conn, bank_id),
+        text_param(conn, document_id),
     )
     return int(count or 0)
 
@@ -219,8 +220,8 @@ async def document_unit_ids(*, conn, fq_table: Callable[[str], str], bank_id: st
         WHERE bank_id = $1 AND document_id = $2
         ORDER BY created_at
         """,
-        bank_id,
-        document_id,
+        text_param(conn, bank_id),
+        text_param(conn, document_id),
     )
     return [row["id"] for row in rows]
 
@@ -254,8 +255,8 @@ async def delete_document_for_replace(
     # Capture created_at before deletion so re-ingestion preserves it.
     return await conn.fetchval(
         f"DELETE FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2 RETURNING created_at",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
 
 
@@ -283,10 +284,10 @@ async def upsert_document_row(
             tags = EXCLUDED.tags,
             updated_at = NOW()
         """,
-        document_id,
-        bank_id,
-        original_text,
-        content_hash,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
+        text_param(conn, original_text),
+        text_param(conn, content_hash),
         json.dumps(retain_params) if retain_params else None,
         document_tags or [],
         preserved_created_at,
@@ -316,8 +317,8 @@ async def relabel_document_memories(
         FROM {fq_table("memory_units")}
         WHERE bank_id = $1 AND document_id = $2
         """,
-        bank_id,
-        document_id,
+        text_param(conn, bank_id),
+        text_param(conn, document_id),
     )
     new_tags_by_id = {row["id"]: final_tags(row["tags"]) for row in prior}
     # The comparison is against what the unit ends with.
@@ -364,8 +365,8 @@ async def relabel_document_memories(
                 SET tags = $3, metadata = $4, observation_scopes = $5, updated_at = NOW()
                 WHERE bank_id = $1 AND document_id = $2 AND id = ANY($6::uuid[])
                 """,
-                bank_id,
-                document_id,
+                text_param(conn, bank_id),
+                text_param(conn, document_id),
                 list(final),
                 metadata_json,
                 scopes_json,
@@ -385,8 +386,8 @@ async def relabel_document_memories(
         SET tags = $3, metadata = $4, observation_scopes = $5, updated_at = NOW()
         WHERE bank_id = $1 AND document_id = $2 {unread}
         """,
-        bank_id,
-        document_id,
+        text_param(conn, bank_id),
+        text_param(conn, document_id),
         tags or [],
         metadata_json,
         scopes_json,
@@ -408,7 +409,7 @@ async def memory_ids_for_chunks(
           AND chunk_id = ANY($2::text[])
           AND fact_type IN ('experience', 'world')
         """,
-        bank_id,
+        text_param(conn, bank_id),
         chunk_ids,
     )
     return [str(row["id"]) for row in rows]
@@ -431,19 +432,19 @@ async def delete_chunks(*, conn, fq_table: Callable[[str], str], bank_id: str, c
             WHERE bank_id = $2 AND (from_unit_id IN ({units}) OR to_unit_id IN ({units}))
             """,
             chunk_ids,
-            bank_id,
+            text_param(conn, bank_id),
         )
         # Oracle's memory_units.chunk_id FK is still ON DELETE SET NULL (PG moved it to
         # CASCADE in f6g7h8i9j0k1), so the facts would outlive their chunk as duplicates.
         await conn.execute(
             f"DELETE FROM {fq_table('memory_units')} WHERE chunk_id = ANY($1::text[]) AND bank_id = $2",
             chunk_ids,
-            bank_id,
+            text_param(conn, bank_id),
         )
         await conn.execute(
             f"DELETE FROM {fq_table('chunks')} WHERE chunk_id = ANY($1::text[]) AND bank_id = $2",
             chunk_ids,
-            bank_id,
+            text_param(conn, bank_id),
         )
         return
 
@@ -559,6 +560,6 @@ async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str,
         WHERE bank_id = $1 AND id = ANY($2::uuid[])
         ORDER BY id
         """,
-        bank_id,
+        text_param(conn, bank_id),
         unit_ids,
     )

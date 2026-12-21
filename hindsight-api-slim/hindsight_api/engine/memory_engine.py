@@ -2118,7 +2118,7 @@ def _check_directive_priority(priority: int) -> None:
 #: timestamp — the two must not compare equal or a reconcile would skip a genuinely missing entry.
 _MISSING_FROM_INDEX = object()
 
-from .db_utils import acquire_with_retry, escape_like, retry_with_backoff, use_or_acquire
+from .db_utils import acquire_with_retry, escape_like, retry_with_backoff, text_param, use_or_acquire
 from .storage import bank_storage_prefix
 
 
@@ -25652,10 +25652,11 @@ class MemoryEngine(MemoryEngineInterface):
                 # is the right shape — the FastAPI handler already converts it via its
                 # existing except clause.
                 serialize = dedupe_by_bank or dedupe_in_flight_payload_key is not None
+                bank_param = text_param(conn, bank_id)
                 bank_exists = await conn.fetchval(
                     f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1"
                     + (" FOR NO KEY UPDATE" if serialize else ""),
-                    bank_id,
+                    bank_param,
                 )
                 if bank_exists is None:
                     raise OperationValidationError(f"Bank '{bank_id}' not found", status_code=404)
@@ -25688,7 +25689,7 @@ class MemoryEngine(MemoryEngineInterface):
                         WHERE bank_id = $1 AND operation_type = $2 AND {status_filter}
                           AND task_payload IS NOT NULL
                         """,
-                        bank_id,
+                        bank_param,
                         operation_type,
                     )
                     # Dedup only against an existing *unscoped* (full-bank) pending op.
@@ -25774,6 +25775,7 @@ class MemoryEngine(MemoryEngineInterface):
                         else "status = 'pending'"
                     )
                     subject = task_payload.get(dedupe_in_flight_payload_key)
+                    subject_param = text_param(conn, subject) if isinstance(subject, str) else subject
                     existing_id = await conn.fetchval(
                         f"""
                         SELECT operation_id FROM {fq_table("async_operations")}
@@ -25783,9 +25785,9 @@ class MemoryEngine(MemoryEngineInterface):
                         ORDER BY created_at
                         LIMIT 1
                         """,
-                        bank_id,
+                        bank_param,
                         operation_type,
-                        subject,
+                        subject_param,
                     )
                     if existing_id is not None:
                         logger.debug(
@@ -25805,12 +25807,12 @@ class MemoryEngine(MemoryEngineInterface):
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
                     """,
                     operation_id,
-                    bank_id,
+                    bank_param,
                     operation_type,
                     json.dumps(result_metadata or {}, default=_json_default),
                     "pending",
                     json.dumps(full_payload, default=_json_default),
-                    serialization_key,
+                    text_param(conn, serialization_key),
                 )
 
         # For SyncTaskBackend: executes the task immediately.
@@ -26093,13 +26095,14 @@ class MemoryEngine(MemoryEngineInterface):
         async def _write(conn: Any) -> None:
             # Cleared per attempt: a retried transaction must not queue the rolled-back children.
             deferred_child_payloads.clear()
+            bank_param = text_param(conn, bank_id)
             await conn.execute(
                 f"""
                 INSERT INTO {fq_table("async_operations")} (operation_id, bank_id, operation_type, result_metadata, status)
                 VALUES ($1, $2, $3, $4, $5)
                 """,
                 parent_operation_id,
-                bank_id,
+                bank_param,
                 "batch_retain",
                 json.dumps(parent_metadata.to_dict()),
                 "pending",  # Will be updated by status aggregation
@@ -26155,7 +26158,7 @@ class MemoryEngine(MemoryEngineInterface):
                     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
                     """,
                     child_operation_id,
-                    bank_id,
+                    bank_param,
                     "retain",
                     json.dumps(child_metadata.to_dict(), default=_json_default),
                     "pending",
@@ -26164,7 +26167,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # retains for the same document. Only a child that
                     # targets exactly one document has a document to be
                     # serialized on; NULL leaves it claimable freely.
-                    child_metadata.document_id,
+                    text_param(conn, child_metadata.document_id),
                 )
                 deferred_child_payloads.append(full_payload)
 

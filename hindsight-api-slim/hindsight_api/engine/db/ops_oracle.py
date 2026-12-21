@@ -117,21 +117,17 @@ class OracleOps(DataAccessOps):
         chunk_indices: list[int],
         content_hashes: list[str],
     ) -> None:
-        # Oracle's thin-client executemany with array binds is already well-optimized —
-        # it batches network round-trips into a single call, so INSERT ALL or other
-        # patterns would not provide a meaningful improvement.
-        await conn.bulk_insert_from_arrays(
-            table,
-            ["chunk_id", "document_id", "bank_id", "chunk_text", "chunk_index", "content_hash"],
-            [
-                [_lit_opt(v) for v in chunk_ids],
-                [_lit_opt(v) for v in document_ids],
-                [_lit_opt(v) for v in bank_ids],
-                [_lit_opt(v) for v in chunk_texts],
-                chunk_indices,
-                [_lit_opt(v) for v in content_hashes],
-            ],
-            column_types=["text[]", "text[]", "text[]", "text[]", "integer[]", "text[]"],
+        """Keep withheld text as a non-null, zero-length CLOB even in mixed batches."""
+        rows = [
+            (_lit_opt(chunk), _lit_opt(doc), _lit_opt(bank), _lit_opt(text), index, _lit_opt(digest))
+            for chunk, doc, bank, text, index, digest in zip(
+                chunk_ids, document_ids, bank_ids, chunk_texts, chunk_indices, content_hashes, strict=True
+            )
+        ]
+        await conn.executemany(
+            f"INSERT INTO {table} (chunk_id, document_id, bank_id, chunk_text, chunk_index, content_hash) "
+            "VALUES ($1, $2, $3, NVL(TO_CLOB($4), EMPTY_CLOB()), $5, $6)",
+            rows,
         )
 
     async def lock_document_for_write(

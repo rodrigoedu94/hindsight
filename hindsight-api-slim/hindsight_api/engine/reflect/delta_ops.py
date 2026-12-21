@@ -730,6 +730,29 @@ def _is_orphan_table_rows(text: str) -> bool:
     return _all_table_rows(text) and not any(_TABLE_SEPARATOR_RX.match(line) for line in text.splitlines())
 
 
+def _insert_after_descendants(
+    sections: list[Section], index: int, new_section: Section, parents: dict[str, str]
+) -> None:
+    anchor = sections[index].id
+    subtree = {anchor}
+    index += 1
+    while index < len(sections) and parents.get(sections[index].id) in subtree:
+        subtree.add(sections[index].id)
+        index += 1
+    sections.insert(index, new_section)
+    parents[new_section.id] = anchor
+
+
+def _remove_section_anchor(parents: dict[str, str], removed: str) -> None:
+    parent = parents.pop(removed, None)
+    children = [child for child, anchor in parents.items() if anchor == removed]
+    for child in children:
+        if parent is None:
+            del parents[child]
+        else:
+            parents[child] = parent
+
+
 def apply_operations(
     doc: StructuredDocument,
     operations: list[Operation],
@@ -751,6 +774,7 @@ def apply_operations(
     # the collision-safe id assigned below. Remember headings created earlier
     # in this batch so a chain of add_section operations can target them.
     added_section_ids: dict[str, str] = {}
+    added_section_parents: dict[str, str] = {}
 
     def skip(op: Operation, reason: str) -> None:
         entry = _op_summary(op)
@@ -890,14 +914,7 @@ def apply_operations(
                 if idx is None:
                     skip(op, f"unknown after_section_id: {op.after_section_id}")
                     continue
-                # Step past the sections this batch already put after the anchor, so new
-                # sections sharing an anchor keep the order they were sent in. Inserting
-                # right after the anchor reversed them, and models guessed both ways (#7303).
-                added_here = set(added_section_ids.values())
-                idx += 1
-                while idx < len(new_doc.sections) and new_doc.sections[idx].id in added_here:
-                    idx += 1
-                new_doc.sections.insert(idx, new_section)
+                _insert_after_descendants(new_doc.sections, idx, new_section, added_section_parents)
             entry = _op_summary(op)
             entry["assigned_id"] = section_id
             applied.append(entry)
@@ -912,6 +929,7 @@ def apply_operations(
                 skip(op, f"unknown section_id: {op.section_id}")
                 continue
             new_doc.sections.pop(idx)
+            _remove_section_anchor(added_section_parents, op.section_id)
             applied.append(_op_summary(op))
             continue
 

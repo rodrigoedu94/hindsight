@@ -37,7 +37,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from ...db._oracle_helpers import ensure_utc_datetime
-from ...db_utils import escape_like
+from ...db_utils import escape_like, text_param
 from ...search.tags import (
     TagGroup,
     TagsMatch,
@@ -177,7 +177,7 @@ async def get_memories(
         FROM {fq_table("memory_units")}
         WHERE bank_id = $1 AND id = ANY($2::uuid[])
         """,
-        bank_id,
+        text_param(conn, bank_id),
         ids,
     )
     return [_stored_from_row(row) for row in rows]
@@ -204,7 +204,7 @@ async def _semantic_edges(
         FROM {fq_table("memory_links")}
         WHERE bank_id = $1 AND link_type = 'semantic' AND to_unit_id = ANY($2::uuid[])
         """,
-        bank_id,
+        text_param(conn, bank_id),
         unit_ids,
     )
     edges: dict[str, list[tuple[str, float]]] = {}
@@ -237,7 +237,7 @@ async def scan_memories(
         return ScanPage()
 
     where: list[str] = ["bank_id = $1"]
-    params: list[Any] = [bank_id]
+    params: list[Any] = [text_param(conn, bank_id)]
 
     if fact_types:
         params.append(list(fact_types))
@@ -246,7 +246,7 @@ async def scan_memories(
     if document_id is not None:
         # A real column here, which is why it is not folded into
         # `metadata_equals`: only a store without the column keeps it in the bag.
-        params.append(document_id)
+        params.append(text_param(conn, document_id))
         where.append(f"document_id = ${len(params)}")
 
     if metadata_equals:
@@ -315,7 +315,7 @@ async def count_memories(*, conn, fq_table: Callable[[str], str], bank_id: str) 
         WHERE bank_id = $1
         GROUP BY fact_type
         """,
-        bank_id,
+        text_param(conn, bank_id),
     )
     return {row["fact_type"]: int(row["count"]) for row in rows}
 

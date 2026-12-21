@@ -22,7 +22,7 @@ from datetime import datetime
 from typing import Any
 
 from ...db.oracle import OracleLiteralStr
-from ...db_utils import acquire_with_retry, escape_like
+from ...db_utils import acquire_with_retry, escape_like, text_param
 from ...search.tags import TagGroup, TagsMatch, build_tag_groups_where_clause, build_tags_where_clause
 from ...time_filter import DOCUMENT_TIME_FIELDS, build_time_clause
 from ..base import (
@@ -418,8 +418,8 @@ async def get_document_with_counts(*, conn, ops, fq_table: Callable[[str], str],
         ) stats ON stats.document_id = d.id AND stats.bank_id = d.bank_id
         WHERE d.id = $1 AND d.bank_id = $2
         """,
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
 
 
@@ -429,14 +429,14 @@ async def document_source_units(
     """The document's experience/world unit ids, and its total unit count, before a delete."""
     unit_rows = await conn.fetch(
         f"SELECT id FROM {fq_table('memory_units')} WHERE document_id = $1 AND bank_id = $2 AND fact_type IN ('experience', 'world')",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
     unit_ids = [str(row["id"]) for row in unit_rows]
     units_count = await conn.fetchval(
         f"SELECT COUNT(*) FROM {fq_table('memory_units')} WHERE document_id = $1 AND bank_id = $2",
-        document_id,
-        bank_id,
+        text_param(conn, document_id),
+        text_param(conn, bank_id),
     )
     return DocumentSourceUnits(unit_ids=unit_ids, units_count=units_count)
 
@@ -654,8 +654,8 @@ async def documents_tags(
     for start in range(0, len(document_ids), 1000):
         rows = await conn.fetch(
             f"SELECT id, tags FROM {fq_table('documents')} WHERE id = ANY($1) AND bank_id = $2",
-            document_ids[start : start + 1000],
-            bank_id,
+            _document_id_list_param(conn, document_ids[start : start + 1000]),
+            writes._bank_param(conn, bank_id),
         )
         out.update({row["id"]: list(row["tags"] or []) for row in rows})
     return out
@@ -881,7 +881,7 @@ async def list_documents(
 
         param_count += 1
         query_conditions.append(f"bank_id = ${param_count}")
-        query_params.append(bank_id)
+        query_params.append(text_param(conn, bank_id))
 
         # Which fields the search matched, per row (0/1 so the Oracle translation needs no booleans).
         match_columns = "0 AS id_matched, 0 AS text_matched"
@@ -972,7 +972,7 @@ async def list_documents(
                 key = [datetime.fromisoformat(v) for v in after[:-1]]
             except ValueError as e:
                 raise ValueError("Invalid cursor: pass back the next_cursor of the previous page") from e
-            query_params.extend([*key, after[-1]])
+            query_params.extend([*key, text_param(conn, after[-1])])
             first = param_count + 1
             param_count += len(after)
             # (a < x) OR (a = x AND (b < y OR (b = y AND id > z))), innermost first.
@@ -1100,11 +1100,12 @@ async def list_document_chunks(
     """A page of the document's `chunks` rows by index — ``{items, total, limit, offset}`` — or
     ``None`` when there is no `documents` row."""
     async with acquire_with_retry(backend) as conn:
-        # Verify document exists
+        document_param = text_param(conn, document_id)
+        bank_param = text_param(conn, bank_id)
         doc = await conn.fetchrow(
             f"SELECT id FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
-            document_id,
-            bank_id,
+            document_param,
+            bank_param,
         )
         if not doc:
             return None
@@ -1115,8 +1116,8 @@ async def list_document_chunks(
             FROM {fq_table("chunks")}
             WHERE document_id = $1 AND bank_id = $2
             """,
-            document_id,
-            bank_id,
+            document_param,
+            bank_param,
         )
         total = count_result["total"]
 
@@ -1128,8 +1129,8 @@ async def list_document_chunks(
             ORDER BY chunk_index ASC
             LIMIT $3 OFFSET $4
             """,
-            document_id,
-            bank_id,
+            document_param,
+            bank_param,
             limit,
             offset,
         )

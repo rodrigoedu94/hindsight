@@ -15,6 +15,15 @@ from ..config import _get_raw_config
 logger = logging.getLogger(__name__)
 
 
+def text_param(conn: Any, value: str | None) -> str | None:
+    """Bind a text column verbatim even when its value looks like a UUID."""
+    if value is None or getattr(conn, "backend_type", None) != "oracle":
+        return value
+    from .db.oracle import OracleLiteralStr
+
+    return OracleLiteralStr(value)
+
+
 def escape_like(text: str) -> str:
     """``text`` as a literal inside a LIKE/ILIKE pattern: its ``%`` and ``_`` match themselves.
 

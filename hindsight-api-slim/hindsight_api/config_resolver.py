@@ -30,6 +30,7 @@ from hindsight_api.config import (
     validate_retain_completion_token_budget,
     validate_retain_image_chunking_config,
 )
+from hindsight_api.engine.db_utils import text_param
 from hindsight_api.engine.response_models import MentalModelTrigger, ReflectDefaultOptions
 from hindsight_api.engine.schema import fq_table
 from hindsight_api.extensions.tenant import TenantExtension
@@ -422,7 +423,7 @@ class ConfigResolver:
                         f"""
                         SELECT config FROM {fq_table("banks")} WHERE bank_id = $1
                         """,
-                        bank_id,
+                        text_param(conn, bank_id),
                     )
                 # Wrapped in a dict because the cache stores dicts; `{}` means "no row, or no
                 # config", which is also what this function returns for that case anyway.
@@ -476,7 +477,7 @@ class ConfigResolver:
                     f"""
                     SELECT bank_id, config FROM {fq_table("banks")} WHERE bank_id = ANY($1)
                     """,
-                    bank_ids,
+                    [text_param(conn, bank_id) for bank_id in bank_ids],
                 )
                 for row in rows:
                     overrides = self._active_bank_overrides(row["bank_id"], row["config"])
@@ -712,7 +713,7 @@ class ConfigResolver:
                 f"""
                 SELECT config FROM {fq_table("banks")} WHERE bank_id = $1 FOR UPDATE
                 """,
-                bank_id,
+                text_param(conn, bank_id),
             )
             if row is None:
                 raise BankConfigPersistenceConflictError(bank_id)
@@ -735,7 +736,7 @@ class ConfigResolver:
                 WHERE bank_id = $2
                 """,
                 json.dumps(validated.updates),
-                bank_id,
+                text_param(conn, bank_id),
             )
 
         # The config column just changed; the next read must not serve the entry loaded before it.
@@ -765,7 +766,7 @@ class ConfigResolver:
                     updated_at = now()
                 WHERE bank_id = $1
                 """,
-                bank_id,
+                text_param(conn, bank_id),
             )
 
         # The config column just changed; the next read must not serve the entry loaded before it.

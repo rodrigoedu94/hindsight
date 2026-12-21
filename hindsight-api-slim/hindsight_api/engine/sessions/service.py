@@ -44,6 +44,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import TYPE_CHECKING, Any, get_args
 
 from pydantic import BaseModel, TypeAdapter
@@ -84,6 +85,13 @@ from .models import (
     TraceMemory,
     TraceStep,
     Verdict,
+)
+from .saving import (
+    SaveItemContext,
+    build_save_retain_item,
+    is_batch_document_id,
+    is_session_memory,
+    resolve_save_target,
 )
 from .turns import PostgresTurnStore, RoutedTurnStore, TurnSearch, TurnStore
 from .watch import RepeatReason
@@ -215,7 +223,7 @@ _ACTION_TARGET_CAP = 100
 def _text_of(content: str | list[ContentPart] | None) -> str:
     if isinstance(content, list):
         content = "\n".join(p.text for p in content if p.type == "text" and p.text)
-    return (content or "")[:MAX_EVENT_TEXT]
+    return content or ""
 
 
 def _arguments(raw: str | dict[str, Any]) -> dict[str, Any]:
@@ -231,7 +239,7 @@ def _arguments(raw: str | dict[str, Any]) -> dict[str, Any]:
 
 def _events_of(m: SessionMessage) -> list[W.Event]:
     """A message as the watcher reads it: what was said, each tool call, each tool result."""
-    text = _text_of(m.content)
+    text = _text_of(m.content)[:MAX_EVENT_TEXT]
     if m.role == "tool":
         return [
             W.Event(kind="tool_result", role="tool", call_id=m.tool_call_id or "", text=text, is_error=bool(m.is_error))
@@ -273,6 +281,8 @@ async def _validate_session_ids(conn: Any, session_id: str, document_id: str) ->
 
 async def _session_insert_ids(conn: Any, session_id: str, opts: SessionOptions | None) -> tuple[str, str]:
     document_id = opts.document_id if opts and opts.document_id else default_document_id(session_id)
+    if is_batch_document_id(document_id):
+        raise OperationValidationError("document_id is reserved for an internal session batch", status_code=422)
     await _validate_session_ids(conn, session_id, document_id)
     return _lit(conn, session_id), _lit(conn, document_id)
 
@@ -380,6 +390,12 @@ def _without_note_lines(text: str) -> str:
     if "Hindsight" not in text:
         return text
     return "\n".join(line for line in text.split("\n") if not (CREDIT_RE.search(line) or DISMISS_RE.search(line)))
+
+
+def _merge_feedback(feedback: dict[int, ThoughtFeedback], text: str) -> None:
+    for number, verdict in thought_feedback(text).items():
+        if number not in feedback or verdict.verdict == "used":
+            feedback[number] = verdict
 
 
 def _turn_of(m: SessionMessage, seq: int, at: datetime) -> SessionTurn | None:
@@ -736,14 +752,13 @@ class SessionService:
                 if (turn := _turn_of(m, last_seq + 1, at)) is not None:
                     last_seq += 1
                     turns.append(turn)
-                for raw_event in _events_of(m):
-                    event = W.Event.model_validate(sanitize_value(raw_event.model_dump()))
-                    if settings.thoughts and (step := W.step_of(event)) is not None:
-                        passed += W.read_step(state, step, seq=last_seq, at=at.isoformat())
-                    if event.kind == "message" and event.role == "assistant":
-                        for n, fb in thought_feedback(event.text).items():
-                            if n not in feedback or fb.verdict == "used":
-                                feedback[n] = fb
+                    if turn.role == "assistant" and turn.content:
+                        _merge_feedback(feedback, turn.content)
+                if settings.thoughts:
+                    for raw_event in _events_of(m):
+                        event = W.Event.model_validate(sanitize_value(raw_event.model_dump()))
+                        if (step := W.step_of(event)) is not None:
+                            passed += W.read_step(state, step, seq=last_seq, at=at.isoformat())
             await self.turns.append(conn, bank_id, session_id, turns, index_tool_output=settings.index_tool_output)
             if settings.thoughts and request.state is not None and request.state.files is not None:
                 W.read_files(state, request.state.files)
@@ -1383,16 +1398,9 @@ class SessionService:
                 )
             if not own:
                 return False
+            get_unit = partial(self._engine.get_memory_unit, bank_id, request_context=rc)
             for mid in memory_ids:
-                unit = await self._engine.get_memory_unit(bank_id, mid, request_context=rc)
-                if not unit:
-                    continue
-                sources = unit.get("source_memory_ids") or []
-                docs = {unit.get("document_id")} if not sources else set()
-                for sid in sources:
-                    src = await self._engine.get_memory_unit(bank_id, sid, request_context=rc)
-                    docs.add((src or {}).get("document_id"))
-                if docs == {own}:
+                if await is_session_memory(mid, get_unit, session_id, own):
                     return True
         except Exception as e:  # unknown: the note stands
             logger.warning(f"session own-source check failed for {bank_id}: {e}")
@@ -1490,7 +1498,7 @@ class SessionService:
         Three steps, each safe to repeat. (1) Under the session lock, plan the save: the last turn it
         covers and the retain operation id it will use, stored in ``save_plan``. A plan already there
         (an earlier attempt that died) is reused as is. (2) Read those turns from the turn store and
-        submit the retain as an append to the document, with that operation id: the server turns a
+        submit the retain for the planned document with that operation id: the server turns a
         resubmission of a known id into a no-op, so a retried save never writes a turn twice. (3) Move
         ``saved_seq`` past them and clear the plan; with ``drop_saved_turns``, delete them from the
         store. The delete comes last: a save that dies before it still has its turns to resubmit.
@@ -1539,26 +1547,25 @@ class SessionService:
         turns = await self.turns.read(
             bank_id, session_id, from_seq=saved_seq + 1, to_seq=plan.to_seq, limit=SAVE_MAX_TURNS
         )
-        document_id: str = row["document_id"]
-        lines = _document_lines(turns, document_id, first=saved_seq == 0)
+        store_document_text = (await self._engine._config_resolver.resolve_full_config(bank_id, rc)).store_document_text
+        target = resolve_save_target(
+            row["document_id"],
+            saved_seq=saved_seq,
+            operation_id=plan.operation_id,
+            store_document_text=store_document_text,
+        )
+        lines = _document_lines(turns, target.document_id, first=target.include_header)
         if lines:
-            item: dict[str, Any] = {
-                "content": "\n".join(json.dumps(t.model_dump(), ensure_ascii=False) for t in lines),
-                "context": settings.context or DEFAULT_SAVE_CONTEXT,
-                "document_id": document_id,
-                # The conversation's own time, under the key retain reads (`event_date`; `timestamp` is only the
-                # HTTP field's name, renamed in api/http.py). This used to send "timestamp": the session row's
-                # created_at, which nothing read, so every save was dated now: a replayed or imported conversation
-                # had "last year" resolved against today (LoCoMo: 2023 chats, a 2022 painting stored as 2025).
-                "event_date": lines[0].timestamp,
-                "update_mode": "append",
-                # The session's own metadata, as the client set it, plus which session wrote it.
-                "metadata": {**{k: str(v) for k, v in metadata.items()}, "session_id": session_id},
-            }
-            if settings.tags:
-                item["tags"] = settings.tags
-            if settings.observation_scopes is not None:
-                item["observation_scopes"] = settings.observation_scopes
+            item = build_save_retain_item(
+                target,
+                lines,
+                SaveItemContext(
+                    session_id=session_id,
+                    settings=settings,
+                    metadata=metadata,
+                    default_context=DEFAULT_SAVE_CONTEXT,
+                ),
+            )
             await self._engine.submit_async_retain(
                 bank_id,
                 [item],

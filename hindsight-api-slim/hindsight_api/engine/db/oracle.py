@@ -370,6 +370,20 @@ def _is_uuid_column(col: str) -> bool:
     return col in _UUID_COL_EXACT or any(col.endswith(s) for s in _UUID_COL_SUFFIXES)
 
 
+def _decode_oracle_value(col: str, val: Any) -> Any:
+    """The thin driver reads an empty, non-null chunk CLOB as None."""
+    if val is None:
+        return "" if col == "chunk_text" else None
+    if isinstance(val, bytes) and len(val) == 16 and _is_uuid_column(col):
+        return _uuid_mod.UUID(bytes=val)
+    if isinstance(val, str) and col in _JSON_COL_NAMES:
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val
+    return ensure_utc_datetime(val)
+
+
 def _convert_row_from_oracle(columns: list[str], row: tuple) -> tuple:
     """Convert Oracle result row values back to Python-friendly types.
 
@@ -377,22 +391,7 @@ def _convert_row_from_oracle(columns: list[str], row: tuple) -> tuple:
     representation into Python objects so that Pydantic models and engine code
     receive the same types as asyncpg provides for PG jsonb columns.
     """
-    result = []
-    for i, val in enumerate(row):
-        col = columns[i] if i < len(columns) else ""
-        if isinstance(val, bytes) and len(val) == 16:
-            if _is_uuid_column(col):
-                try:
-                    val = _uuid_mod.UUID(bytes=val)
-                except Exception:
-                    pass
-        elif isinstance(val, str) and col in _JSON_COL_NAMES:
-            try:
-                val = json.loads(val)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        result.append(ensure_utc_datetime(val))
-    return tuple(result)
+    return tuple(_decode_oracle_value(columns[i] if i < len(columns) else "", val) for i, val in enumerate(row))
 
 
 # ---------------------------------------------------------------------------
