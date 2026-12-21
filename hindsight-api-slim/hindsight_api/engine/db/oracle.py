@@ -370,12 +370,18 @@ def _is_uuid_column(col: str) -> bool:
     return col in _UUID_COL_EXACT or any(col.endswith(s) for s in _UUID_COL_SUFFIXES)
 
 
+def _decode_oracle_raw(col: str, val: bytes) -> bytes | _uuid_mod.UUID:
+    if len(val) == 16 and _is_uuid_column(col):
+        return _uuid_mod.UUID(bytes=val)
+    return val
+
+
 def _decode_oracle_value(col: str, val: Any) -> Any:
     """The thin driver reads an empty, non-null chunk CLOB as None."""
     if val is None:
         return "" if col == "chunk_text" else None
-    if isinstance(val, bytes) and len(val) == 16 and _is_uuid_column(col):
-        return _uuid_mod.UUID(bytes=val)
+    if isinstance(val, bytes):
+        return _decode_oracle_raw(col, val)
     if isinstance(val, str) and col in _JSON_COL_NAMES:
         try:
             return json.loads(val)
@@ -901,7 +907,11 @@ def _resolve_drcp_cclass(dsn: str, query_params: dict[str, list[str]]) -> str | 
     if not _is_drcp_dsn(dsn):
         return None
     explicit = query_params.get("cclass", [""])[0].strip()
-    return explicit or os.environ.get("HINDSIGHT_API_ORACLE_DRCP_CCLASS", "HINDSIGHT").strip() or None
+    if explicit:
+        return explicit
+    from ...config import oracle_drcp_cclass_from_env
+
+    return oracle_drcp_cclass_from_env()
 
 
 def _is_drcp_dsn(dsn: str) -> bool:

@@ -262,3 +262,11 @@ def test_empty_chunk_lob_reads_as_empty_text_without_changing_nullable_documents
     fields = ["chunk_text", "original_text", "metadata", "content"]
     assert _convert_row_from_oracle(fields, (None, None, None, None)) == ("", None, None, None)
     assert _convert_row_from_oracle(["chunk_text"], ("正文",)) == ("正文",)
+
+
+def test_raw_uuid_decoding_requires_both_column_and_width() -> None:
+    uid = uuid.UUID(_UUID_ENTITY)
+    raw = uid.bytes
+    columns = ["id", "internal_id", "content", "id", "metadata"]
+    values = (raw, raw, raw, raw[:-1], '{"ok": true}')
+    assert _convert_row_from_oracle(columns, values) == (uid, uid, raw, raw[:-1], {"ok": True})

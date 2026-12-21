@@ -545,6 +545,102 @@ function unsafeRedirect(from: URL, to: URL): boolean {
   return to.hostname !== from.hostname || (from.protocol === "https:" && to.protocol !== "https:");
 }
 
+interface RedirectState {
+  target: string;
+  method: string;
+  body: RequestInit["body"];
+  crossOrigin: boolean;
+  bodyDropped: boolean;
+}
+
+interface RedirectResult {
+  response: Response;
+  offHost?: URL;
+}
+
+interface FetchAttemptCtx {
+  dispatcher?: unknown;
+  bunTimeout: { timeout?: false };
+  fromCommands: Record<string, string>;
+}
+
+function buildBunTimeout(init: RequestInit): { timeout?: false } {
+  // Bun has its own 300s socket-idle timeout below fetch and ignores undici dispatchers (#6431).
+  if (init.signal && "Bun" in globalThis) return { timeout: false as const };
+  return {};
+}
+
+function stripHopHeaders(
+  headers: Record<string, string>,
+  state: RedirectState
+): Record<string, string> {
+  for (const key of Object.keys(headers)) {
+    const name = key.toLowerCase();
+    const dropCrossOrigin = state.crossOrigin && CROSS_ORIGIN_DROPPED.has(name);
+    const dropBody = state.bodyDropped && BODY_HEADERS.has(name);
+    if (dropCrossOrigin || dropBody) delete headers[key];
+  }
+  return headers;
+}
+
+function blockedFollowedRedirect(response: Response, from: URL): URL | undefined {
+  // Hosts whose fetch ignores `redirect: "manual"` already followed it (#7286).
+  if (!response.redirected) return undefined;
+  const finalUrl = new URL(response.url);
+  return unsafeRedirect(from, finalUrl) ? finalUrl : undefined;
+}
+
+function inspectLocationRedirect(
+  response: Response,
+  from: URL
+): { next?: URL; blocked?: URL } {
+  const location = REDIRECT_STATUSES.has(response.status)
+    ? response.headers.get("location")
+    : null;
+  if (!location) return {};
+  const next = new URL(location, from);
+  return unsafeRedirect(from, next) ? { blocked: next } : { next };
+}
+
+function shouldDropBodyOnRedirect(status: number, method: string): boolean {
+  if (status === 303) return method !== "GET" && method !== "HEAD";
+  return status <= 302 && method === "POST";
+}
+
+function advanceRedirectState(
+  state: RedirectState,
+  status: number,
+  from: URL,
+  next: URL
+): RedirectState {
+  const dropBody = shouldDropBodyOnRedirect(status, state.method);
+  return {
+    target: next.href,
+    method: dropBody ? "GET" : state.method,
+    body: dropBody ? undefined : state.body,
+    bodyDropped: state.bodyDropped || dropBody,
+    crossOrigin: state.crossOrigin || next.origin !== from.origin,
+  };
+}
+
+function shouldRetryAuth(status: number, offHost?: URL): boolean {
+  return status === 401 || status === 403 || offHost !== undefined;
+}
+
+function buildRedirectError(method: string, url: string, offHost: URL, host: string): Error {
+  const why =
+    offHost.hostname === host
+      ? "plain http, refused so the credentials are not sent unencrypted. Use the https URL " +
+        "as apiUrl in ~/.hindsight/coding-agent.json"
+      : "most likely an auth proxy (e.g. Cloudflare Access) sending an expired or missing " +
+        "credential to its login page. Check apiHeaders / apiHeadersCommand in " +
+        "~/.hindsight/coding-agent.json";
+  return new Error(
+    `${method} ${url.split("?")[0]} was redirected to ${offHost.origin} ` +
+      `and never reached Hindsight — ${why}`
+  );
+}
+
 /** The statuses fetch itself follows (Fetch spec "redirect status"). */
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 /** Same-host redirects followed per request before giving up; fetch's own cap is 20. */
@@ -649,6 +745,69 @@ export class HindsightClient {
     return true;
   }
 
+  private async sendHop(
+    state: RedirectState,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<Response> {
+    const headers = stripHopHeaders(this.headers(ctx.fromCommands), state);
+    return fetch(state.target, {
+      ...init,
+      method: state.method,
+      body: state.body,
+      headers,
+      redirect: "manual",
+      ...ctx.bunTimeout,
+      ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
+    } as RequestInit);
+  }
+
+  private async sendWithRedirects(
+    url: string,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<RedirectResult> {
+    const initialMethod = init.method ?? "GET";
+    let state: RedirectState = {
+      target: url,
+      method: initialMethod,
+      body: init.body,
+      crossOrigin: false,
+      bodyDropped: false,
+    };
+    for (let hops = 0; ; hops++) {
+      const response = await this.sendHop(state, init, ctx);
+      const from = new URL(state.target);
+      const followed = blockedFollowedRedirect(response, from);
+      if (followed) return { response, offHost: followed };
+      const redirect = inspectLocationRedirect(response, from);
+      if (redirect.blocked) return { response, offHost: redirect.blocked };
+      if (!redirect.next) return { response };
+      await response.body?.cancel();
+      if (hops === MAX_REDIRECTS) {
+        throw new Error(
+          `${initialMethod} ${url.split("?")[0]} redirected more than ${MAX_REDIRECTS} times`
+        );
+      }
+      state = advanceRedirectState(state, response.status, from, redirect.next);
+    }
+  }
+
+  private async replayIfCredentialsChanged(
+    result: RedirectResult,
+    url: string,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<RedirectResult> {
+    const tokenChanged = this.refreshToken();
+    const fresh = (await this.headersProvider?.(true)) ?? {};
+    const headersChanged = JSON.stringify(fresh) !== JSON.stringify(ctx.fromCommands);
+    if (!tokenChanged && !headersChanged) return result;
+    ctx.fromCommands = fresh;
+    await result.response.body?.cancel();
+    return this.sendWithRedirects(url, init, ctx);
+  }
+
   /**
    * The ONE place a request is signed. Every fetch goes through it — the generic `req`, the drain
    * poll and `reflect` — because a 401 recovery wired into only one of them leaves the others
@@ -674,114 +833,27 @@ export class HindsightClient {
     init: RequestInit,
     timeoutMs?: number
   ): Promise<Response> {
-    // Only a request with its own deadline drops undici's timeouts; the drain poll has none.
-    const dispatcher = init.signal ? signalOnlyDispatcher(timeoutMs) : undefined;
-    // Bun has its own 300s socket-idle timeout below fetch, and ignores the undici dispatcher, so
-    // a reflect configured above 300s still died there under opencode (#6431). A request with an
-    // AbortSignal already has the caller's deadline, so disable that lower timeout just as the
-    // dispatcher does for undici; the signal still aborts on time. `timeout` is a Bun RequestInit
-    // extension; other runtimes ignore the extra field.
-    const bunTimeout = init.signal && "Bun" in globalThis ? { timeout: false as const } : {};
-    let fromCommands = (await this.headersProvider?.(false)) ?? {};
-    // Compared by hostname so an http -> https upgrade (port 80 -> 443) still counts as the same
-    // server. Set by send() when it stopped at a redirect to another host, or at an https -> http
-    // downgrade: fetch followed that one, sending `apiHeaders` in clear text.
-    const host = new URL(url).hostname;
-    let offHost: URL | undefined;
-    const send = async (): Promise<Response> => {
-      offHost = undefined;
-      let target = url;
-      let method = init.method ?? "GET";
-      let body = init.body;
-      // fetch's header rules once a hop changes origin (another port or scheme on the same
-      // hostname) or drops the body: those headers stay behind for the rest of the chain.
-      let crossOrigin = false;
-      let bodyDropped = false;
-      for (let hops = 0; ; hops++) {
-        const headers = this.headers(fromCommands);
-        for (const k of Object.keys(headers)) {
-          const name = k.toLowerCase();
-          if (
-            (crossOrigin && CROSS_ORIGIN_DROPPED.has(name)) ||
-            (bodyDropped && BODY_HEADERS.has(name))
-          )
-            delete headers[k];
-        }
-        const r = await fetch(target, {
-          ...init,
-          method,
-          body,
-          headers,
-          redirect: "manual",
-          ...bunTimeout,
-          ...(dispatcher ? { dispatcher } : {}),
-        } as RequestInit);
-        // A host whose own fetch ignores `redirect: "manual"` (DSH runs plugins on its own) has
-        // already followed it: at least still refuse another host's answer or a plain-http
-        // downgrade as Hindsight's (#7286).
-        const from = new URL(target);
-        const redirected = r.redirected && new URL(r.url);
-        if (redirected && unsafeRedirect(from, redirected)) {
-          offHost = redirected;
-          return r;
-        }
-        const location = REDIRECT_STATUSES.has(r.status) ? r.headers.get("location") : null;
-        if (!location) return r;
-        const next = new URL(location, from);
-        if (unsafeRedirect(from, next)) {
-          offHost = next;
-          return r;
-        }
-        await r.body?.cancel();
-        if (hops === MAX_REDIRECTS)
-          throw new Error(
-            `${init.method ?? "GET"} ${url.split("?")[0]} redirected more than ${MAX_REDIRECTS} times`
-          );
-        // fetch's rules: 303 turns anything but GET/HEAD into a bodiless GET, 301/302 do so for POST
-        // only, 307/308 replay the method and body as they were.
-        if (
-          r.status === 303
-            ? method !== "GET" && method !== "HEAD"
-            : r.status <= 302 && method === "POST"
-        ) {
-          method = "GET";
-          body = undefined;
-          bodyDropped = true;
-        }
-        if (next.origin !== from.origin) crossOrigin = true;
-        target = next.href;
-      }
+    const ctx: FetchAttemptCtx = {
+      dispatcher: init.signal ? signalOnlyDispatcher(timeoutMs) : undefined,
+      bunTimeout: buildBunTimeout(init),
+      fromCommands: (await this.headersProvider?.(false)) ?? {},
     };
-    let r = await send();
-    // 403 too, not only 401: an auth proxy rejects a stale header with 403. The cost on a real
-    // permission 403 is one re-run of the header command (cached otherwise) and no retry, since
-    // nothing changed.
-    if (r.status === 401 || r.status === 403 || offHost) {
-      const tokenChanged = this.refreshToken();
-      const fresh = (await this.headersProvider?.(true)) ?? {};
-      const headersChanged = JSON.stringify(fresh) !== JSON.stringify(fromCommands);
-      if (tokenChanged || headersChanged) {
-        fromCommands = fresh;
-        await r.body?.cancel(); // free the connection; the retry replaces this answer
-        r = await send();
-      }
+    const host = new URL(url).hostname;
+    let result = await this.sendWithRedirects(url, init, ctx);
+    // 403 too, not only 401: auth proxies reject stale headers with 403.
+    if (shouldRetryAuth(result.response.status, result.offHost)) {
+      result = await this.replayIfCredentialsChanged(result, url, init, ctx);
     }
-    if (offHost) {
-      await r.body?.cancel();
-      // Only a downgrade stops on the API's own hostname.
-      const why =
-        offHost.hostname === host
-          ? "plain http, refused so the credentials are not sent unencrypted. Use the https URL " +
-            "as apiUrl in ~/.hindsight/coding-agent.json"
-          : "most likely an auth proxy (e.g. Cloudflare Access) sending an expired or missing " +
-            "credential to its login page. Check apiHeaders / apiHeadersCommand in " +
-            "~/.hindsight/coding-agent.json";
-      throw new Error(
-        `${init.method ?? "GET"} ${url.split("?")[0]} was redirected to ${offHost.origin} ` +
-          `and never reached Hindsight — ${why}`
+    if (result.offHost) {
+      await result.response.body?.cancel();
+      throw buildRedirectError(
+        init.method ?? "GET",
+        url,
+        result.offHost,
+        host
       );
     }
-    return r;
+    return result.response;
   }
 
   /** A 401 with no `Authorization` header is a different failure from a rejected key, and the

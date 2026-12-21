@@ -13,7 +13,7 @@
  * conversation back itself (core/retain-hook.ts), and there is no live session.
  */
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { messageParts } from "./session-boundaries";
 import { writeFileAtomic } from "./session-cache";
@@ -94,16 +94,28 @@ export interface SessionSyncState {
    *  repo's bank, where it is a new session: its options go again, or it starts there with live off
    *  and no harness (seen in beta: sessions that cd'd between repos had 0 checks in the second). */
   bank?: string;
+  /** Hashed session id, endpoint and account owning this state file (collision and auth isolation). */
+  session?: string;
+  endpoint?: string;
+  account?: string;
   /** The server has no sessions: no live session, and the plugin writes the conversation back itself. */
   unsupported: boolean;
   /** Prompts the prompt hook already sent, by hash, so the transcript's copy is not sent again. */
   prompts: string[];
+  /** Recent prompt event ids already confirmed, so a replayed hook does not resend or double-count. */
+  promptIds?: string[];
   /** Final replies the Stop hook already sent, by hash, likewise. */
   replies: string[];
   /** Recent acknowledged Stop events, independent of a moving transcript cursor. */
   stops?: string[];
+  /** Distinct user turns observed so far, distinguishing identical replies with or without transcript growth. */
+  turn?: number;
+  /** Last assistant reply already sent from the transcript in the current turn. */
+  lastReply?: { turn: number; replyHash: string };
   /** One unconfirmed append containing a reply that the transcript did not yet have. */
   pendingStop?: PendingStop;
+  /** No prompt text on disk. A later transcript copy reuses the id sent by the hook. */
+  pendingPrompts?: PendingPrompt[];
   claudeTools?: PendingClaudeTools;
   codexCommands?: PendingCodexCommands;
   codexFailed?: string[];
@@ -112,11 +124,31 @@ export interface SessionSyncState {
   codexMirror?: { response: boolean; key: string };
 }
 
-interface PendingStop {
+export interface SessionScopeInput {
+  sessionId: string;
+  bankId?: string;
+  endpoint?: string;
+  account?: string;
+}
+
+interface SessionScope {
+  session: string;
+  bank?: string;
+  endpoint?: string;
+  account?: string;
+}
+
+interface PendingPrompt extends Partial<SessionScope> {
+  id: string;
+  promptHash: string;
+  offset: number;
+  eventId?: string;
+}
+
+interface PendingStop extends Partial<SessionScope> {
   id: string;
   replyHash: string;
   eventId?: string;
-  endpoint?: string;
   stagedAt: number;
 }
 
@@ -131,9 +163,64 @@ export const emptySyncState = (): SessionSyncState => ({
 });
 
 const hash = (s: string): string => createHash("sha1").update(s).digest("hex");
+const secretHash = (s: string): string => createHash("sha256").update(s).digest("hex");
 /** A prompt or reply as both its hook and the transcript see it: a hook gets it trimmed, the
  *  transcript keeps its newline. */
 const textHash = (s: string): string => hash(s.trim());
+
+const buildScope = (input: SessionScopeInput): SessionScope => ({
+  session: secretHash(input.sessionId),
+  bank: input.bankId,
+  endpoint: input.endpoint === undefined ? undefined : secretHash(input.endpoint),
+  account: input.account === undefined ? undefined : secretHash(input.account),
+});
+
+const sameScope = (a: Partial<SessionScope>, b: SessionScope): boolean =>
+  a.session === b.session &&
+  a.bank === b.bank &&
+  a.endpoint === b.endpoint &&
+  a.account === b.account;
+
+function isLegacyScope(state: SessionSyncState): boolean {
+  if (state.session !== undefined) return false;
+  if (state.account !== undefined) return false;
+  return state.endpoint === undefined;
+}
+
+function isScopeUnsupported(state: SessionSyncState, scope: SessionScope): boolean {
+  if (!state.unsupported) return false;
+  if (isLegacyScope(state)) return state.bank === undefined || state.bank === scope.bank;
+  return sameScope(state, scope);
+}
+
+function rememberPromptId(state: SessionSyncState, id: string): void {
+  const ids = state.promptIds ?? [];
+  if (!ids.includes(id)) state.promptIds = [...ids, id].slice(-20);
+}
+
+const syntheticStopId = (replyHash: string, turn: number): string =>
+  `reply:${replyHash.slice(0, 16)}:${turn}`;
+
+function rememberStop(state: SessionSyncState, key: string): void {
+  const stops = state.stops ?? [];
+  if (!stops.includes(key)) state.stops = [...stops, key].slice(-20);
+}
+
+function resolveStateFile(
+  dir: string,
+  scope: SessionScope
+): { stateFile: string; state: SessionSyncState } {
+  const legacyFile = join(dir, "session.json");
+  if (!existsSync(legacyFile)) return { stateFile: legacyFile, state: emptySyncState() };
+  const legacy = loadState(legacyFile);
+  const matchesLegacy =
+    (legacy.session === undefined && legacy.account === undefined) ||
+    (legacy.session === scope.session && legacy.account === scope.account);
+  if (matchesLegacy) return { stateFile: legacyFile, state: legacy };
+  const scopeId = secretHash(JSON.stringify([scope.session, scope.account ?? null]));
+  const scopedFile = join(dir, "scopes", `${scopeId}.json`);
+  return { stateFile: scopedFile, state: loadState(scopedFile) };
+}
 
 function saveState(file: string, state: SessionSyncState): void {
   writeFileAtomic(file, JSON.stringify(state));
@@ -158,8 +245,10 @@ function loadState(file: string): SessionSyncState {
 }
 
 /** Whether this session already found the server without sessions (read without the lock). */
-export function sessionsUnsupported(dir: string): boolean {
-  return loadState(join(dir, "session.json")).unsupported;
+export function sessionsUnsupported(dir: string, scope?: SessionScopeInput): boolean {
+  if (!scope) return loadState(join(dir, "session.json")).unsupported;
+  const target = buildScope(scope);
+  return isScopeUnsupported(resolveStateFile(dir, target).state, target);
 }
 
 interface TranscriptEvents {
@@ -269,6 +358,10 @@ function transcriptStart(path: string, state: SessionSyncState): number | undefi
   }
   // A shorter file replaced the previous transcript. Its calls cannot answer the old ones.
   state.offset = 0;
+  delete state.pendingPrompts;
+  delete state.promptIds;
+  delete state.pendingStop;
+  delete state.lastReply;
   delete state.through;
   delete state.codexCommands;
   delete state.codexFailed;
@@ -360,31 +453,105 @@ function stopAppend(
 function confirmStop(state: SessionSyncState, pending: PendingStop): void {
   state.opened = true;
   state.replies = [...state.replies, pending.replyHash].slice(-20);
-  if (pending.eventId) state.stops = [...(state.stops ?? []), pending.eventId].slice(-20);
+  rememberStop(state, pending.eventId ?? pending.id);
   delete state.pendingStop;
 }
 
-function pendingStopText(
-  source: TranscriptSource,
-  state: SessionSyncState,
+function matchesPendingReply(
   pending: PendingStop,
-  reply: string | undefined,
-  eventId: string | undefined
+  stop: { reply?: string; eventId?: string }
+): boolean {
+  if (!stop.reply) return false;
+  if (pending.eventId !== stop.eventId) return false;
+  return textHash(stop.reply) === pending.replyHash;
+}
+
+function matchingAssistantContent(
+  messages: SessionMessage[],
+  replyHash: string
 ): string | undefined {
-  if (reply && pending.eventId === eventId && textHash(reply) === pending.replyHash) return reply;
+  for (const message of messages) {
+    if (message.role !== "assistant" || message.content === undefined) continue;
+    if (textHash(message.content) === replyHash) return message.content.trim();
+  }
+  return undefined;
+}
+
+function pendingStopText(args: {
+  source: TranscriptSource;
+  state: SessionSyncState;
+  pending: PendingStop;
+  reply?: string;
+  eventId?: string;
+}): string | undefined {
+  if (args.reply && matchesPendingReply(args.pending, args)) return args.reply;
   // The content is already in the transcript or still with the detached Stop. Never persist a
   // second copy of the conversation solely to handle a lost response.
-  const read = readNew(source, structuredClone(state));
-  const own = ownSessionLines(read.lines, source.sessionId);
-  return own
-    .flatMap((line) => line.events)
-    .find(
-      (m) =>
-        m.role === "assistant" &&
-        m.content !== undefined &&
-        textHash(m.content) === pending.replyHash
-    )
-    ?.content?.trim();
+  const read = readNew(args.source, structuredClone(args.state));
+  const own = ownSessionLines(read.lines, args.source.sessionId);
+  return matchingAssistantContent(
+    own.flatMap((line) => line.events),
+    args.pending.replyHash
+  );
+}
+
+function resetTransportState(state: SessionSyncState): void {
+  state.opened = false;
+  state.ack = 0;
+  state.filesHash = "";
+  state.prompts = [];
+  state.replies = [];
+  delete state.pendingPrompts;
+  delete state.promptIds;
+  delete state.stops;
+  delete state.pendingStop;
+  delete state.lastReply;
+}
+
+function applyScopeTransition(state: SessionSyncState, scope: SessionScope): void {
+  if (scope.bank && state.bank !== scope.bank) {
+    // Only what happens from here on goes to the new bank: the offset stays, so the transcript
+    // already sent is not sent (and saved, and paid for) a second time.
+    if (state.bank) {
+      resetTransportState(state);
+      delete state.codexMirror;
+      delete state.codexResults;
+      delete state.codexCommands;
+      delete state.codexFailed;
+      delete state.claudeTools;
+    }
+    state.bank = scope.bank;
+  }
+  if (state.endpoint !== undefined && state.endpoint !== scope.endpoint) {
+    resetTransportState(state);
+  }
+  state.session = scope.session;
+  state.endpoint = scope.endpoint;
+  state.account = scope.account;
+}
+
+function isReplayedStop(args: {
+  stopKey?: string;
+  stops?: string[];
+  replayedReply?: string;
+  replyHash?: string;
+  hasNewTurn: boolean;
+}): boolean {
+  if (args.stopKey && args.stops?.includes(args.stopKey)) return true;
+  if (args.hasNewTurn || !args.replyHash) return false;
+  return args.replayedReply === args.replyHash;
+}
+
+function replyAlreadyInTranscript(args: {
+  turn: TranscriptTurn;
+  state: SessionSyncState;
+  replyHash?: string;
+  stopId?: string;
+}): boolean {
+  if (args.turn.hasReply) return true;
+  if (args.stopId || !args.replyHash) return false;
+  const last = args.state.lastReply;
+  return last?.turn === (args.state.turn ?? 0) && last.replyHash === args.replyHash;
 }
 
 function sentByHook(message: SessionMessage, state: SessionSyncState): boolean {
@@ -396,6 +563,126 @@ function sentByHook(message: SessionMessage, state: SessionSyncState): boolean {
   if (index < 0) return false;
   seen.splice(index, 1);
   return true;
+}
+
+function claimPrompt(
+  state: SessionSyncState,
+  scope: SessionScope,
+  at: number,
+  message: SessionMessage
+) {
+  if (!state.pendingPrompts?.length || message.content === undefined) return;
+  const promptHash = textHash(message.content);
+  const index = state.pendingPrompts.findIndex(
+    (p) => sameScope(p, scope) && p.offset <= at && p.promptHash === promptHash
+  );
+  if (index < 0) return;
+  const [pending] = state.pendingPrompts.splice(index, 1);
+  if (!state.pendingPrompts.length) delete state.pendingPrompts;
+  message.id = pending.id;
+  message.content = message.content.trim();
+  rememberPromptId(state, pending.id);
+  return pending;
+}
+
+interface TranscriptTurn {
+  scope: SessionScope;
+  hasUser: boolean;
+  hasReply: boolean;
+  lastPrompt?: PendingPrompt;
+  replyHash?: string;
+}
+
+function recordAssistantReply(
+  turn: TranscriptTurn,
+  state: SessionSyncState,
+  message: SessionMessage
+): void {
+  const contentHash = textHash(message.content ?? "");
+  turn.hasReply ||= turn.replyHash !== undefined && contentHash === turn.replyHash;
+  if (message.tool_calls?.length) delete state.lastReply;
+  else state.lastReply = { turn: state.turn ?? 0, replyHash: contentHash };
+  delete turn.lastPrompt;
+}
+
+function keepTranscriptMessage(
+  turn: TranscriptTurn,
+  state: SessionSyncState,
+  at: number,
+  message: SessionMessage
+): boolean {
+  if (message.content === undefined) {
+    if (message.tool_calls?.length) delete state.lastReply;
+    return true;
+  }
+  // Even a prompt already sent by the hook starts a new turn. A matching
+  // answer in the preceding turn cannot acknowledge this turn's Stop.
+  const user = message.role === "user";
+  if (user) {
+    turn.hasUser = true;
+    turn.hasReply = false;
+    delete turn.lastPrompt;
+  }
+  if (sentByHook(message, state)) return false;
+  if (user) {
+    state.turn = (state.turn ?? 0) + 1;
+    delete state.lastReply;
+    turn.lastPrompt = claimPrompt(state, turn.scope, at, message);
+  }
+  if (message.role === "assistant") recordAssistantReply(turn, state, message);
+  return true;
+}
+
+function reconcileTranscript(
+  lines: TranscriptEvents[],
+  state: SessionSyncState,
+  scope: SessionScope,
+  replyHash?: string
+) {
+  const turn: TranscriptTurn = { scope, hasUser: false, hasReply: false, replyHash };
+  for (const line of lines) {
+    line.events = line.events.filter((m) => keepTranscriptMessage(turn, state, line.at, m));
+  }
+  return turn;
+}
+
+type PromptSource = SessionScope & { offset: number; eventId?: string };
+
+const matchesClaimedPrompt = (p: PendingPrompt, source: PromptSource, promptHash: string) =>
+  sameScope(p, source) && p.promptHash === promptHash && p.eventId === source.eventId;
+
+function takePendingPrompt(
+  state: SessionSyncState,
+  source: PromptSource,
+  promptHash: string
+): PendingPrompt | undefined {
+  const pending = state.pendingPrompts ?? [];
+  const previous = pending.find(
+    (p) =>
+      matchesClaimedPrompt(p, source, promptHash) &&
+      (source.eventId !== undefined || p.offset === source.offset)
+  );
+  if (!previous) return;
+  state.pendingPrompts = pending.filter((p) => p !== previous);
+  if (!state.pendingPrompts.length) delete state.pendingPrompts;
+  return previous;
+}
+
+function preparePrompt(
+  state: SessionSyncState,
+  content: string,
+  source: PromptSource,
+  lastPrompt?: PendingPrompt
+): PendingPrompt | undefined {
+  if (!content.trim()) return;
+  const promptHash = textHash(content);
+  if (lastPrompt && matchesClaimedPrompt(lastPrompt, source, promptHash)) return;
+  const id = `prompt:${promptHash.slice(0, 16)}:${source.eventId ?? source.offset}`;
+  if (state.promptIds?.includes(id)) return;
+  state.prompts = [...state.prompts, promptHash].slice(-20);
+  const prompt = takePendingPrompt(state, source, promptHash) ?? { ...source, id, promptHash };
+  rememberPromptId(state, prompt.id);
+  return prompt;
 }
 
 function* pendingMessages(lines: TranscriptEvents[], through?: BatchPosition) {
@@ -458,10 +745,12 @@ export async function syncSession(
     bankId?: string;
     /** The transport target, used to scope unconfirmed appends when the config changes. */
     endpoint?: string;
+    /** Opaque account/credential scope on the endpoint; hashed before persisting. */
+    account?: string;
     client: SessionClient;
     /** How the session is set up; built only for the append that opens it. */
     options: () => SessionOptions;
-    prompt?: { text: string };
+    prompt?: { text: string; eventId?: string };
     /** The turn's final reply, from the Stop hook: the transcript may not hold it yet when the turn
      *  ends (Claude Code writes it after Stop runs), and it is the message that credits memory. */
     reply?: string;
@@ -475,7 +764,6 @@ export async function syncSession(
   const none: SyncResult = { notes: [], unsupported: false };
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
-  const stateFile = join(args.dir, "session.json");
   const lock = await sessionLock(lockFile, LOCK_WAIT_MS);
   if (!lock) {
     // Only Stop may carry the final reply. Its caller retries failures in the background.
@@ -483,17 +771,27 @@ export async function syncSession(
     return none;
   }
   try {
-    let state = loadState(stateFile);
-    if (state.unsupported) return { ...none, unsupported: true };
+    const scope = buildScope(args);
+    const resolved = resolveStateFile(args.dir, scope);
+    const stateFile = resolved.stateFile;
+    let state = resolved.state;
+    if (isScopeUnsupported(state, scope)) return { ...none, unsupported: true };
+    if (state.unsupported) state.unsupported = false;
     const notes: SessionThought[] = [];
     let checking = false;
-    const receive = (result: AppendResult) => {
+    const receive = (result: Extract<AppendResult, { supported: true }>) => {
       checking = result.checking === true;
       for (const note of result.thoughts)
         if (note.seq > state.ack && !notes.some((n) => n.seq === note.seq)) notes.push(note);
     };
     const unsupported = (): SyncResult => {
+      state.session = scope.session;
+      state.bank = scope.bank;
+      state.endpoint = scope.endpoint;
+      state.account = scope.account;
       state.unsupported = true;
+      delete state.pendingPrompts;
+      delete state.promptIds;
       delete state.pendingStop;
       saveState(stateFile, state);
       return { ...none, unsupported: true };
@@ -502,11 +800,16 @@ export async function syncSession(
     // A server that saved and dropped a turn keeps only a bounded set of recent ids.
     // Reconcile the unconfirmed reply before sending new transcript messages that could evict it.
     let replayedReply: string | undefined;
-    const endpoint = args.endpoint === undefined ? undefined : hash(args.endpoint);
     const reply = args.turnEnd ? args.reply?.trim() : undefined;
     const pending = state.pendingStop;
-    if (pending && pending.endpoint === endpoint && state.bank === (args.bankId ?? state.bank)) {
-      const content = pendingStopText(args, state, pending, reply, args.stopId);
+    if (pending && sameScope(pending, scope)) {
+      const content = pendingStopText({
+        source: args,
+        state,
+        pending,
+        reply,
+        eventId: args.stopId,
+      });
       if (content) {
         lock.check();
         const result = await args.client.appendSession(
@@ -531,53 +834,42 @@ export async function syncSession(
       delete state.pendingStop;
       saveState(stateFile, state);
     }
-    if (args.bankId && state.bank !== args.bankId) {
-      // Only what happens from here on goes to the new bank: the offset stays, so the transcript
-      // already sent is not sent (and saved, and paid for) a second time.
-      if (state.bank) {
-        state.opened = false;
-        state.ack = 0;
-        state.filesHash = "";
-        delete state.codexMirror;
-        delete state.codexResults;
-        delete state.codexCommands;
-        delete state.codexFailed;
-        delete state.claudeTools;
-      }
-      state.bank = args.bankId;
-    }
+    applyScopeTransition(state, scope);
     // Replaying the read reconstructs pending tools, mirrored events and prompt hashes.
     // Until its last batch, only the confirmed position and the session opening are durable.
+    if (state.pendingPrompts?.length) {
+      const scoped = state.pendingPrompts.filter((p) => sameScope(p, scope));
+      if (scoped.length) state.pendingPrompts = scoped;
+      else delete state.pendingPrompts;
+    }
     const read = readNew(args, state);
     const checkpoint = structuredClone(state);
     const own = sessionLines(read.lines, state, args);
     const replyHash = reply ? textHash(reply) : undefined;
-    for (const line of own) line.events = line.events.filter((m) => !sentByHook(m, state));
+    const turn = reconcileTranscript(own, state, scope, replyHash);
     const messages = own.flatMap((line) => line.events);
-    const inTranscript =
-      replyHash !== undefined &&
-      messages.some(
-        (m) =>
-          m.role === "assistant" && m.content !== undefined && textHash(m.content) === replyHash
-      );
-    const replayedStop = args.stopId
-      ? state.stops?.includes(args.stopId)
-      : replayedReply !== undefined &&
-        replyHash === replayedReply &&
-        !messages.some((m) => m.role === "user");
-    const hooks: SessionMessage[] = [];
-    // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
-    // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
-    const said = replayedStop ? "" : stripInjectedMemory(args.prompt?.text ?? "");
-    if (said.trim()) {
-      const h = textHash(said);
-      state.prompts = [...state.prompts, h].slice(-20);
-      hooks.push({
-        id: `prompt:${h.slice(0, 16)}:${read.offset}`,
-        role: "user",
-        content: said,
-      });
+    const replayedExplicitStop = Boolean(args.stopId && state.stops?.includes(args.stopId));
+    const said = replayedExplicitStop ? "" : stripInjectedMemory(args.prompt?.text ?? "");
+    const prompt = preparePrompt(
+      state,
+      said,
+      { ...scope, offset: read.offset, eventId: args.prompt?.eventId },
+      turn.lastPrompt
+    );
+    if (prompt) {
+      state.turn = (state.turn ?? 0) + 1;
+      delete state.lastReply;
     }
+    const stopKey = args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
+    const replayedStop =
+      replayedExplicitStop ||
+      isReplayedStop({
+        stopKey,
+        stops: state.stops,
+        replayedReply,
+        replyHash,
+        hasNewTurn: turn.hasUser || Boolean(prompt),
+      });
     // The files changed so far ride along whenever any tool just ran and they moved: the server reads
     // them with the agent's work. Any tool, not the ones whose names say edit or shell (until
     // 2026-12-08): a harness names its tools as it likes, and the hash keeps an unchanged list unsent.
@@ -590,12 +882,18 @@ export async function syncSession(
         state.filesHash = h;
       }
     }
+    const alreadyInTranscript = replyAlreadyInTranscript({
+      turn,
+      state,
+      replyHash,
+      stopId: args.stopId,
+    });
     const hookReplyHash =
-      reply && replyHash && !inTranscript && !replayedStop ? replyHash : undefined;
+      reply && replyHash && !alreadyInTranscript && !replayedStop ? replyHash : undefined;
 
     // A synthetic Stop reply gets its own idempotent append, after transcript progress is confirmed.
     // The files and a normal turn end still go with the last transcript append.
-    const hookParts = hooks.flatMap(messageParts);
+    const hookParts = prompt ? messageParts({ id: prompt.id, role: "user", content: said }) : [];
     for (const batch of appendBatches(own, hookParts, state.through, args.sendTools)) {
       lock.check();
       const last = !batch.through;
@@ -615,22 +913,34 @@ export async function syncSession(
         acked_thought: state.ack,
         ...(state.opened ? {} : { session: args.options() }),
       };
+      if (last && prompt) {
+        const other = (checkpoint.pendingPrompts ?? []).filter((p) => p.id !== prompt.id);
+        saveState(stateFile, { ...checkpoint, pendingPrompts: [...other, prompt].slice(-20) });
+      }
       const result = await args.client.appendSession(args.sessionId, append, APPEND_TIMEOUT_MS);
       lock.check();
       if (!result.supported) return unsupported();
       state.opened = true;
-      if (batch.through)
-        saveState(stateFile, { ...checkpoint, opened: true, through: batch.through });
+      if (batch.through) {
+        checkpoint.opened = true;
+        checkpoint.through = batch.through;
+        saveState(stateFile, checkpoint);
+      }
       receive(result);
     }
     // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
     state = confirmedRead(state, read.offset);
+    if (args.turnEnd && !replayedStop && !hookReplyHash && stopKey) {
+      rememberStop(state, stopKey);
+    }
     if (reply && hookReplyHash) {
       const stop: PendingStop = {
-        id: `reply:${hookReplyHash.slice(0, 16)}:${args.stopId ?? read.offset}`,
+        id: args.stopId
+          ? `reply:${hookReplyHash.slice(0, 16)}:${args.stopId}`
+          : syntheticStopId(hookReplyHash, state.turn ?? 0),
         eventId: args.stopId,
         replyHash: hookReplyHash,
-        endpoint,
+        ...scope,
         stagedAt: Date.now(),
       };
       state.pendingStop = stop;

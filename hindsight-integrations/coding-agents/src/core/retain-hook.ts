@@ -13,7 +13,6 @@
  * without stdin; `runRetainHook` is thin plumbing around it, mirroring `runHook`/`buildHookOutput`
  * in core/hook.ts.
  */
-import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { deriveBankIdOrSkip } from "./bank";
 import { REQUEST_BUDGET_MS, retainLiveSession } from "./chat";
@@ -38,7 +37,13 @@ import {
 } from "./session-cache";
 import { SESSION_HARNESSES } from "./session-events";
 import { sessionsUnsupported, type SyncResult } from "./session-sync";
-import { notesKey, sessionStateDir, startSync, syncHarnessSession } from "./live-entry";
+import {
+  notesKey,
+  sessionScope,
+  sessionStateDir,
+  startSync,
+  syncHarnessSession,
+} from "./live-entry";
 import { notesForUser } from "./live";
 import { readClaudeTranscript } from "./transcript";
 import { appendJournalTurn, journalPath, readJournalTranscript } from "./turn-journal";
@@ -386,12 +391,10 @@ export async function runRetainHook(
     // A client the user excluded (`skipOriginators`, e.g. `codex exec`) is not streamed either: the
     // session would save what the write-back below skips.
     !(transcriptPath && cfg.skipOriginators.includes(spec.originator?.(transcriptPath) ?? "")) &&
-    !sessionsUnsupported(sessionStateDir(sessionId))
+    !sessionsUnsupported(sessionStateDir(sessionId), sessionScope(sessionId, { cfg, bankId }))
   ) {
     await ensureDaemon(cfg, spec.harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
-    const stopReply = reply
-      ? { reply: spec.readReply?.(reply) ?? reply, stop_id: randomUUID() }
-      : {};
+    const stopReply = reply ? { reply: spec.readReply?.(reply) ?? reply } : {};
     let synced: SyncResult | null = null;
     let failed = false;
     try {

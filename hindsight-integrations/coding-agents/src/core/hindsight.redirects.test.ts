@@ -44,3 +44,28 @@ it("retries the original HTTPS endpoint when headers refresh after a downgrade",
     [endpoint, "fresh"],
   ]);
 });
+
+it("drops credentials on same-host origin change and drops body headers on 303 POST redirect", async () => {
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(
+      new Response(null, { status: 303, headers: { location: "https://api.example:8443/next" } })
+    )
+    .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const client = new HindsightClient({
+    apiUrl,
+    apiToken: "tok",
+    headers: { Cookie: "sid=1", "Content-Type": "application/json", "X-Keep": "yes" },
+    bank: "b",
+  });
+  const response = await client.req("POST", endpoint, { hello: "world" });
+  expect(await response.text()).toBe("ok");
+  const [, secondInit] = fetchMock.mock.calls[1];
+  expect(secondInit.method).toBe("GET");
+  expect(secondInit.body).toBeUndefined();
+  expect(secondInit.headers.Authorization).toBeUndefined();
+  expect(secondInit.headers.Cookie).toBeUndefined();
+  expect(secondInit.headers["Content-Type"]).toBeUndefined();
+  expect(secondInit.headers["X-Keep"]).toBe("yes");
+});

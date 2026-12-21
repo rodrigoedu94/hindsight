@@ -114,8 +114,7 @@ from ..metrics import get_metrics_collector
 from ..schema_context import _current_bank_id, _current_schema, get_current_schema
 from ..tracing import create_operation_span, extract_task_trace_context, inject_task_trace_context
 from ..utils import mask_network_location
-from ..worker.backpressure import is_store_backpressure
-from ..worker.exceptions import DeferOperation, RetryTaskAt, format_task_error
+from ..worker.exceptions import DeferOperation, RetryTaskAt
 from ..worker.stage import set_stage
 from ._provider_lifecycle import (
     ProviderRefState,
@@ -126,7 +125,7 @@ from ._provider_lifecycle import (
     schedule_or_close_provider_targets,
     sync_provider_refs,
 )
-from .audit import AuditLogger, audit_context
+from .audit import AuditLogger
 from .bank_stats_cache import BankStatsCache, DistributedBankStatsCache
 from .chunk_ids import parse_chunk_id
 from .db import DatabaseBackend, DatabaseConnection, ResultRow, create_database_backend
@@ -168,7 +167,6 @@ from .operation_metadata import (
     RefreshMentalModelFailureMetadata,
     RefreshMentalModelOutcomeMetadata,
     RetainExtractionErrors,
-    RetainOutcomeAggregate,
     RetainOutcomeMetadata,
 )
 from .sql import SQLDialect, create_sql_dialect
@@ -755,7 +753,6 @@ from .embeddings import (
     SplitEmbeddings,
     create_embeddings_from_env,
     embedding_model_id,
-    is_embedding_model_mismatch,
 )
 from .interface import BankConfigState, BankTemplateImportWrite, MemoryEngineInterface
 from .memories import sql_memories
@@ -879,7 +876,6 @@ from .retain.attachment_content import (
     validate_and_canonicalize_content,
 )
 from .retain.embedding_processing import format_readable_date
-from .retain.embedding_utils import EmbeddingsUnavailableError
 from .retain.fact_storage import _normalize_scopes
 from .retain.fold import FoldMemberRef
 from .retain.scan import reads_whole_document
@@ -5734,273 +5730,11 @@ class MemoryEngine(MemoryEngineInterface):
         self, task_dict: dict[str, Any], task_type: str | None, operation_id: str | None, schema: str | None
     ) -> None:
         """Run a task's handler and record its outcome. See :meth:`execute_task`."""
-        consolidation_result: dict | None = None
-        refresh_event: "WebhookEvent | None" = None
-        bank_id = task_dict.get("bank_id")
-        async with audit_context(
-            self._audit_logger, task_type or "unknown", "system", bank_id, request=task_dict
-        ) as audit_entry:
-            try:
-                # Stage breadcrumb for the worker poller's WORKER_TASK log line.
-                # No-op outside a worker context.
-                set_stage(f"task.{task_type}")
-                if task_type == "batch_retain":
-                    await self._handle_batch_retain(task_dict)
-                elif task_type == "file_convert_retain":
-                    await self._handle_file_convert_retain(task_dict)
-                elif task_type == "import_documents":
-                    await self._handle_import_documents(task_dict)
-                elif task_type == "export_documents":
-                    await self._handle_export_documents(task_dict)
-                elif task_type == "export_bank":
-                    await self._handle_export_bank(task_dict)
-                elif task_type == "import_bank":
-                    await self._handle_import_bank(task_dict)
-                elif task_type == "clone_bank":
-                    await self._handle_clone_bank(task_dict)
-                elif task_type == "delete_documents":
-                    await self._handle_delete_documents(task_dict)
-                elif task_type == "consolidation":
-                    consolidation_result = await self._handle_consolidation(task_dict)
-                elif task_type == "graph_maintenance":
-                    await self._handle_graph_maintenance(task_dict)
-                elif task_type == "vector_index_maintenance":
-                    await self._handle_vector_index_maintenance(task_dict)
-                elif task_type == "refresh_mental_model":
-                    refresh_event = self._mental_model_refreshed_event(
-                        task_dict, "completed", await self._handle_refresh_mental_model(task_dict)
-                    )
-                elif task_type == "knowledge_ingest":
-                    from ..knowledge.service import run_ingest_task
+        from .task_dispatcher import TaskDispatch, TaskDispatcher
 
-                    await run_ingest_task(self, task_dict)
-                elif task_type == "webhook_delivery":
-                    await self._handle_webhook_delivery(task_dict)
-                elif task_type == "session_sync":
-                    await self.sessions.run_sync(task_dict)
-                else:
-                    logger.error(f"Unknown task type: {task_type}")
-                    # Don't retry unknown task types
-                    if operation_id:
-                        await self._delete_operation_record(operation_id)
-                    return
-
-                # Task succeeded - mark operation as completed
-                # file_convert_retain marks itself as completed in a transaction, skip double-marking
-                if operation_id and task_type not in ("file_convert_retain",):
-                    if task_type == "consolidation":
-                        # Atomically mark completed AND queue webhook delivery in one transaction
-                        await self._mark_operation_completed_and_fire_webhook(
-                            operation_id=operation_id,
-                            bank_id=task_dict.get("bank_id", ""),
-                            status="completed",
-                            result=consolidation_result,
-                            schema=schema,
-                        )
-                    elif refresh_event is not None:
-                        await self._mark_operation_completed_and_fire_webhook(
-                            operation_id=operation_id,
-                            bank_id=task_dict.get("bank_id", ""),
-                            status="completed",
-                            result=None,
-                            schema=schema,
-                            event=refresh_event,
-                        )
-                    else:
-                        await self._mark_operation_completed(operation_id)
-
-                audit_entry.response = {"status": "completed", "operation_id": operation_id}
-
-            except ProviderRateLimitResetError as e:
-                logger.warning(f"Task deferred until provider quota resets at {e.retry_at}: {e}")
-                raise DeferOperation(exec_date=e.retry_at, reason=str(e)) from e
-            except EmbeddingsUnavailableError as e:
-                # Not a failure: the retain stopped before spending LLM tokens because the
-                # embeddings backend is down. Wait it out without burning the retry budget,
-                # so an outage neither fails the backlog nor re-pays extraction (#5999).
-                logger.warning(f"Task {task_type} deferred, embeddings backend unavailable: {e}")
-                raise DeferOperation(
-                    exec_date=datetime.now(UTC) + timedelta(seconds=_EMBEDDINGS_DOWN_DEFER_SECONDS), reason=str(e)
-                ) from e
-            except RetryTaskAt:
-                # Task-owned retry: let the poller handle scheduling
-                raise
-            except BankDeletedError as e:
-                target_bank_id = task_dict.get("target_bank_id")
-                if task_type in ("import_bank", "clone_bank") and target_bank_id and target_bank_id != bank_id:
-                    # Target bank deleted mid-restore; operation lives on source bank, so mark it failed.
-                    logger.info(f"Failing {task_type} (operation {operation_id}) after target bank delete: {e}")
-                    if operation_id:
-                        await self._mark_operation_failed(operation_id, str(e), "")
-                    audit_entry.response = {"status": "failed", "operation_id": operation_id}
-                    return
-                # The bank was deleted while this ran. Its operation row went with it, so there is
-                # nothing to mark: drop the job rather than retry it into a bank that is gone.
-                logger.info(f"Dropping {task_type} (operation {operation_id}): {e}")
-                audit_entry.response = {"status": "dropped", "operation_id": operation_id}
-            except DeferOperation:
-                # Task-owned defer: let the poller handle re-scheduling without
-                # bumping retry_count or writing error_message. Pairs with the
-                # DeferOperation catch in poller._execute_task_inner (PR #1105);
-                # without this passthrough, the generic-exception branch below
-                # would convert a legitimate defer into a 60-second RetryTaskAt
-                # and lose the "not a failure" semantics entirely.
-                raise
-            except Exception as e:
-                if _is_foreign_key_violation(e):
-                    target_bank_id = task_dict.get("target_bank_id")
-                    for candidate_bank in (b for b in (bank_id, target_bank_id) if b):
-                        if not job_bank_bound(candidate_bank):
-                            continue
-                        try:
-                            await assert_job_bank_alive_on_pool(await self._get_backend(), candidate_bank)
-                        except BankDeletedError as bank_gone:
-                            if (
-                                task_type in ("import_bank", "clone_bank")
-                                and target_bank_id
-                                and candidate_bank == target_bank_id
-                                and target_bank_id != bank_id
-                            ):
-                                logger.info(
-                                    f"Failing {task_type} (operation {operation_id}) after FK violation on deleted target "
-                                    f"bank {candidate_bank}: {bank_gone}"
-                                )
-                                if operation_id:
-                                    await self._mark_operation_failed(operation_id, str(bank_gone), "")
-                                audit_entry.response = {"status": "failed", "operation_id": operation_id}
-                                return
-                            logger.info(
-                                f"Dropping {task_type} (operation {operation_id}) after FK violation on deleted bank "
-                                f"{candidate_bank}: {bank_gone}"
-                            )
-                            audit_entry.response = {"status": "dropped", "operation_id": operation_id}
-                            return
-                if is_embedding_model_mismatch(e):
-                    # This server is on the embedding model a re-embed just replaced: not a
-                    # failure of the task, and it clears once a server on the new model runs it.
-                    logger.warning(f"Task deferred: {task_type} needs a server on the new embedding model ({e})")
-                    raise DeferOperation(exec_date=datetime.now(UTC) + timedelta(seconds=60), reason=str(e)) from e
-                if is_store_backpressure(e):
-                    # A store shedding the write is "not now", whatever the task. Re-raised as is so
-                    # the poller defers it with its own backoff and cap; turned into a RetryTaskAt
-                    # below it would spend a retry, and a long backlog would fail the task (#6528).
-                    # Checked after the embedding-model mismatch: the re-embed guard's refusal also
-                    # says "writes are shed", but it has its own delay and must never hit the cap.
-                    raise
-                # exc_info, not a bare print_exc(): the traceback is the only pointer
-                # to the offending call site, and under production log volume the
-                # stderr copy is unattributed and rotates away first (issue #3218).
-                error_message = format_task_error(e)
-                # Retried tasks need an operation id here: RetryTaskAt bypasses
-                # the poller's generic failure log, losing that correlation.
-                logger.error(
-                    f"Task execution failed: {task_type}, operation_id: {operation_id}, error: {error_message}",
-                    exc_info=True,
-                )
-                import traceback
-
-                error_traceback = traceback.format_exc()
-
-                if task_type == "file_convert_retain" or (
-                    task_type == "knowledge_ingest" and isinstance(e, ValueError)
-                ):
-                    # Non-retryable: mark as failed immediately.
-                    # Conversion failures won't improve on retry (missing OCR, corrupted file, etc.),
-                    # and neither does a knowledge file that cannot be split (MediaError is a ValueError).
-                    logger.error(f"Not retrying task {task_type} (non-retryable), marking as failed")
-                    if operation_id:
-                        await self._mark_operation_failed(operation_id, error_message, error_traceback)
-                elif _is_non_retryable_task_error(e):
-                    # Non-retryable: deterministic task failures (integrity violations,
-                    # invalid embedding dimensions, etc.) will not succeed by rerunning
-                    # the same payload. Retrying just burns worker capacity.
-                    logger.error(f"Not retrying task {task_type} (deterministic failure): {type(e).__name__}")
-                    if task_type == "refresh_mental_model":
-                        await self._pause_automatic_refresh_after_final_failure(task_dict, e)
-                        if operation_id:
-                            await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
-                    if task_type == "consolidation" and operation_id:
-                        await self._fire_consolidation_webhook(
-                            bank_id=task_dict.get("bank_id", ""),
-                            operation_id=operation_id,
-                            status="failed",
-                            result=None,
-                            error_message=error_message,
-                            schema=schema,
-                        )
-                    if operation_id:
-                        await self._mark_operation_failed(operation_id, error_message, error_traceback)
-                else:
-                    if task_type == "consolidation" and operation_id:
-                        # When another consolidation is already pending for the same
-                        # bank, skip the retry. The pending op will process the same
-                        # unconsolidated rows when it runs, so retrying ours just
-                        # multiplies retry budgets during a long transient outage
-                        # (every retain enqueues a fresh op, each independently
-                        # consuming `_retry_count` slots — a retry storm). The op is
-                        # closed as superseded, not failed: nothing was lost, so
-                        # neither the failure webhook nor a 'failed' row (#5434).
-                        bank_id_for_dedup = task_dict.get("bank_id", "")
-                        superseded_by = (
-                            await self._find_other_pending_consolidation(
-                                bank_id=bank_id_for_dedup,
-                                operation_id=operation_id,
-                            )
-                            if bank_id_for_dedup
-                            else None
-                        )
-                        if superseded_by:
-                            logger.info(
-                                f"Consolidation {operation_id} for bank {bank_id_for_dedup} hit "
-                                f"transient error; consolidation {superseded_by} is already pending for "
-                                f"this bank — skipping retry, marking superseded."
-                            )
-                            await self._mark_operation_superseded(operation_id, superseded_by, error_message)
-                            return
-
-                        # Fire failure webhook (non-transactional — operation not yet marked failed;
-                        # poller will reschedule it after this raise)
-                        await self._fire_consolidation_webhook(
-                            bank_id=task_dict.get("bank_id", ""),
-                            operation_id=operation_id,
-                            status="failed",
-                            result=None,
-                            error_message=error_message,
-                            schema=schema,
-                        )
-
-                        # Indefinite retry with capped exponential backoff.
-                        # Transient outages (LLM provider down, DB flapping) must
-                        # eventually recover; the alternative (cap after 3 retries
-                        # and mark failed) silently dead-letters the bank's backlog.
-                        # The dedup-by-bank guard above prevents this from causing
-                        # a retry storm when multiple ops exist for the same bank.
-                        retry_count = task_dict.get("_retry_count", 0)
-                        backoff = _consolidation_retry_backoff_seconds(retry_count)
-                        raise RetryTaskAt(
-                            retry_at=datetime.now(UTC) + timedelta(seconds=backoff),
-                            message=error_message,
-                        )
-
-                    # Retryable: use RetryTaskAt if under the retry limit, else re-raise (poller marks failed).
-                    # Retry count and backoff come from config (HINDSIGHT_API_WORKER_MAX_RETRIES and
-                    # HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS). Defaults of 3 x 60s give a
-                    # 4-minute total window; operators expecting a longer provider outage can raise them.
-                    config = get_config()
-                    retry_count = task_dict.get("_retry_count", 0)
-                    if retry_count < config.worker_max_retries:
-                        raise RetryTaskAt(
-                            retry_at=datetime.now(UTC) + timedelta(seconds=config.worker_task_retry_backoff_seconds),
-                            message=error_message,
-                        )
-                    # The last attempt: the poller fails the operation on this raise, so
-                    # a refresh reports its failure, and pauses, now. Earlier attempts do
-                    # neither, since the refresh may still succeed (#7456).
-                    if task_type == "refresh_mental_model":
-                        await self._pause_automatic_refresh_after_final_failure(task_dict, e)
-                        if operation_id:
-                            await self._fire_mental_model_refresh_failed_webhook(task_dict, e, error_message, schema)
-                    raise
+        await TaskDispatcher(self).dispatch(
+            TaskDispatch(task_dict=task_dict, task_type=task_type, operation_id=operation_id, schema=schema)
+        )
 
     async def on_task_wall_timeout(
         self, task_dict: dict[str, Any], schema: str | None, error_message: str, stage: str
@@ -6795,154 +6529,10 @@ class MemoryEngine(MemoryEngineInterface):
             )
 
     async def _maybe_update_parent_operation(self, child_operation_id: str, conn):
-        """Check if this is a child operation and update parent status if all siblings are done.
+        """Check if this is a child operation and update parent status if all siblings are done."""
+        from .operations_lifecycle import AsyncOperationsLifecycle
 
-        Must be called within an active transaction that has already updated the child's status.
-        Uses SELECT FOR UPDATE to lock the parent and prevent race conditions.
-
-        Args:
-            child_operation_id: The operation ID that just completed or failed
-            conn: Database connection with an active transaction
-        """
-        try:
-            # Get this operation's metadata to check if it has a parent
-            row = await conn.fetchrow(
-                f"""
-                SELECT result_metadata, bank_id
-                FROM {fq_table("async_operations")}
-                WHERE operation_id = $1
-                """,
-                uuid.UUID(child_operation_id),
-            )
-
-            if not row:
-                return
-
-            raw_rm = row["result_metadata"]
-            result_metadata = conn.parse_json(raw_rm) or {}
-            parent_operation_id = result_metadata.get("parent_operation_id")
-
-            if not parent_operation_id:
-                # Not a child operation
-                return
-
-            bank_id = row["bank_id"]
-            lit_bank_id = OracleLiteralStr(bank_id)
-
-            # Lock the parent operation to prevent concurrent updates from other children
-            # Use FOR UPDATE to ensure only one child can update the parent at a time.
-            # A cancelled parent is excluded: the operator cancelled the whole batch,
-            # and a child finishing afterwards must not roll it back to a completed or
-            # failed state (issue #4131).
-            parent_row = await conn.fetchrow(
-                f"""
-                SELECT operation_id
-                FROM {fq_table("async_operations")}
-                WHERE operation_id = $1 AND bank_id = $2 AND status <> 'cancelled'
-                FOR UPDATE
-                """,
-                uuid.UUID(parent_operation_id),
-                lit_bank_id,
-            )
-
-            if not parent_row:
-                # Parent doesn't exist, or was cancelled
-                return
-
-            # Get all sibling operations (including this one).
-            # This query runs in the same transaction, so it sees the current
-            # child's updated status. Pull result_metadata for completed
-            # children so the parent exposes the same outcome counters as the
-            # individual retain operations. Pull error_message too so a parent that
-            # fails can inherit a representative child reason -- otherwise
-            # downstream consumers (dashboards, alert filters) lose the actual
-            # cause once a batch has children. See the worker poller's
-            # _summarise_child_error_messages for the propagation rationale.
-            siblings = await conn.fetch(
-                f"""
-                SELECT status, error_message, result_metadata
-                FROM {fq_table("async_operations")}
-                WHERE bank_id = $1
-                AND result_metadata::jsonb @> $2::jsonb
-                """,
-                lit_bank_id,
-                json.dumps({"parent_operation_id": parent_operation_id}),
-            )
-
-            if not siblings:
-                return
-
-            # Check if all siblings are done. 'cancelled' counts as done (issue #4131):
-            # an operator can now cancel an individual child, and leaving it out of this
-            # set strands the parent in 'processing' forever — exactly the wedge this
-            # endpoint exists to clear.
-            all_completed = all(sib["status"] == "completed" for sib in siblings)
-            any_failed = any(sib["status"] == "failed" for sib in siblings)
-            any_cancelled = any(sib["status"] == "cancelled" for sib in siblings)
-            all_done = all(sib["status"] in ("completed", "failed", "cancelled") for sib in siblings)
-
-            if not all_done:
-                # Some siblings still pending/processing
-                return
-
-            # All siblings are done - update parent status. A real failure outranks a
-            # cancellation: it carries a cause the operator still needs to see.
-            if any_failed:
-                new_status = "failed"
-                # Set parent error message to indicate child failure. Inherit
-                # the most-common failed-child error_message rather than a
-                # generic string so downstream filters can attribute the
-                # cause correctly.
-                from hindsight_api.worker.poller import _summarise_child_error_messages
-
-                await conn.execute(
-                    f"""
-                    UPDATE {fq_table("async_operations")}
-                    SET status = $2, error_message = $3, updated_at = NOW()
-                    WHERE operation_id = $1
-                    """,
-                    uuid.UUID(parent_operation_id),
-                    new_status,
-                    _summarise_child_error_messages(siblings),
-                )
-            elif any_cancelled:
-                # No error_message and no completed_at: the batch was stopped, not finished.
-                new_status = "cancelled"
-                await conn.execute(
-                    f"""
-                    UPDATE {fq_table("async_operations")}
-                    SET status = $2, updated_at = NOW()
-                    WHERE operation_id = $1
-                    """,
-                    uuid.UUID(parent_operation_id),
-                    new_status,
-                )
-            elif all_completed:
-                new_status = "completed"
-                outcome_aggregate = RetainOutcomeAggregate()
-                for sibling in siblings:
-                    sibling_metadata = conn.parse_json(sibling["result_metadata"]) or {}
-                    outcome_aggregate.add_metadata(sibling_metadata)
-                await conn.execute(
-                    f"""
-                    UPDATE {fq_table("async_operations")}
-                    SET status = $2,
-                        result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $3::jsonb,
-                        updated_at = NOW(),
-                        completed_at = NOW()
-                    WHERE operation_id = $1
-                    """,
-                    uuid.UUID(parent_operation_id),
-                    new_status,
-                    json.dumps(outcome_aggregate.to_outcome_metadata().to_dict()),
-                )
-
-            logger.info(f"Updated parent operation {parent_operation_id} to status '{new_status}' (all children done)")
-
-        except Exception as e:
-            logger.error(f"Failed to update parent operation for child {child_operation_id}: {e}")
-            # Re-raise to rollback the transaction
-            raise
+        await AsyncOperationsLifecycle(self).maybe_update_parent_operation(child_operation_id, conn)
 
     async def _run_pg_migrations(self, db_url: str, schemas: list[str]) -> None:
         """Migrate PG schemas (up to migration_concurrency at once, each in its own
@@ -24471,154 +24061,29 @@ class MemoryEngine(MemoryEngineInterface):
         request_context: "RequestContext",
         _knowledge_bank: bool = False,
     ) -> dict[str, Any]:
-        """List async operations for a bank with optional filtering and pagination.
+        """List async operations for a bank with optional filtering and pagination."""
+        from .operations_read import AsyncOperationsReader, ListOperationsQuery
 
-        Args:
-            bank_id: Bank identifier
-            status: Optional status filter (pending, processing, completed, failed, cancelled)
-            task_type: Optional operation type filter (retain, consolidation, etc.)
-            limit: Maximum number of operations to return (default 20)
-            offset: Number of operations to skip (default 0)
-            exclude_parents: If True, exclude parent batch operations (is_parent=True in result_metadata)
-            request_context: Request context for authentication
-
-        Returns:
-            Dict with total count and list of operations, sorted by most recent first
-        """
-        await self._authenticate_tenant(request_context)
-        # ``_knowledge_bank``: called by the knowledge-bank service, which has already run the
-        # knowledge-bank hook; the memory hooks and tag scopes never apply to a knowledge bank.
-        if self._operation_validator and not _knowledge_bank:
-            ctx = BankReadContext(
-                bank_id=bank_id, operation=BankReadOperation.LIST_OPERATIONS, request_context=request_context
+        return await AsyncOperationsReader(self).list_operations(
+            ListOperationsQuery(
+                bank_id=bank_id,
+                status=status,
+                task_type=task_type,
+                limit=limit,
+                offset=offset,
+                exclude_parents=exclude_parents,
+                request_context=request_context,
+                knowledge_bank=_knowledge_bank,
             )
-            await self._validate_operation(self._operation_validator.validate_bank_read(ctx))
-        # Answered for the whole bank, not narrowed to a tag scope: refuse scoped callers.
-        if not _knowledge_bank:
-            await self._refuse_bank_wide_if_scoped(bank_id, request_context, "list the bank's operations")
-        await self._require_bank_exists(bank_id)
-        backend = await self._get_backend()
-
-        async with acquire_with_retry(backend) as conn:
-            # Build WHERE clause
-            where_conditions = ["bank_id = $1"]
-            params: list[Any] = [bank_id]
-
-            if status:
-                where_conditions.append(f"status = ${len(params) + 1}")
-                params.append(status)
-
-            if task_type:
-                where_conditions.append(f"operation_type = ${len(params) + 1}")
-                params.append(task_type)
-
-            if exclude_parents:
-                where_conditions.append("NOT (result_metadata::jsonb @> '{\"is_parent\": true}'::jsonb)")
-
-            where_clause = " AND ".join(where_conditions)
-
-            # Get total count (with filter)
-            total_row = await conn.fetchrow(
-                f"SELECT COUNT(*) as total FROM {fq_table('async_operations')} WHERE {where_clause}",
-                *params,
-            )
-            total = total_row["total"] if total_row else 0
-
-            # Get operations with pagination (include result_metadata to check for parent operations)
-            if is_oracle_conn(conn):
-                from .memories.ora import engine_queries as oracle_engine_queries
-
-                op_clauses = oracle_engine_queries.async_operations_list_clauses(
-                    single_condition=len(where_conditions) == 1
-                )
-                op_hint, op_order = op_clauses.hint, op_clauses.order_by
-            else:
-                op_hint, op_order = "", "ao.created_at DESC"
-            operations = await conn.fetch(
-                f"""
-                SELECT {op_hint}ao.operation_id, ao.operation_type, ao.created_at, ao.updated_at, ao.claimed_at,
-                       ao.completed_at, ao.status, ao.error_message, ao.result_metadata, ao.retry_count,
-                       ao.next_retry_at
-                FROM {fq_table("async_operations")} ao
-                WHERE {where_clause}
-                ORDER BY {op_order}
-                LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}
-                """,
-                *params,
-                limit,
-                offset,
-            )
-
-            # Build operation list using status from database
-            # Parent operations have their status updated when all children complete/fail
-            operation_list = []
-            for row in operations:
-                result_metadata = conn.parse_json(row["result_metadata"]) or {}
-
-                next_retry_at = row["next_retry_at"]
-                operation_list.append(
-                    {
-                        "id": str(row["operation_id"]),
-                        "task_type": row["operation_type"],
-                        # Same names the single-operation read uses (#4858).
-                        "operation_id": str(row["operation_id"]),
-                        "operation_type": row["operation_type"],
-                        "items_count": result_metadata.get("items_count", 0),
-                        "document_id": result_metadata.get("document_id"),
-                        "filename": result_metadata.get("original_filename"),
-                        # refresh_mental_model operations have no document_id, so without
-                        # this the log cannot say which model an operation refreshed.
-                        "mental_model_id": result_metadata.get("mental_model_id"),
-                        # Projected out of result_metadata for the same reason as
-                        # mental_model_id: the list is where a monitoring layer reads
-                        # the outcome distribution over a window, and it carries no
-                        # result_metadata of its own (#3274).
-                        "details": _operation_details(row["operation_type"], result_metadata),
-                        "created_at": row["created_at"].isoformat(),
-                        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
-                        # The worker's claim time is the start of the current or last attempt
-                        # (a retry or deferral clears it). A parent batch is never claimed —
-                        # its sub-batches are — so it stays null here; the single read derives it.
-                        "started_at": row["claimed_at"].isoformat() if row["claimed_at"] else None,
-                        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
-                        "status": row["status"],
-                        "error_message": row["error_message"],
-                        "retry_count": row["retry_count"] or 0,
-                        "next_retry_at": next_retry_at.isoformat() if next_retry_at else None,
-                        "progress": result_metadata.get("progress"),
-                    }
-                )
-
-            return {
-                "total": total,
-                "operations": operation_list,
-            }
+        )
 
     async def _self_heal_parent_operation_status(
         self, conn: Any, op_uuid: uuid.UUID, operation_id: str, correct_status: str
     ) -> str:
         """Atomically reconcile a pending parent operation while preserving concurrent cancellations."""
-        logger.warning(
-            f"Parent operation {operation_id} status out of sync (DB: pending, should be: {correct_status}). Fixing."
-        )
-        completed_clause = "" if correct_status == "cancelled" else ", completed_at = NOW()"
-        healed = await conn.fetchrow(
-            f"""
-            UPDATE {fq_table("async_operations")}
-            SET status = $2, updated_at = NOW(){completed_clause}
-            WHERE operation_id = $1 AND status = 'pending'
-            RETURNING status
-            """,
-            op_uuid,
-            correct_status,
-        )
-        if healed is not None:
-            return healed["status"]
-        current_status = await conn.fetchval(
-            f"SELECT status FROM {fq_table('async_operations')} WHERE operation_id = $1",
-            op_uuid,
-        )
-        return current_status if current_status is not None else "pending"
+        from .operations_read import AsyncOperationsReader
+
+        return await AsyncOperationsReader(self).self_heal_parent_status(conn, op_uuid, operation_id, correct_status)
 
     async def get_operation_status(
         self,
@@ -24629,141 +24094,18 @@ class MemoryEngine(MemoryEngineInterface):
         include_payload: bool = False,
         _knowledge_bank: bool = False,
     ) -> dict[str, Any]:
-        """Get the status of a specific async operation.
+        """Get the status of a specific async operation."""
+        from .operations_read import AsyncOperationsReader, OperationLookup
 
-        For parent operations, the status is automatically updated in the database when all children complete/fail.
-
-        Returns:
-            - status: "pending", "completed", or "failed" (from database)
-            - updated_at: last update timestamp
-            - started_at: when a worker claimed it (last attempt); a parent's earliest child claim
-            - completed_at: when it ended (completed, failed or cancelled)
-            - child_operations: (for parent operations) list of child operation statuses
-        """
-        await self._authenticate_tenant(request_context)
-
-        # ``_knowledge_bank``: called by the knowledge-bank service, which has already run the
-        # knowledge-bank hook; the memory hooks and tag scopes never apply to a knowledge bank.
-        tag_scope = (
-            None
-            if _knowledge_bank
-            else await self._authorize_bank_read(bank_id, BankReadOperation.GET_OPERATION_STATUS, request_context)
-        )
-        # An operation row is not tagged, but its payload is the raw request — a retain's
-        # payload is the text someone else stored. A scoped caller never gets payloads.
-        if tag_scope:
-            include_payload = False
-        backend = await self._get_backend()
-
-        op_uuid = uuid.UUID(operation_id)
-
-        async with acquire_with_retry(backend) as conn:
-            payload_column = ", task_payload" if include_payload else ""
-            lit_bank_id = OracleLiteralStr(bank_id)
-            row = await conn.fetchrow(
-                f"""
-                SELECT operation_id, operation_type, created_at, updated_at, claimed_at, completed_at, status,
-                       error_message, result_metadata, retry_count, next_retry_at{payload_column}
-                FROM {fq_table("async_operations")}
-                WHERE operation_id = $1 AND bank_id = $2
-                """,
-                op_uuid,
-                lit_bank_id,
+        return await AsyncOperationsReader(self).get_operation_status(
+            OperationLookup(
+                bank_id=bank_id,
+                operation_id=operation_id,
+                request_context=request_context,
+                include_payload=include_payload,
+                knowledge_bank=_knowledge_bank,
             )
-
-            if row:
-                # Check if this is a parent operation
-                from .operation_metadata import is_parent_operation_row, summarize_child_statuses
-
-                raw_rm = row["result_metadata"]
-                result_metadata = conn.parse_json(raw_rm) or {}
-                is_parent = is_parent_operation_row(row["operation_type"], result_metadata)
-                raw_tp = row["task_payload"] if include_payload else None
-                task_payload = conn.parse_json(raw_tp) if include_payload else None
-
-                # Status may be corrected by self-healing logic below for parent operations
-                api_status = row["status"]
-
-                # For parent operations, include child operations list
-                if is_parent:
-                    # Query child operations
-                    child_rows = await conn.fetch(
-                        f"""
-                        SELECT operation_id, status, error_message, result_metadata, claimed_at
-                        FROM {fq_table("async_operations")}
-                        WHERE bank_id = $1
-                        AND result_metadata::jsonb @> $2::jsonb
-                        ORDER BY (result_metadata->>'sub_batch_index')::int
-                        """,
-                        lit_bank_id,
-                        json.dumps({"parent_operation_id": operation_id}),
-                    )
-
-                    child_statuses, correct_status = summarize_child_statuses(child_rows, conn.parse_json)
-                    # A worker never claims the parent itself, only its sub-batches: the batch
-                    # started when the first of them did.
-                    started_at = min((c["claimed_at"] for c in child_rows if c["claimed_at"]), default=None)
-                    if correct_status is not None and api_status == "pending":
-                        api_status = await self._self_heal_parent_operation_status(
-                            conn, op_uuid, operation_id, correct_status
-                        )
-
-                    return {
-                        "operation_id": operation_id,
-                        "status": api_status,
-                        "operation_type": row["operation_type"],
-                        # Same names the list uses, so one client model reads both (#4858).
-                        "id": operation_id,
-                        "task_type": row["operation_type"],
-                        "mental_model_id": result_metadata.get("mental_model_id"),
-                        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-                        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
-                        "started_at": started_at.isoformat() if started_at else None,
-                        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
-                        "error_message": row["error_message"],
-                        "retry_count": row["retry_count"] or 0,
-                        "next_retry_at": row["next_retry_at"].isoformat() if row["next_retry_at"] else None,
-                        "progress": result_metadata.get("progress"),
-                        "details": _operation_details(row["operation_type"], result_metadata),
-                        "result_metadata": result_metadata,
-                        "child_operations": child_statuses,
-                        "task_payload": task_payload,
-                    }
-                else:
-                    # Regular operation (not a parent)
-                    return {
-                        "operation_id": operation_id,
-                        "status": api_status,
-                        "operation_type": row["operation_type"],
-                        # Same names the list uses, so one client model reads both (#4858).
-                        "id": operation_id,
-                        "task_type": row["operation_type"],
-                        "mental_model_id": result_metadata.get("mental_model_id"),
-                        "created_at": row["created_at"].isoformat() if row["created_at"] else None,
-                        "updated_at": row["updated_at"].isoformat() if row["updated_at"] else None,
-                        "started_at": row["claimed_at"].isoformat() if row["claimed_at"] else None,
-                        "completed_at": row["completed_at"].isoformat() if row["completed_at"] else None,
-                        "error_message": row["error_message"],
-                        "retry_count": row["retry_count"] or 0,
-                        "next_retry_at": row["next_retry_at"].isoformat() if row["next_retry_at"] else None,
-                        "progress": result_metadata.get("progress"),
-                        "details": _operation_details(row["operation_type"], result_metadata),
-                        "result_metadata": result_metadata,
-                        "task_payload": task_payload,
-                    }
-            else:
-                # Operation not found
-                return {
-                    "operation_id": operation_id,
-                    "status": "not_found",
-                    "operation_type": None,
-                    "id": operation_id,
-                    "task_type": None,
-                    "created_at": None,
-                    "updated_at": None,
-                    "completed_at": None,
-                    "error_message": None,
-                }
+        )
 
     def register_worker_cancellers(
         self,
@@ -24787,100 +24129,17 @@ class MemoryEngine(MemoryEngineInterface):
         request_context: "RequestContext",
         _knowledge_bank: bool = False,
     ) -> dict[str, Any]:
-        """Cancel a pending or in-flight async operation.
+        """Cancel a pending or in-flight async operation."""
+        from .operations_lifecycle import AsyncOperationsLifecycle, OperationMutation
 
-        The row is flipped to 'cancelled' immediately. Workers interrupt in-flight
-        executions (immediately when hosted in-process, or on the poller's periodic
-        DB check) and also check `_check_op_alive` at batch checkpoints so already-
-        committed batches remain while remaining work is aborted. An operation whose
-        worker died (SIGKILL, OOM) has no one to notice — the flip itself unwedges
-        a row stranded in 'processing' without hand-editing the database (issue #4131).
-
-        Every non-cancel status write in the worker is guarded against
-        overwriting 'cancelled', so a task that runs to completion past the
-        flip, or fails, cannot resurrect the row.
-        """
-        await self._authenticate_tenant(request_context)
-        cancel_schema = _current_schema.get()
-        # ``_knowledge_bank``: called by the knowledge-bank service, which has already run the
-        # knowledge-bank hook; the memory hooks and tag scopes never apply to a knowledge bank.
-        if self._operation_validator and not _knowledge_bank:
-            ctx = BankWriteContext(
-                bank_id=bank_id, operation=BankWriteOperation.CANCEL_OPERATION, request_context=request_context
+        return await AsyncOperationsLifecycle(self).cancel_operation(
+            OperationMutation(
+                bank_id=bank_id,
+                operation_id=operation_id,
+                request_context=request_context,
+                knowledge_bank=_knowledge_bank,
             )
-            await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
-        # Acts on the whole bank, not narrowed to a tag scope: refuse scoped callers.
-        if not _knowledge_bank:
-            await self._refuse_bank_wide_if_scoped(bank_id, request_context, "cancel the bank's operations")
-        backend = await self._get_backend()
-
-        op_uuid = uuid.UUID(operation_id)
-        claimed_worker_id: str | None = None
-        claimed_at: Any = None
-
-        lit_bank_id = OracleLiteralStr(bank_id)
-        async with acquire_with_retry(backend) as conn:
-            # Check if operation exists, belongs to this bank, and is in a cancellable state
-            result = await conn.fetchrow(
-                f"SELECT bank_id, status FROM {fq_table('async_operations')} WHERE operation_id = $1 AND bank_id = $2",
-                op_uuid,
-                lit_bank_id,
-            )
-
-            if not result:
-                raise ValueError(f"Operation {operation_id} not found for bank {bank_id}")
-
-            if result["status"] not in ("pending", "processing"):
-                raise OperationValidationError(
-                    f"Operation {operation_id} cannot be cancelled: status is '{result['status']}', "
-                    "only 'pending' and 'processing' operations can be cancelled",
-                    409,
-                )
-
-            # Mark the operation as cancelled. Re-checks the status in the UPDATE
-            # so a task that reaches its terminal write between the SELECT above
-            # and here wins the race rather than being reported as cancelled.
-            updated = await conn.fetchrow(
-                f"UPDATE {fq_table('async_operations')} SET status = 'cancelled', updated_at = now() "
-                f"WHERE operation_id = $1 AND status IN ('pending', 'processing') "
-                f"RETURNING status, worker_id, claimed_at",
-                op_uuid,
-            )
-            if updated is None:
-                raise OperationValidationError(
-                    f"Operation {operation_id} cannot be cancelled: it reached a terminal state concurrently",
-                    409,
-                )
-            claimed_worker_id = updated.get("worker_id")
-            claimed_at = updated.get("claimed_at")
-
-            # If this was the last outstanding child of a batch_retain, terminalize the
-            # parent now — nothing else will, and a parent left in 'processing' is the
-            # very wedge this endpoint exists to clear. Best-effort: the cancellation
-            # itself is already committed and must stand even if the rollup fails.
-            try:
-                async with conn.transaction():
-                    await self._maybe_update_parent_operation(operation_id, conn)
-            except Exception as e:
-                logger.warning(f"Failed to roll cancellation of {operation_id} up to its parent: {e}")
-
-        if claimed_worker_id is not None and self._active_operation_canceller is not None:
-            try:
-                self._active_operation_canceller(
-                    operation_id,
-                    cancel_schema,
-                    expected_worker_id=claimed_worker_id,
-                    expected_claimed_at=claimed_at,
-                )
-            except Exception as e:
-                logger.debug(f"In-flight operation cancellation hook failed for {operation_id}: {e}")
-
-        return {
-            "success": True,
-            "message": f"Operation {operation_id} cancelled",
-            "operation_id": operation_id,
-            "bank_id": bank_id,
-        }
+        )
 
     async def retry_operation(
         self,
@@ -24891,160 +24150,16 @@ class MemoryEngine(MemoryEngineInterface):
         _knowledge_bank: bool = False,
     ) -> dict[str, Any]:
         """Re-queue a failed or cancelled async operation, or run a deferred one now."""
-        await self._authenticate_tenant(request_context)
+        from .operations_lifecycle import AsyncOperationsLifecycle, OperationMutation
 
-        # ``_knowledge_bank``: called by the knowledge-bank service, which has already run the
-        # knowledge-bank hook; the memory hooks and tag scopes never apply to a knowledge bank.
-        if self._operation_validator and not _knowledge_bank:
-            ctx = BankWriteContext(
-                bank_id=bank_id, operation=BankWriteOperation.RETRY_OPERATION, request_context=request_context
+        return await AsyncOperationsLifecycle(self).retry_operation(
+            OperationMutation(
+                bank_id=bank_id,
+                operation_id=operation_id,
+                request_context=request_context,
+                knowledge_bank=_knowledge_bank,
             )
-            await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
-        # Acts on the whole bank, not narrowed to a tag scope: refuse scoped callers.
-        if not _knowledge_bank:
-            await self._refuse_bank_wide_if_scoped(bank_id, request_context, "retry the bank's operations")
-        if self._is_operation_active is not None and self._is_operation_active(operation_id, _current_schema.get()):
-            raise OperationValidationError(
-                f"Operation {operation_id} is still unwinding from cancellation; retry once it settles",
-                409,
-            )
-        backend = await self._get_backend()
-
-        op_uuid = uuid.UUID(operation_id)
-        lit_bank_id = OracleLiteralStr(bank_id)
-
-        async with acquire_with_retry(backend) as conn:
-            # Make the retry transition a single conditional write. This
-            # coordinates with retention cleanup's row locks: either retry wins
-            # and the row becomes nonterminal, or pruning wins and this call
-            # returns not-found instead of falsely acknowledging a vanished job.
-            updated = await conn.fetchrow(
-                f"""
-                UPDATE {fq_table("async_operations")}
-                SET status = 'pending',
-                    error_message = NULL,
-                    completed_at = NULL,
-                    next_retry_at = NULL,
-                    worker_id = NULL,
-                    claimed_at = NULL,
-                    retry_count = 0,
-                    updated_at = NOW()
-                WHERE operation_id = $1
-                  AND bank_id = $2
-                  AND (
-                      status IN ('failed', 'cancelled')
-                      -- Deferred (e.g. parked until a provider-reported quota
-                      -- reset): retrying runs it now instead of waiting it out.
-                      OR (status = 'pending' AND next_retry_at > NOW())
-                  )
-                  -- A row without a task has nothing for a worker to run: a batch_retain
-                  -- parent (handled below) or a restored record (refused below).
-                  AND task_payload IS NOT NULL
-                RETURNING operation_id
-                """,
-                op_uuid,
-                lit_bank_id,
-            )
-
-            if updated is None:
-                row = await conn.fetchrow(
-                    f"SELECT status, operation_type, task_payload FROM {fq_table('async_operations')} "
-                    f"WHERE operation_id = $1 AND bank_id = $2",
-                    op_uuid,
-                    lit_bank_id,
-                )
-                if not row:
-                    raise ValueError(f"Operation {operation_id} not found for bank {bank_id}")
-                # A batch_retain parent is a payload-less status aggregator that no
-                # worker can execute directly, so the conditional UPDATE above skips
-                # it. Retrying it means re-running the batch's outstanding work:
-                # re-queue its failed/cancelled children so a worker picks them up,
-                # then revive the parent so it re-aggregates. Children that are still
-                # pending/processing are left untouched — a live worker owns a
-                # 'processing' child, and resetting it would let a second worker race
-                # it on the same document_id (#1795). The parent is revived only when
-                # at least one non-completed child remains to drive the reconcile;
-                # otherwise it would strand 'pending' with nothing to promote it (the
-                # #2985 bug). If nothing is retryable, fall through to the 409 below.
-                if row["operation_type"] == "batch_retain" and row["task_payload"] is None:
-                    child_filter = json.dumps({"parent_operation_id": operation_id})
-                    await conn.execute(
-                        f"""
-                        UPDATE {fq_table("async_operations")}
-                        SET status = 'pending',
-                            error_message = NULL,
-                            completed_at = NULL,
-                            next_retry_at = NULL,
-                            worker_id = NULL,
-                            claimed_at = NULL,
-                            retry_count = 0,
-                            updated_at = NOW()
-                        WHERE bank_id = $1
-                          AND result_metadata::jsonb @> $2::jsonb
-                          AND task_payload IS NOT NULL
-                          AND (
-                              status IN ('failed', 'cancelled')
-                              OR (status = 'pending' AND next_retry_at > NOW())
-                          )
-                        """,
-                        lit_bank_id,
-                        child_filter,
-                    )
-                    revived = await conn.fetchrow(
-                        f"""
-                        UPDATE {fq_table("async_operations")}
-                        SET status = 'pending',
-                            error_message = NULL,
-                            completed_at = NULL,
-                            next_retry_at = NULL,
-                            worker_id = NULL,
-                            claimed_at = NULL,
-                            retry_count = 0,
-                            updated_at = NOW()
-                        WHERE operation_id = $1
-                          AND bank_id = $2
-                          AND EXISTS (
-                              SELECT 1 FROM {fq_table("async_operations")} child
-                              WHERE child.bank_id = $2
-                                AND child.result_metadata::jsonb @> $3::jsonb
-                                AND child.status <> 'completed'
-                                AND child.task_payload IS NOT NULL
-                          )
-                        RETURNING operation_id
-                        """,
-                        op_uuid,
-                        lit_bank_id,
-                        child_filter,
-                    )
-                    if revived is not None:
-                        return {
-                            "success": True,
-                            "message": f"Operation {operation_id} queued for retry",
-                            "operation_id": operation_id,
-                        }
-                    raise OperationValidationError(
-                        f"Operation {operation_id} is a batch_retain parent with no incomplete sub-batches "
-                        f"to retry (its children have all completed, or it has none). Resubmit the source "
-                        f"documents to re-ingest them, then delete this record via "
-                        f"DELETE /operations/{operation_id}/delete.",
-                        409,
-                    )
-                if row["task_payload"] is None:
-                    raise OperationValidationError(
-                        f"Operation {operation_id} has no task to re-run (restored operations keep their "
-                        f"record only). Resubmit the work to run it again.",
-                        409,
-                    )
-                raise OperationValidationError(
-                    f"Operation {operation_id} cannot be retried: status is '{row['status']}', expected 'failed', 'cancelled' or deferred",
-                    409,
-                )
-
-            return {
-                "success": True,
-                "message": f"Operation {operation_id} queued for retry",
-                "operation_id": operation_id,
-            }
+        )
 
     async def delete_operation(
         self,
@@ -25055,73 +24170,16 @@ class MemoryEngine(MemoryEngineInterface):
         _knowledge_bank: bool = False,
     ) -> dict[str, Any]:
         """Delete a terminal (failed/cancelled/completed) async operation row."""
-        await self._authenticate_tenant(request_context)
+        from .operations_lifecycle import AsyncOperationsLifecycle, OperationMutation
 
-        # ``_knowledge_bank``: called by the knowledge-bank service, which has already run the
-        # knowledge-bank hook; the memory hooks and tag scopes never apply to a knowledge bank.
-        if self._operation_validator and not _knowledge_bank:
-            ctx = BankWriteContext(
-                bank_id=bank_id, operation=BankWriteOperation.DELETE_OPERATION, request_context=request_context
+        return await AsyncOperationsLifecycle(self).delete_operation(
+            OperationMutation(
+                bank_id=bank_id,
+                operation_id=operation_id,
+                request_context=request_context,
+                knowledge_bank=_knowledge_bank,
             )
-            await self._validate_operation(self._operation_validator.validate_bank_write(ctx))
-        # Acts on the whole bank, not narrowed to a tag scope: refuse scoped callers.
-        if not _knowledge_bank:
-            await self._refuse_bank_wide_if_scoped(bank_id, request_context, "delete the bank's operations")
-        backend = await self._get_backend()
-
-        op_uuid = uuid.UUID(operation_id)
-        lit_bank_id = OracleLiteralStr(bank_id)
-
-        deleted: Any = None
-        async with acquire_with_retry(backend) as conn:
-            # Single status-guarded DELETE avoids TOCTOU with concurrent retry_operation.
-            # Known edge: deleting a terminal child of a still-running batch removes it from
-            # the parent's roll-up (parent aggregates surviving siblings only), so a parent
-            # can finalize as completed even though a failed child was deleted mid-batch.
-            # Parent linkage lives in JSON result_metadata (no FK), so this is documented
-            # rather than guarded; block child deletion here if that trade-off changes.
-            deleted = await conn.fetchrow(
-                f"""DELETE FROM {fq_table("async_operations")}
-                    WHERE operation_id = $1 AND bank_id = $2
-                      AND status IN ('failed', 'cancelled', 'completed')
-                    RETURNING operation_id, operation_type, status, result_metadata, task_payload""",
-                op_uuid,
-                lit_bank_id,
-            )
-            if not deleted:
-                row = await conn.fetchrow(
-                    f"SELECT status FROM {fq_table('async_operations')} WHERE operation_id = $1 AND bank_id = $2",
-                    op_uuid,
-                    lit_bank_id,
-                )
-                if not row:
-                    raise ValueError(f"Operation {operation_id} not found for bank {bank_id}")
-                raise OperationValidationError(
-                    f"Operation {operation_id} cannot be deleted: status is '{row['status']}', "
-                    f"expected 'failed', 'cancelled' or 'completed'",
-                    409,
-                )
-
-        # Clean up owned blobs / partial restored banks AFTER the DELETE transaction commits,
-        # so external storage / delete_bank calls never run while holding the first connection.
-        await self._delete_operation_export_archive(deleted.get("result_metadata"))
-        op_type = deleted.get("operation_type")
-        op_status = deleted.get("status")
-        if op_type in ("import_documents", "import_bank") and op_status in ("cancelled", "failed"):
-            await self._delete_operation_import_archive(deleted.get("task_payload"))
-        if op_type in ("import_bank", "clone_bank") and op_status in ("cancelled", "failed"):
-            meta = _parse_json_dict(deleted.get("result_metadata"))
-            restored_bank_id = meta.get("restored_bank_id")
-            restored_internal_id = meta.get("restored_bank_internal_id")
-            if restored_bank_id and restored_internal_id:
-                await self._cleanup_partial_restored_bank(
-                    restored_bank_id, str(restored_internal_id), request_context, None
-                )
-        return {
-            "success": True,
-            "message": f"Operation {operation_id} deleted",
-            "operation_id": operation_id,
-        }
+        )
 
     async def update_bank(
         self,
@@ -25572,260 +24630,24 @@ class MemoryEngine(MemoryEngineInterface):
         dedupe_in_flight_includes_processing: bool = True,
         serialization_key: str | None = None,
     ) -> dict[str, Any]:
-        """Generic helper to submit an async operation.
+        """Generic helper to submit an async operation."""
+        from .operation_submission import AsyncOperationSubmission, AsyncOperationSubmitter
 
-        Args:
-            bank_id: Bank identifier
-            operation_type: Operation type for the async_operations record (e.g., 'consolidation', 'retain')
-            task_type: Task type for the task payload (e.g., 'consolidation', 'batch_retain')
-            task_payload: Additional task payload fields (operation_id and bank_id are added automatically)
-            result_metadata: Optional metadata to store with the operation record
-            dedupe_by_bank: If True, skip creating a new task if one is already queued for this
-                bank+operation_type. Which statuses count as "queued" depends on
-                dedupe_by_bank_includes_processing below.
-            dedupe_by_bank_includes_processing: Widen dedupe_by_bank to also match a
-                *processing* job. Only correct for operations whose job drains its
-                own backlog to empty before finishing (see submit_async_graph_maintenance);
-                for watermark-based jobs like consolidation it would drop work that
-                arrived after the running job took its watermark.
-            dedupe_in_flight_payload_key: If set, skip creating a new task when an already-queued
-                operation of this type exists whose task_payload carries the same value for this key
-                (e.g. 'mental_model_id'). Narrower than dedupe_by_bank, which dedupes per bank.
-                Must be a plain identifier — it is inlined into the JSON accessor so the Oracle
-                rewriter can turn it into JSON_VALUE.
-            dedupe_in_flight_includes_processing: Whether an operation that is already *processing*
-                counts for dedupe_in_flight_payload_key, on top of a pending one. False keeps the
-                guarantee to "at most one pending", which is all that a submit carrying new intent
-                (an explicit refresh after an edit) can safely fold into.
-            serialization_key: Written to the row's ``serialization_key`` column, which the claim
-                query serialises on: at most one operation per (bank, key) runs at a time, and the
-                oldest claimable pending peer goes first (see ``key_serialization_sql``). Dedupe
-                decides whether a *row* is created; this decides whether a created row may run
-                beside its peers. Leave None for work whose runs are independent.
-
-        Returns:
-            Dict with operation_id and optionally deduplicated=True if an existing task was found
-        """
-        import json
-
-        backend = await self._get_backend()
-
-        operation_id = uuid.uuid4()
-
-        # Build full payload before INSERT so task_payload is included atomically.
-        # Previously the INSERT omitted task_payload and a separate submit_task call
-        # did an UPDATE — a crash between the two left a null-payload row that the
-        # worker's claim query (task_payload IS NOT NULL) could never pick up.
-        full_payload = {
-            "type": task_type,
-            "operation_id": str(operation_id),
-            "bank_id": bank_id,
-            **task_payload,
-        }
-
-        async with acquire_with_retry(backend) as conn:
-            async with conn.transaction():
-                # Serialize concurrent submits for this bank whenever the INSERT is
-                # conditional on what is already queued, so the check-and-insert is
-                # atomic. A bare check-then-INSERT races under READ COMMITTED: two
-                # /consolidate calls (or a manual trigger racing a retain-driven
-                # submit / round-limit re-queue) both see no pending row and both
-                # insert, leaking duplicate pending ops that then pile up as
-                # retry_blocked and starve the bank (issue #1842). Locking the bank
-                # row serializes submits for this bank; it releases on commit below.
-                #
-                # FOR NO KEY UPDATE, not FOR UPDATE: async_operations has an FK to
-                # banks, so every async-op insert for this bank (a scoped
-                # consolidation, a batch-retain op, a webhook delivery, ...) takes a
-                # FOR KEY SHARE lock on the bank row. FOR UPDATE conflicts with
-                # FOR KEY SHARE and would block all of those during the submit;
-                # FOR NO KEY UPDATE still conflicts with itself (so two submits
-                # serialize) but not with FOR KEY SHARE (so those inserts proceed).
-                # On Oracle this rewrites to FOR UPDATE, which there does not block
-                # indexed-FK child inserts.
-                #
-                # Unconditional submits skip the lock but still verify the bank
-                # exists: without the check, callers that race against bank deletion
-                # or that derive bank IDs before creating the bank reach the INSERT
-                # below and get an asyncpg.ForeignKeyViolationError, which surfaces
-                # as an opaque 500 from the API. A clean OperationValidationError(404)
-                # is the right shape — the FastAPI handler already converts it via its
-                # existing except clause.
-                serialize = dedupe_by_bank or dedupe_in_flight_payload_key is not None
-                bank_param = text_param(conn, bank_id)
-                bank_exists = await conn.fetchval(
-                    f"SELECT 1 FROM {fq_table('banks')} WHERE bank_id = $1"
-                    + (" FOR NO KEY UPDATE" if serialize else ""),
-                    bank_param,
-                )
-                if bank_exists is None:
-                    raise OperationValidationError(f"Bank '{bank_id}' not found", status_code=404)
-
-                if dedupe_by_bank:
-                    # Which statuses count as "already covered".
-                    #
-                    # 'pending' only, by default: a *processing* watermark-based task
-                    # (consolidation) fixed its watermark when it started, so memories
-                    # added after that need a fresh run regardless.
-                    #
-                    # Callers whose job drains its own backlog to empty before
-                    # finishing opt into 'processing' as well. Without it, dedup is
-                    # ineffective under load: the single pending row gets claimed
-                    # within milliseconds, the next submit sees no pending row and
-                    # inserts another, and the cycle repeats once per triggering
-                    # operation — producing hundreds of concurrent jobs for one bank
-                    # rather than the one the job body assumes is running.
-                    status_filter = (
-                        "status IN ('pending', 'processing')"
-                        if dedupe_by_bank_includes_processing
-                        else "status = 'pending'"
-                    )
-                    # Only rows a worker can claim (the claim query requires a payload): a
-                    # payload-less row is never run, so letting it stand for "already queued"
-                    # stopped the bank consolidating, silently and for good (#7017).
-                    pending = await conn.fetch(
-                        f"""
-                        SELECT operation_id, task_payload, status FROM {fq_table("async_operations")}
-                        WHERE bank_id = $1 AND operation_type = $2 AND {status_filter}
-                          AND task_payload IS NOT NULL
-                        """,
-                        bank_param,
-                        operation_type,
-                    )
-                    # Dedup only against an existing *unscoped* (full-bank) pending op.
-                    # A pending scoped consolidation covers only its tag subset, so it
-                    # must not swallow a full-bank sweep (#1842). The scope check is in
-                    # Python because the JSON predicate isn't portable — Oracle's
-                    # JSON_VALUE returns NULL for the array-valued observation_scopes.
-                    # (Scoped submits never reach here: they pass dedupe_by_bank=False.)
-                    for row in pending:
-                        # A job that submits its own successor must not match itself.
-                        # The submitting operation is still 'processing' while its body
-                        # runs (the worker only marks it completed afterwards), so with
-                        # dedupe_by_bank_includes_processing the hand-off would dedupe
-                        # against its own row and silently do nothing. Compared in
-                        # Python rather than SQL because the operation_id cast is not
-                        # portable across the Postgres and Oracle backends.
-                        if dedupe_excludes_operation_id is not None and str(row["operation_id"]) == str(
-                            dedupe_excludes_operation_id
-                        ):
-                            continue
-                        row_payload = row["task_payload"]
-                        row_dict = json.loads(row_payload) if isinstance(row_payload, str) else (row_payload or {})
-                        if row_dict.get("observation_scopes") is None:
-                            # A round-limit consolidation chain carries its accumulated
-                            # mental-model refresh tags in ``pending_refresh_tags`` (#3411).
-                            # If its re-queue is deduped into an unrelated pending
-                            # consolidation (e.g. one a retain enqueued mid-drain), fold
-                            # those tags into the surviving op so its final round still
-                            # refreshes every affected model — otherwise the accumulated
-                            # set is silently lost and the models stay stale. Safe to
-                            # UPDATE here: dedupe_by_bank holds FOR NO KEY UPDATE on the
-                            # bank row, serialising concurrent submits for this bank.
-                            incoming_tags = full_payload.get("pending_refresh_tags")
-                            if incoming_tags:
-                                existing_tags = row_dict.get("pending_refresh_tags") or []
-                                merged_tags = sorted(set(existing_tags) | set(incoming_tags))
-                                if merged_tags != existing_tags:
-                                    row_dict["pending_refresh_tags"] = merged_tags
-                                    await conn.execute(
-                                        f"""
-                                        UPDATE {fq_table("async_operations")}
-                                        SET task_payload = $1::jsonb, updated_at = now()
-                                        WHERE operation_id = $2
-                                        """,
-                                        json.dumps(row_dict, default=_json_default),
-                                        row["operation_id"],
-                                    )
-                            logger.debug(
-                                f"{operation_type} task already {row['status']} for bank_id={bank_id}, "
-                                f"skipping duplicate (existing operation_id={row['operation_id']})"
-                            )
-                            return {
-                                "operation_id": str(row["operation_id"]),
-                                "deduplicated": True,
-                            }
-                if dedupe_in_flight_payload_key is not None:
-                    # Sub-bank dedup: skip the INSERT when an operation of this type is
-                    # already queued (and, optionally, already running) for the same
-                    # payload subject — e.g. one mental model (#3210, #3487).
-                    #
-                    # Atomic for the same reason the bank-wide branch above is: the
-                    # bank row is held FOR NO KEY UPDATE for the rest of this
-                    # transaction, so concurrent submits for this bank serialise and
-                    # the loser sees the winner's committed row. (An earlier form
-                    # folded the check into an INSERT ... SELECT ... WHERE NOT EXISTS;
-                    # that is not valid Oracle SQL — a SELECT with no FROM — and its
-                    # bind-parameter JSON key is not rewritten to JSON_VALUE, so every
-                    # deduped submit raised there. The key is inlined below, and
-                    # rejected unless it is a plain identifier, so the rewrite applies
-                    # on both dialects.)
-                    #
-                    # Which statuses count as "already covered" is the caller's call:
-                    # a *pending* op has not started, so it still picks up whatever the
-                    # submitter just changed and folding into it loses nothing, while a
-                    # *processing* op may have read its inputs already.
-                    if not dedupe_in_flight_payload_key.isidentifier():
-                        raise ValueError(
-                            f"dedupe_in_flight_payload_key must be an identifier: {dedupe_in_flight_payload_key!r}"
-                        )
-                    status_filter = (
-                        "status IN ('pending', 'processing')"
-                        if dedupe_in_flight_includes_processing
-                        else "status = 'pending'"
-                    )
-                    subject = task_payload.get(dedupe_in_flight_payload_key)
-                    subject_param = text_param(conn, subject) if isinstance(subject, str) else subject
-                    existing_id = await conn.fetchval(
-                        f"""
-                        SELECT operation_id FROM {fq_table("async_operations")}
-                        WHERE bank_id = $1 AND operation_type = $2
-                          AND {status_filter}
-                          AND task_payload->>'{dedupe_in_flight_payload_key}' = $3
-                        ORDER BY created_at
-                        LIMIT 1
-                        """,
-                        bank_param,
-                        operation_type,
-                        subject_param,
-                    )
-                    if existing_id is not None:
-                        logger.debug(
-                            f"{operation_type} task already in flight for bank_id={bank_id} "
-                            f"{dedupe_in_flight_payload_key}={subject}, skipping duplicate "
-                            f"(existing operation_id={existing_id})"
-                        )
-                        return {
-                            "operation_id": str(existing_id),
-                            "deduplicated": True,
-                        }
-                await conn.execute(
-                    f"""
-                    INSERT INTO {fq_table("async_operations")}
-                        (operation_id, bank_id, operation_type, result_metadata, status,
-                         task_payload, serialization_key)
-                    VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)
-                    """,
-                    operation_id,
-                    bank_param,
-                    operation_type,
-                    json.dumps(result_metadata or {}, default=_json_default),
-                    "pending",
-                    json.dumps(full_payload, default=_json_default),
-                    text_param(conn, serialization_key),
-                )
-
-        # For SyncTaskBackend: executes the task immediately.
-        # For BrokerTaskBackend: no-op (submit_task's UPDATE skips rows whose
-        # task_payload is already set, which it is after the INSERT above). The call
-        # is kept for symmetry and to support any future notification mechanisms.
-        await self._task_backend.submit_task(full_payload)
-
-        logger.info(f"{operation_type} task queued for bank_id={bank_id}, operation_id={operation_id}")
-
-        return {
-            "operation_id": str(operation_id),
-        }
+        return await AsyncOperationSubmitter(self).submit(
+            AsyncOperationSubmission(
+                bank_id=bank_id,
+                operation_type=operation_type,
+                task_type=task_type,
+                task_payload=task_payload,
+                result_metadata=result_metadata,
+                dedupe_by_bank=dedupe_by_bank,
+                dedupe_by_bank_includes_processing=dedupe_by_bank_includes_processing,
+                dedupe_excludes_operation_id=dedupe_excludes_operation_id,
+                dedupe_in_flight_payload_key=dedupe_in_flight_payload_key,
+                dedupe_in_flight_includes_processing=dedupe_in_flight_includes_processing,
+                serialization_key=serialization_key,
+            )
+        )
 
     async def _resolve_retain_replay(self, operation_id: uuid.UUID, bank_id: str) -> dict[str, Any] | None:
         """Resolve a caller-supplied async retain operation_id to a prior submission.

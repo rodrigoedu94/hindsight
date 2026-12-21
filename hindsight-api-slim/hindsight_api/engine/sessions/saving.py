@@ -29,6 +29,9 @@ class SaveTarget:
     include_header: bool
     batch_operation_id: str | None = None
 
+    def matches_pending_retain(self, metadata: Mapping[str, Any] | None) -> bool:
+        return metadata is not None and metadata.get("document_id") == self.document_id
+
 
 @dataclass(frozen=True)
 class SaveItemContext:
@@ -103,8 +106,39 @@ def resolve_save_target(
     )
 
 
-async def retain_allows_save_progress(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> bool:
-    """A replay that still points at a different, unfinished target has not saved this plan."""
+class RetainPending(RuntimeError):
+    """A worker still owns the submitted retain. Keep the plan and revisit it later."""
+
+
+async def _child_statuses(conn: Any, bank_id: str, operation_id: str, expected: int) -> set[str]:
+    children = await conn.fetch(
+        f"""
+        SELECT status FROM {fq_table("async_operations")}
+        WHERE bank_id = $1 AND operation_type = 'retain'
+          AND result_metadata::jsonb @> $2::jsonb
+        """,
+        bank_id,
+        json.dumps({"parent_operation_id": operation_id}),
+    )
+    if not children or len(children) != expected:
+        raise RuntimeError(f"Session retain {operation_id} has incomplete child receipts")
+    return {child["status"] for child in children}
+
+
+def _check_incomplete_batch(operation_id: str, parent: str, children: set[str]) -> None:
+    # Cancellation commits before the best-effort update of the parent. A
+    # pending aggregate does not prove any child can still run.
+    states = children | {parent}
+    for status in ("failed", "cancelled"):
+        if status in states:
+            raise RuntimeError(
+                f"Session retain {operation_id} is {status}. Retry the retain explicitly before resuming sync."
+            )
+    if states - {"pending", "processing", "completed"}:
+        raise RuntimeError(f"Session retain {operation_id} has no verifiable child receipt")
+
+
+async def _batch_receipt(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> tuple[str, dict[str, Any]]:
     row = await conn.fetchrow(
         f"""
         SELECT status, result_metadata FROM {fq_table("async_operations")}
@@ -114,12 +148,29 @@ async def retain_allows_save_progress(conn: Any, bank_id: str, operation_id: str
         bank_id,
     )
     if row is None:
-        return False
-    if row["status"] == "completed":
-        return True
-    if row["status"] in ("failed", "cancelled"):
-        return False
-    return (conn.parse_json(row["result_metadata"]) or {}).get("document_id") == target.document_id
+        raise RuntimeError(f"Session retain {operation_id} has no durable receipt")
+    metadata = conn.parse_json(row["result_metadata"]) or {}
+    # The bank's document-text policy may have changed after submission. The
+    # original document and the per-plan batch are the only valid destinations.
+    if metadata.get("document_id") not in (target.base_document_id, batch_document_id(operation_id)):
+        raise RuntimeError(f"Session retain {operation_id} has not confirmed the planned document")
+    return row["status"], metadata
+
+
+async def require_save_receipt(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> None:
+    """Only completed work may release turns, even after an explicit retry."""
+    status, metadata = await _batch_receipt(conn, bank_id, operation_id, target)
+    if status == "completed":
+        return
+    children = await _child_statuses(conn, bank_id, operation_id, metadata.get("num_sub_batches", 1))
+    # A cancelled parent stays cancelled when its last child finishes. The
+    # completed children are final, so no retry or status rewrite is needed.
+    if children == {"completed"}:
+        return
+    _check_incomplete_batch(operation_id, status, children)
+    if not target.matches_pending_retain(metadata):
+        raise RuntimeError(f"Session retain {operation_id} has not confirmed the planned document")
+    raise RetainPending(f"Session retain {operation_id} is waiting for its children")
 
 
 def _matches_batch(document_id: str, metadata: Mapping[str, Any], session_id: str, base_document_id: str) -> bool:
@@ -293,9 +344,15 @@ async def session_insert_ids(
     return lit(conn, bank_id), lit(conn, session_id), lit(conn, document_id)
 
 
-def merge_feedback(feedback: dict[int, ThoughtFeedback], parsed: Mapping[int, ThoughtFeedback]) -> None:
-    """Merge thought feedback entries, letting a ``used`` verdict overwrite any earlier one."""
-    for number, verdict in parsed.items():
+def merge_turn_feedback(
+    feedback: dict[int, ThoughtFeedback],
+    turn: SessionTurn,
+    parse: Callable[[str], Mapping[int, ThoughtFeedback]],
+) -> None:
+    """Only assistant text can credit a thought. A used verdict wins across the batch."""
+    if turn.role != "assistant" or not turn.content:
+        return
+    for number, verdict in parse(turn.content).items():
         if number not in feedback or verdict.verdict == "used":
             feedback[number] = verdict
 

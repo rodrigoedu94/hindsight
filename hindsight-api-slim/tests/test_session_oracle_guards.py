@@ -19,6 +19,7 @@ from hindsight_api.engine.db.oracle import (
     _rewrite_pg_to_oracle,
 )
 from hindsight_api.engine.sessions import watch as W
+from hindsight_api.engine.sessions._store import SessionKey
 from hindsight_api.engine.sessions.models import (
     SessionAppendRequest,
     SessionMessage,
@@ -330,7 +331,7 @@ async def test_inherit_uses_dbms_lob_compare_on_oracle_and_preserves_pg(backend_
     engine, _ = _make_engine(conn)
     state = W.WatchState(goal="Investigate the recurring migration issue in workspace run 20261219", inherited=False)
 
-    await SessionService(engine)._inherit(conn, bank_id, session_id, SessionSettings(thoughts=True), state)
+    await SessionService(engine)._inherit(conn, SessionKey(bank_id, session_id), SessionSettings(thoughts=True), state)
 
     assert state.inherited is True
     assert len(conn.calls) == 1
@@ -422,12 +423,12 @@ async def test_service_sql_wraps_uuid_identifiers_consistently(backend_type: str
         await service.list(bank_id, q=session_id, request_context=rc)
         await service.delete(bank_id, session_id, request_context=rc)
         await service._from_this_session(bank_id, session_id, ["m1"], rc)
-        await _thoughts(conn, bank_id, session_id, after=0)
+        await _thoughts(conn, SessionKey(bank_id, session_id), after=0)
         await _recent_thoughts(conn, bank_id, session_id, now)
         await _thoughts_numbered(conn, bank_id, [1], session_id)
         await _save_thoughts(conn, bank_id, session_id, [_make_thought(1, 1)])
         await _recent_moments(conn, bank_id, session_id)
-        await _add_moments(conn, bank_id, session_id, [], None)
+        await _add_moments(conn, SessionKey(bank_id, session_id), [], None)
 
     _assert_service_sql_binds(conn, (bank_id, session_id), doc_id, msg_id)
 

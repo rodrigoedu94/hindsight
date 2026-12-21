@@ -195,3 +195,19 @@ def install_retain_batch_spy(memory: Any, monkeypatch: pytest.MonkeyPatch) -> li
 
     monkeypatch.setattr(memory, "retain_batch_async", spy_retain_batch)
     return executions
+
+
+def use_queue(memory: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run a worker pass per enqueue. The inline backend alone cannot park an idle save."""
+    from hindsight_api.engine.sessions.service import SYNC_TASK
+    from hindsight_api.worker.exceptions import DeferOperation
+
+    async def enqueue(task, key, session, request_context):
+        assert task == SYNC_TASK
+        try:
+            await memory.sessions.run_sync({"bank_id": session.bank_id, "session_id": session.session_id})
+        except DeferOperation:
+            pass  # The next enqueue or an explicit worker pass wakes the parked job.
+
+    monkeypatch.setattr(memory._task_backend, "can_defer", True)
+    monkeypatch.setattr(memory.sessions, "_queue", enqueue)

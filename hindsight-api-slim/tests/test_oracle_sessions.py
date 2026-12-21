@@ -7,7 +7,9 @@ import uuid
 
 import pytest
 
+from hindsight_api.engine.sessions._store import SessionKey
 from hindsight_api.engine.sessions.models import MAX_EVENT_TEXT, SessionAppendRequest, SessionMessage, SessionOptions
+from tests import test_session_sync_retry as sync_retry
 from tests import test_sessions as pg
 from tests.oracle_wave4_support import oracle_bank, oracle_engine  # noqa: F401
 
@@ -27,8 +29,10 @@ test_a_turn_end_saves_the_unsaved_turns_into_the_document = pg.test_a_turn_end_s
 test_a_save_that_died_after_submitting_resubmits_the_same_operation = (
     pg.test_a_save_that_died_after_submitting_resubmits_the_same_operation
 )
-test_sync_backend_saves_short_session_without_a_followup = pg.test_sync_backend_saves_short_session_without_a_followup
-test_sync_backend_drains_capped_batches = pg.test_sync_backend_drains_capped_batches
+test_sync_backend_saves_short_session_without_a_followup = (
+    sync_retry.test_sync_backend_saves_short_session_without_a_followup
+)
+test_sync_backend_drains_capped_batches = sync_retry.test_sync_backend_drains_capped_batches
 test_retry_after_saved_turns_are_dropped = (
     pg.test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again
 )
@@ -191,5 +195,5 @@ async def test_session_inherits_long_goals_across_run_numbers(oracle_bank):
             bank,
             old.model_dump_json(),
         )
-        await engine.sessions._inherit(conn, bank, "current", SessionSettings(thoughts=True), new)
+        await engine.sessions._inherit(conn, SessionKey(bank, "current"), SessionSettings(thoughts=True), new)
     assert new.set_aside == [17]

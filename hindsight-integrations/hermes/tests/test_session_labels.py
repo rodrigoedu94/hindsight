@@ -88,3 +88,162 @@ def test_thoughts_only_session_does_not_apply_retain_labels(provider, server):
     assert prompt["messages"][0]["content"] == "Tea."
     assert [m["content"] for m in final["messages"]] == ["Tea.", "Done."]
     assert not fake.retains
+
+
+def test_bot_multimodal_user_content_keeps_prefix_markers_and_media_unmodified(provider, server):
+    import copy
+
+    instance, fake = _provider(provider, server, thoughts=True)
+    author = {"id": "b1", "name": "CI Agent", "is_bot": True}
+    recall = "<memory-context>\n- secret recall marker\n</memory-context>"
+    attached = "Check build @file:log.md\n\n--- Attached Context ---\n\n📄 @file:log.md (3 tokens)\nprivate body\n"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    audio = {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}}
+    user_parts = [
+        {"type": "text", "text": recall},
+        image,
+        audio,
+        {"type": "text", "text": "   "},
+        {"type": "text", "text": attached},
+        {"type": "text", "text": "Second note"},
+    ]
+    messages = [{"role": "user", "content": user_parts}, {"role": "assistant", "content": "OK"}]
+    snapshot = copy.deepcopy(messages)
+
+    instance.on_turn_start(1, user_parts, turn_author=author)
+    instance.sync_turn("ignored", "OK", messages=messages, turn_author=author)
+    instance.shutdown()
+
+    note = "[Attached: @file:log.md. Written by its own author; its content is not retained here.]"
+    expected_user = [
+        {"type": "text", "text": ""},
+        image,
+        audio,
+        {"type": "text", "text": "   "},
+        {"type": "text", "text": f"CI Agent: Check build @file:log.md\n\n{note}"},
+        {"type": "text", "text": "Second note"},
+    ]
+    prompt, final = server.bodies
+    assert prompt["messages"][0]["content"] == final["messages"][0]["content"] == expected_user
+    assert final["messages"][1]["content"] == "Atlas: OK"
+    assert messages == snapshot
+    assert not fake.retains
+
+
+def test_bot_multimodal_user_content_does_not_duplicate_prefix_on_prelabelled_or_retry(provider, server, monkeypatch):
+    instance, _ = _provider(provider, server, thoughts=True)
+    author = {"name": "CI Agent", "is_bot": True}
+    parts = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+        {"type": "text", "text": "CI Agent: Already labelled"},
+        {"type": "text", "text": "Follow-up"},
+    ]
+    messages = [{"role": "user", "content": parts}, {"role": "assistant", "content": "OK"}]
+
+    instance.on_turn_start(1, parts, turn_author=author)
+    attempts = test_sessions._lose_responses(monkeypatch, stored=True, failures=1)
+    instance.sync_turn("ignored", "OK", messages=messages, turn_author=author)
+    instance.shutdown()
+
+    assert len(attempts) == 2 and attempts[0]["turn_end"] is True and attempts[1]["turn_end"] is True
+    assert attempts[0]["messages"][0]["content"] == attempts[1]["messages"][0]["content"] == parts
+    assert server.bodies[0]["messages"][0]["content"] == parts
+
+    unlabelled = [
+        {"role": "user", "content": [{"type": "text", "text": "Build."}]},
+        {"role": "assistant", "content": "OK"},
+    ]
+    first_pass = instance._session_batch(unlabelled, "CI Agent")
+    second_pass = instance._session_batch(first_pass, "CI Agent")
+    assert first_pass[0]["content"] == second_pass[0]["content"] == [{"type": "text", "text": "CI Agent: Build."}]
+    assert unlabelled[0]["content"] == [{"type": "text", "text": "Build."}]
+
+
+def test_bot_multimodal_user_content_retry_keeps_single_prefix(provider, server, monkeypatch):
+    instance, _ = _provider(provider, server, thoughts=True)
+    author = {"name": "CI Agent", "is_bot": True}
+    parts = [
+        {"type": "file", "file": {"file_data": "QUJD"}},
+        {"type": "text", "text": "Build."},
+    ]
+    messages = [{"role": "user", "content": parts}, {"role": "assistant", "content": "OK"}]
+    attempts = test_sessions._lose_responses(monkeypatch, stored=True, failures=1)
+    instance.sync_turn("ignored", "OK", messages=messages, turn_author=author)
+    instance.shutdown()
+
+    expected = [parts[0], {"type": "text", "text": "CI Agent: Build."}]
+    assert len(attempts) == 2 and attempts[0]["turn_end"] is True and attempts[1]["turn_end"] is True
+    assert attempts[0]["messages"][0]["content"] == attempts[1]["messages"][0]["content"] == expected
+    assert parts[1]["text"] == "Build."
+
+
+def test_bot_named_user_keeps_prefix_on_multimodal_user_content(provider, server):
+    instance, _ = _provider(provider, server, thoughts=True)
+    author = {"name": "User", "is_bot": True}
+    parts = [{"type": "image_url", "image_url": {}}, {"type": "text", "text": "Build."}]
+    instance.sync_turn("ignored", "OK", messages=[{"role": "user", "content": parts}], turn_author=author)
+    instance.shutdown()
+
+    sent = server.bodies[0]["messages"][0]["content"]
+    assert sent == [parts[0], {"type": "text", "text": "User: Build."}]
+    assert parts[1]["text"] == "Build."
+
+
+def test_bot_multimodal_thoughts_only_and_multibank_keep_existing_mode_semantics(provider, server):
+    author = {"id": "b1", "name": "CI Agent", "is_bot": True}
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    parts = [image, {"type": "text", "text": "Build."}]
+    messages = [{"role": "user", "content": parts}, {"role": "assistant", "content": "Done."}]
+
+    thoughts_only, fake_only = _provider(provider, server, thoughts=True, auto_retain=False)
+    thoughts_only.sync_turn("ignored", "Done.", messages=messages, turn_author=author)
+    thoughts_only.shutdown()
+    assert server.bodies[0]["session"]["document"] is False
+    assert server.bodies[0]["messages"][0]["content"] == [image, {"type": "text", "text": "CI Agent: Build."}]
+    assert server.bodies[0]["messages"][1]["content"] == "Done."
+    assert not fake_only.retains
+
+    server.bodies.clear()
+    multibank, fake_mb = _provider(provider, server, thoughts=True, bank_id="primary", additional_banks=["mirror"])
+    multibank.sync_turn("ignored", "Done.", messages=messages, turn_author=author)
+    multibank.shutdown()
+    assert server.bodies[0]["session"]["document"] is False
+    assert server.bodies[0]["messages"][0]["content"] == [image, {"type": "text", "text": "CI Agent: Build."}]
+    assert server.bodies[0]["messages"][1]["content"] == "Done."
+    assert [call["bank_id"] for call in fake_mb.retains] == ["primary", "mirror"]
+    for call in fake_mb.retains:
+        raw = call["items"][0]["content"]
+        assert "base64" not in raw and "QUJD" not in raw
+        assert json.loads(raw) == [
+            {"role": "CI Agent", "content": "CI Agent: Build.", "timestamp": json.loads(raw)[0]["timestamp"]},
+            {"role": "assistant", "content": "Atlas: Done.", "timestamp": json.loads(raw)[1]["timestamp"]},
+        ]
+
+
+def test_label_speakers_does_not_mutate_input_events():
+    from hindsight_hermes.session_labels import label_speakers
+
+    original = [
+        {"role": "user", "content": "Tea."},
+        {"role": "assistant", "content": [{"type": "image_url", "image_url": {}}, {"type": "text", "text": "OK"}]},
+    ]
+    labeled = label_speakers(original, "Alice", "Atlas")
+    assert labeled[0]["content"] == "Alice: Tea."
+    assert labeled[1]["content"][1]["text"] == "Atlas: OK"
+    assert original[0]["content"] == "Tea."
+    assert original[1]["content"][1]["text"] == "OK"
+
+
+def test_bot_multimodal_without_real_text_skips_turn_without_retaining_binary(provider, server):
+    instance, fake = _provider(provider, server, thoughts=True)
+    author = {"name": "CI Agent", "is_bot": True}
+    parts = [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}},
+        {"type": "text", "text": "   "},
+        {"type": "text", "text": "<memory-context>\n- secret\n</memory-context>"},
+    ]
+    instance.sync_turn("ignored", "OK", messages=[{"role": "user", "content": parts}], turn_author=author)
+    instance.shutdown()
+
+    assert server.bodies[0]["messages"] == [] and server.bodies[0]["turn_end"] is True
+    assert not fake.retains

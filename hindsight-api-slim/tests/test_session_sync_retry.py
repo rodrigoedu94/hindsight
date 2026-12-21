@@ -1,4 +1,4 @@
-"""Session delivery after a committed append loses its sync submission."""
+"""Session delivery with inline saves and retried sync submissions."""
 
 from unittest.mock import AsyncMock
 
@@ -8,7 +8,7 @@ from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.sessions.service import SYNC_TASK
 from hindsight_api.engine.task_backend import WorkerTaskBackend
 from hindsight_api.worker.exceptions import DeferOperation
-from tests.test_sessions import _bank, _column, _env, _record_retains, _req, _turns
+from tests.test_sessions import _bank, _column, _env, _lines, _record_retains, _req, _turns
 
 
 @pytest.fixture(autouse=True)
@@ -89,3 +89,28 @@ async def test_duplicate_without_document_or_thoughts_never_queues(memory, reque
         await memory.sessions.append(bank, "s1", batch, request_context=request_context)
     queue.assert_not_awaited()
     assert await _turns(memory, bank, "s1", request_context) == [("user", "hello")]
+
+
+@pytest.mark.asyncio
+async def test_sync_backend_saves_short_session_without_a_followup(memory, request_context, monkeypatch):
+    submitted = _record_retains(memory, monkeypatch)
+    bank, s = _bank(), memory.sessions
+    assert not memory._task_backend.can_defer
+    req = _req({"id": "1", "role": "user", "text": "hello"}, {"kind": "turn_end"}, document=True)
+    await s.append(bank, "s1", req, request_context=request_context)
+    await s.append(bank, "s1", req, request_context=request_context)
+    assert len(submitted) == 1
+    assert (await s.get(bank, "s1", request_context=request_context)).unsaved_turn_count == 0
+
+
+@pytest.mark.asyncio
+async def test_sync_backend_drains_capped_batches(memory, request_context, monkeypatch):
+    from hindsight_api.engine.sessions import service
+
+    monkeypatch.setattr(service, "SAVE_MAX_TURNS", 1)
+    submitted = _record_retains(memory, monkeypatch)
+    bank, s = _bank(), memory.sessions
+    req = _req({"id": "1", "role": "user", "text": "one"}, {"id": "2", "role": "assistant", "text": "two"})
+    await s.append(bank, "s1", req, request_context=request_context)
+    assert [_lines(item["contents"][0])[-1] for item in submitted] == [("user", "one"), ("assistant", "two")]
+    assert (await s.get(bank, "s1", request_context=request_context)).unsaved_turn_count == 0

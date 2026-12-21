@@ -60,7 +60,7 @@ from .embedded import (
     _start_daemon,
     _stop_daemon,
 )
-from .session_labels import label_speakers
+from .session_labels import label_bot_multimodal, label_speakers
 from .sessions import SessionLink, SessionOptions, thoughts_block, tool_call_messages, turn_messages
 from .settings import (
     _DEFAULT_API_URL,
@@ -2792,6 +2792,8 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._auto_retain and not self._uses_multibank_retain():
             user_prefix = None if bot_label else self._retain_user_prefix
             messages = label_speakers(messages, user_prefix, self._retain_assistant_prefix)
+        if bot_label:
+            messages = label_bot_multimodal(messages, bot_label)
         return _stamped(messages)
 
     def on_turn_start(self, turn_number: int, message: str, **kwargs) -> None:

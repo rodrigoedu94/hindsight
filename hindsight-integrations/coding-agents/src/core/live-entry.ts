@@ -17,6 +17,7 @@
  * the sde-bench watcher measured.
  */
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +37,13 @@ import { describeError } from "./log";
 import { sessionRootDir, stashPendingContext, takePendingContext } from "./session-cache";
 import { sessionDecoder } from "./session-boundaries";
 import { SESSION_HARNESSES } from "./session-events";
-import { sessionOptions, sessionsUnsupported, syncSession, type SyncResult } from "./session-sync";
+import {
+  sessionOptions,
+  sessionsUnsupported,
+  syncSession,
+  type SessionScopeInput,
+  type SyncResult,
+} from "./session-sync";
 import { commandHeaders } from "./header-command";
 
 const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
@@ -54,6 +61,7 @@ interface LiveEvent {
   cwd?: string;
   /** The prompt being submitted, when the prompt hook started this sync. */
   prompt?: string;
+  prompt_id?: string;
   /** The turn's final reply, when the Stop hook started this sync. */
   reply?: string;
   stop_id?: string;
@@ -70,6 +78,36 @@ interface LiveCall {
 
 /** How long a failed sync waits before it tries again, while it may retry. */
 const RETRY_EVERY_MS = 15_000;
+
+function sortedPairs(map: Record<string, string> | undefined): [string, string][] {
+  return Object.entries(map ?? {})
+    .map(([k, v]): [string, string] => [k.toLowerCase(), v])
+    .sort(([ak, av], [bk, bv]) => (ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0));
+}
+
+function accountScope(cfg: Config): string {
+  return createHash("sha256")
+    .update(
+      JSON.stringify([
+        cfg.apiToken ?? null,
+        sortedPairs(cfg.apiHeaders),
+        sortedPairs(cfg.apiHeadersCommand),
+      ])
+    )
+    .digest("hex");
+}
+
+export function sessionScope(
+  sessionId: string,
+  resolved: { cfg: Config; bankId: string }
+): SessionScopeInput {
+  return {
+    sessionId,
+    bankId: resolved.bankId,
+    endpoint: resolved.cfg.apiUrl,
+    account: accountScope(resolved.cfg),
+  };
+}
 
 /** Start a sync without waiting for it: the sync outlives the hook. The prompt hook starts one
  *  too, so the heads-up check starts while the agent reads its first files, not at its first tool
@@ -140,6 +178,7 @@ export async function syncHarnessSession(
     dir: sessionStateDir(sessionId),
     bankId,
     endpoint: cfg.apiUrl,
+    account: accountScope(cfg),
     client: new HindsightClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
@@ -157,7 +196,9 @@ export async function syncHarnessSession(
         cwd,
         sessionRoot: sessionRootDir(harness, sessionId, cwd),
       }),
-    ...(ev.prompt ? { prompt: { text: ev.prompt } } : {}),
+    ...(ev.prompt
+      ? { prompt: { text: ev.prompt, ...(ev.prompt_id ? { eventId: ev.prompt_id } : {}) } }
+      : {}),
     turnEnd,
     ...(ev.reply ? { reply: ev.reply, stopId: ev.stop_id } : {}),
     // The live session follows the tool calls, so "thoughts" keeps sending them.
@@ -208,11 +249,13 @@ async function backgroundSync(call: LiveCall): Promise<void> {
 
 function handleLiveEvent(call: LiveCall): string | null {
   const { harness, ev } = call;
-  if (!ev.session_id || !liveConfig(harness, ev)) return null;
+  if (!ev.session_id) return null;
+  const resolved = liveConfig(harness, ev);
+  if (!resolved) return null;
   const note = takePendingContext(notesKey(harness), ev.session_id);
   if (note) diag(harness, "live_delivered", { chars: note.length });
   // A server without sessions answered once: no sync per tool call for the rest of the session.
-  if (!sessionsUnsupported(sessionStateDir(ev.session_id))) {
+  if (!sessionsUnsupported(sessionStateDir(ev.session_id), sessionScope(ev.session_id, resolved))) {
     startSync(harness, {
       session_id: ev.session_id,
       transcript_path: ev.transcript_path,

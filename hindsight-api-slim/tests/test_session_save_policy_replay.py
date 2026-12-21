@@ -54,7 +54,8 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
             return
 
         await bank.set_document_text(False)
-        await memory.sessions.run_sync(sync)
+        with pytest.raises(RuntimeError, match="has not confirmed the planned document"):
+            await memory.sessions.run_sync(sync)
         assert calls[1]["update_mode"] == "replace" and calls[1]["operation_id"] == plan["operation_id"]
         assert await bank.save_plan("s1") == plan
 
@@ -69,7 +70,8 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
         assert not await bank.documents()
 
         await bank.set_document_text(True)
-        await memory.sessions.run_sync(sync)
+        with pytest.raises(RuntimeError, match=f"{plan['operation_id']} is failed"):
+            await memory.sessions.run_sync(sync)
         summary = await memory.sessions.get(bank.bank_id, "s1", request_context=request_context)
         assert summary.saved_turn_count == 0 and await bank.save_plan("s1") == plan
         turns = await memory.sessions.read_turns(bank.bank_id, "s1", request_context=request_context)
@@ -86,12 +88,20 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
 @pytest.mark.memory_backend_incompatible
 async def test_save_keeps_turns_if_retain_returns_without_a_receipt(memory, request_context, monkeypatch):
     monkeypatch.setattr(memory.sessions, "_queue", AsyncMock())
-    monkeypatch.setattr(memory, "submit_async_retain", AsyncMock(return_value={}))
+    submit = AsyncMock(return_value={})
+    monkeypatch.setattr(memory, "submit_async_retain", submit)
     set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     async with temp_bank(memory, request_context) as bank:
         msg = SessionMessage(id="a", role="user", content="Alice leads the Orion project.")
         await bank.append_turn("s1", [msg], SessionOptions(document=True, thoughts=False, drop_saved_turns=True))
-        await memory.sessions.run_sync({"bank_id": bank.bank_id, "session_id": "s1"})
+        sync = {"bank_id": bank.bank_id, "session_id": "s1"}
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="no durable receipt"):
+                await memory.sessions.run_sync(sync)
+        assert submit.await_count == 2
+        assert {call.kwargs["operation_id"] for call in submit.await_args_list} == {
+            (await bank.save_plan("s1"))["operation_id"]
+        }
         summary = await memory.sessions.get(bank.bank_id, "s1", request_context=request_context)
         assert summary.saved_turn_count == 0
         assert (await bank.save_plan("s1"))["to_seq"] == 1

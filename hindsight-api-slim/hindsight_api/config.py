@@ -12,7 +12,7 @@ import re
 import sys
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
-from typing import Any, Literal, Protocol, Union, cast, overload
+from typing import Any, Literal, Protocol, TypedDict, Union, cast, overload
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import find_dotenv, load_dotenv
@@ -3817,6 +3817,82 @@ class _Getenv(Protocol):
     def __call__(self, name: str, default: str, /) -> str: ...
 
 
+class _OracleEmbeddingSettings(TypedDict):
+    embeddings_oracle_model: str
+    embeddings_oracle_batch_size: int
+    embeddings_oracle_max_concurrent: int
+    embeddings_oracle_dimensions: int | None
+    embeddings_oracle_database_url: str | None
+    embeddings_oracle_query_cache_size: int
+    embeddings_oracle_query_cache_ttl: float
+
+
+def _oracle_embedding_settings(getenv: _Getenv) -> _OracleEmbeddingSettings:
+    return _OracleEmbeddingSettings(
+        embeddings_oracle_model=getenv(ENV_EMBEDDINGS_ORACLE_MODEL, DEFAULT_EMBEDDINGS_ORACLE_MODEL),
+        embeddings_oracle_batch_size=_parse_positive_int(
+            ENV_EMBEDDINGS_ORACLE_BATCH_SIZE,
+            getenv(ENV_EMBEDDINGS_ORACLE_BATCH_SIZE),
+            DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE,
+        ),
+        embeddings_oracle_max_concurrent=_parse_positive_int(
+            ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
+            getenv(ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT),
+            DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
+        ),
+        embeddings_oracle_dimensions=_parse_optional_positive_int(
+            ENV_EMBEDDINGS_ORACLE_DIMENSIONS,
+            getenv(ENV_EMBEDDINGS_ORACLE_DIMENSIONS),
+        ),
+        embeddings_oracle_database_url=getenv(ENV_EMBEDDINGS_ORACLE_DATABASE_URL) or None,
+        embeddings_oracle_query_cache_size=_parse_non_negative_int(
+            ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
+            getenv(ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE),
+            DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
+        ),
+        embeddings_oracle_query_cache_ttl=_parse_non_negative_float(
+            ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
+            getenv(ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL),
+            DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
+        ),
+    )
+
+
+def oracle_drcp_cclass_from_env() -> str | None:
+    """Read at DSN parsing time, including before the application config exists."""
+    return os.getenv("HINDSIGHT_API_ORACLE_DRCP_CCLASS", "HINDSIGHT").strip() or None
+
+
+class _OracleStorageSettings(TypedDict):
+    oracle_vector_search: str
+    oracle_vector_target_accuracy: int
+    oracle_statement_cache_size: int
+    oracle_use_property_graph: bool
+    oracle_pgq_max_hops: int
+
+
+def _oracle_storage_settings() -> _OracleStorageSettings:
+    return _OracleStorageSettings(
+        oracle_vector_search=os.getenv(ENV_ORACLE_VECTOR_SEARCH, DEFAULT_ORACLE_VECTOR_SEARCH).strip().lower(),
+        oracle_vector_target_accuracy=_parse_non_negative_int(
+            ENV_ORACLE_VECTOR_TARGET_ACCURACY,
+            os.getenv(ENV_ORACLE_VECTOR_TARGET_ACCURACY),
+            DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY,
+        ),
+        oracle_statement_cache_size=_parse_non_negative_int(
+            ENV_ORACLE_STATEMENT_CACHE_SIZE,
+            os.getenv(ENV_ORACLE_STATEMENT_CACHE_SIZE),
+            DEFAULT_ORACLE_STATEMENT_CACHE_SIZE,
+        ),
+        oracle_use_property_graph=_parse_boolean_env(ENV_ORACLE_USE_PROPERTY_GRAPH, DEFAULT_ORACLE_USE_PROPERTY_GRAPH),
+        oracle_pgq_max_hops=_parse_non_negative_int(
+            ENV_ORACLE_PGQ_MAX_HOPS,
+            os.getenv(ENV_ORACLE_PGQ_MAX_HOPS),
+            DEFAULT_ORACLE_PGQ_MAX_HOPS,
+        ),
+    )
+
+
 def _embeddings_side_env_prefix(side: str) -> str:
     """``HINDSIGHT_API_QUERY_EMBEDDINGS_`` / ``HINDSIGHT_API_PASSAGE_EMBEDDINGS_``."""
     return f"HINDSIGHT_API_{side}_EMBEDDINGS_"
@@ -5738,32 +5814,7 @@ class HindsightConfig:
                 getenv(ENV_EMBEDDINGS_TEI_BATCH_SIZE),
                 DEFAULT_EMBEDDINGS_TEI_BATCH_SIZE,
             ),
-            embeddings_oracle_model=getenv(ENV_EMBEDDINGS_ORACLE_MODEL, DEFAULT_EMBEDDINGS_ORACLE_MODEL),
-            embeddings_oracle_batch_size=_parse_positive_int(
-                ENV_EMBEDDINGS_ORACLE_BATCH_SIZE,
-                getenv(ENV_EMBEDDINGS_ORACLE_BATCH_SIZE),
-                DEFAULT_EMBEDDINGS_ORACLE_BATCH_SIZE,
-            ),
-            embeddings_oracle_max_concurrent=_parse_positive_int(
-                ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
-                getenv(ENV_EMBEDDINGS_ORACLE_MAX_CONCURRENT),
-                DEFAULT_EMBEDDINGS_ORACLE_MAX_CONCURRENT,
-            ),
-            embeddings_oracle_dimensions=_parse_optional_positive_int(
-                ENV_EMBEDDINGS_ORACLE_DIMENSIONS,
-                getenv(ENV_EMBEDDINGS_ORACLE_DIMENSIONS),
-            ),
-            embeddings_oracle_database_url=getenv(ENV_EMBEDDINGS_ORACLE_DATABASE_URL) or None,
-            embeddings_oracle_query_cache_size=_parse_non_negative_int(
-                ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
-                getenv(ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE),
-                DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_SIZE,
-            ),
-            embeddings_oracle_query_cache_ttl=_parse_non_negative_float(
-                ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
-                getenv(ENV_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL),
-                DEFAULT_EMBEDDINGS_ORACLE_QUERY_CACHE_TTL,
-            ),
+            **_oracle_embedding_settings(getenv),
             embeddings_max_concurrent_requests=_parse_positive_int(
                 ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS,
                 getenv(ENV_EMBEDDINGS_MAX_CONCURRENT_REQUESTS),
@@ -5992,25 +6043,7 @@ class HindsightConfig:
                 os.getenv(ENV_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ),
                 DEFAULT_TEXT_SEARCH_EXTENSION_NATIVE_MAX_TERM_DOC_FREQ,
             ),
-            oracle_vector_search=os.getenv(ENV_ORACLE_VECTOR_SEARCH, DEFAULT_ORACLE_VECTOR_SEARCH).strip().lower(),
-            oracle_vector_target_accuracy=_parse_non_negative_int(
-                ENV_ORACLE_VECTOR_TARGET_ACCURACY,
-                os.getenv(ENV_ORACLE_VECTOR_TARGET_ACCURACY),
-                DEFAULT_ORACLE_VECTOR_TARGET_ACCURACY,
-            ),
-            oracle_statement_cache_size=_parse_non_negative_int(
-                ENV_ORACLE_STATEMENT_CACHE_SIZE,
-                os.getenv(ENV_ORACLE_STATEMENT_CACHE_SIZE),
-                DEFAULT_ORACLE_STATEMENT_CACHE_SIZE,
-            ),
-            oracle_use_property_graph=_parse_boolean_env(
-                ENV_ORACLE_USE_PROPERTY_GRAPH, DEFAULT_ORACLE_USE_PROPERTY_GRAPH
-            ),
-            oracle_pgq_max_hops=_parse_non_negative_int(
-                ENV_ORACLE_PGQ_MAX_HOPS,
-                os.getenv(ENV_ORACLE_PGQ_MAX_HOPS),
-                DEFAULT_ORACLE_PGQ_MAX_HOPS,
-            ),
+            **_oracle_storage_settings(),
             text_search_extension_pgroonga_max_query_matches=_parse_non_negative_int(
                 ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES,
                 os.getenv(ENV_TEXT_SEARCH_EXTENSION_PGROONGA_MAX_QUERY_MATCHES),

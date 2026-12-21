@@ -89,6 +89,10 @@ export interface AmpPluginAPI {
   onDispose?(callback: () => Promise<void> | void): unknown;
 }
 
+type AmpCore = Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush">;
+type AmpTurns = ReturnType<typeof readAmpMessages>;
+type PackagedSkill = ReturnType<typeof readPackagedSkills>[number];
+
 /** How long the first prompt waits for the plugin-load seed before recalling without it. */
 export const SEED_WAIT_MS = 2_000;
 
@@ -97,6 +101,31 @@ const PAGE = 20;
 /** A bound on the pages one read takes, so a host that ignores `offset` cannot loop forever:
  *  10,000 messages is far past any thread worth retaining whole. */
 const MAX_PAGES = 500;
+
+function errorName(error: unknown): string {
+  return error instanceof Error ? error.name : "unknown";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function toolResultText(content?: Array<{ text: string }>): string {
+  if (!content) return "";
+  return content.map((c) => c.text).join("\n");
+}
+
+async function executeAmpTool(
+  spec: ToolSpec,
+  input: Record<string, unknown>,
+  ctx?: AmpToolContext
+): Promise<string> {
+  if (ctx?.signal?.aborted) throw new Error("cancelled");
+  const result = await spec.handler(input);
+  const text = toolResultText(result.content);
+  if (result.isError) throw new Error(text || `${spec.name} failed`);
+  return text;
+}
 
 /**
  * Every message of the thread, compacted-away ones included, oldest first. Amp serves them 20 at a
@@ -134,78 +163,85 @@ export function toAmpTool(spec: ToolSpec): AmpToolDefinition {
     description: spec.description,
     defer: false,
     inputSchema: { ...inputSchema, type: "object" },
-    async execute(input, ctx) {
-      if (ctx?.signal?.aborted) throw new Error("cancelled");
-      const r = await spec.handler(input);
-      const text = r.content?.map((c) => c.text).join("\n") || "";
-      if (r.isError) throw new Error(text || `${spec.name} failed`);
-      return text;
-    },
+    execute: (input, ctx) => executeAmpTool(spec, input, ctx),
   };
+}
+
+// Wait briefly for plugin-load seed so a brand-new bank skips stale turn-1 recall without blocking Amp.
+async function waitForSeed(sessionStart?: Promise<void>): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    sessionStart,
+    new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, SEED_WAIT_MS);
+    }),
+  ]);
+  clearTimeout(timer);
+}
+
+function normalizePrompt(message: unknown): string {
+  return typeof message === "string" ? message.trim() : "";
+}
+
+async function readTurnsSafely(thread: AmpThread, harness: string): Promise<AmpTurns | undefined> {
+  try {
+    return readAmpMessages(await readAmpThread(thread));
+  } catch (e) {
+    // Never fall back to the event's messages: they are one turn, and writing them would
+    // replace the whole session with it. The next finished turn retries.
+    diag(harness, "transcript_read_failed", { session: thread.id, error: errorName(e) });
+    return undefined;
+  }
+}
+
+async function retainThread(core: AmpCore, thread: AmpThread, harness: string): Promise<void> {
+  const turns = await readTurnsSafely(thread, harness);
+  if (turns?.length) await core.onTranscript(thread.id, turns, true);
+}
+
+function enqueueWriteback(
+  chains: Map<string, Promise<void>>,
+  threadId: string,
+  run: () => Promise<void>
+): Promise<void> {
+  const previous = chains.get(threadId) ?? Promise.resolve();
+  const next = previous.then(run, run);
+  const tail = next.catch(() => {});
+  chains.set(threadId, tail);
+  void tail.then(() => {
+    if (chains.get(threadId) === tail) chains.delete(threadId);
+  });
+  return next;
+}
+
+function hiddenMessage(content: string): { message: { content: string; display: false } } {
+  // Hidden message on the user's turn keeps the system prompt prefix cache intact (#5914).
+  return { message: { content, display: false } };
 }
 
 /**
  * The lifecycle half, testable without Amp. Each thread's write-backs run one after another, so a
  * slow read of turn N can never land after turn N+1's and shrink the stored session.
  */
-export function createAmpHooks(
-  core: Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush">,
-  harness: string,
-  sessionStart?: Promise<void>
-) {
+export function createAmpHooks(core: AmpCore, harness: string, sessionStart?: Promise<void>) {
   const chains = new Map<string, Promise<void>>();
   return {
-    async agentStart(
-      event: AgentStartEvent
-    ): Promise<{ message: { content: string; display: false } } | undefined> {
-      // A brand-new bank skips its first auto-reflect until the seed has looked at it, so the
-      // prompt waits for the seed — but only briefly. The seed runs git and can take 20 s on a
-      // busy machine, and Amp holds the turn until this returns. Past the wait the turn recalls
-      // as on a warm bank (opencode does not wait at all); a cold bank then just answers empty.
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        sessionStart,
-        new Promise<void>((r) => (timer = setTimeout(r, SEED_WAIT_MS))),
-      ]);
-      clearTimeout(timer);
+    async agentStart(event: AgentStartEvent) {
+      await waitForSeed(sessionStart);
       const threadId = event.thread.id;
-      await core.onPrompt(threadId, typeof event.message === "string" ? event.message.trim() : "");
+      await core.onPrompt(threadId, normalizePrompt(event.message));
       const injection = core.getInjection(threadId);
       if (!injection) {
         diag(harness, "inject_empty", { session: threadId });
         return undefined;
       }
       diag(harness, "inject_ok", { session: threadId, chars: injection.length });
-      // A hidden message on the user's turn, not the system prompt: the block changes every turn,
-      // and a system prompt carrying it would break the provider's prefix cache (#5914).
-      return { message: { content: injection, display: false } };
+      return hiddenMessage(injection);
     },
     agentEnd(event: AgentEndEvent, thread: AmpThread): Promise<void> {
-      // An errored or cancelled turn has no finished answer to record; the next `done` turn reads
-      // the whole thread again, so nothing is lost by skipping it.
+      // Skip errored/cancelled turns; the next `done` turn reads the whole thread again.
       if (event.status !== "done") return Promise.resolve();
-      const run = async () => {
-        let turns;
-        try {
-          turns = readAmpMessages(await readAmpThread(thread));
-        } catch (e) {
-          // Never fall back to the event's messages: they are one turn, and writing them would
-          // replace the whole session with it. The next finished turn retries.
-          diag(harness, "transcript_read_failed", {
-            session: thread.id,
-            error: e instanceof Error ? e.name : "unknown",
-          });
-          return;
-        }
-        if (turns.length) await core.onTranscript(thread.id, turns, true);
-      };
-      const next = (chains.get(thread.id) ?? Promise.resolve()).then(run, run);
-      const tail = next.catch(() => {});
-      chains.set(thread.id, tail);
-      void tail.then(() => {
-        if (chains.get(thread.id) === tail) chains.delete(thread.id);
-      });
-      return next;
+      return enqueueWriteback(chains, thread.id, () => retainThread(core, thread, harness));
     },
     /** Amp is stopping the plugin: give in-flight write-backs their bounded window. */
     dispose: () => core.flush(),
@@ -223,6 +259,21 @@ function workspaceDir(amp: AmpPluginAPI): string | undefined {
   }
 }
 
+async function registerOneSkill(
+  amp: AmpPluginAPI,
+  harness: string,
+  skill: PackagedSkill
+): Promise<void> {
+  try {
+    const dst = join(amp.system.cacheDirectory, "skills", skill.name);
+    replaceSkillDir(skill.location, dst);
+    await amp.registerSkill?.({ path: dst });
+    diag(harness, "skill_registered", { id: skill.name });
+  } catch (e) {
+    diag(harness, "skill_register_failed", { id: skill.name, error: errorMessage(e) });
+  }
+}
+
 /**
  * Amp only registers a plugin skill from the plugin's directory or its cache directory, and this
  * plugin is a single file, so the packaged skills are copied into the cache and registered from
@@ -232,18 +283,25 @@ function workspaceDir(amp: AmpPluginAPI): string | undefined {
 async function registerSkills(amp: AmpPluginAPI, harness: string): Promise<void> {
   if (typeof amp.registerSkill !== "function") return;
   for (const skill of readPackagedSkills()) {
-    try {
-      const dst = join(amp.system.cacheDirectory, "skills", skill.name);
-      replaceSkillDir(skill.location, dst);
-      await amp.registerSkill({ path: dst });
-      diag(harness, "skill_registered", { id: skill.name });
-    } catch (e) {
-      diag(harness, "skill_register_failed", {
-        id: skill.name,
-        error: e instanceof Error ? e.message : String(e),
-      });
-    }
+    await registerOneSkill(amp, harness, skill);
   }
+}
+
+function wirePastSessionSource(core: RuntimeCore, threads?: AmpPluginAPI["threads"]): void {
+  if (!threads) return;
+  // Re-read failed write-backs by thread id on a later load (#6559).
+  core.setPastSessionSource(async (id) => readAmpMessages(await readAmpThread(threads.get(id))));
+}
+
+function attachAmpHandlers(
+  amp: AmpPluginAPI,
+  core: RuntimeCore,
+  hooks: ReturnType<typeof createAmpHooks>
+): void {
+  for (const spec of core.toolSpecs()) amp.registerTool(toAmpTool(spec));
+  amp.on("agent.start", (event) => hooks.agentStart(event));
+  amp.on("agent.end", (event, ctx) => hooks.agentEnd(event, ctx.thread));
+  amp.onDispose?.(() => hooks.dispose());
 }
 
 function createRuntime(harness: string, repoPath: string): RuntimeCore | undefined {
@@ -264,8 +322,6 @@ export function createAmpPlugin(
   return async (amp) => {
     const dir = workspaceDir(amp);
     if (!dir) {
-      // Without a workspace there is no repository to pick a bank from; guessing one from the
-      // process cwd would file memories under the wrong project.
       amp.logger.log("Hindsight memory is off: Amp has no workspace folder open.");
       return;
     }
@@ -274,24 +330,11 @@ export function createAmpPlugin(
     core.setNotifier((title, message) => {
       amp.ui?.notify(`${title}: ${message}`).catch(() => {});
     });
-    // A thread whose write-back failed before Amp stopped the plugin is read back by id on a
-    // later load and replayed (#6559): Amp opens any thread by id, not only the live one.
-    const threads = amp.threads;
-    if (threads) {
-      core.setPastSessionSource(async (id) =>
-        readAmpMessages(await readAmpThread(threads.get(id)))
-      );
-    }
-    // Started on the next tick, not here: its synchronous start (and the git it runs) would
-    // otherwise hold up plugin load, and Amp waits for every plugin to load.
-    const sessionStart = new Promise((r) => setTimeout(r, 0)).then(() => core.seedIfCold(dir));
-    const hooks = createAmpHooks(core, harness, sessionStart);
-    for (const spec of core.toolSpecs()) amp.registerTool(toAmpTool(spec));
-    amp.on("agent.start", (event) => hooks.agentStart(event));
-    amp.on("agent.end", (event, ctx) => hooks.agentEnd(event, ctx.thread));
-    amp.onDispose?.(() => hooks.dispose());
-    // Not awaited: Amp waits for every plugin to load, and its first skill reply was measured at
-    // 1.5 s. The skills only need to be there by the time the agent looks for them.
+    wirePastSessionSource(core, amp.threads);
+    const sessionStart = new Promise((resolve) => setTimeout(resolve, 0)).then(() =>
+      core.seedIfCold(dir)
+    );
+    attachAmpHandlers(amp, core, createAmpHooks(core, harness, sessionStart));
     void registerSkills(amp, harness);
   };
 }
