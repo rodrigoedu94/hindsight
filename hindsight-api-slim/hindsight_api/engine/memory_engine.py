@@ -24668,8 +24668,24 @@ class MemoryEngine(MemoryEngineInterface):
                 """,
                 operation_id,
             )
-        if row is None:
-            return None
+            if row is None:
+                children = await conn.fetch(
+                    f"""
+                    SELECT result_metadata
+                    FROM {fq_table("async_operations")}
+                    WHERE bank_id = $1
+                      AND operation_type = 'retain'
+                      AND result_metadata::jsonb @> $2::jsonb
+                    """,
+                    text_param(conn, bank_id),
+                    json.dumps({"parent_operation_id": str(operation_id)}),
+                )
+                if not children:
+                    return None
+                items_count = sum(
+                    int(_parse_json_dict(child["result_metadata"]).get("items_count", 0)) for child in children
+                )
+                return {"operation_id": str(operation_id), "items_count": items_count}
         if row["bank_id"] != bank_id or row["operation_type"] != "batch_retain":
             raise RetainOperationConflictError(f"operation_id {operation_id} is already in use")
         metadata = row["result_metadata"]

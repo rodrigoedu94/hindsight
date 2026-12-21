@@ -13,7 +13,17 @@ from pathlib import Path
 import filelock
 import pytest
 import pytest_asyncio
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
+
+from tests.oracle_atp import requested as atp_requested
+
+_ATP_HELP = "ATP requires python -m tests.e2e_oracle_smoke --require-atp in an isolated process"
+_ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
+
+# Refuse both sources before application imports. Never forward owner or admin
+# credentials through the ordinary PostgreSQL fixtures.
+if atp_requested() or (_ENV_FILE.is_file() and atp_requested(dotenv_values(_ENV_FILE))):
+    raise pytest.UsageError(_ATP_HELP)
 
 # Force torch to initialize exactly once, in the main thread, at conftest import
 # time — before any fixture spins up an event loop or sentence-transformers'
@@ -241,12 +251,16 @@ os.environ.setdefault("HINDSIGHT_API_WORKER_ENABLED", "false")
 def pytest_configure(config):
     """Load environment variables before running tests."""
     # Look for .env in the workspace root (two levels up from tests dir)
-    env_file = Path(__file__).parent.parent.parent / ".env"
+    if config.getoption("markexpr").strip() == "oracle":
+        raise pytest.UsageError(_ATP_HELP)
+    env_file = _ENV_FILE
     if env_file.exists():
         # override=True keeps the workspace .env authoritative for the test
         # session, matching the precedence hindsight_api used to apply at import
         # time (removed in #2961 so library imports are side-effect-free).
         load_dotenv(env_file, override=True)
+        if atp_requested():
+            raise pytest.UsageError(_ATP_HELP)
         # Importing this conftest already built the config, before .env was read.
         # Session fixtures (``llm_config``) set up before the per-test cache reset,
         # so without this they saw the pre-.env defaults.
@@ -265,6 +279,8 @@ def db_url():
     If HINDSIGHT_API_DATABASE_URL is set, use it directly.
     Otherwise, return None to indicate pg0 should be used (managed by pg0_instance fixture).
     """
+    if atp_requested():
+        raise pytest.UsageError(_ATP_HELP)
     return os.getenv("HINDSIGHT_API_DATABASE_URL")
 
 
@@ -469,189 +485,9 @@ def _cleanup_stale_test_data(db_url: str) -> None:
 
 
 @pytest.fixture(scope="session")
-def _oracle_admin_dsn():
-    """
-    Parse ORACLE_TEST_DSN into admin connection parameters.
-
-    Accepts either URL format (oracle://user:pass@host:port/service) or
-    bare DSN (host:port/service) with separate ORACLE_TEST_USER/PASSWORD env vars.
-    Skips the entire test session if ORACLE_TEST_DSN is not set.
-    """
-    from urllib.parse import urlparse
-
-    dsn = os.getenv("ORACLE_TEST_DSN")
-    if not dsn:
-        pytest.skip("ORACLE_TEST_DSN not set — skipping Oracle tests")
-
-    parsed = urlparse(dsn)
-    if parsed.scheme in ("oracle", "oracle+oracledb"):
-        # Same parsing as the backend, so an Autonomous Database connect descriptor
-        # (oracle://user:pass@/?dsn=(description=...)) works here too.
-        from hindsight_api.engine.db.oracle import _oracle_connect_params
-
-        params = _oracle_connect_params(dsn)
-        return {
-            "user": params["user"] or "SYSTEM",
-            "password": params["password"] or "oracle",
-            "dsn": params["dsn"],
-        }
-    else:
-        return {
-            "user": os.getenv("ORACLE_TEST_USER", "SYSTEM"),
-            "password": os.getenv("ORACLE_TEST_PASSWORD", "oracle"),
-            "dsn": dsn,
-        }
-
-
-@pytest.fixture(scope="session")
-def oracle_db_url(_oracle_admin_dsn):
-    """
-    Bootstrap a dedicated Oracle test user with an ASSM tablespace and return
-    a connection URL for that user.
-
-    Oracle 23ai requires VECTOR columns to be in an Automatic Segment Space
-    Management (ASSM) tablespace. The default SYSTEM tablespace is not ASSM,
-    so connecting as SYSTEM directly would cause ORA-43853 during migrations.
-
-    This fixture creates a ``HINDSIGHT_TEST`` user (idempotent) with the USERS
-    tablespace (which is ASSM on Oracle Free/XE) and returns a URL that the
-    ``oracle_memory`` fixture and ``run_migrations()`` can use directly.
-    """
-    try:
-        import oracledb
-    except ImportError:
-        pytest.skip("oracledb not installed — skipping Oracle tests")
-
-    oracledb.defaults.fetch_lobs = False
-
-    admin_user = _oracle_admin_dsn["user"]
-    admin_pass = _oracle_admin_dsn["password"]
-    bare_dsn = _oracle_admin_dsn["dsn"]
-
-    test_user = "HINDSIGHT_TEST"
-    test_pass = "hindsight_test"
-
-    conn = oracledb.connect(user=admin_user, password=admin_pass, dsn=bare_dsn)
-    cursor = conn.cursor()
-    try:
-        # Create test user (idempotent — skip if already exists)
-        try:
-            cursor.execute(
-                f'CREATE USER {test_user} IDENTIFIED BY "{test_pass}" DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS'
-            )
-        except oracledb.DatabaseError as e:
-            code = getattr(e.args[0], "code", None)
-            if code == 1920:
-                # ORA-01920: user name conflicts with another user or role name
-                pass
-            elif code == 1031:
-                # ORA-01031: we are not an admin. CI provisions the user with a
-                # privileged account before pytest runs and then points
-                # ORACLE_TEST_DSN at that same unprivileged user, so this bootstrap
-                # cannot (and need not) create it: test as the DSN's own user (on an
-                # Autonomous Database it is pre-provisioned, with a strong password).
-                test_user, test_pass = admin_user, admin_pass
-            else:
-                raise
-
-        # Grant required privileges (idempotent). In the ORA-01031 fallback above the test
-        # user IS the DSN user and cannot grant to itself — each statement would no-op
-        # through the same swallowed exception, so skip the grants outright.
-        if test_user != admin_user:
-            for grant in [
-                f"GRANT CONNECT, RESOURCE, UNLIMITED TABLESPACE TO {test_user}",
-                f"GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW TO {test_user}",
-                f"GRANT CTXAPP TO {test_user}",
-            ]:
-                try:
-                    cursor.execute(grant)
-                except oracledb.DatabaseError:
-                    pass
-
-            # Grant UTL_MATCH for fuzzy entity matching (may not be available)
-            try:
-                cursor.execute(f"GRANT EXECUTE ON UTL_MATCH TO {test_user}")
-            except oracledb.DatabaseError:
-                pass
-
-        conn.commit()
-    finally:
-        cursor.close()
-        conn.close()
-
-    # Return URL-format DSN for the test user (a full connect descriptor travels as ?dsn=)
-    from urllib.parse import quote
-
-    credentials = f"{quote(test_user, safe='')}:{quote(test_pass, safe='')}"
-    # A connect descriptor or a TNS alias (anything that is not host:port/service) travels as ?dsn=
-    if bare_dsn.lstrip().startswith("(") or "/" not in bare_dsn:
-        url = f"oracle://{credentials}@/?dsn={quote(bare_dsn, safe='')}"
-    else:
-        url = f"oracle://{credentials}@{bare_dsn}"
-
-    # Run idempotent migrations once at session scope (mirrors PG's pg0_db_url).
-    # This avoids re-running DDL checks on every function-scoped test.
-    # The DDL goes through HINDSIGHT_API_MIGRATION_DATABASE_URL when one is set — the
-    # DSN user may be least-privileged (the ORA-01031 fallback above), and swallowing a
-    # failed migration inside the fixture would fail every Oracle test with no signal.
-    from hindsight_api.db_url import is_oracle_url
-    from hindsight_api.migrations import run_migrations
-
-    migration_url = os.getenv("HINDSIGHT_API_MIGRATION_DATABASE_URL")
-    if migration_url and not is_oracle_url(migration_url):
-        migration_url = None
-    env_schema = os.getenv("HINDSIGHT_API_DATABASE_SCHEMA")
-    if env_schema == "public":
-        env_schema = None
-    migration_schema = env_schema or (test_user if test_user != admin_user else None)
-    run_migrations(url, schema=migration_schema, migration_database_url=migration_url)
-
-    return url
-
-
-@pytest_asyncio.fixture(scope="function")
-async def oracle_memory(oracle_db_url, embeddings, cross_encoder, engine_query_analyzer):
-    """
-    Provide a MemoryEngine backed by Oracle 23ai for each test.
-
-    Mirrors the PG `memory` fixture but uses the Oracle backend.
-    Migrations are run once at session scope in the `oracle_db_url` fixture.
-    """
-    from hindsight_api.config import clear_config_cache
-
-    # Temporarily set the database backend env var so the global config
-    # (used by fq_table / _is_oracle) returns "oracle".
-    old_backend = os.environ.get("HINDSIGHT_API_DATABASE_BACKEND")
-    os.environ["HINDSIGHT_API_DATABASE_BACKEND"] = "oracle"
-    clear_config_cache()
-
-    try:
-        mem = MemoryEngine(
-            db_url=oracle_db_url,
-            # Note: conftest loads ../.env with override=True at session start, so
-            # these defaults only apply if no .env file is found. .env is authoritative.
-            memory_llm_provider=os.getenv("HINDSIGHT_API_LLM_PROVIDER", "openai"),
-            memory_llm_api_key=os.getenv("HINDSIGHT_API_LLM_API_KEY"),
-            memory_llm_model=os.getenv("HINDSIGHT_API_LLM_MODEL", "gpt-4o-mini"),
-            memory_llm_base_url=os.getenv("HINDSIGHT_API_LLM_BASE_URL") or None,
-            embeddings=embeddings,
-            cross_encoder=cross_encoder,
-            query_analyzer=engine_query_analyzer,
-            pool_min_size=1,
-            pool_max_size=15,
-            run_migrations=False,  # Already ran above
-            task_backend=SyncTaskBackend(),
-        )
-        await mem.initialize()
-        yield mem
-        await _teardown_memory_engine(mem)
-    finally:
-        # Restore original env var and clear config cache
-        if old_backend is None:
-            os.environ.pop("HINDSIGHT_API_DATABASE_BACKEND", None)
-        else:
-            os.environ["HINDSIGHT_API_DATABASE_BACKEND"] = old_backend
-        clear_config_cache()
+def oracle_db_url():
+    """The ATP plugin is the only source of a preflighted Oracle connection."""
+    raise pytest.UsageError(_ATP_HELP)
 
 
 @pytest.fixture(scope="function")

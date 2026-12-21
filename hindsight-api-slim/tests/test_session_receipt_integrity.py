@@ -7,6 +7,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from hindsight_api.engine.memory_engine import OperationValidationError
+from hindsight_api.engine.schema import fq_table
 from hindsight_api.engine.task_backend import WorkerTaskBackend
 from hindsight_api.worker.exceptions import DeferOperation
 from hindsight_api.worker.poller import WorkerPoller
@@ -24,7 +26,15 @@ async def test_deleted_child_cannot_confirm_an_unwritten_session(memory, request
                 memory, "_maybe_update_parent_operation", AsyncMock(side_effect=RuntimeError("rollup failed"))
             )
             await memory.cancel_operation(bank.bank_id, child["operation_id"], request_context=request_context)
-        await memory.delete_operation(bank.bank_id, child["operation_id"], request_context=request_context)
+        with pytest.raises(OperationValidationError) as exc_info:
+            await memory.delete_operation(bank.bank_id, child["operation_id"], request_context=request_context)
+        assert exc_info.value.status_code == 409
+        async with (await memory._get_backend()).acquire() as conn:
+            await conn.execute(
+                "DELETE FROM async_operations WHERE operation_id=$1 AND bank_id=$2",
+                uuid.UUID(child["operation_id"]),
+                bank.bank_id,
+            )
         parent = plan["operation_id"]
         detail = await memory.get_operation_status(bank.bank_id, parent, request_context=request_context)
         assert detail["child_operations"] == []
@@ -37,18 +47,26 @@ async def test_deleted_child_cannot_confirm_an_unwritten_session(memory, request
         await _assert_unsaved(bank)
 
 
-async def test_stale_completed_parent_cannot_discard_pending_turn(memory, request_context, monkeypatch):
+@pytest.mark.parametrize("mutation", ["completed", "deleted"])
+async def test_unreliable_parent_cannot_discard_or_resubmit_a_pending_turn(
+    memory, request_context, monkeypatch, mutation
+):
     async with temp_bank(memory, request_context) as bank:
         sync, child, plan = await _queue_and_lose_reply(bank, monkeypatch)
+        # Simulate a stale rollup or a parent deleted by an older release.
+        sql = (
+            "DELETE FROM async_operations"
+            if mutation == "deleted"
+            else "UPDATE async_operations SET status='completed'"
+        )
         async with (await memory._get_backend()).acquire() as conn:
             await conn.execute(
-                "UPDATE async_operations SET status='completed' WHERE operation_id=$1 AND bank_id=$2",
-                uuid.UUID(plan["operation_id"]),
-                bank.bank_id,
+                sql + " WHERE operation_id=$1 AND bank_id=$2", uuid.UUID(plan["operation_id"]), bank.bank_id
             )
         with pytest.raises(DeferOperation):
             await memory.sessions.run_sync(sync)
-        assert await _status(bank, child["operation_id"]) == "pending"
+        (retained,) = await _children(bank, "pending")
+        assert retained["operation_id"] == child["operation_id"]
         assert await bank.save_plan("s1") == plan
         await _assert_unsaved(bank)
 
@@ -171,3 +189,19 @@ async def test_worker_recovery_rejects_an_incomplete_terminal_batch(memory, requ
         monkeypatch.setattr(backend.ops, "fetch_reconcilable_batch_parents", AsyncMock(return_value=candidates))
         assert await poller._reconcile_orphaned_parents(None) == 1
         assert await _status(bank, str(parent)) == "failed"
+
+
+async def test_pruning_preserves_parent_and_child_of_an_open_save_plan(memory, request_context, monkeypatch):
+    async with temp_bank(memory, request_context) as bank:
+        _, child, plan = await _queue_and_lose_reply(bank, monkeypatch)
+        await memory.cancel_operation(bank.bank_id, child["operation_id"], request_context=request_context)
+        backend = await memory._get_backend()
+        cutoff = datetime(1990, 1, 1, tzinfo=timezone.utc)
+        async with backend.acquire() as conn, conn.transaction():
+            await conn.execute(
+                "UPDATE async_operations SET updated_at=$1 WHERE bank_id=$2", cutoff - timedelta(days=1), bank.bank_id
+            )
+            await backend.ops.prune_terminal_operations(conn, fq_table("async_operations"), cutoff, batch_size=100)
+        for op in (plan["operation_id"], child["operation_id"]):
+            assert await _status(bank, op) == "cancelled"
+        await _assert_unsaved(bank)

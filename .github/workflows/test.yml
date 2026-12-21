@@ -1994,7 +1994,7 @@ jobs:
         print('Models downloaded successfully')
         "
 
-    - name: Run tests (shard ${{ matrix.shard }}/4)
+    - name: Run PostgreSQL regression tests (shard ${{ matrix.shard }}/4)
       working-directory: ./hindsight-api-slim
       # `--with pytest-split` adds the plugin ad-hoc — no uv.lock churn.
       # pytest-split filters at collection (before xdist takes over), so it
@@ -2006,7 +2006,8 @@ jobs:
       # shrinking `available` column right before it points at memory.
       run: |
         (while sleep 60; do echo "[mem] $(free -m | awk '/Mem:/ {print "used=" $3 "MB available=" $7 "MB"}')"; done) &
-        uv run --with pytest-split pytest tests -v -m "not hs_llm_mat and not hs_llm_core" -n 6 --splits 4 --group ${{ matrix.shard }}
+        echo "### PostgreSQL · pg0 regression" | tee -a "$GITHUB_STEP_SUMMARY"
+        uv run --with pytest-split pytest tests -v -m "not hs_llm_mat and not hs_llm_core and not oracle" -n 6 --splits 4 --group ${{ matrix.shard }}
 
     # The workers share one embedded Postgres, so this job's two recurring
     # red shapes are both lock contention: `deadlock detected`, whose own message
@@ -2238,156 +2239,22 @@ jobs:
       run: uv run pytest tests -v -m "hs_llm_mat" --timeout 600
 
   test-api-oracle:
-    needs: [detect-changes]
-    # Gated behind the "oracle-tests" PR label so it doesn't run by default.
-    # Add the label to any PR that needs Oracle validation.
-    if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
-      contains(github.event.pull_request.labels.*.name, 'oracle-tests') &&
-      (github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.core == 'true' ||
-      needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      # No VLM slot here: the mock-LLM attachment tests assert that vision falls back
-      # to the retain LLM, and would otherwise send their fake images to Vertex.
-      HINDSIGHT_API_LLM_PROVIDER: openai
-      HINDSIGHT_API_LLM_BASE_URL: https://inference.dev.hindsight.vectorize.io/v1
-      HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
-      HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
-      HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
-      # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
-      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
-      HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
-      HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
-      HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      HINDSIGHT_API_DATABASE_BACKEND: oracle
-      ORACLE_TEST_DSN: oracle+oracledb://hindsight_test:hindsight_test@localhost:1521/FREEPDB1
-
-    services:
-      oracle:
-        image: container-registry.oracle.com/database/free:latest
-        env:
-          ORACLE_PWD: oracle
-        ports:
-          - 1521:1521
-        options: >-
-          --health-cmd "echo 'SELECT 1 FROM DUAL;' | sqlplus -s system/oracle@localhost:1521/FREEPDB1 || exit 1"
-          --health-interval 30s
-          --health-timeout 10s
-          --health-retries 10
-          --health-start-period 120s
-
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-    - uses: actions/checkout@v6
-      with:
-        ref: ${{ github.event.pull_request.head.sha || '' }}
-
-    # The Oracle 23ai `free` service image is large; combined with the Python ML
-    # deps (torch) it exhausts the runner's ~14 GB root disk, so uv fails to
-    # extract a wheel with "No space left on device (os error 28)".
-    # Only the cheap, high-yield reclaims are enabled — the Android/.NET/Haskell
-    # dirs plus swap are a few `rm -rf`s worth ~16-21 GB, which is ample headroom:
-    #   - large-packages runs apt-get remove and costs minutes for little gain;
-    #   - tool-cache would delete the preinstalled Python that actions/setup-python
-    #     then has to re-download, making the job slower, not faster;
-    #   - docker-images is pointless here (the Oracle service container is already
-    #     running, so its image is in use and cannot be pruned anyway).
-    - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-      with:
-        tool-cache: false
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: false
-        docker-images: false
-        swap-storage: true
-
-    - name: Setup Oracle test user
-      # The SYSTEM tablespace uses manual segment space management which
-      # doesn't support VECTOR types. Create an ASSM tablespace and a
-      # dedicated test user so VECTOR columns work correctly.
-      run: |
-        pip install oracledb
-        python3 -c "
-        import oracledb
-        conn = oracledb.connect(user='system', password='oracle', dsn='localhost:1521/FREEPDB1')
-        cursor = conn.cursor()
-        cursor.execute(\"\"\"
-            CREATE BIGFILE TABLESPACE hindsight_ts
-            DATAFILE 'hindsight_ts.dbf' SIZE 2G AUTOEXTEND ON NEXT 500M MAXSIZE UNLIMITED
-            EXTENT MANAGEMENT LOCAL
-            SEGMENT SPACE MANAGEMENT AUTO
-        \"\"\")
-        cursor.execute(\"\"\"
-            CREATE USER hindsight_test IDENTIFIED BY hindsight_test
-            DEFAULT TABLESPACE hindsight_ts
-            TEMPORARY TABLESPACE temp
-            QUOTA UNLIMITED ON hindsight_ts
-        \"\"\")
-        cursor.execute('GRANT CONNECT, RESOURCE, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE TO hindsight_test')
-        cursor.execute('GRANT CTXAPP TO hindsight_test')
-        conn.commit()
-        conn.close()
-        print('Oracle test user created successfully')
-        "
-
-    - name: Setup GCP credentials
-      run: |
-        printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
-        PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
-        echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-      with:
-        enable-cache: true
-        prune-cache: false
-
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version-file: ".python-version"
-
-    - name: Build API
-      working-directory: ./hindsight-api-slim
-      run: uv build
-
-    - name: Install dependencies
-      working-directory: ./hindsight-api-slim
-      run: uv sync --frozen --all-extras --index-strategy unsafe-best-match
-
-    - name: Cache HuggingFace models
-      uses: actions/cache@v5
-      with:
-        path: ~/.cache/huggingface
-        key: ${{ runner.os }}-huggingface-hs-rerank-1-${{ hashFiles('hindsight-api-slim/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-huggingface-
-
-    - name: Pre-download models
-      working-directory: ./hindsight-api-slim
-      run: |
-        uv run python -c "
-        from sentence_transformers import SentenceTransformer, CrossEncoder
-        print('Downloading embedding model...')
-        SentenceTransformer('BAAI/bge-small-en-v1.5')
-        print('Downloading cross-encoder model...')
-        CrossEncoder('hindsight-ai/hs-rerank-1')
-        print('Models downloaded successfully')
-        "
-
-    - name: Run Oracle tests
-      working-directory: ./hindsight-api-slim
-      # -n0: run sequentially to avoid ORA-00060 deadlocks from concurrent
-      # test transactions against the same Oracle Free container.
-      run: uv run pytest tests -v -m oracle -n0
+      - name: Checkout for evidence verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify signed Autonomous ATP build and acceptance
+        env:
+          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: test-api-oracle
+        run: /usr/bin/python3 -I .github/scripts/atp_receipt.py
 
   test-python-client:
     needs: [detect-changes]
@@ -2652,413 +2519,42 @@ jobs:
         echo "=== API Server Logs ==="
         cat /tmp/api-server.log || echo "No API server log found"
 
-  # -----------------------------------------------------------------
-  # Client integration tests against Oracle 23ai.
-  #
-  # Same shape as test-python-client / test-typescript-client but with the
-  # API server pointed at an Oracle 23ai service container. Catches API
-  # changes that work on PG but break on Oracle (or vice versa) before they
-  # ship — the unit tests use the abstraction layer, but only the client
-  # tests exercise full HTTP round-trips with real serialized payloads.
-  #
-  # Runs on every API/clients change (no label needed). The "oracle-tests"
-  # label is reserved for test-api-oracle — the full unit suite is too
-  # heavy to run on every PR.
-  # -----------------------------------------------------------------
+  # Preserve the full HTTP client suites through separate signed ATP reports.
   test-python-client-oracle:
-    needs: [detect-changes]
-    if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.core == 'true' ||
-      needs.detect-changes.outputs.clients-python == 'true' ||
-      needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      HINDSIGHT_API_LLM_PROVIDER: openai
-      HINDSIGHT_API_LLM_BASE_URL: https://inference.dev.hindsight.vectorize.io/v1
-      HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
-      HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
-      # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
-      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
-      HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
-      HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
-      HINDSIGHT_API_VLM_PROVIDER: vertexai
-      HINDSIGHT_API_VLM_MODEL: google/gemini-2.5-flash-lite
-      HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
-      HINDSIGHT_API_URL: http://localhost:8888
-      HINDSIGHT_API_DATABASE_BACKEND: oracle
-      HINDSIGHT_API_DATABASE_URL: oracle+oracledb://hindsight_test:hindsight_test@localhost:1521/FREEPDB1
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    services:
-      oracle:
-        image: container-registry.oracle.com/database/free:latest
-        env:
-          ORACLE_PWD: oracle
-        ports:
-          - 1521:1521
-        options: >-
-          --health-cmd "echo 'SELECT 1 FROM DUAL;' | sqlplus -s system/oracle@localhost:1521/FREEPDB1 || exit 1"
-          --health-interval 30s
-          --health-timeout 10s
-          --health-retries 10
-          --health-start-period 120s
-
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-    - uses: actions/checkout@v6
-      with:
-        ref: ${{ github.event.pull_request.head.sha || '' }}
-
-    # The Oracle 23ai `free` service image is large; combined with the Python ML
-    # deps (torch) it exhausts the runner's ~14 GB root disk, so uv fails to
-    # extract a wheel with "No space left on device (os error 28)".
-    # Only the cheap, high-yield reclaims are enabled — the Android/.NET/Haskell
-    # dirs plus swap are a few `rm -rf`s worth ~16-21 GB, which is ample headroom:
-    #   - large-packages runs apt-get remove and costs minutes for little gain;
-    #   - tool-cache would delete the preinstalled Python that actions/setup-python
-    #     then has to re-download, making the job slower, not faster;
-    #   - docker-images is pointless here (the Oracle service container is already
-    #     running, so its image is in use and cannot be pruned anyway).
-    - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-      with:
-        tool-cache: false
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: false
-        docker-images: false
-        swap-storage: true
-
-    - name: Setup Oracle test user
-      run: |
-        pip install oracledb
-        python3 -c "
-        import oracledb
-        conn = oracledb.connect(user='system', password='oracle', dsn='localhost:1521/FREEPDB1')
-        cursor = conn.cursor()
-        cursor.execute(\"\"\"
-            CREATE BIGFILE TABLESPACE hindsight_ts
-            DATAFILE 'hindsight_ts.dbf' SIZE 2G AUTOEXTEND ON NEXT 500M MAXSIZE UNLIMITED
-            EXTENT MANAGEMENT LOCAL
-            SEGMENT SPACE MANAGEMENT AUTO
-        \"\"\")
-        cursor.execute(\"\"\"
-            CREATE USER hindsight_test IDENTIFIED BY hindsight_test
-            DEFAULT TABLESPACE hindsight_ts
-            TEMPORARY TABLESPACE temp
-            QUOTA UNLIMITED ON hindsight_ts
-        \"\"\")
-        cursor.execute('GRANT CONNECT, RESOURCE, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE TO hindsight_test')
-        cursor.execute('GRANT CTXAPP TO hindsight_test')
-        conn.commit()
-        conn.close()
-        print('Oracle test user created successfully')
-        "
-
-    - name: Setup GCP credentials
-      run: |
-        printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
-        PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
-        echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-      with:
-        enable-cache: true
-        prune-cache: false
-
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version-file: ".python-version"
-
-    - name: Build API
-      working-directory: ./hindsight-api-slim
-      run: uv build
-
-    - name: Build Python client
-      working-directory: ./hindsight-clients/python
-      run: uv build
-
-    - name: Install client test dependencies
-      working-directory: ./hindsight-clients/python
-      run: uv sync --frozen --extra test --index-strategy unsafe-best-match
-
-    - name: Install API dependencies
-      working-directory: ./hindsight-api-slim
-      run: uv sync --frozen --all-extras --index-strategy unsafe-best-match
-
-    - name: Cache HuggingFace models
-      uses: actions/cache@v5
-      with:
-        path: ~/.cache/huggingface
-        key: ${{ runner.os }}-huggingface-hs-rerank-1-${{ hashFiles('hindsight-api-slim/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-huggingface-
-
-    - name: Pre-download models
-      working-directory: ./hindsight-api-slim
-      run: |
-        uv run python -c "
-        from sentence_transformers import SentenceTransformer, CrossEncoder
-        print('Downloading embedding model...')
-        SentenceTransformer('BAAI/bge-small-en-v1.5')
-        print('Downloading cross-encoder model...')
-        CrossEncoder('hindsight-ai/hs-rerank-1')
-        print('Models downloaded successfully')
-        "
-
-    - name: Create .env file
-      # The Oracle DB env vars need to be in .env for start-api.sh to pick them
-      # up — it source's the file before exec'ing the API.
-      run: |
-        cat > .env << EOF
-        HINDSIGHT_API_LLM_PROVIDER=${{ env.HINDSIGHT_API_LLM_PROVIDER }}
-        HINDSIGHT_API_LLM_MODEL=${{ env.HINDSIGHT_API_LLM_MODEL }}
-        HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY=/tmp/gcp-credentials.json
-        HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID
-        HINDSIGHT_API_LLM_BASE_URL=${{ env.HINDSIGHT_API_LLM_BASE_URL }}
-        HINDSIGHT_API_LLM_API_KEY=${{ env.HINDSIGHT_API_LLM_API_KEY }}
-        HINDSIGHT_API_LLM_MAX_RETRIES=${{ env.HINDSIGHT_API_LLM_MAX_RETRIES }}
-        HINDSIGHT_API_LLM_INITIAL_BACKOFF=${{ env.HINDSIGHT_API_LLM_INITIAL_BACKOFF }}
-        HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE=${{ env.HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE }}
-        HINDSIGHT_API_VLM_PROVIDER=${{ env.HINDSIGHT_API_VLM_PROVIDER }}
-        HINDSIGHT_API_VLM_MODEL=${{ env.HINDSIGHT_API_VLM_MODEL }}
-        HINDSIGHT_API_DATABASE_BACKEND=${{ env.HINDSIGHT_API_DATABASE_BACKEND }}
-        HINDSIGHT_API_DATABASE_URL=${{ env.HINDSIGHT_API_DATABASE_URL }}
-        EOF
-
-    - name: Start API server
-      run: |
-        ./scripts/dev/start-api.sh > /tmp/api-server.log 2>&1 &
-        echo "Waiting for API server to be ready..."
-        for i in {1..120}; do
-          if curl -sf http://localhost:8888/health > /dev/null 2>&1; then
-            echo "API server is ready after ${i}s"
-            break
-          fi
-          if [ $i -eq 120 ]; then
-            echo "API server failed to start after 120s"
-            cat /tmp/api-server.log
-            exit 1
-          fi
-          sleep 1
-        done
-
-    - name: Run Python client tests (Oracle, sequential)
-      working-directory: ./hindsight-clients/python
-      # -n0 overrides the "-n auto" default in pyproject.toml. Oracle's
-      # row-level locking deadlocks (ORA-00060) under concurrent retain
-      # cleanup — same reason test-api-oracle runs sequentially. --timeout 960: see
-      # test-python-client (#7333, #7344).
-      run: uv run pytest tests -v -n0 --timeout 960
-
-    - name: Show API server logs
-      if: always()
-      run: |
-        echo "=== API Server Logs ==="
-        cat /tmp/api-server.log || echo "No API server log found"
+      - name: Checkout for evidence verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify signed Autonomous ATP build and acceptance
+        env:
+          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: test-python-client-oracle
+        run: /usr/bin/python3 -I .github/scripts/atp_receipt.py
 
   test-typescript-client-oracle:
-    needs: [detect-changes]
-    if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
-      (github.event_name == 'workflow_dispatch' ||
-      needs.detect-changes.outputs.core == 'true' ||
-      needs.detect-changes.outputs.clients-ts == 'true' ||
-      needs.detect-changes.outputs.ci == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      HINDSIGHT_API_LLM_PROVIDER: openai
-      HINDSIGHT_API_LLM_BASE_URL: https://inference.dev.hindsight.vectorize.io/v1
-      HINDSIGHT_API_LLM_API_KEY: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY }}
-      HINDSIGHT_API_LLM_MODEL: gemma-4-26b-a4b
-      # One dev GPU serves all of CI: wait out "capacity is busy" (429) instead of failing.
-      # 14 retries, 2s doubling to the 60s cap: ~10 min (#7109, #7114, #7120).
-      HINDSIGHT_API_LLM_MAX_RETRIES: "14"
-      HINDSIGHT_API_LLM_INITIAL_BACKOFF: "2"
-      HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE: "false"
-      HINDSIGHT_API_VLM_PROVIDER: vertexai
-      HINDSIGHT_API_VLM_MODEL: google/gemini-2.5-flash-lite
-      HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY: /tmp/gcp-credentials.json
-      HINDSIGHT_API_URL: http://localhost:8888
-      HINDSIGHT_API_DATABASE_BACKEND: oracle
-      HINDSIGHT_API_DATABASE_URL: oracle+oracledb://hindsight_test:hindsight_test@localhost:1521/FREEPDB1
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-    services:
-      oracle:
-        image: container-registry.oracle.com/database/free:latest
-        env:
-          ORACLE_PWD: oracle
-        ports:
-          - 1521:1521
-        options: >-
-          --health-cmd "echo 'SELECT 1 FROM DUAL;' | sqlplus -s system/oracle@localhost:1521/FREEPDB1 || exit 1"
-          --health-interval 30s
-          --health-timeout 10s
-          --health-retries 10
-          --health-start-period 120s
-
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-    - uses: actions/checkout@v6
-      with:
-        ref: ${{ github.event.pull_request.head.sha || '' }}
-
-    # The Oracle 23ai `free` service image is large; combined with the Python ML
-    # deps (torch) it exhausts the runner's ~14 GB root disk, so uv fails to
-    # extract a wheel with "No space left on device (os error 28)".
-    # Only the cheap, high-yield reclaims are enabled — the Android/.NET/Haskell
-    # dirs plus swap are a few `rm -rf`s worth ~16-21 GB, which is ample headroom:
-    #   - large-packages runs apt-get remove and costs minutes for little gain;
-    #   - tool-cache would delete the preinstalled Python that actions/setup-python
-    #     then has to re-download, making the job slower, not faster;
-    #   - docker-images is pointless here (the Oracle service container is already
-    #     running, so its image is in use and cannot be pruned anyway).
-    - name: Free Disk Space
-      uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # v2.0.0
-      with:
-        tool-cache: false
-        android: true
-        dotnet: true
-        haskell: true
-        large-packages: false
-        docker-images: false
-        swap-storage: true
-
-    - name: Setup Oracle test user
-      run: |
-        pip install oracledb
-        python3 -c "
-        import oracledb
-        conn = oracledb.connect(user='system', password='oracle', dsn='localhost:1521/FREEPDB1')
-        cursor = conn.cursor()
-        cursor.execute(\"\"\"
-            CREATE BIGFILE TABLESPACE hindsight_ts
-            DATAFILE 'hindsight_ts.dbf' SIZE 2G AUTOEXTEND ON NEXT 500M MAXSIZE UNLIMITED
-            EXTENT MANAGEMENT LOCAL
-            SEGMENT SPACE MANAGEMENT AUTO
-        \"\"\")
-        cursor.execute(\"\"\"
-            CREATE USER hindsight_test IDENTIFIED BY hindsight_test
-            DEFAULT TABLESPACE hindsight_ts
-            TEMPORARY TABLESPACE temp
-            QUOTA UNLIMITED ON hindsight_ts
-        \"\"\")
-        cursor.execute('GRANT CONNECT, RESOURCE, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE TO hindsight_test')
-        cursor.execute('GRANT CTXAPP TO hindsight_test')
-        conn.commit()
-        conn.close()
-        print('Oracle test user created successfully')
-        "
-
-    - name: Setup GCP credentials
-      run: |
-        printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
-        PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
-        echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
-
-    - name: Install uv
-      uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
-      with:
-        enable-cache: true
-        prune-cache: false
-
-    - name: Set up Python
-      uses: actions/setup-python@v6
-      with:
-        python-version-file: ".python-version"
-
-    - name: Set up Node.js
-      uses: actions/setup-node@v6
-      with:
-        node-version: '20'
-
-    - name: Build API
-      working-directory: ./hindsight-api-slim
-      run: uv build
-
-    - name: Install API dependencies
-      working-directory: ./hindsight-api-slim
-      run: uv sync --frozen --all-extras --index-strategy unsafe-best-match
-
-    - name: Install TypeScript client dependencies
-      working-directory: ./hindsight-clients/typescript
-      run: npm ci
-
-    - name: Build TypeScript client
-      working-directory: ./hindsight-clients/typescript
-      run: npm run build
-
-    - name: Cache HuggingFace models
-      uses: actions/cache@v5
-      with:
-        path: ~/.cache/huggingface
-        key: ${{ runner.os }}-huggingface-hs-rerank-1-${{ hashFiles('hindsight-api-slim/pyproject.toml') }}
-        restore-keys: |
-          ${{ runner.os }}-huggingface-
-
-    - name: Pre-download models
-      working-directory: ./hindsight-api-slim
-      run: |
-        uv run python -c "
-        from sentence_transformers import SentenceTransformer, CrossEncoder
-        print('Downloading embedding model...')
-        SentenceTransformer('BAAI/bge-small-en-v1.5')
-        print('Downloading cross-encoder model...')
-        CrossEncoder('hindsight-ai/hs-rerank-1')
-        print('Models downloaded successfully')
-        "
-
-    - name: Create .env file
-      run: |
-        cat > .env << EOF
-        HINDSIGHT_API_LLM_PROVIDER=${{ env.HINDSIGHT_API_LLM_PROVIDER }}
-        HINDSIGHT_API_LLM_MODEL=${{ env.HINDSIGHT_API_LLM_MODEL }}
-        HINDSIGHT_API_LLM_VERTEXAI_SERVICE_ACCOUNT_KEY=/tmp/gcp-credentials.json
-        HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID
-        HINDSIGHT_API_LLM_BASE_URL=${{ env.HINDSIGHT_API_LLM_BASE_URL }}
-        HINDSIGHT_API_LLM_API_KEY=${{ env.HINDSIGHT_API_LLM_API_KEY }}
-        HINDSIGHT_API_LLM_MAX_RETRIES=${{ env.HINDSIGHT_API_LLM_MAX_RETRIES }}
-        HINDSIGHT_API_LLM_INITIAL_BACKOFF=${{ env.HINDSIGHT_API_LLM_INITIAL_BACKOFF }}
-        HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE=${{ env.HINDSIGHT_API_LLM_OPENAI_COMPATIBLE_JSON_MODE }}
-        HINDSIGHT_API_VLM_PROVIDER=${{ env.HINDSIGHT_API_VLM_PROVIDER }}
-        HINDSIGHT_API_VLM_MODEL=${{ env.HINDSIGHT_API_VLM_MODEL }}
-        HINDSIGHT_API_DATABASE_BACKEND=${{ env.HINDSIGHT_API_DATABASE_BACKEND }}
-        HINDSIGHT_API_DATABASE_URL=${{ env.HINDSIGHT_API_DATABASE_URL }}
-        EOF
-
-    - name: Start API server
-      run: |
-        ./scripts/dev/start-api.sh > /tmp/api-server.log 2>&1 &
-        echo "Waiting for API server to be ready..."
-        for i in {1..120}; do
-          if curl -sf http://localhost:8888/health > /dev/null 2>&1; then
-            echo "API server is ready after ${i}s"
-            break
-          fi
-          if [ $i -eq 120 ]; then
-            echo "API server failed to start after 120s"
-            cat /tmp/api-server.log
-            exit 1
-          fi
-          sleep 1
-        done
-
-    - name: Run TypeScript client tests
-      working-directory: ./hindsight-clients/typescript
-      run: npm test
-
-    - name: Show API server logs
-      if: always()
-      run: |
-        echo "=== API Server Logs ==="
-        cat /tmp/api-server.log || echo "No API server log found"
+      - name: Checkout for evidence verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify signed Autonomous ATP build and acceptance
+        env:
+          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: test-typescript-client-oracle
+        run: /usr/bin/python3 -I .github/scripts/atp_receipt.py
 
   test-typescript-client-deno:
     needs: [detect-changes]

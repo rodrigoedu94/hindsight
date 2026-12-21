@@ -15,6 +15,9 @@ if TYPE_CHECKING:
     from .memory_engine import MemoryEngine
 
 
+_RETRYABLE_CHILD_STATUS_SQL = "(status IN ('failed', 'cancelled') OR (status = 'pending' AND next_retry_at > NOW()))"
+
+
 @dataclass(frozen=True, slots=True)
 class OperationMutation:
     """Parameters for cancelling, retrying, or deleting an async operation."""
@@ -261,7 +264,8 @@ class AsyncOperationsLifecycle:
     ) -> dict[str, Any]:
         child_filter = json.dumps({"parent_operation_id": operation_id})
         async with conn.transaction():
-            await self._lock_incomplete_batch_children(conn, lit_bank_id, child_filter)
+            locked_children = await self._lock_incomplete_batch_children(conn, lit_bank_id, child_filter)
+            self._ensure_no_active_retryable_children(locked_children)
             await self._requeue_retryable_batch_children(conn, lit_bank_id, child_filter)
             revived = await self._revive_parent_batch_row(conn, op_uuid, lit_bank_id, child_filter)
             if revived is None:
@@ -274,11 +278,15 @@ class AsyncOperationsLifecycle:
                 )
         return self._retry_queued_response(operation_id)
 
-    async def _lock_incomplete_batch_children(self, conn: Any, lit_bank_id: Any, child_filter: str) -> None:
+    async def _lock_incomplete_batch_children(self, conn: Any, lit_bank_id: Any, child_filter: str) -> list[Any]:
         # Lock children before touching the parent to match worker completion's child -> parent lock order.
-        await conn.fetch(
+        return await conn.fetch(
             f"""
-            SELECT operation_id
+            SELECT operation_id,
+                   CASE
+                       WHEN {_RETRYABLE_CHILD_STATUS_SQL} THEN 1
+                       ELSE 0
+                   END AS retryable
             FROM {me.fq_table("async_operations")}
             WHERE bank_id = $1
               AND result_metadata::jsonb @> $2::jsonb
@@ -290,6 +298,20 @@ class AsyncOperationsLifecycle:
             lit_bank_id,
             child_filter,
         )
+
+    def _ensure_no_active_retryable_children(self, children: list[Any]) -> None:
+        if self._engine._is_operation_active is None:
+            return
+        schema = me._current_schema.get()
+        for child in children:
+            if not child["retryable"]:
+                continue
+            child_id = str(child["operation_id"])
+            if self._engine._is_operation_active(child_id, schema):
+                raise me.OperationValidationError(
+                    f"Operation {child_id} is still unwinding from cancellation; retry once it settles",
+                    409,
+                )
 
     async def _requeue_retryable_batch_children(self, conn: Any, lit_bank_id: Any, child_filter: str) -> None:
         await conn.execute(
@@ -306,10 +328,7 @@ class AsyncOperationsLifecycle:
             WHERE bank_id = $1
               AND result_metadata::jsonb @> $2::jsonb
               AND task_payload IS NOT NULL
-              AND (
-                  status IN ('failed', 'cancelled')
-                  OR (status = 'pending' AND next_retry_at > NOW())
-              )
+              AND {_RETRYABLE_CHILD_STATUS_SQL}
             """,
             lit_bank_id,
             child_filter,
@@ -352,29 +371,63 @@ class AsyncOperationsLifecycle:
             "operation_id": operation_id,
         }
 
+    def _open_save_plan_exists_sql(self) -> str:
+        return f"""EXISTS (
+            SELECT 1
+            FROM {me.fq_table("sessions")} s
+            WHERE s.bank_id = op.bank_id
+              AND s.save_plan IS NOT NULL
+              AND (
+                  LOWER(s.save_plan->>'operation_id') = $3
+                  OR LOWER(s.save_plan->>'operation_id') = LOWER(op.result_metadata->>'parent_operation_id')
+              )
+        )"""
+
     async def _execute_delete_operation(
         self, conn: Any, op_uuid: uuid.UUID, lit_bank_id: Any, mutation: OperationMutation
     ) -> Any:
+        lit_op_id = me.OracleLiteralStr(str(op_uuid))
+        open_plan_exists = self._open_save_plan_exists_sql()
         deleted = await conn.fetchrow(
-            f"""DELETE FROM {me.fq_table("async_operations")}
-                WHERE operation_id = $1 AND bank_id = $2
-                  AND status IN ('failed', 'cancelled', 'completed')
+            f"""DELETE FROM {me.fq_table("async_operations")} op
+                WHERE op.operation_id = $1 AND op.bank_id = $2
+                  AND op.status IN ('failed', 'cancelled', 'completed')
+                  AND NOT {open_plan_exists}
                 RETURNING operation_id, operation_type, status, result_metadata, task_payload""",
             op_uuid,
             lit_bank_id,
+            lit_op_id,
         )
         if deleted:
             return deleted
         row = await conn.fetchrow(
-            f"SELECT status FROM {me.fq_table('async_operations')} WHERE operation_id = $1 AND bank_id = $2",
+            f"""SELECT op.status,
+                       CASE WHEN {open_plan_exists} THEN 1 ELSE 0 END AS in_save_plan
+                FROM {me.fq_table("async_operations")} op
+                WHERE op.operation_id = $1 AND op.bank_id = $2""",
             op_uuid,
             lit_bank_id,
+            lit_op_id,
         )
+        self._raise_delete_conflict(mutation, row)
+
+    @staticmethod
+    def _raise_delete_conflict(mutation: OperationMutation, row: Any) -> None:
         if not row:
             raise ValueError(f"Operation {mutation.operation_id} not found for bank {mutation.bank_id}")
+        if row["status"] not in ("failed", "cancelled", "completed"):
+            raise me.OperationValidationError(
+                f"Operation {mutation.operation_id} cannot be deleted: status is '{row['status']}', "
+                f"expected 'failed', 'cancelled' or 'completed'",
+                409,
+            )
+        if row.get("in_save_plan"):
+            raise me.OperationValidationError(
+                f"Operation {mutation.operation_id} cannot be deleted while referenced by an open session save plan",
+                409,
+            )
         raise me.OperationValidationError(
-            f"Operation {mutation.operation_id} cannot be deleted: status is '{row['status']}', "
-            f"expected 'failed', 'cancelled' or 'completed'",
+            f"Operation {mutation.operation_id} could not be deleted because its state changed concurrently",
             409,
         )
 

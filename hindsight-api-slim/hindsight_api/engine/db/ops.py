@@ -158,6 +158,12 @@ def key_serialization_sql(table: str, alias: str) -> str:
 _BANK_SERIALIZED_OPERATION_TYPES = ("graph_maintenance", "consolidation")
 
 
+def sibling_table(table: str, sibling: str) -> str:
+    """Resolve a sibling table name in the same schema qualifier as ``table``."""
+    prefix, sep, _ = table.rpartition(".")
+    return f"{prefix}{sep}{sibling}" if sep else sibling
+
+
 def bank_serialization_sql(table: str, alias: str, operation_type: str | None = None) -> str:
     """SQL predicate keeping one bank to a single in-flight run, per operation type.
 

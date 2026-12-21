@@ -8,8 +8,10 @@ from unittest.mock import AsyncMock
 import pytest
 
 from hindsight_api.config import get_config
+from hindsight_api.engine.response_models import Budget
 from hindsight_api.engine.sessions.models import SessionMessage, SessionOptions
 from hindsight_api.engine.task_backend import WorkerTaskBackend
+from hindsight_api.extensions import OperationValidationError
 from hindsight_api.worker.exceptions import DeferOperation, RetryTaskAt
 from tests.session_regression_helpers import install_crash_once_retain, set_env, temp_bank
 
@@ -70,7 +72,7 @@ async def test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn
     monkeypatch.setattr(memory.sessions, "_queue", AsyncMock())
     monkeypatch.setattr(memory, "_task_backend", WorkerTaskBackend())
     set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
-    set_env(monkeypatch, "HINDSIGHT_API_SESSION_IDLE_MS", "0")
+    set_env(monkeypatch, "HINDSIGHT_API_SESSION_IDLE_MS", "120000")
     set_env(monkeypatch, "HINDSIGHT_API_WORKER_MAX_RETRIES", "2")
     set_env(monkeypatch, "HINDSIGHT_API_WORKER_TASK_RETRY_BACKOFF_SECONDS", "30")
     calls = install_crash_once_retain(memory, monkeypatch)
@@ -104,6 +106,21 @@ async def test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn
         (doc,) = await bank.documents()
         assert doc["original_text"].count("Orion milestone first") == 1
         assert doc["original_text"].count("Orion milestone second") == 1
+        await _verify_recovered_memory(bank)
+
+
+async def _verify_recovered_memory(bank):
+    units = await bank.units()
+    query = "What Orion milestones were confirmed?"
+    recalled = await bank.recall(query)
+    for name in ("first", "second"):
+        phrase = f"milestone {name}"
+        assert sum(unit["text"].count(phrase) for unit in units) == 1
+        assert any(phrase in record.text for record in recalled.results)
+    result = await bank.memory.reflect_async(
+        bank_id=bank.bank_id, query=query, budget=Budget.LOW, max_tokens=500, request_context=bank.request_context
+    )
+    assert result.text.strip()
 
 
 async def test_concurrent_syncs_after_lost_reply_share_one_committed_batch(memory, request_context, monkeypatch):
@@ -134,12 +151,24 @@ async def test_concurrent_syncs_after_lost_reply_share_one_committed_batch(memor
         await _assert_unsaved(bank)
         monkeypatch.setattr(memory, "submit_async_retain", submit)
         await memory.execute_task(child)
+        await _lose_completed_parent(bank, calls[0]["operation_id"])
         await memory.sessions.run_sync(sync)
         assert await bank.save_plan("s1") is None
         summary = await memory.sessions.get(bank.bank_id, "s1", request_context=request_context)
         assert summary.saved_turn_count == 1
         (doc,) = await bank.documents()
         assert doc["original_text"].count("Orion milestone first") == 1
+
+
+async def _lose_completed_parent(bank, parent_id):
+    with pytest.raises(OperationValidationError) as blocked:
+        await bank.memory.delete_operation(bank.bank_id, parent_id, request_context=bank.request_context)
+    assert blocked.value.status_code == 409
+    # A prior version could prune a finished parent before its session confirmed.
+    async with (await bank.memory._get_backend()).acquire() as conn:
+        await conn.execute(
+            "DELETE FROM async_operations WHERE operation_id=$1 AND bank_id=$2", uuid.UUID(parent_id), bank.bank_id
+        )
 
 
 async def _assert_unsaved(bank):

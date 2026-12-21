@@ -3,7 +3,6 @@
 import json
 import uuid
 
-import asyncpg
 import pytest
 
 from hindsight_api.config import clear_config_cache
@@ -16,6 +15,8 @@ from tests.oracle_wave4_support import oracle_bank, oracle_engine  # noqa: F401
 
 @pytest.mark.asyncio
 async def test_postgres_bulk_archive_round_trip_with_causal_link(pg0_db_url):
+    import asyncpg
+
     raw = await asyncpg.connect(pg0_db_url)
     try:
         await _archive_round_trip(PostgresConnection(raw))

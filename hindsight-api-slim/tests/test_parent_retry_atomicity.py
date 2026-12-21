@@ -3,10 +3,13 @@
 import asyncio
 import json
 import uuid
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 
 from hindsight_api.extensions import OperationValidationError
+from hindsight_api.worker.poller import ClaimedTask, WorkerPoller
 from tests.session_regression_helpers import temp_bank
 from tests.test_session_terminal_replay import _assert_unsaved, _queue_and_lose_reply, _status
 
@@ -98,3 +101,45 @@ async def test_concurrent_retries_and_worker_completion_only_requeue_missing_wor
         assert await _status(bank, done) == await _status(bank, running) == "completed"
         await memory._mark_operation_completed(stopped)
         assert await _status(bank, parent) == "completed"
+
+
+async def test_parent_retry_rejects_a_still_active_cancelled_child(memory, request_context, monkeypatch):
+    async with temp_bank(memory, request_context) as bank:
+        parent, (child,) = await _seed_batch(bank, "cancelled", ["cancelled"])
+        with monkeypatch.context() as active:
+            active.setattr(memory, "_is_operation_active", lambda op, schema: op == child)
+            with pytest.raises(OperationValidationError) as rejected:
+                await memory.retry_operation(bank.bank_id, parent, request_context=request_context)
+            assert rejected.value.status_code == 409
+        assert await _status(bank, child) == await _status(bank, parent) == "cancelled"
+        await memory.retry_operation(bank.bank_id, parent, request_context=request_context)
+        assert await _status(bank, child) == "pending"
+
+
+async def test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work(memory, request_context):
+    async with temp_bank(memory, request_context) as bank:
+        _, (done, newer, current) = await _seed_batch(bank, "pending", ["completed", "processing", "processing"])
+        backend = await memory._get_backend()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        worker = "retry-test-worker"
+        async with backend.acquire() as conn:
+            await conn.execute(
+                "UPDATE async_operations SET worker_id=$1, claimed_at=$2 WHERE bank_id=$3 AND operation_type='retain'",
+                worker,
+                now,
+                bank.bank_id,
+            )
+        # One folded member has since been picked up again by the same worker.
+        task = ClaimedTask(
+            done,
+            {},
+            None,
+            folded_operation_ids=[newer, current],
+            claimed_at=now,
+            member_claimed_at={newer: now - timedelta(seconds=1), current: now},
+        )
+        poller = WorkerPoller(backend=backend, worker_id=worker, executor=AsyncMock())
+        await poller._schedule_retry_all(task, now + timedelta(minutes=1), "delayed retry")
+        assert await _status(bank, done) == "completed"
+        assert await _status(bank, newer) == "processing"
+        assert await _status(bank, current) == "pending"

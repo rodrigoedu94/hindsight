@@ -140,7 +140,51 @@ def _check_incomplete_batch(operation_id: str, parent: str, children: set[str]) 
         raise RuntimeError(f"Session retain {operation_id} has no verifiable child receipt")
 
 
-async def _batch_receipt(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> tuple[str, dict[str, Any]]:
+@dataclass(frozen=True)
+class _SaveReceipt:
+    status: str
+    child_statuses: set[str]
+    metadata: list[dict[str, Any]]
+
+    def verify_documents(self, target: SaveTarget, operation_id: str) -> None:
+        # The bank's document-text policy may have changed after submission.
+        allowed = (target.base_document_id, batch_document_id(operation_id))
+        if any(item.get("document_id") not in allowed for item in self.metadata):
+            raise RuntimeError(f"Session retain {operation_id} has not confirmed the planned document")
+
+
+def _complete_batch_indices(metadata: list[dict[str, Any]]) -> bool:
+    count = len(metadata)
+    indices = set()
+    for item in metadata:
+        index = item.get("sub_batch_index")
+        total = item.get("total_sub_batches")
+        if type(index) is not int or type(total) is not int:
+            return False
+        indices.add((index, total))
+    return indices == {(i, count) for i in range(1, count + 1)}
+
+
+async def _surviving_receipts(conn: Any, bank_id: str, operation_id: str) -> _SaveReceipt:
+    """Older versions allowed the parent to expire while a save was still open."""
+    children = await conn.fetch(
+        f"""
+        SELECT status, result_metadata FROM {fq_table("async_operations")}
+        WHERE bank_id = $1 AND operation_type = 'retain'
+          AND result_metadata::jsonb @> $2::jsonb
+        """,
+        bank_id,
+        json.dumps({"parent_operation_id": operation_id}),
+    )
+    if not children:
+        raise RuntimeError(f"Session retain {operation_id} has no durable receipt")
+    metadata = [conn.parse_json(child["result_metadata"]) or {} for child in children]
+    if not _complete_batch_indices(metadata):
+        raise RuntimeError(f"Session retain {operation_id} has incomplete child receipts")
+    return _SaveReceipt("pending", {child["status"] for child in children}, metadata)
+
+
+async def _batch_receipt(conn: Any, bank_id: str, operation_id: str) -> _SaveReceipt:
     row = await conn.fetchrow(
         f"""
         SELECT status, result_metadata FROM {fq_table("async_operations")}
@@ -150,29 +194,24 @@ async def _batch_receipt(conn: Any, bank_id: str, operation_id: str, target: Sav
         bank_id,
     )
     if row is None:
-        raise RuntimeError(f"Session retain {operation_id} has no durable receipt")
+        return await _surviving_receipts(conn, bank_id, operation_id)
     metadata = conn.parse_json(row["result_metadata"]) or {}
-    # The bank's document-text policy may have changed after submission. The
-    # original document and the per-plan batch are the only valid destinations.
-    if metadata.get("document_id") not in (target.base_document_id, batch_document_id(operation_id)):
-        raise RuntimeError(f"Session retain {operation_id} has not confirmed the planned document")
-    return row["status"], metadata
+    is_batch = metadata.get("is_parent") or "num_sub_batches" in metadata
+    if row["status"] == "completed" and not is_batch:
+        return _SaveReceipt("completed", {"completed"}, [metadata])
+    statuses = await _child_statuses(conn, bank_id, operation_id, metadata.get("num_sub_batches", 1))
+    return _SaveReceipt(row["status"], statuses, [metadata])
 
 
 async def require_save_receipt(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> None:
     """Only completed work may release turns, even after an explicit retry."""
-    status, metadata = await _batch_receipt(conn, bank_id, operation_id, target)
-    # A batch parent is a cached aggregate. Only a standalone receipt is authoritative.
-    is_batch = metadata.get("is_parent") or "num_sub_batches" in metadata
-    if status == "completed" and not is_batch:
+    receipt = await _batch_receipt(conn, bank_id, operation_id)
+    receipt.verify_documents(target, operation_id)
+    # A cancelled parent can outlive its last successful child.
+    if receipt.child_statuses == {"completed"}:
         return
-    children = await _child_statuses(conn, bank_id, operation_id, metadata.get("num_sub_batches", 1))
-    # A cancelled parent stays cancelled when its last child finishes. The
-    # completed children are final, so no retry or status rewrite is needed.
-    if children == {"completed"}:
-        return
-    _check_incomplete_batch(operation_id, status, children)
-    if not target.matches_pending_retain(metadata):
+    _check_incomplete_batch(operation_id, receipt.status, receipt.child_statuses)
+    if not all(target.matches_pending_retain(item) for item in receipt.metadata):
         raise RuntimeError(f"Session retain {operation_id} has not confirmed the planned document")
     raise RetainPending(f"Session retain {operation_id} is waiting for its children")
 

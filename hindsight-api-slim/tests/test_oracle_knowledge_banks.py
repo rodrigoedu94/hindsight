@@ -1220,7 +1220,6 @@ async def test_oracle_small_bank_finds_its_passages_next_to_a_big_one(oracle_db_
 @pytest.mark.asyncio
 async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monkeypatch):
     """Live Oracle 26ai E2E for #6791 (KB operations & /banks refusal), #6801 (/mcp/kb/), and auth boundaries."""
-    import os
     import uuid
 
     import httpx
@@ -1240,6 +1239,7 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
     )
     from hindsight_api.knowledge.service import get_knowledge_service
     from hindsight_api.mcp_tools import _KNOWLEDGE_TOOLS
+    from tests.oracle_wave4_support import assert_no_connection_details
 
     class _DetEmbeddings(Embeddings):
         @property
@@ -1347,7 +1347,7 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
                     headers={"Authorization": "Bearer wrong-key", "Accept": "application/json, text/event-stream"},
                 )
                 assert unauth.status_code == 401
-                assert "oracle" not in unauth.text.lower() and os.getenv("ORACLE_TEST_DSN", "x") not in unauth.text
+                assert_no_connection_details(unauth.text, oracle_db_url)
 
                 # 2. Multi-bank MCP: create, ingest, cross-kind refusal, validator 403 boundary
                 async with streamable_http_client("http://test/mcp/", http_client=http) as (r, w, _):

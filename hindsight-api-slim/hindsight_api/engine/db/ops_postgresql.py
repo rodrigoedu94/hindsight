@@ -20,6 +20,7 @@ from .ops import (
     bank_serialization_sql,
     key_serialization_sql,
     memory_unit_columns,
+    sibling_table,
 )
 from .result import ResultRow
 
@@ -104,6 +105,37 @@ def pg_search_vector_expr(
     if config.text_search_extension == "native" and native_inline:
         return f"to_tsvector('{config.text_search_extension_native_language}'::regconfig, {combined})"
     return None
+
+
+def _prunable_receipt_sql(table: str) -> str:
+    """Retain children still needed for rollup and receipts of unconfirmed session saves."""
+    sessions_table = sibling_table(table, "sessions")
+    return f"""(
+                  candidate_operation.status = 'cancelled'
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM {table} parent
+                      WHERE parent.operation_id = CASE
+                          WHEN candidate_operation.result_metadata->>'parent_operation_id'
+                              ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+                          THEN (candidate_operation.result_metadata->>'parent_operation_id')::uuid
+                          ELSE NULL
+                      END
+                        AND parent.bank_id = candidate_operation.bank_id
+                  )
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {sessions_table} s
+                  WHERE s.bank_id = candidate_operation.bank_id
+                    AND s.save_plan IS NOT NULL
+                    AND (
+                        LOWER(s.save_plan->>'operation_id') = candidate_operation.operation_id::text
+                        OR LOWER(s.save_plan->>'operation_id') = LOWER(
+                            candidate_operation.result_metadata->>'parent_operation_id'
+                        )
+                    )
+              )"""
 
 
 class PostgreSQLOps(DataAccessOps):
@@ -1626,20 +1658,7 @@ class PostgreSQLOps(DataAccessOps):
             FROM {table} candidate_operation
             WHERE candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $1
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN candidate_operation.result_metadata->>'parent_operation_id'
-                              ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
-                          THEN (candidate_operation.result_metadata->>'parent_operation_id')::uuid
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             LIMIT $2
             FOR UPDATE OF candidate_operation SKIP LOCKED

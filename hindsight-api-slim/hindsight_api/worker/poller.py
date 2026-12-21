@@ -1108,7 +1108,19 @@ class WorkerPoller:
 
     async def _schedule_retry_all(self, task: ClaimedTask, retry_at, reason: str) -> None:
         for operation_id in task.all_operation_ids:
-            await self._schedule_retry(operation_id, retry_at, reason, task.schema)
+            await self._schedule_retry(
+                operation_id,
+                retry_at,
+                reason,
+                task.schema,
+                expected_claimed_at=self._expected_claim_for_task(task, operation_id),
+            )
+
+    @staticmethod
+    def _expected_claim_for_task(task: ClaimedTask, operation_id: str) -> datetime | None:
+        if operation_id in task.member_claimed_at:
+            return task.member_claimed_at[operation_id]
+        return task.claimed_at if operation_id == task.operation_id else None
 
     async def _mark_completed(self, operation_id: str, schema: str | None):
         """Mark a processing task as completed, then propagate to parent if needed."""
@@ -1226,15 +1238,36 @@ class WorkerPoller:
             # the next run or via monitoring.
             logger.error(f"Failed to update parent operation for child {child_operation_id}: {e}")
 
-    async def _schedule_retry(self, operation_id: str, retry_at: "Any", error_message: str, schema: str | None):
-        """Reset task to pending with a future retry timestamp.
+    async def _schedule_retry(
+        self,
+        operation_id: str,
+        retry_at: "Any",
+        error_message: str,
+        schema: str | None,
+        *,
+        expected_claimed_at: datetime | None = None,
+    ):
+        """Reset a still-claimed processing task to pending with a future retry timestamp.
 
-        Guarded against 'cancelled' (issue #4131) — this is the write that would
-        actually resurrect cancelled work: without the guard a task that fails
-        after being cancelled goes back to 'pending' and gets re-claimed.
+        Guarded to the active 'processing' attempt (status, worker_id, claimed_at):
+        a late retry from a cancelled or superseded attempt must never reopen
+        completed/cancelled/failed work or overwrite a row reclaimed by another attempt.
         """
         table = fq_table("async_operations", schema)
         error_message = error_message[:5000] if len(error_message) > 5000 else error_message
+        params: list[Any] = [
+            operation_id,
+            retry_at,
+            error_message,
+            # Kept here because completion clears error_message (#4858).
+            json.dumps({"last_retry_error": error_message}),
+            OracleLiteralStr(self._worker_id),
+        ]
+        clauses = ["operation_id = $1", "status = 'processing'", "worker_id = $5"]
+        if expected_claimed_at is not None:
+            params.append(expected_claimed_at)
+            clauses.append(f"claimed_at = ${len(params)}")
+        where_sql = " AND ".join(clauses)
         async with self._backend.acquire() as conn:
             result = await conn.execute(
                 f"""
@@ -1242,16 +1275,12 @@ class WorkerPoller:
                 SET status = 'pending', next_retry_at = $2, worker_id = NULL, claimed_at = NULL,
                     retry_count = retry_count + 1, error_message = $3, updated_at = now(),
                     result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $4::jsonb
-                WHERE operation_id = $1 AND status <> 'cancelled'
+                WHERE {where_sql}
                 """,
-                operation_id,
-                retry_at,
-                error_message,
-                # Kept here because completion clears error_message (#4858).
-                json.dumps({"last_retry_error": error_message}),
+                *params,
             )
         if not _updated_row_count(result):
-            logger.info(f"Task {operation_id} was cancelled or deleted, not scheduling a retry")
+            logger.info(f"Task {operation_id} is no longer processing for this attempt, not scheduling a retry")
             return
         logger.warning(f"Task {operation_id} scheduled for retry at {retry_at}: {error_message}")
 

@@ -37,6 +37,7 @@ from .ops import (
     bank_serialization_sql,
     key_serialization_sql,
     memory_unit_columns,
+    sibling_table,
 )
 from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection, OracleLiteralStr
 from .result import DictResultRow as ResultRow
@@ -54,6 +55,62 @@ _PGQ_LOGGER = logging.getLogger(__name__)
 def _lit_opt(value: Any) -> Any:
     """Keep VARCHAR2/CLOB string binds literal even when shaped like a UUID."""
     return OracleLiteralStr(value) if isinstance(value, str) else value
+
+
+def _prunable_receipt_sql(table: str) -> str:
+    """Retain children still needed for rollup and receipts of unconfirmed session saves."""
+    open_plan_guard = _open_save_plan_guard_sql(sibling_table(table, "sessions"))
+    return f"""(
+                  candidate_operation.status = 'cancelled'
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM {table} parent
+                      WHERE parent.operation_id = CASE
+                          WHEN REGEXP_LIKE(
+                              JSON_VALUE(
+                                  candidate_operation.result_metadata,
+                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
+                              ),
+                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
+                          )
+                          THEN HEXTORAW(REPLACE(
+                              JSON_VALUE(
+                                  candidate_operation.result_metadata,
+                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
+                              ),
+                              '-',
+                              ''
+                          ))
+                          ELSE NULL
+                      END
+                        AND parent.bank_id = candidate_operation.bank_id
+                  )
+              )
+              AND {open_plan_guard}"""
+
+
+def _open_save_plan_guard_sql(sessions_table: str) -> str:
+    plan_op_id = "JSON_VALUE(s.save_plan, '$.operation_id' RETURNING VARCHAR2(36) NULL ON ERROR)"
+    child_parent_id = (
+        "JSON_VALUE(candidate_operation.result_metadata, '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR)"
+    )
+    return f"""NOT EXISTS (
+                  SELECT 1
+                  FROM {sessions_table} s
+                  WHERE s.bank_id = candidate_operation.bank_id
+                    AND s.save_plan IS NOT NULL
+                    AND (
+                        candidate_operation.operation_id = CASE
+                            WHEN REGEXP_LIKE(
+                                {plan_op_id},
+                                '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
+                            )
+                            THEN HEXTORAW(REPLACE({plan_op_id}, '-', ''))
+                            ELSE NULL
+                        END
+                        OR LOWER({plan_op_id}) = LOWER({child_parent_id})
+                    )
+              )"""
 
 
 class OracleOps(DataAccessOps):
@@ -1378,32 +1435,7 @@ class OracleOps(DataAccessOps):
             FROM {table} candidate_operation
             WHERE candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $1
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN REGEXP_LIKE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
-                          )
-                          THEN HEXTORAW(REPLACE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '-',
-                              ''
-                          ))
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             LIMIT $2
             """,
@@ -1421,32 +1453,7 @@ class OracleOps(DataAccessOps):
             WHERE candidate_operation.operation_id = ANY($1)
               AND candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $2
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN REGEXP_LIKE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
-                          )
-                          THEN HEXTORAW(REPLACE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '-',
-                              ''
-                          ))
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             FOR UPDATE OF candidate_operation.operation_id SKIP LOCKED
             """,
