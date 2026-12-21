@@ -24,6 +24,7 @@ from hindsight_api.engine.sessions.models import (
 )
 from hindsight_api.engine.sessions.turns import TurnSearch
 from hindsight_api.engine.sessions.watch import QUESTION
+from tests.session_regression_helpers import complete_stub_retain
 
 
 def _bank() -> str:
@@ -198,7 +199,7 @@ def _record_retains(memory, monkeypatch) -> list[dict]:
 
     async def submit_async_retain(bank_id, contents, **kwargs):
         submitted.append({"bank_id": bank_id, "contents": contents, **kwargs})
-        return {"operation_id": kwargs.get("operation_id")}
+        return await complete_stub_retain(memory, bank_id, contents, kwargs["operation_id"])
 
     monkeypatch.setattr(memory, "submit_async_retain", submit_async_retain)
     return submitted
@@ -818,10 +819,11 @@ async def test_a_save_that_died_after_submitting_resubmits_the_same_operation(me
 
     async def submit_async_retain(bank_id, contents, **kwargs):
         submitted.append({"operation_id": kwargs.get("operation_id"), "lines": _lines(contents[0])})
+        receipt = await complete_stub_retain(memory, bank_id, contents, kwargs["operation_id"])
         if fail:
             fail.pop()
             raise RuntimeError("worker died")
-        return {}
+        return receipt
 
     monkeypatch.setattr(memory, "submit_async_retain", submit_async_retain)
 
@@ -1103,8 +1105,8 @@ async def test_every_session_endpoint_is_validated_and_a_tag_scoped_caller_is_re
     validator.resolve_write_tag_scope = AsyncMock(return_value=None)
     monkeypatch.setattr(memory, "_operation_validator", validator)
 
-    async def no_retain(*_, **__):
-        return {}
+    async def no_retain(bank_id, contents, **kwargs):
+        return await complete_stub_retain(memory, bank_id, contents, kwargs["operation_id"])
 
     monkeypatch.setattr(memory, "submit_async_retain", no_retain)
     base = f"/v1/default/banks/{_bank()}/sessions"

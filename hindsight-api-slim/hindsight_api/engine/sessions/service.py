@@ -99,6 +99,7 @@ from .saving import (
     next_thought_number,
     read_watcher_steps,
     resolve_save_target,
+    retain_allows_save_progress,
     session_insert_ids,
     session_update_binds,
 )
@@ -1488,6 +1489,10 @@ class SessionService:
                 )
                 stored = conn.parse_json(current["save_plan"]) if current else None
                 if not stored or SavePlan.model_validate(stored).operation_id != plan.operation_id:
+                    return None
+                if item is not None and not await retain_allows_save_progress(
+                    conn, lit_bank_id, plan.operation_id, target
+                ):
                     return None
                 await conn.execute(
                     f"""

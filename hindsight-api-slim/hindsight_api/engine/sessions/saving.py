@@ -103,6 +103,25 @@ def resolve_save_target(
     )
 
 
+async def retain_allows_save_progress(conn: Any, bank_id: str, operation_id: str, target: SaveTarget) -> bool:
+    """A replay that still points at a different, unfinished target has not saved this plan."""
+    row = await conn.fetchrow(
+        f"""
+        SELECT status, result_metadata FROM {fq_table("async_operations")}
+        WHERE operation_id = $1 AND bank_id = $2 AND operation_type = 'batch_retain'
+        """,
+        uuid.UUID(operation_id),
+        bank_id,
+    )
+    if row is None:
+        return False
+    if row["status"] == "completed":
+        return True
+    if row["status"] in ("failed", "cancelled"):
+        return False
+    return (conn.parse_json(row["result_metadata"]) or {}).get("document_id") == target.document_id
+
+
 def _matches_batch(document_id: str, metadata: Mapping[str, Any], session_id: str, base_document_id: str) -> bool:
     operation_id = _batch_operation_id(document_id)
     if operation_id is None:

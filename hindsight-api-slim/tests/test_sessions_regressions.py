@@ -34,6 +34,7 @@ from tests.session_regression_helpers import (
     assert_batch_docs_provenance,
     assert_batch_meta,
     assert_has_text,
+    complete_stub_retain,
     install_crash_once_retain,
     install_retain_batch_spy,
     other_doc_id,
@@ -150,7 +151,7 @@ async def test_long_messages_over_100k_are_preserved_in_turns_and_saved_document
 
     async def capture_retain(bank_id: str, contents: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
         submitted.append({"bank_id": bank_id, "contents": contents, **kwargs})
-        return {"operation_id": kwargs.get("operation_id") or str(uuid.uuid4()), "items_count": len(contents)}
+        return await complete_stub_retain(memory, bank_id, contents, kwargs["operation_id"])
 
     monkeypatch.setattr(memory, "submit_async_retain", capture_retain)
 

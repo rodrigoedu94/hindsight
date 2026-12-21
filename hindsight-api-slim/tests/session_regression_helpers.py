@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -141,6 +142,24 @@ async def temp_bank(memory: Any, request_context: Any, prefix: str = "sess-reg")
         yield env
     finally:
         await memory.delete_bank(bank_id, request_context=request_context)
+
+
+async def complete_stub_retain(
+    memory: Any, bank_id: str, contents: list[dict[str, Any]], operation_id: str
+) -> dict[str, Any]:
+    """Record a successful retain receipt without running extraction in session tests."""
+    async with (await memory._get_backend()).acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, result_metadata)
+            VALUES ($1, $2, 'batch_retain', 'completed', $3::jsonb)
+            ON CONFLICT (operation_id) DO NOTHING
+            """,
+            uuid.UUID(operation_id),
+            bank_id,
+            json.dumps({"document_id": contents[0]["document_id"]}),
+        )
+    return {"operation_id": operation_id, "items_count": len(contents)}
 
 
 def install_crash_once_retain(memory: Any, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
