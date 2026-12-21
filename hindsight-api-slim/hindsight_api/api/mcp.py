@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 
 from hindsight_api import MemoryEngine
 from hindsight_api import __version__ as HINDSIGHT_VERSION
+from hindsight_api.api.mcp_response import MCPResponse
 from hindsight_api.api.passthrough_headers import collect_passthrough_headers
 from hindsight_api.config import (
     DEFAULT_MCP_RECALL_DESCRIPTION,
@@ -622,27 +623,14 @@ class MCPMiddleware:
                 headers.append((b"accept", b"application/json, text/event-stream"))
                 new_scope["headers"] = headers
 
-            # Wrap send to rewrite the SSE endpoint URL to include bank_id if using path-based routing.
-            # Only rewrite SSE (text/event-stream) responses to avoid corrupting tool results
-            # that might contain the literal string "data: /messages".
-            is_sse_response = False
             endpoint_prefix = "/kb" if knowledge_path else ""
-
-            async def send_wrapper(message):
-                nonlocal is_sse_response
-                if message["type"] == "http.response.start":
-                    for header_name, header_value in message.get("headers", []):
-                        if header_name == b"content-type" and b"text/event-stream" in header_value:
-                            is_sse_response = True
-                            break
-                if message["type"] == "http.response.body" and bank_id_from_path and is_sse_response:
-                    body = message.get("body", b"")
-                    if body and b"/messages" in body:
-                        # Rewrite /messages to /{bank_id}/messages in SSE endpoint event
-                        body = body.replace(b"data: /messages", f"data: {endpoint_prefix}/{bank_id}/messages".encode())
-                        message = {**message, "body": body}
-                await send(message)
-
+            sse_messages_prefix = f"{endpoint_prefix}/{bank_id}/messages" if bank_id_from_path else None
+            send_wrapper = MCPResponse(
+                send=send,
+                bank_id=bank_id,
+                request_path=scope.get("path", ""),
+                sse_messages_prefix=sse_messages_prefix,
+            )
             await target_app(new_scope, receive, send_wrapper)
         finally:
             _current_bank_id.reset(bank_id_token)
