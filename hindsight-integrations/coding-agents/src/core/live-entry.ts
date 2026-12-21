@@ -62,6 +62,11 @@ interface LiveEvent {
   retry_until?: number;
 }
 
+interface LiveCall {
+  harness: string;
+  ev: LiveEvent;
+}
+
 /** How long a failed sync waits before it tries again, while it may retry. */
 const RETRY_EVERY_MS = 15_000;
 
@@ -99,14 +104,14 @@ export function liveConfig(
   // asks for "thoughts" anywhere (globally, per bank or per path): exit before working out the
   // bank, which can run git, so a default install pays only for loading its config.
   if (!stopRetry && !asksForThoughts(base)) return null;
-  const resolved = sessionBank(base, harness, ev);
+  const resolved = sessionBank(base, { harness, ev });
   if (!resolved || resolved.cfg.disabled) return null;
   // A failed Stop still owns the session write-back when live notes are off.
   const eligible = stopRetry ? usesSessionsApi : isLive;
   return eligible(resolved.cfg, harness) ? resolved : null;
 }
 
-function sessionBank(base: Config, harness: string, ev: LiveEvent) {
+function sessionBank(base: Config, { harness, ev }: LiveCall) {
   const cwd = ev.cwd ?? process.cwd();
   const sessionRoot = sessionRootDir(harness, ev.session_id, cwd);
   const derived = deriveBankIdOrSkip(base, cwd, harness, sessionRoot);
@@ -175,8 +180,15 @@ export async function retrying<T>(
   }
 }
 
+function stashSyncedNotes({ harness, ev }: LiveCall, synced: SyncResult | null): void {
+  if (!synced || !ev.session_id) return;
+  for (const note of synced.notes) stashPendingContext(notesKey(harness), ev.session_id, note);
+  if (synced.notes.length) diag(harness, "live_notes", { count: synced.notes.length });
+}
+
 /** The background half: send what the session did, and leave its notes for the next tool call. */
-async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
+async function backgroundSync(call: LiveCall): Promise<void> {
+  const { harness, ev } = call;
   if (!ev.session_id) return;
   const resolved = liveConfig(harness, ev, ev.turn_end === true);
   if (!resolved) return;
@@ -189,30 +201,38 @@ async function backgroundSync(harness: string, ev: LiveEvent): Promise<void> {
     () => syncHarnessSession(harness, ev, resolved, ev.turn_end === true),
     ev.retry_until ?? 0
   );
-  if (!synced) return;
-  for (const note of synced.notes) stashPendingContext(notesKey(harness), ev.session_id, note);
-  if (synced.notes.length) diag(harness, "live_notes", { count: synced.notes.length });
+  stashSyncedNotes(call, synced);
+}
+
+function handleLiveEvent(call: LiveCall): string | null {
+  const { harness, ev } = call;
+  if (!ev.session_id || !liveConfig(harness, ev)) return null;
+  const note = takePendingContext(notesKey(harness), ev.session_id);
+  if (note) diag(harness, "live_delivered", { chars: note.length });
+  // A server without sessions answered once: no sync per tool call for the rest of the session.
+  if (!sessionsUnsupported(sessionStateDir(ev.session_id))) {
+    startSync(harness, {
+      session_id: ev.session_id,
+      transcript_path: ev.transcript_path,
+      cwd: ev.cwd,
+    });
+  }
+  return note ?? null;
+}
+
+function parseWorkEvent(): LiveEvent {
+  return JSON.parse(process.env[EVENT_ENV] ?? "{}") as LiveEvent;
 }
 
 async function main(harness: string): Promise<string | null> {
   // Grok Build runs Claude Code's hooks too (its compatibility layer): not this session's agent.
   if (process.env.HINDSIGHT_DISABLE_HOOKS || process.env.GROK_HOOK_EVENT) return null;
   if (process.argv[2] === "--work") {
-    await backgroundSync(harness, JSON.parse(process.env[EVENT_ENV] ?? "{}") as LiveEvent);
+    await backgroundSync({ harness, ev: parseWorkEvent() });
     return null;
   }
   const ev = readHookEvent(harness) as LiveEvent | null;
-  if (!ev?.session_id || !liveConfig(harness, ev)) return null;
-  const note = takePendingContext(notesKey(harness), ev.session_id);
-  if (note) diag(harness, "live_delivered", { chars: note.length });
-  // A server without sessions answered once: no sync per tool call for the rest of the session.
-  if (!sessionsUnsupported(sessionStateDir(ev.session_id)))
-    startSync(harness, {
-      session_id: ev.session_id,
-      transcript_path: ev.transcript_path,
-      cwd: ev.cwd,
-    });
-  return note ?? null;
+  return ev ? handleLiveEvent({ harness, ev }) : null;
 }
 
 export function runLiveHook(harness: string): void {

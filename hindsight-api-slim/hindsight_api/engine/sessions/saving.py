@@ -6,11 +6,15 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Literal
 
 from ...extensions import OperationValidationError
+from ..db.oracle import OracleLiteralStr
 from ..llm_wrapper import sanitize_text, sanitize_value
-from .models import SavedTurn, SessionSettings
+from ..schema import fq_table
+from . import watch as W
+from .models import SavedTurn, SessionOptions, SessionSettings, SessionTurn, ThoughtFeedback, ThoughtLog
 
 BATCH_DOCUMENT_ID_PREFIX = "session-batch:"
 
@@ -188,3 +192,118 @@ def build_save_retain_item(
     if settings.observation_scopes is not None:
         item["observation_scopes"] = settings.observation_scopes
     return item
+
+
+def build_save_batch_item(
+    target: SaveTarget,
+    turns: list[SessionTurn],
+    context: SaveItemContext,
+    saved_lines: Callable[[SessionTurn], list[SavedTurn]],
+) -> dict[str, Any] | None:
+    """Build a retain item from turns for the resolved target, or None if no lines remain."""
+    lines = [line for turn in turns for line in saved_lines(turn)]
+    if not lines:
+        return None
+    if target.include_header:
+        # Identify the source document once, using the conversation's own time.
+        lines.insert(0, SavedTurn(role="system", content=f"REF-ID: {target.document_id}", timestamp=lines[0].timestamp))
+    return build_save_retain_item(target, lines, context)
+
+
+def is_oracle(conn: Any) -> bool:
+    return getattr(conn, "backend_type", "postgresql") == "oracle"
+
+
+def lit(conn: Any, value: str) -> str:
+    return OracleLiteralStr(value) if is_oracle(conn) else value
+
+
+def lit_opt(conn: Any, value: str | None) -> str | None:
+    return OracleLiteralStr(value) if is_oracle(conn) and value is not None else value
+
+
+def lit_pair(conn: Any, bank_id: str, session_id: str) -> tuple[str, str]:
+    if not is_oracle(conn):
+        return bank_id, session_id
+    return OracleLiteralStr(bank_id), OracleLiteralStr(session_id)
+
+
+def session_update_binds(conn: Any) -> tuple[str, str]:
+    """Both CASE branches must be CLOBs on Oracle, even for a short or null bind."""
+    return ("TO_CLOB($3)", "TO_CLOB($15)") if is_oracle(conn) else ("$3::jsonb", "$15")
+
+
+def goal_match_sql(conn: Any) -> str:
+    """Compare goals ignoring run numbers. Oracle REGEXP_REPLACE returns a CLOB for a CLOB input."""
+    if is_oracle(conn):
+        goal = "JSON_VALUE(watch_state, '$.goal' RETURNING CLOB)"
+        return (
+            f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
+        )
+    return "regexp_replace(watch_state->>'goal', '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
+
+
+async def _validate_session_ids(conn: Any, session_id: str, document_id: str) -> None:
+    """Only multibyte IDs can fit the API limits but overflow Oracle BYTE columns."""
+    if not is_oracle(conn):
+        return
+    lengths = {"SESSION_ID": len(session_id.encode()), "DOCUMENT_ID": len(document_id.encode())}
+    if lengths["SESSION_ID"] <= 256 and lengths["DOCUMENT_ID"] <= 512:
+        return
+    # The schema may have been created with CHAR semantics. Keep those IDs usable.
+    rows = await conn.fetch(
+        "SELECT column_name, data_length FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'SESSIONS' "
+        "AND column_name IN ('SESSION_ID', 'DOCUMENT_ID') AND char_used = 'B'"
+    )
+    for row in rows:
+        name, limit = row["column_name"], row["data_length"]
+        if lengths[name] > limit:
+            raise OperationValidationError(f"{name.lower()} exceeds the Oracle limit of {limit} bytes", status_code=422)
+
+
+async def session_insert_ids(
+    conn: Any,
+    bank_id: str,
+    session_id: str,
+    opts: SessionOptions | None,
+) -> tuple[str, str, str]:
+    document_id = opts.document_id if opts and opts.document_id else f"session:{session_id}"
+    validate_save_ids(session_id, document_id)
+    await _validate_session_ids(conn, session_id, document_id)
+    return lit(conn, bank_id), lit(conn, session_id), lit(conn, document_id)
+
+
+def merge_feedback(feedback: dict[int, ThoughtFeedback], parsed: Mapping[int, ThoughtFeedback]) -> None:
+    """Merge thought feedback entries, letting a ``used`` verdict overwrite any earlier one."""
+    for number, verdict in parsed.items():
+        if number not in feedback or verdict.verdict == "used":
+            feedback[number] = verdict
+
+
+def read_watcher_steps(events: list[W.Event], state: W.WatchState, seq: int, at: str) -> list[W.Passed]:
+    """Sanitize raw message events and feed resulting watcher steps into session state."""
+    passed: list[W.Passed] = []
+    for raw_event in events:
+        event = W.Event.model_validate(sanitize_value(raw_event.model_dump()))
+        if (step := W.step_of(event)) is not None:
+            passed += W.read_step(state, step, seq=seq, at=at)
+    return passed
+
+
+def mark_delivered(notes: list[ThoughtLog], at: datetime) -> list[ThoughtLog]:
+    handed = [note for note in notes if note.delivered_at is None]
+    for note in handed:
+        note.delivered_at = at
+    return handed
+
+
+async def next_thought_number(conn: Any, bank_id: str) -> int:
+    # Lock the bank so two sessions cannot take the same number. Removing the session
+    # with the highest number still allows reuse until the bank owns a counter.
+    await conn.fetchval(f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", bank_id)
+    return int(
+        await conn.fetchval(
+            f"SELECT COALESCE(MAX(last_thought_number), 0) + 1 FROM {fq_table('sessions')} WHERE bank_id = $1", bank_id
+        )
+    )

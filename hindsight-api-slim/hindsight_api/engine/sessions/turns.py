@@ -23,16 +23,20 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
-from ..._text_search import session_turns_indexed_text, text_search_index_name
+from ..._text_search import session_turns_indexed_text
 from ...config import get_config
-from ...knowledge.store import idf_term_ctes
 from ..db.ops_postgresql import pg_search_vector_expr
 from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, as_connection
 from ..schema import fq_table
 from ..search.retrieval import tokenize_query
-from ..sql import create_sql_dialect
-from ..sql.postgresql import page_bm25_arm
+from ._turn_search import (
+    SNIPPET_WORDS,
+    TurnSearchOptions,
+    build_turn_search_plan,
+    fetch_turn_snippets,
+    map_search_hits,
+)
 from .models import SessionSearchHit, SessionSettings, SessionTurn
 
 _TURN = TypeAdapter(SessionTurn)
@@ -40,8 +44,6 @@ _TURN = TypeAdapter(SessionTurn)
 # The role of a turn whose content was dropped once saved; only its message_id is left (see drop_up_to).
 DROPPED_ROLE = "dropped"
 
-_SNIPPET_WORDS = 32
-_SNIPPET_CHARS = 240
 # The most matches native search ranks, newest first (see PostgresTurnStore.search).
 RANK_POOL = 2000
 
@@ -174,26 +176,8 @@ def turn_snippet(text: str, query: str) -> str:
     words = text.split()
     tokens = [t.lower() for t in tokenize_query(query)]
     at = next((i for i, w in enumerate(words) if any(t in w.lower() for t in tokens)), 0)
-    start = max(0, at - _SNIPPET_WORDS // 2)
-    return " ".join(words[start : start + _SNIPPET_WORDS])
-
-
-def _search_filters(conn: Any, search: TurnSearch, args: list[Any]) -> str:
-    """Append filter values in placeholder order after the ranking parameters."""
-    where = ""
-    if search.session_ids is not None:
-        args.append(_lit_list(conn, search.session_ids))
-        where += f" AND t.session_id = ANY(${len(args)}::text[])"
-    if search.start is not None:
-        args.append(search.start)
-        where += f" AND t.created_at >= ${len(args)}"
-    if search.end is not None:
-        args.append(search.end)
-        where += f" AND t.created_at < ${len(args)}"
-    if search.role is not None:
-        args.append(search.role)
-        where += f" AND t.role = ${len(args)}"
-    return where
+    start = max(0, at - SNIPPET_WORDS // 2)
+    return " ".join(words[start : start + SNIPPET_WORDS])
 
 
 class PostgresTurnStore(TurnStore):
@@ -282,123 +266,17 @@ class PostgresTurnStore(TurnStore):
         config = get_config()
         backend = await self._backend()
         async with acquire_with_retry(backend) as conn:
-            backend_type = getattr(conn, "backend_type", "postgresql")
-            dialect = create_sql_dialect(backend_type)
-            args: list[Any] = [_lit(conn, bank_id)]
-            ctes: list[str] = []
-            if backend_type != "oracle" and config.text_search_extension == "native":
-                # Native ranks by BM25's IDF, as the knowledge passages do (knowledge/store.py,
-                # idf_term_ctes): each matching word counts by its rarity in the bank, and a word much
-                # commoner than the query's rarest is left out. ts_rank_cd alone has no IDF: on a live
-                # bank (312k turns) "sankey labels" ranked turns holding only "labels" first, and the
-                # ones about sankey never surfaced. ts_rank_cd only breaks ties. N is the bank's turns
-                # by the sessions' last seq: a count of the turns themselves grows with the bank.
-                args.append(search.query)
-                ctes = idf_term_ctes(
-                    table=fq_table("session_turns"),
-                    bank_param="$1",
-                    query_param=f"${len(args)}",
-                    n_sql=f"SELECT coalesce(sum(last_seq), 0)::float8 FROM {fq_table('sessions')} WHERE bank_id = $1",
-                )
-                order_by = (
-                    "(SELECT coalesce(sum(w.idf), 0) FROM terms w "
-                    "WHERE t.search_vector @@ to_tsquery('simple', quote_literal(w.w))) DESC, "
-                    "ts_rank_cd(t.search_vector, (SELECT q FROM tq)) DESC, t.created_at DESC, t.session_id, t.seq DESC"
-                )
-                # No word rare enough leaves tq.q NULL, and `@@ NULL` matches nothing.
-                match_filter = "AND t.search_vector @@ (SELECT q FROM tq)"
-            else:
-                args.append(
-                    dialect.prepare_bm25_text(
-                        tokens,
-                        search.query,
-                        text_search_extension=config.text_search_extension,
-                        max_query_terms=config.bm25_max_query_terms,
-                    )
-                )
-                bm25 = page_bm25_arm(
-                    config.text_search_extension,
-                    table_alias="t",
-                    text_param=f"${len(args)}",
-                    pg_search_function_schema=config.text_search_extension_pg_search_function_schema,
-                    pg_search_tokenizer=config.text_search_extension_pg_search_tokenizer,
-                    max_query_terms=config.bm25_max_query_terms,
-                    pgroonga_max_query_matches=config.text_search_extension_pgroonga_max_query_matches,
-                    backend_type=backend_type,
-                    table="session_turns",
-                    index_name=fq_table(text_search_index_name("session_turns")),
-                )
-                order_by, match_filter = bm25.order_by, bm25.match_filter
-            where = _search_filters(conn, search, args)
-            # Oracle cuts its snippet here (CLOB, by character); Postgres reads the page's text whole and
-            # cuts it below, in Python, around the query's words.
-            snippet = f"DBMS_LOB.SUBSTR(t.text, {_SNIPPET_CHARS}, 1)" if backend_type == "oracle" else "t.text"
-            args.append(search.limit + 1)
-            # Two steps: the page's keys, best first, then the snippet for those rows only. ts_headline
-            # in the ranking query ran on every match before the LIMIT. The score is the rank, not the
-            # raw one: each backend's BM25 has its own scale (an IDF sum, a negated distance,
-            # paradedb.score), as in the page search.
-            source = f"{fq_table('session_turns')} t WHERE t.bank_id = $1{where} {match_filter}"
-            if ctes:
-                # Native: rank only the newest RANK_POOL matches. Ranking reads each match's stored
-                # tsvector from TOAST: a common word matched ~190k of a bank's 850k turns, and ranking
-                # them all took 15-19 s; ranking a pool of 2,000 took 29 ms warm, 280 ms cold. The pool
-                # reads only heap columns (no search_vector), newest first: GIN hands matches back in
-                # storage order, oldest first, and a cut there would miss the recent turns. Filters
-                # stay fast as they drop rows before ranking. The other backends rank in their own
-                # BM25 index, with the LIMIT, and need no pool.
-                ctes.append(
-                    f"""pool AS (
-                        SELECT t.session_id, t.seq FROM {source}
-                        ORDER BY t.created_at DESC LIMIT {RANK_POOL})"""
-                )
-                source = (
-                    f"pool p JOIN {fq_table('session_turns')} t "
-                    "ON t.bank_id = $1 AND t.session_id = p.session_id AND t.seq = p.seq"
-                )
-            ctes.append(
-                f"""page AS (
-                    SELECT t.session_id, t.seq, ROW_NUMBER() OVER (ORDER BY {order_by}) AS rnk
-                    FROM {source}
-                    ORDER BY {order_by}
-                    LIMIT ${len(args)})"""
+            options = TurnSearchOptions(
+                backend_type=getattr(conn, "backend_type", "postgresql"),
+                config=config,
+                tokens=tokens,
+                rank_pool=RANK_POOL,
             )
-            rows = await conn.fetch(
-                f"""
-                WITH {", ".join(ctes)}
-                SELECT t.session_id, t.seq, t.role, t.created_at, {snippet} AS snippet, 1.0 / (60 + p.rnk) AS score
-                FROM page p
-                JOIN {fq_table("session_turns")} t ON t.bank_id = $1 AND t.session_id = p.session_id AND t.seq = p.seq
-                ORDER BY p.rnk
-                """,
-                *args,
-            )
-            snippets = [r["snippet"] or "" for r in rows]
-            if backend_type != "oracle" and snippets:
-                # Whatever the backend matched with, the snippet is cut around the query's plain words, from
-                # the indexed (capped) text: the words a hit can come from, and cutting from the whole
-                # text cost +170 ms p50 on long tool outputs. The text is capped in Python and bound: cut
-                # in SQL, a SQL_ASCII database split a multibyte character and failed the search (#5986).
-                heads = await conn.fetch(
-                    "SELECT ts_headline('simple', u.x, to_tsquery('simple', $1), "
-                    f'\'MaxWords={_SNIPPET_WORDS}, MinWords={_SNIPPET_WORDS // 2}, StartSel="", StopSel=""\') AS h '
-                    "FROM unnest($2::text[]) WITH ORDINALITY AS u(x, i) ORDER BY u.i",
-                    " | ".join(tokens),
-                    [session_turns_indexed_text(s) for s in snippets],
-                )
-                snippets = [h["h"] or "" for h in heads]
-        hits = [
-            SessionSearchHit(
-                session_id=r["session_id"],
-                seq=int(r["seq"]),
-                role=r["role"],
-                at=r["created_at"],
-                snippet=snippet.strip(),
-                score=round(float(r["score"]), 6),
-            )
-            for r, snippet in zip(rows, snippets)
-        ]
-        return TurnSearchResult(hits=hits[: search.limit], more=len(hits) > search.limit)
+            plan = build_turn_search_plan(bank_id, search, options)
+            rows = await conn.fetch(plan.sql, *plan.args)
+            snippets = await fetch_turn_snippets(conn, rows, tokens, plan.backend_type)
+        hits, more = map_search_hits(rows, snippets, search.limit)
+        return TurnSearchResult(hits=hits, more=more)
 
     async def drop_up_to(self, bank_id: str, session_id: str, seq: int, *, ids_kept: int) -> None:
         backend = await self._backend()

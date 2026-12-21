@@ -50,9 +50,8 @@ from typing import TYPE_CHECKING, Any, get_args
 from pydantic import BaseModel, TypeAdapter
 
 from ...config import get_config
-from ...extensions import BankReadOperation, BankWriteOperation, OperationValidationError
+from ...extensions import BankReadOperation, BankWriteOperation
 from ...worker.exceptions import DeferOperation
-from ..db.oracle import OracleLiteralStr
 from ..db_utils import acquire_with_retry, escape_like
 from ..llm_wrapper import sanitize_value
 from ..schema import fq_table
@@ -88,10 +87,20 @@ from .models import (
 )
 from .saving import (
     SaveItemContext,
-    build_save_retain_item,
+    _validate_session_ids,  # noqa: F401
+    build_save_batch_item,
+    goal_match_sql,
     is_session_memory,
+    lit,
+    lit_opt,
+    lit_pair,
+    mark_delivered,
+    merge_feedback,
+    next_thought_number,
+    read_watcher_steps,
     resolve_save_target,
-    validate_save_ids,
+    session_insert_ids,
+    session_update_binds,
 )
 from .turns import PostgresTurnStore, RoutedTurnStore, TurnSearch, TurnStore
 from .watch import RepeatReason
@@ -260,32 +269,6 @@ def _events_of(m: SessionMessage) -> list[W.Event]:
     return out
 
 
-async def _validate_session_ids(conn: Any, session_id: str, document_id: str) -> None:
-    """Only multibyte IDs can fit the API limits but overflow Oracle BYTE columns."""
-    if not _oracle(conn):
-        return
-    lengths = {"SESSION_ID": len(session_id.encode()), "DOCUMENT_ID": len(document_id.encode())}
-    if lengths["SESSION_ID"] <= 256 and lengths["DOCUMENT_ID"] <= 512:
-        return
-    # The schema may have been created with CHAR semantics. Keep those IDs usable.
-    rows = await conn.fetch(
-        "SELECT column_name, data_length FROM all_tab_columns "
-        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = 'SESSIONS' "
-        "AND column_name IN ('SESSION_ID', 'DOCUMENT_ID') AND char_used = 'B'"
-    )
-    for row in rows:
-        name, limit = row["column_name"], row["data_length"]
-        if lengths[name] > limit:
-            raise OperationValidationError(f"{name.lower()} exceeds the Oracle limit of {limit} bytes", status_code=422)
-
-
-async def _session_insert_ids(conn: Any, session_id: str, opts: SessionOptions | None) -> tuple[str, str]:
-    document_id = opts.document_id if opts and opts.document_id else default_document_id(session_id)
-    validate_save_ids(session_id, document_id)
-    await _validate_session_ids(conn, session_id, document_id)
-    return _lit(conn, session_id), _lit(conn, document_id)
-
-
 def default_document_id(session_id: str) -> str:
     return f"session:{session_id}"
 
@@ -318,14 +301,6 @@ def _oracle(conn: Any) -> bool:
     return getattr(conn, "backend_type", "postgresql") == "oracle"
 
 
-def _lit(conn: Any, value: str) -> str:
-    return OracleLiteralStr(value) if _oracle(conn) else value
-
-
-def _lit_opt(conn: Any, value: str | None) -> str | None:
-    return OracleLiteralStr(value) if _oracle(conn) and value is not None else value
-
-
 VERDICTS: tuple[str, ...] = get_args(Verdict)
 
 
@@ -343,16 +318,6 @@ def _json_text(conn: Any, column: str, key: str) -> str:
     if _oracle(conn):
         return f"JSON_VALUE({column}, '$.{key}' RETURNING CLOB)"
     return f"{column}->>'{key}'"
-
-
-def _goal_match_sql(conn: Any) -> str:
-    """Compare goals ignoring run numbers. Oracle REGEXP_REPLACE returns a CLOB for a CLOB input."""
-    goal = _json_text(conn, "watch_state", "goal")
-    if _oracle(conn):
-        return (
-            f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
-        )
-    return f"regexp_replace({goal}, '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
 
 
 def _save_due(turns_since_save: int, unsaved: int) -> bool:
@@ -389,12 +354,6 @@ def _without_note_lines(text: str) -> str:
     if "Hindsight" not in text:
         return text
     return "\n".join(line for line in text.split("\n") if not (CREDIT_RE.search(line) or DISMISS_RE.search(line)))
-
-
-def _merge_feedback(feedback: dict[int, ThoughtFeedback], text: str) -> None:
-    for number, verdict in thought_feedback(text).items():
-        if number not in feedback or verdict.verdict == "used":
-            feedback[number] = verdict
 
 
 def _turn_of(m: SessionMessage, seq: int, at: datetime) -> SessionTurn | None:
@@ -438,32 +397,6 @@ def _seen_at(m: W.Moment) -> datetime | None:
     return datetime.fromisoformat(m.seen_at) if m.seen_at else None
 
 
-def _mark_delivered(notes: list[ThoughtLog], at: datetime) -> list[ThoughtLog]:
-    handed = [note for note in notes if note.delivered_at is None]
-    for note in handed:
-        note.delivered_at = at
-    return handed
-
-
-async def _next_thought_number(conn: Any, bank_id: str) -> int:
-    # Lock the bank so two sessions cannot take the same number. Removing the session
-    # with the highest number still allows reuse until the bank owns a counter.
-    await conn.fetchval(f"SELECT bank_id FROM {fq_table('banks')} WHERE bank_id = $1 FOR UPDATE", bank_id)
-    return int(
-        await conn.fetchval(
-            f"SELECT COALESCE(MAX(last_thought_number), 0) + 1 FROM {fq_table('sessions')} WHERE bank_id = $1", bank_id
-        )
-    )
-
-
-def _document_lines(turns: list[SessionTurn], document_id: str, *, first: bool) -> list[SavedTurn]:
-    lines = [line for turn in turns for line in _saved_lines(turn)]
-    if first and lines:
-        # Identify the source document once, using the conversation's own time.
-        lines.insert(0, SavedTurn(role="system", content=f"REF-ID: {document_id}", timestamp=lines[0].timestamp))
-    return lines
-
-
 def _thoughts_after(notes: list[ThoughtLog], after: int) -> list[SessionThought]:
     return [SessionThought(seq=n.seq, number=n.number, text=n.text, source=n.source) for n in notes if n.seq > after]
 
@@ -485,8 +418,7 @@ async def _add_moments(
     Needs the session row locked (it serializes the numbering)."""
     if not records:
         return
-    lit_bank_id = _lit(conn, bank_id)
-    lit_session_id = _lit(conn, session_id)
+    lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
     last = await conn.fetchval(
         f"SELECT MAX(seq) FROM {fq_table('session_moments')} WHERE bank_id = $1 AND session_id = $2",
         lit_bank_id,
@@ -520,8 +452,7 @@ async def _thoughts(
         SELECT thought FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 AND thought_seq > $3 ORDER BY thought_seq{" FOR UPDATE" if lock else ""}
         """,
-        _lit(conn, bank_id),
-        _lit(conn, session_id),
+        *lit_pair(conn, bank_id, session_id),
         after,
     )
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
@@ -535,8 +466,7 @@ async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: date
         SELECT thought FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 AND thought_seq IS NOT NULL AND at >= $3 ORDER BY thought_seq
         """,
-        _lit(conn, bank_id),
-        _lit(conn, session_id),
+        *lit_pair(conn, bank_id, session_id),
         since,
     )
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
@@ -550,17 +480,16 @@ async def _thoughts_numbered(
         return []
     marks = ", ".join(f"${i + 2}" for i in range(len(numbers)))
     where = f"bank_id = $1 AND thought_number IN ({marks})"
-    args: list[Any] = [_lit(conn, bank_id), *numbers]
+    args: list[Any] = [lit(conn, bank_id), *numbers]
     if session_id is not None:
-        args.append(_lit(conn, session_id))
+        args.append(lit(conn, session_id))
         where += f" AND session_id = ${len(args)}"
     rows = await conn.fetch(f"SELECT thought FROM {fq_table('session_moments')} WHERE {where}", *args)
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
 
 
 async def _save_thoughts(conn: Any, bank_id: str, session_id: str, notes: list[ThoughtLog]) -> None:
-    lit_bank_id = _lit(conn, bank_id)
-    lit_session_id = _lit(conn, session_id)
+    lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
     for n in notes:
         await conn.execute(
             f"""
@@ -581,8 +510,7 @@ async def _recent_moments(conn: Any, bank_id: str, session_id: str) -> list[Mome
         SELECT record FROM {fq_table("session_moments")}
         WHERE bank_id = $1 AND session_id = $2 ORDER BY seq DESC LIMIT {RECENT_CHECKS}
         """,
-        _lit(conn, bank_id),
-        _lit(conn, session_id),
+        *lit_pair(conn, bank_id, session_id),
     )
     return [MomentRecord.model_validate(conn.parse_json(r["record"])) for r in reversed(rows)]
 
@@ -696,8 +624,7 @@ class SessionService:
         defaults = await self._defaults(bank_id, request_context)
 
         async def _write(conn: Any) -> _Appended:
-            lit_bank_id = _lit(conn, bank_id)
-            lit_session_id, lit_document_id = await _session_insert_ids(conn, session_id, opts)
+            lit_bank_id, lit_session_id, lit_document_id = await session_insert_ids(conn, bank_id, session_id, opts)
             # Create on first sight, then lock: concurrent first appends both insert-or-skip,
             # and the row lock serializes everything after (the turns' seq, the watcher state).
             await conn.execute(
@@ -752,12 +679,9 @@ class SessionService:
                     last_seq += 1
                     turns.append(turn)
                     if turn.role == "assistant" and turn.content:
-                        _merge_feedback(feedback, turn.content)
+                        merge_feedback(feedback, thought_feedback(turn.content))
                 if settings.thoughts:
-                    for raw_event in _events_of(m):
-                        event = W.Event.model_validate(sanitize_value(raw_event.model_dump()))
-                        if (step := W.step_of(event)) is not None:
-                            passed += W.read_step(state, step, seq=last_seq, at=at.isoformat())
+                    passed += read_watcher_steps(_events_of(m), state, last_seq, at.isoformat())
             await self.turns.append(conn, bank_id, session_id, turns, index_tool_output=settings.index_tool_output)
             if settings.thoughts and request.state is not None and request.state.files is not None:
                 W.read_files(state, request.state.files)
@@ -791,9 +715,8 @@ class SessionService:
             # ack never reached the server, so the note is still after `acked`.
             waiting = await _thoughts(conn, bank_id, session_id, after=acked)
             out = _thoughts_after(waiting, acked)
-            await _save_thoughts(conn, bank_id, session_id, _mark_delivered(waiting, at))
-            # Both CASE branches must be CLOBs on Oracle, even for a short or null bind.
-            watch_bind, file_bind = ("TO_CLOB($3)", "TO_CLOB($15)") if _oracle(conn) else ("$3::jsonb", "$15")
+            await _save_thoughts(conn, bank_id, session_id, mark_delivered(waiting, at))
+            watch_bind, file_bind = session_update_binds(conn)
             await conn.execute(
                 f"""
                 UPDATE {fq_table("sessions")}
@@ -823,10 +746,10 @@ class SessionService:
                 acked,
                 json.dumps(verdicts),
                 turns_since_save,
-                _lit_opt(conn, last_turn_end),
+                lit_opt(conn, last_turn_end),
                 # An int compared to 1, not a bare bool bind: Oracle's CASE WHEN takes a condition.
                 1 if state.pending is not None else 0,
-                _lit_opt(conn, state.request_file or None),
+                lit_opt(conn, state.request_file or None),
             )
             if passed:
                 await self._record(
@@ -919,7 +842,7 @@ class SessionService:
         if not settings.thoughts or state.inherited or len(state.goal) < INHERIT_MIN_GOAL_CHARS:
             return
         state.inherited = True
-        goal_match = _goal_match_sql(conn)
+        goal_match = goal_match_sql(conn)
         earlier = await conn.fetch(
             f"""
             SELECT {_json_part(conn, "watch_state", "set_aside")} AS set_aside,
@@ -930,8 +853,7 @@ class SessionService:
               AND {goal_match}
             ORDER BY updated_at DESC LIMIT 5
             """,
-            _lit(conn, bank_id),
-            _lit(conn, session_id),
+            *lit_pair(conn, bank_id, session_id),
             state.goal,
         )
         taken = [t for r in earlier if not int(r["used"] or 0) for t in (conn.parse_json(r["set_aside"]) or [])]
@@ -947,8 +869,7 @@ class SessionService:
         out for the first time or the ack moves, and a session that does not exist yet is not created."""
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
-            lit_bank_id = _lit(conn, bank_id)
-            lit_session_id = _lit(conn, session_id)
+            lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
             query = f"""
                 SELECT acked_thought, settings, {_json_part(conn, "watch_state", "pending")} AS pending,
                        checking_since
@@ -966,7 +887,7 @@ class SessionService:
                         return SessionAppendResponse(thoughts=[], checking=False)
                     acked = max(int(row["acked_thought"]), ack or 0)
                     notes = await _thoughts(conn, bank_id, session_id, after=acked, lock=True)
-                    await _save_thoughts(conn, bank_id, session_id, _mark_delivered(notes, _now()))
+                    await _save_thoughts(conn, bank_id, session_id, mark_delivered(notes, _now()))
                     await conn.execute(
                         f"""
                         UPDATE {fq_table("sessions")} SET acked_thought = GREATEST(acked_thought, $3)
@@ -1024,8 +945,7 @@ class SessionService:
                 WHERE bank_id = $1 AND operation_type = '{SYNC_TASK}' AND status = 'pending'
                   AND task_payload->>'session_id' = $2 AND next_retry_at IS NOT NULL
                 """,
-                _lit(conn, bank_id),
-                _lit(conn, session_id),
+                *lit_pair(conn, bank_id, session_id),
             )
 
     @staticmethod
@@ -1076,8 +996,7 @@ class SessionService:
             # Take the moment under the session's lock; the slow part runs without it.
             async with acquire_with_retry(backend) as conn:
                 async with conn.transaction():
-                    lit_bank_id = _lit(conn, bank_id)
-                    lit_session_id = _lit(conn, session_id)
+                    lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
                     row = await conn.fetchrow(
                         f"""
                         SELECT watch_state, request_file, pending_since, last_event_at, now() AS db_now
@@ -1156,8 +1075,7 @@ class SessionService:
         session_moments (``note`` on the last). Needs the session row locked."""
         # Read, change, write back on the locked row, in Python: it was one UPDATE merging the counts
         # with jsonb_each_text / jsonb_object_agg, which only Postgres has.
-        lit_bank_id = _lit(conn, bank_id)
-        lit_session_id = _lit(conn, session_id)
+        lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
         raw = await conn.fetchval(
             f"SELECT outcomes FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
             lit_bank_id,
@@ -1301,8 +1219,7 @@ class SessionService:
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
-                lit_bank_id = _lit(conn, bank_id)
-                lit_session_id = _lit(conn, session_id)
+                lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
                 row = await conn.fetchrow(
                     f"""
                     SELECT watch_state, thought_count FROM {fq_table("sessions")}
@@ -1331,7 +1248,7 @@ class SessionService:
                     )
                 if outcome == "thought":
                     W.record_note(state, text, memory_ids)
-                    number = await _next_thought_number(conn, lit_bank_id)
+                    number = await next_thought_number(conn, lit_bank_id)
                     record.thought_number = number
                     # Numbered on from the session's count: rows past the retention period are gone,
                     # and a client acknowledges notes by this number.
@@ -1392,8 +1309,7 @@ class SessionService:
             async with acquire_with_retry(backend) as conn:
                 own = await conn.fetchval(
                     f"SELECT document_id FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
-                    _lit(conn, bank_id),
-                    _lit(conn, session_id),
+                    *lit_pair(conn, bank_id, session_id),
                 )
             if not own:
                 return False
@@ -1508,8 +1424,7 @@ class SessionService:
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
-                lit_bank_id = _lit(conn, bank_id)
-                lit_session_id = _lit(conn, session_id)
+                lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
                 row = await conn.fetchrow(
                     f"""
                     SELECT document_id, settings, metadata, created_at, saved_seq, last_seq, save_plan,
@@ -1554,26 +1469,15 @@ class SessionService:
             operation_id=plan.operation_id,
             store_document_text=config.store_document_text,
         )
-        lines = _document_lines(turns, target.document_id, first=target.include_header)
-        if lines:
-            context = SaveItemContext(
-                session_id=session_id,
-                settings=settings,
-                metadata=metadata,
-                default_context=DEFAULT_SAVE_CONTEXT,
-            )
-            item = build_save_retain_item(target, lines, context)
+        ctx = SaveItemContext(session_id, settings, metadata, DEFAULT_SAVE_CONTEXT)
+        item = build_save_batch_item(target, turns, ctx, _saved_lines)
+        if item is not None:
             await self._engine.submit_async_retain(
-                bank_id,
-                [item],
-                request_context=rc,
-                strategy=strategy,
-                operation_id=plan.operation_id,
+                bank_id, [item], request_context=rc, strategy=strategy, operation_id=plan.operation_id
             )
         async with acquire_with_retry(backend) as conn:
             async with conn.transaction():
-                lit_bank_id = _lit(conn, bank_id)
-                lit_session_id = _lit(conn, session_id)
+                lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
                 current = await conn.fetchrow(
                     f"""
                     SELECT save_plan, last_seq, settings FROM {fq_table("sessions")}
@@ -1651,8 +1555,7 @@ class SessionService:
                         WHERE t.bank_id = $1 AND t.session_id = $2 AND t.seq = s.last_seq) AS last_id
                 FROM {fq_table("sessions")} s WHERE bank_id = $1 AND session_id = $2
                 """,
-                _lit(conn, bank_id),
-                _lit(conn, session_id),
+                *lit_pair(conn, bank_id, session_id),
             )
             if r is None:
                 raise SessionNotFoundError(session_id)
@@ -1675,8 +1578,7 @@ class SessionService:
         async with acquire_with_retry(backend) as conn:
             found = await conn.fetchval(
                 f"SELECT 1 FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
-                _lit(conn, bank_id),
-                _lit(conn, session_id),
+                *lit_pair(conn, bank_id, session_id),
             )
         if found is None:
             raise SessionNotFoundError(session_id)
@@ -1716,8 +1618,7 @@ class SessionService:
         await self._authorize(bank_id, request_context, write=BankWriteOperation.UPDATE_SESSION)
         backend = await self._engine._get_backend()
         async with acquire_with_retry(backend) as conn:
-            lit_bank_id = _lit(conn, bank_id)
-            lit_session_id = _lit(conn, session_id)
+            lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
             async with conn.transaction():
                 raw = await conn.fetchval(
                     f"SELECT settings FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2 FOR UPDATE",
@@ -1785,7 +1686,7 @@ class SessionService:
             args.append(end)
             where += f" AND updated_at < ${len(args)}"
         async with acquire_with_retry(backend) as conn:
-            bind_args = [_lit(conn, bank_id), *args[1:]]
+            bind_args = [lit(conn, bank_id), *args[1:]]
             # One pass over the matched sessions: their count and what their thoughts add up to.
             verdict = (
                 (lambda v: f"COALESCE(SUM(JSON_VALUE(verdicts, '$.{v}' RETURNING NUMBER)), 0)")
@@ -1826,8 +1727,7 @@ class SessionService:
         # over its old turns (a key clash), and the turn delete after it wiped the new ones. Turns
         # left without a session row are deleted too, before the 404.
         async with acquire_with_retry(backend) as conn:
-            lit_bank_id = _lit(conn, bank_id)
-            lit_session_id = _lit(conn, session_id)
+            lit_bank_id, lit_session_id = lit_pair(conn, bank_id, session_id)
             async with conn.transaction():
                 status = await conn.execute(
                     f"DELETE FROM {fq_table('sessions')} WHERE bank_id = $1 AND session_id = $2",
