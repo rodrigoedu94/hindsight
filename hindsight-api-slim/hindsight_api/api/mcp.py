@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 
 from hindsight_api import MemoryEngine
 from hindsight_api import __version__ as HINDSIGHT_VERSION
+from hindsight_api.api.mcp_response import MCPResponse
 from hindsight_api.api.passthrough_headers import collect_passthrough_headers
 from hindsight_api.config import (
     DEFAULT_MCP_RECALL_DESCRIPTION,
@@ -349,19 +350,6 @@ def _coerce_string_json(arguments: dict, array_params: set[str], object_params: 
     return arguments
 
 
-@dataclass
-class _ASGIResponseState:
-    """Per-request ASGI response lifecycle state for MCPMiddleware."""
-
-    bank_id: str | None
-    request_path: str
-    sse_messages_prefix: str | None
-    is_sse: bool = False
-    started: bool = False
-    completed: bool = False
-    discarding: bool = False
-
-
 class MCPMiddleware:
     """ASGI middleware that intercepts MCP requests and routes to appropriate MCP server.
 
@@ -633,7 +621,7 @@ class MCPMiddleware:
 
             endpoint_prefix = "/kb" if knowledge_path else ""
             sse_messages_prefix = f"{endpoint_prefix}/{bank_id}/messages" if bank_id_from_path else None
-            send_wrapper = self._make_send_wrapper(
+            send_wrapper = MCPResponse(
                 send=send,
                 bank_id=bank_id,
                 request_path=scope.get("path", ""),
@@ -652,85 +640,6 @@ class MCPMiddleware:
             _current_extra_headers.reset(extra_headers_token)
             if schema_token is not None:
                 _current_schema.reset(schema_token)
-
-    def _rewrite_sse_body(self, message: dict, sse_messages_prefix: str | None, is_sse: bool) -> dict:
-        # Only rewrite SSE (text/event-stream) responses to avoid corrupting tool results
-        # that might contain the literal string "data: /messages".
-        if not (sse_messages_prefix and is_sse):
-            return message
-        body = message.get("body", b"")
-        if body and b"/messages" in body:
-            return {**message, "body": body.replace(b"data: /messages", f"data: {sse_messages_prefix}".encode())}
-        return message
-
-    def _is_sse_response(self, message: dict) -> bool:
-        return any(
-            k.lower() == b"content-type" and b"text/event-stream" in v.lower() for k, v in message.get("headers", [])
-        )
-
-    def _handle_response_start(self, message: dict, state: _ASGIResponseState) -> dict | None:
-        if state.started:
-            # mcp 1.x sends 202 before writer.send (or starts an SSE stream) and can
-            # attempt a second 500 response after ClosedResourceError; mcp 2.x handles
-            # this, but fastmcp<4 pins the 1.x SDK.
-            state.discarding = True
-            logger.warning(
-                "Discarding duplicate ASGI http.response.start (status=%s, bank_id=%r, path=%r)",
-                message.get("status"),
-                state.bank_id,
-                state.request_path,
-            )
-            return None
-        state.started = True
-        state.is_sse = self._is_sse_response(message)
-        return message
-
-    def _should_discard_response_message(self, msg_type: str, state: _ASGIResponseState) -> bool:
-        if state.discarding:
-            return True
-        if not state.completed:
-            return False
-        state.discarding = True
-        logger.warning(
-            "Discarding unexpected ASGI %r after response completion (bank_id=%r, path=%r)",
-            msg_type,
-            state.bank_id,
-            state.request_path,
-        )
-        return True
-
-    def _prepare_response_message(self, message: dict, state: _ASGIResponseState) -> dict | None:
-        msg_type = message["type"]
-        if msg_type == "http.response.start":
-            return self._handle_response_start(message, state)
-        if self._should_discard_response_message(msg_type, state):
-            return None
-        if msg_type == "http.response.body":
-            message = self._rewrite_sse_body(message, state.sse_messages_prefix, state.is_sse)
-            if state.started and not message.get("more_body", False):
-                state.completed = True
-        return message
-
-    def _make_send_wrapper(
-        self,
-        send,
-        bank_id: str | None,
-        request_path: str,
-        sse_messages_prefix: str | None,
-    ):
-        """Wrap ASGI send to rewrite SSE endpoint URLs and drop duplicate responses."""
-        state = _ASGIResponseState(
-            bank_id=bank_id,
-            request_path=request_path,
-            sse_messages_prefix=sse_messages_prefix,
-        )
-
-        async def send_wrapper(message: dict) -> None:
-            outgoing = self._prepare_response_message(message, state)
-            if outgoing is not None:
-                await send(outgoing)
-
-        return send_wrapper
 
     async def _send_ok(self, send):
         """Send a 200 OK response with empty body (used for GET probes without session)."""

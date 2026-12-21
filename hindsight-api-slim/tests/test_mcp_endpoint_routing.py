@@ -482,7 +482,8 @@ async def test_mcp_send_wrapper_discards_duplicate_start_before_streaming_comple
         await middleware(scope, AsyncMock(), strict_send)
 
     expected_types = ["http.response.start", "http.response.body"] if send_initial_chunk else ["http.response.start"]
-    assert [m["type"] for m in strict_send.sent_messages] == expected_types
+    assert [m["type"] for m in strict_send.sent_messages] == [*expected_types, "http.response.body"]
+    assert strict_send.sent_messages[-1] == {"type": "http.response.body", "body": b"", "more_body": False}
     assert strict_send.sent_messages[0]["status"] == 200
     if send_initial_chunk:
         assert strict_send.sent_messages[1]["body"] == b"event: endpoint\ndata: /test-bank/messages\n\n"
@@ -573,3 +574,53 @@ async def test_mcp_send_wrapper_escapes_control_chars_in_warning_logs(caplog, pa
     assert "\r" not in warning_msg
     for expected in expected_substrings:
         assert expected in warning_msg
+
+
+@pytest.mark.asyncio
+async def test_mcp_send_wrapper_preserves_announced_trailers():
+    from unittest.mock import AsyncMock
+
+    messages = [
+        {"type": "http.response.start", "status": 200, "headers": [], "trailers": True},
+        {"type": "http.response.body", "body": b"response"},
+        {"type": "http.response.trailers", "headers": [(b"checksum", b"abc")], "more_trailers": True},
+        {"type": "http.response.trailers", "headers": [(b"sent", b"yes")]},
+    ]
+
+    async def target_app(scope, receive, send):
+        for message in messages:
+            await send(message)
+        await send({"type": "http.response.body", "body": b"stray"})
+
+    send = AsyncMock()
+    middleware = _make_test_middleware(target_app)
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    await middleware(scope, AsyncMock(), send)
+    assert [call.args[0] for call in send.await_args_list] == messages
+
+
+@pytest.mark.asyncio
+async def test_mcp_send_wrapper_closes_announced_sse_trailers_on_duplicate_start():
+    from unittest.mock import AsyncMock
+
+    start = {
+        "type": "http.response.start",
+        "status": 200,
+        "headers": [(b"content-type", b"text/event-stream")],
+        "trailers": True,
+    }
+
+    async def target_app(scope, receive, send):
+        await send(start)
+        await send({"type": "http.response.start", "status": 500})
+        await send({"type": "http.response.body", "body": b"internal error"})
+
+    send = AsyncMock()
+    middleware = _make_test_middleware(target_app)
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    await middleware(scope, AsyncMock(), send)
+    assert [call.args[0] for call in send.await_args_list] == [
+        start,
+        {"type": "http.response.body", "body": b"", "more_body": False},
+        {"type": "http.response.trailers", "headers": []},
+    ]
