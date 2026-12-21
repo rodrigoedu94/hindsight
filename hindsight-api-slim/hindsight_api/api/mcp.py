@@ -349,6 +349,19 @@ def _coerce_string_json(arguments: dict, array_params: set[str], object_params: 
     return arguments
 
 
+@dataclass
+class _ASGIResponseState:
+    """Per-request ASGI response lifecycle state for MCPMiddleware."""
+
+    bank_id: str | None
+    request_path: str
+    sse_messages_prefix: str | None
+    is_sse: bool = False
+    started: bool = False
+    completed: bool = False
+    discarding: bool = False
+
+
 class MCPMiddleware:
     """ASGI middleware that intercepts MCP requests and routes to appropriate MCP server.
 
@@ -651,7 +664,52 @@ class MCPMiddleware:
         return message
 
     def _is_sse_response(self, message: dict) -> bool:
-        return any(k == b"content-type" and b"text/event-stream" in v for k, v in message.get("headers", []))
+        return any(
+            k.lower() == b"content-type" and b"text/event-stream" in v.lower() for k, v in message.get("headers", [])
+        )
+
+    def _handle_response_start(self, message: dict, state: _ASGIResponseState) -> dict | None:
+        if state.started:
+            # mcp 1.x sends 202 before writer.send (or starts an SSE stream) and can
+            # attempt a second 500 response after ClosedResourceError; mcp 2.x handles
+            # this, but fastmcp<4 pins the 1.x SDK.
+            state.discarding = True
+            logger.warning(
+                "Discarding duplicate ASGI http.response.start (status=%s, bank_id=%r, path=%r)",
+                message.get("status"),
+                state.bank_id,
+                state.request_path,
+            )
+            return None
+        state.started = True
+        state.is_sse = self._is_sse_response(message)
+        return message
+
+    def _should_discard_response_message(self, msg_type: str, state: _ASGIResponseState) -> bool:
+        if state.discarding:
+            return True
+        if not state.completed:
+            return False
+        state.discarding = True
+        logger.warning(
+            "Discarding unexpected ASGI %r after response completion (bank_id=%r, path=%r)",
+            msg_type,
+            state.bank_id,
+            state.request_path,
+        )
+        return True
+
+    def _prepare_response_message(self, message: dict, state: _ASGIResponseState) -> dict | None:
+        msg_type = message["type"]
+        if msg_type == "http.response.start":
+            return self._handle_response_start(message, state)
+        if self._should_discard_response_message(msg_type, state):
+            return None
+        if msg_type == "http.response.body":
+            message = self._rewrite_sse_body(message, state.sse_messages_prefix, state.is_sse)
+            if state.started and not message.get("more_body", False):
+                state.completed = True
+        return message
 
     def _make_send_wrapper(
         self,
@@ -661,37 +719,16 @@ class MCPMiddleware:
         sse_messages_prefix: str | None,
     ):
         """Wrap ASGI send to rewrite SSE endpoint URLs and drop duplicate responses."""
-        state = {"is_sse": False, "started": False, "completed": False, "discarding": False}
+        state = _ASGIResponseState(
+            bank_id=bank_id,
+            request_path=request_path,
+            sse_messages_prefix=sse_messages_prefix,
+        )
 
-        def _handle_start(message: dict) -> bool:
-            if state["completed"]:
-                # mcp 1.x sends 202 before writer.send and can attempt a second 500
-                # response after ClosedResourceError; mcp 2.x handles this, but
-                # fastmcp<4 pins the 1.x SDK.
-                state["discarding"] = True
-                logger.warning(
-                    "Discarding duplicate ASGI http.response.start (status=%s, bank_id=%s, path=%s)",
-                    message.get("status"),
-                    bank_id,
-                    request_path,
-                )
-                return False
-            state["started"] = True
-            state["discarding"] = False
-            state["is_sse"] = self._is_sse_response(message)
-            return True
-
-        async def send_wrapper(message):
-            msg_type = message["type"]
-            if msg_type == "http.response.start" and not _handle_start(message):
-                return
-            if msg_type == "http.response.body":
-                if state["discarding"]:
-                    return
-                message = self._rewrite_sse_body(message, sse_messages_prefix, state["is_sse"])
-                if state["started"] and not message.get("more_body", False):
-                    state["completed"] = True
-            await send(message)
+        async def send_wrapper(message: dict) -> None:
+            outgoing = self._prepare_response_message(message, state)
+            if outgoing is not None:
+                await send(outgoing)
 
         return send_wrapper
 

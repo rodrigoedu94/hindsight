@@ -373,6 +373,42 @@ async def test_mcp_rejects_wrong_mcp_token_even_if_matches_tenant_key(memory):
                 assert response.status_code == 401
 
 
+def _make_test_middleware(target_app):
+    """Build an MCPMiddleware wired to a stub ASGI target_app with mocked memory."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from hindsight_api.api.mcp import MCPMiddleware
+
+    fake_memory = MagicMock()
+    fake_memory._tenant_extension.authenticate_mcp = AsyncMock(return_value=None)
+    fake_memory.resolve_bank_alias = AsyncMock(side_effect=lambda bank_id, request_context=None: bank_id)
+    return MCPMiddleware(app=AsyncMock(), memory=fake_memory, multi_bank_app=target_app, single_bank_app=target_app)
+
+
+class _StrictASGISend:
+    """Mirror uvicorn's ASGI HTTP send state machine for regression tests."""
+
+    def __init__(self) -> None:
+        self.sent_messages: list[dict] = []
+        self._started = False
+        self._completed = False
+
+    def _validate_message_type(self, msg_type: str) -> None:
+        if self._completed:
+            raise RuntimeError(f"Unexpected ASGI message {msg_type!r} sent, after response already completed.")
+        expected = "http.response.body" if self._started else "http.response.start"
+        if msg_type != expected:
+            raise RuntimeError(f"Expected ASGI message {expected!r}, but got {msg_type!r}.")
+
+    async def __call__(self, message: dict) -> None:
+        msg_type = message["type"]
+        self._validate_message_type(msg_type)
+        self._started = True
+        if msg_type == "http.response.body" and not message.get("more_body", False):
+            self._completed = True
+        self.sent_messages.append(message)
+
+
 @pytest.mark.asyncio
 async def test_mcp_send_wrapper_discards_duplicate_response_after_completion(caplog):
     """Regression test for LIN-722 / HINDSIGHT-ORACLE-E.
@@ -382,39 +418,158 @@ async def test_mcp_send_wrapper_discards_duplicate_response_after_completion(cap
     its body messages instead of forwarding them to uvicorn.
     """
     import logging
-    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from hindsight_api.api.mcp import MCPMiddleware
+    async def target_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 202, "headers": []})
+        await send({"type": "http.response.body", "body": b"data: /messages", "more_body": False})
+        await send({"type": "http.response.start", "status": 500, "headers": []})
+        await send({"type": "http.response.body", "body": b"Internal Server Error", "more_body": False})
+
+    middleware = _make_test_middleware(target_app)
+    strict_send = _StrictASGISend()
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.api.mcp"):
+        await middleware(scope, AsyncMock(), strict_send)
+
+    assert [m["type"] for m in strict_send.sent_messages] == ["http.response.start", "http.response.body"]
+    assert strict_send.sent_messages[0]["status"] == 202
+    assert strict_send.sent_messages[1]["body"] == b"data: /messages"
+    assert any(
+        "status=500" in r.getMessage()
+        and "bank_id='test-bank'" in r.getMessage()
+        and "path='/mcp/test-bank/'" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send_initial_chunk", [True, False])
+async def test_mcp_send_wrapper_discards_duplicate_start_before_streaming_completes(caplog, send_initial_chunk):
+    """Duplicate http.response.start while first response is still open must be discarded."""
+    import logging
+    from unittest.mock import AsyncMock
+
+    async def target_app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream; charset=utf-8")],
+            }
+        )
+        if send_initial_chunk:
+            await send(
+                {
+                    "type": "http.response.body",
+                    "body": b"event: endpoint\ndata: /messages\n\n",
+                    "more_body": True,
+                }
+            )
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 500,
+                "headers": [(b"content-type", b"application/json")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"Internal Server Error", "more_body": False})
+
+    middleware = _make_test_middleware(target_app)
+    strict_send = _StrictASGISend()
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.api.mcp"):
+        await middleware(scope, AsyncMock(), strict_send)
+
+    expected_types = ["http.response.start", "http.response.body"] if send_initial_chunk else ["http.response.start"]
+    assert [m["type"] for m in strict_send.sent_messages] == expected_types
+    assert strict_send.sent_messages[0]["status"] == 200
+    if send_initial_chunk:
+        assert strict_send.sent_messages[1]["body"] == b"event: endpoint\ndata: /test-bank/messages\n\n"
+        assert strict_send.sent_messages[1]["more_body"] is True
+    assert any("status=500" in r.getMessage() and "bank_id='test-bank'" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_mcp_send_wrapper_preserves_sse_completion_and_discards_post_completion_messages(caplog):
+    """Multi-chunk SSE finalizes via ASGI default more_body=False; stray messages after completion are dropped."""
+    import logging
+    from unittest.mock import AsyncMock
+
+    async def target_app(scope, receive, send):
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [(b"content-type", b"text/event-stream")],
+            }
+        )
+        await send({"type": "http.response.body", "body": b"data: /messages\n\n", "more_body": True})
+        # Omitted more_body defaults to False per ASGI spec and completes the first response.
+        await send({"type": "http.response.body", "body": b"data: /messages?done=1\n\n"})
+        # Stray messages after completion (without a duplicate start) must be discarded.
+        await send({"type": "http.response.body", "body": b"data: /messages?stray=1\n\n", "more_body": False})
+        await send({"type": "http.response.body", "body": b"stray-2", "more_body": False})
+        await send({"type": "http.response.trailers", "headers": []})
+
+    middleware = _make_test_middleware(target_app)
+    strict_send = _StrictASGISend()
+    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    with caplog.at_level(logging.WARNING, logger="hindsight_api.api.mcp"):
+        await middleware(scope, AsyncMock(), strict_send)
+
+    assert [m["type"] for m in strict_send.sent_messages] == [
+        "http.response.start",
+        "http.response.body",
+        "http.response.body",
+    ]
+    assert strict_send.sent_messages[1]["body"] == b"data: /test-bank/messages\n\n"
+    assert strict_send.sent_messages[2]["body"] == b"data: /test-bank/messages?done=1\n\n"
+    mcp_records = [r for r in caplog.records if r.name == "hindsight_api.api.mcp"]
+    assert len(mcp_records) == 1
+    warning_msg = mcp_records[0].getMessage()
+    assert "'http.response.body'" in warning_msg
+    assert "bank_id='test-bank'" in warning_msg
+    assert "path='/mcp/test-bank/'" in warning_msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "headers", "expected_substrings"),
+    [
+        (
+            "/mcp/",
+            [(b"x-bank-id", b"forged\nbank")],
+            (r"bank_id='forged\nbank'", "path='/mcp/'"),
+        ),
+        (
+            "/mcp/injected\r\npath",
+            [],
+            (r"bank_id='injected\r\npath'", r"path='/mcp/injected\r\npath'"),
+        ),
+    ],
+)
+async def test_mcp_send_wrapper_escapes_control_chars_in_warning_logs(caplog, path, headers, expected_substrings):
+    """Client-controlled bank_id and path must be escaped via %r to prevent log forging."""
+    import logging
+    from unittest.mock import AsyncMock
 
     async def target_app(scope, receive, send):
         await send({"type": "http.response.start", "status": 202, "headers": []})
         await send({"type": "http.response.body", "body": b"", "more_body": False})
         await send({"type": "http.response.start", "status": 500, "headers": []})
-        await send({"type": "http.response.body", "body": b"Internal Server Error", "more_body": False})
+        await send({"type": "http.response.body", "body": b"err", "more_body": False})
 
-    fake_memory = SimpleNamespace(
-        _tenant_extension=SimpleNamespace(authenticate_mcp=AsyncMock(return_value=None)),
-        resolve_bank_alias=AsyncMock(side_effect=lambda bank_id, request_context=None: bank_id),
-    )
-    middleware = MCPMiddleware(
-        app=AsyncMock(), memory=fake_memory, multi_bank_app=target_app, single_bank_app=target_app
-    )
-
-    sent_messages: list[dict] = []
-
-    async def strict_send(message):
-        if len(sent_messages) >= 2:
-            raise RuntimeError(f"Unexpected ASGI message {message['type']!r} sent, after response already completed")
-        sent_messages.append(message)
-
-    scope = {"type": "http", "method": "POST", "path": "/mcp/test-bank/", "headers": []}
+    middleware = _make_test_middleware(target_app)
+    strict_send = _StrictASGISend()
+    scope = {"type": "http", "method": "POST", "path": path, "headers": headers}
     with caplog.at_level(logging.WARNING, logger="hindsight_api.api.mcp"):
         await middleware(scope, AsyncMock(), strict_send)
 
-    assert [m["type"] for m in sent_messages] == ["http.response.start", "http.response.body"]
-    assert sent_messages[0]["status"] == 202
-    assert any(
-        "500" in r.getMessage() and "test-bank" in r.getMessage() and "/mcp/test-bank/" in r.getMessage()
-        for r in caplog.records
-    )
+    mcp_records = [r for r in caplog.records if r.name == "hindsight_api.api.mcp"]
+    assert len(mcp_records) == 1
+    warning_msg = mcp_records[0].getMessage()
+    assert "\n" not in warning_msg
+    assert "\r" not in warning_msg
+    for expected in expected_substrings:
+        assert expected in warning_msg
