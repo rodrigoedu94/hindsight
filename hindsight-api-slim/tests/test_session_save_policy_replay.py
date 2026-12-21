@@ -30,14 +30,14 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
         plan = await bank.save_plan("s1")
         assert plan["operation_id"] == calls[0]["operation_id"]
 
-        pool = await memory._get_pool()
-        rows = await pool.fetch(
-            "SELECT task_payload, status FROM async_operations WHERE bank_id=$1 AND operation_type='retain'",
-            bank.bank_id,
-        )
-        (child,) = rows
-        assert child["status"] == "pending"
-        async with (await memory._get_backend()).acquire() as conn:
+        backend = await memory._get_backend()
+        async with backend.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT task_payload, status FROM async_operations WHERE bank_id=$1 AND operation_type='retain'",
+                bank.bank_id,
+            )
+            (child,) = rows
+            assert child["status"] == "pending"
             payload = conn.parse_json(child["task_payload"])
         assert payload["contents"][0]["update_mode"] == "append"
 
@@ -59,10 +59,11 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
         assert await bank.save_plan("s1") == plan
 
         await memory.execute_task(payload)
-        status = await pool.fetchrow(
-            "SELECT status, error_message FROM async_operations WHERE operation_id=$1",
-            uuid.UUID(payload["operation_id"]),
-        )
+        async with backend.acquire() as conn:
+            status = await conn.fetchrow(
+                "SELECT status, error_message FROM async_operations WHERE operation_id=$1",
+                uuid.UUID(payload["operation_id"]),
+            )
         assert status["status"] == "failed"
         assert "not supported when document text storage" in status["error_message"]
         assert not await bank.documents()
@@ -73,13 +74,12 @@ async def test_replay_marks_turns_saved_only_if_old_target_completed(
         assert summary.saved_turn_count == 0 and await bank.save_plan("s1") == plan
         turns = await memory.sessions.read_turns(bank.bank_id, "s1", request_context=request_context)
         assert [turn.content for turn in turns.items] == [msg.content]
-        assert (
-            await pool.fetchval(
+        async with backend.acquire() as conn:
+            retain_jobs = await conn.fetchval(
                 "SELECT count(*) FROM async_operations WHERE bank_id=$1 AND operation_type='retain'",
                 bank.bank_id,
             )
-            == 1
-        )
+        assert retain_jobs == 1
 
 
 @pytest.mark.asyncio

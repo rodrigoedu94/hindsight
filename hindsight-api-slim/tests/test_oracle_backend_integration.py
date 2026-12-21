@@ -25,6 +25,12 @@ import os
 import uuid
 
 import pytest
+import pytest_asyncio
+
+from tests.test_session_save_policy_replay import (
+    test_replay_marks_turns_saved_only_if_old_target_completed,  # noqa: F401
+    test_save_keeps_turns_if_retain_returns_without_a_receipt,  # noqa: F401
+)
 
 try:
     import oracledb
@@ -101,7 +107,14 @@ def oracle_password():
 
 @pytest.fixture(scope="session")
 def sync_pool(oracle_dsn, oracle_user, oracle_password):
-    """Session-scoped synchronous pool for DDL setup/teardown."""
+    """Use the local container admin for temporary schema DDL, not for runtime queries."""
+    from hindsight_api.engine.db.oracle import _oracle_connect_params
+
+    if admin_url := os.getenv("ORACLE_TEST_SCHEMA_ADMIN_DSN"):
+        admin = _oracle_connect_params(admin_url)
+        if admin["dsn"] != oracle_dsn or oracle_dsn not in ("localhost:1521/FREEPDB1", "127.0.0.1:1521/FREEPDB1"):
+            pytest.fail("The schema admin DSN must point at the same local Oracle Free service")
+        oracle_user, oracle_password = admin["user"], admin["password"]
     pool = oracledb.create_pool(user=oracle_user, password=oracle_password, dsn=oracle_dsn, min=1, max=4)
     yield pool
     pool.close()
@@ -219,6 +232,43 @@ def setup_tables(sync_pool, test_schema):
 def backend_dsn(oracle_dsn, test_schema):
     """DSN string for connecting as the test schema user."""
     return f"{test_schema}/testpass@{oracle_dsn}"
+
+
+@pytest_asyncio.fixture
+async def memory(request, monkeypatch):
+    """Run the shared session replay scenarios on Oracle without external ML services."""
+    from hindsight_api.config import clear_config_cache
+    from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
+    from hindsight_api.engine.memory_engine import MemoryEngine
+    from hindsight_api.engine.query_analyzer import DateparserQueryAnalyzer
+    from hindsight_api.engine.task_backend import WorkerTaskBackend
+    from tests.oracle_wave4_support import StubEmbeddings
+
+    if _parse_oracle_test_dsn()["dsn"] not in ("localhost:1521/FREEPDB1", "127.0.0.1:1521/FREEPDB1"):
+        pytest.fail("Session replay E2E requires an isolated local Oracle Free service")
+    if os.getenv("HINDSIGHT_API_MIGRATION_DATABASE_URL"):
+        pytest.fail("Session replay E2E does not accept a migration database override")
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+    monkeypatch.setenv("HINDSIGHT_API_LLM_PROVIDER", "mock")
+    monkeypatch.setenv("HINDSIGHT_API_RETAIN_LLM_PROVIDER", "mock")
+    clear_config_cache()
+    engine = MemoryEngine(
+        db_url=request.getfixturevalue("oracle_db_url"),
+        memory_llm_provider="mock",
+        memory_llm_model="mock",
+        embeddings=StubEmbeddings(),
+        cross_encoder=RRFPassthroughCrossEncoder(),
+        query_analyzer=DateparserQueryAnalyzer(),
+        run_migrations=False,
+        task_backend=WorkerTaskBackend(),
+        skip_llm_verification=True,
+    )
+    try:
+        await engine.initialize()
+        yield engine
+    finally:
+        await engine.close()
+        clear_config_cache()
 
 
 @pytest.fixture()

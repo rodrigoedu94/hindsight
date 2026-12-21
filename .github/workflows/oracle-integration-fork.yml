@@ -106,6 +106,8 @@ jobs:
 
       - name: Run deterministic Oracle integration tests
         working-directory: ./hindsight-api-slim
+        env:
+          ORACLE_TEST_SCHEMA_ADMIN_DSN: oracle+oracledb://system:oracle@localhost:1521/FREEPDB1
         # -n0 avoids ORA-00060 deadlocks against the single Oracle Free container.
         run: |
           uv run --extra oracle pytest \
