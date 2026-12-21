@@ -587,23 +587,32 @@ async def test_copied_batch_id_cannot_overwrite_another_session_after_enabling_d
 
 @pytest.mark.asyncio
 @pytest.mark.memory_backend_incompatible
-@pytest.mark.parametrize("policy", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "policy",
+    [
+        (False, None, "alternate"),
+        (False, "alternate", None),
+        (True, None, "alternate"),
+        (True, "alternate", None),
+        pytest.param((True, None, "alternate\x01"), id="sanitized-name"),
+        pytest.param((True, "alternate", "\x01"), id="sanitized-default"),
+    ],
+)
 async def test_session_saves_respect_the_stricter_text_policy(
-    memory: Any, request_context: Any, monkeypatch: pytest.MonkeyPatch, policy: tuple[bool, bool]
+    memory: Any, request_context: Any, monkeypatch: pytest.MonkeyPatch, policy: tuple[bool, str | None, str | None]
 ) -> None:
-    bank_stores, as_default = policy
+    bank_stores, default_name, selected_name = policy
     set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
     async with temp_bank(memory, request_context, "sdt-strategy") as env:
         await env.set_document_text(bank_stores)
-        strategy = "alternate"
         await memory._config_resolver.update_bank_config(
             env.bank_id,
             {
-                "retain_strategies": {strategy: {"store_document_text": not bank_stores}},
-                "retain_default_strategy": strategy if as_default else None,
+                "retain_strategies": {"alternate": {"store_document_text": not bank_stores}},
+                "retain_default_strategy": default_name,
             },
         )
-        opts = SessionOptions(document=True, thoughts=False, strategy=None if as_default else strategy)
+        opts = SessionOptions(document=True, thoughts=False, strategy=selected_name)
         for index, text in enumerate((_ALICE_TEXT, _BOB_TEXT)):
             message = SessionMessage(id=f"m{index}", role="user", content=text)
             await env.append_turn("client", [message], None if index else opts)

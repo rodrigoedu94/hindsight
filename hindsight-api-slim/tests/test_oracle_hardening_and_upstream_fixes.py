@@ -119,6 +119,33 @@ async def test_oracle_executemany_ignore_dup_routes_large_bytes_to_temporary_blo
 
 
 @pytest.mark.asyncio
+async def test_mixed_chunk_insert_binds_only_oversized_text_as_temporary_clobs() -> None:
+    from hindsight_api.engine.db.ops_oracle import OracleOps
+
+    raw = _NoOracledbRawConn()
+    texts = ["", "字" * 12000, "a" * 32767, "b" * 32768, "fim"]
+    driver = MagicMock(DB_TYPE_CLOB="DB_TYPE_CLOB")
+    with patch("hindsight_api.engine.db.oracle._import_oracledb", return_value=driver):
+        await OracleOps().bulk_upsert_chunks(
+            OracleConnection(raw),
+            "chunks",
+            [f"chunk-{idx}" for idx in range(len(texts))],
+            ["doc"] * len(texts),
+            ["bank"] * len(texts),
+            texts,
+            list(range(len(texts))),
+            ["digest"] * len(texts),
+        )
+
+    cursor = raw.cursor_obj
+    assert [[row["5"] for row in rows] for _, rows, _ in cursor.executemany_calls] == [[0], [2], [4]]
+    assert [params["5"] for _, params in cursor.execute_calls] == [1, 3]
+    assert [params["4"] for _, params in cursor.execute_calls] == raw.created_lobs
+    assert [lob.lob_type for lob in raw.created_lobs] == ["DB_TYPE_CLOB", "DB_TYPE_CLOB"]
+    assert [lob.written for lob in raw.created_lobs] == [[texts[1]], [texts[3]]]
+
+
+@pytest.mark.asyncio
 async def test_invalidate_memory_locks_unit_for_update_and_orders_unit_entities() -> None:
     """Upstream #7388: invalidate_memory locks the memory_units row first and orders entity reads."""
     calls: list[tuple[str, str]] = []

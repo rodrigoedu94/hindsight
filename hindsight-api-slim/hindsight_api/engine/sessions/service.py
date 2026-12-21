@@ -1546,7 +1546,8 @@ class SessionService:
         turns = await self.turns.read(
             bank_id, session_id, from_seq=saved_seq + 1, to_seq=plan.to_seq, limit=SAVE_MAX_TURNS
         )
-        config = await self._engine._resolve_retain_config(bank_id, rc, settings.strategy)
+        strategy = sanitize_value(settings.strategy)
+        config = await self._engine._resolve_retain_config(bank_id, rc, strategy)
         target = resolve_save_target(
             row["document_id"],
             saved_seq=saved_seq,
@@ -1555,21 +1556,18 @@ class SessionService:
         )
         lines = _document_lines(turns, target.document_id, first=target.include_header)
         if lines:
-            item = build_save_retain_item(
-                target,
-                lines,
-                SaveItemContext(
-                    session_id=session_id,
-                    settings=settings,
-                    metadata=metadata,
-                    default_context=DEFAULT_SAVE_CONTEXT,
-                ),
+            context = SaveItemContext(
+                session_id=session_id,
+                settings=settings,
+                metadata=metadata,
+                default_context=DEFAULT_SAVE_CONTEXT,
             )
+            item = build_save_retain_item(target, lines, context)
             await self._engine.submit_async_retain(
                 bank_id,
                 [item],
                 request_context=rc,
-                strategy=settings.strategy,
+                strategy=strategy,
                 operation_id=plan.operation_id,
             )
         async with acquire_with_retry(backend) as conn:

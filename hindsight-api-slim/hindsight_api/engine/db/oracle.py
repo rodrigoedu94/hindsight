@@ -1604,8 +1604,8 @@ class OracleConnection(DatabaseConnection):
     async def _executemany_with_lobs(
         self, cursor: Any, query: str, rows: list[dict[str, Any]], *, ignore_dup: bool
     ) -> None:
-        # A SELECT source cannot use a LONG bind. Keep temporary LOBs out of
-        # arrays of short strings, and preserve input order across each split.
+        # Both SELECT and VALUES expressions can reject a LONG bind (ORA-01461).
+        # Split only at temporary LOBs so ordinary rows stay batched in input order.
         async def flush(batch: list[dict[str, Any]]) -> None:
             if not batch:
                 return
@@ -1638,12 +1638,8 @@ class OracleConnection(DatabaseConnection):
         cursor = self._conn.cursor()
         try:
             async with self._call_scope(timeout):
-                if ignore_dup or "SELECT" in query.upper():
-                    await self._executemany_with_lobs(cursor, query, converted_dicts, ignore_dup=ignore_dup)
-                    return
-                self._set_batch_clob_inputsizes(cursor, converted_dicts, query)
                 try:
-                    await cursor.executemany(query, converted_dicts)
+                    await self._executemany_with_lobs(cursor, query, converted_dicts, ignore_dup=ignore_dup)
                 except Exception as e:
                     logger.error("Oracle executemany failed. Query: %s\nError: %s", query[:500], e)
                     raise
