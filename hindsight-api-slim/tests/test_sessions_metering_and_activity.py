@@ -11,8 +11,8 @@ from hindsight_api.engine.sessions.turns import TurnSearch
 from hindsight_api.extensions import OperationValidatorExtension, ValidationResult
 from tests.session_regression_helpers import set_env as _env
 from tests.session_regression_helpers import use_queue
-from tests.session_test_helpers import _bank as new_bank
 from tests.session_test_helpers import (
+    _bank,
     _edit,
     _record_retains,
     _reflect_stub,
@@ -35,16 +35,17 @@ def _fresh_config(monkeypatch):
     yield from pin_sessions_enabled(monkeypatch)
 
 
-@pytest_asyncio.fixture(autouse=True)
-async def _remove_banks(memory, request_context, monkeypatch):
+@pytest_asyncio.fixture
+async def memory(memory, request_context, monkeypatch):
     made: list[str] = []
+    new_bank = _bank
 
-    def bank() -> str:
+    def tracked_bank() -> str:
         made.append(new_bank())
         return made[-1]
 
-    monkeypatch.setitem(globals(), "_bank", bank)
-    yield
+    monkeypatch.setitem(globals(), "_bank", tracked_bank)
+    yield memory
     monkeypatch.undo()
     for bank_id in made:
         await memory.delete_bank(bank_id, request_context=request_context)
