@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+import pytest_asyncio
 
 from hindsight_api.engine.response_models import LLMCallTrace, ReflectResult, TokenUsage
 from hindsight_api.engine.sessions.models import SessionAppendRequest, SessionMessage, SessionOptions
@@ -13,8 +14,8 @@ from hindsight_api.engine.sessions.turns import TurnSearch
 from hindsight_api.extensions import OperationValidatorExtension, ValidationResult
 from tests.session_regression_helpers import set_env as _env
 from tests.session_regression_helpers import use_queue
+from tests.session_test_helpers import _bank as new_bank
 from tests.session_test_helpers import (
-    _bank,
     _edit,
     _record_retains,
     _reflect_stub,
@@ -35,6 +36,22 @@ def _no_decision_model(request, monkeypatch):
 def _fresh_config(monkeypatch):
     """Sessions on (the default, pinned against a developer .env), and a fresh config after each test."""
     yield from pin_sessions_enabled(monkeypatch)
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _remove_banks(memory, request_context, monkeypatch):
+    """Delete every bank a test made: the Autonomous suite refuses to finish with rows left behind."""
+    made: list[str] = []
+
+    def bank() -> str:
+        made.append(new_bank())
+        return made[-1]
+
+    monkeypatch.setitem(globals(), "_bank", bank)
+    yield
+    monkeypatch.undo()  # a test's fake store must not answer for the real delete
+    for bank_id in made:
+        await memory.delete_bank(bank_id, request_context=request_context)
 
 
 async def test_a_new_session_with_the_same_request_still_hears_what_an_earlier_one_set_aside(
