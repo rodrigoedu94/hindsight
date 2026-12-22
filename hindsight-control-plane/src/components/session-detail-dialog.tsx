@@ -204,7 +204,6 @@ function momentTitle(
   return t(check.trigger === "request" ? "momentRequest" : "momentWork");
 }
 
-/** The words: what reached the agent, what was held back, or what Hindsight did. */
 function MomentWords({
   check,
   thought,
@@ -364,7 +363,6 @@ function FullTrace({ trace, t }: { trace: NonNullable<SessionThoughtLog["trace"]
   );
 }
 
-/** What Hindsight remembered: every memory the check read, in full, and the passage it quoted. */
 function MomentRemembered({
   thought,
   locale,
@@ -401,7 +399,6 @@ function MomentRemembered({
   );
 }
 
-/** Why it spoke up: what the agent was doing, and what Hindsight remembered. */
 function MomentWhy({
   check,
   thought,
@@ -430,9 +427,6 @@ function MomentWhy({
   );
 }
 
-/** One moment and everything about it, read top to bottom on one page: what Hindsight said (or
- *  would have said), what the agent did with it, why it spoke up, how it got there, and the
- *  conversation around it. */
 function MomentView({
   sessionId,
   check,

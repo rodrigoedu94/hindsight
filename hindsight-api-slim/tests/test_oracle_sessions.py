@@ -9,7 +9,6 @@ import uuid
 import pytest
 
 from hindsight_api.engine.db.oracle import OracleLiteralStr
-from hindsight_api.engine.sessions._store import SessionKey
 from hindsight_api.engine.sessions.models import MAX_EVENT_TEXT, SessionAppendRequest, SessionMessage, SessionOptions
 from tests import test_session_sync_retry as sync_retry
 from tests import test_sessions as pg
@@ -140,8 +139,6 @@ async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch
 
 @pytest.mark.asyncio
 async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
-    """A bank's own ``session_retention_days`` wins over the server's, 0 keeps forever, and an unsaved
-    turn survives every window. Bank ids are UUIDs: the filter must bind them as text."""
     from datetime import datetime, timedelta, timezone
 
     from hindsight_api.config import get_config
@@ -165,7 +162,7 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
                 OracleLiteralStr(banks[name]),
                 '{"document":true}',
             )
-            for seq in (1, 2):  # the second turn is not saved yet
+            for seq in (1, 2):
                 await conn.execute(
                     "INSERT INTO session_turns (bank_id, session_id, seq, role, created_at, message_id) "
                     "VALUES ($1,'s',$2,'user',$3,$4)",
@@ -194,7 +191,6 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
 
 @pytest.mark.asyncio
 async def test_statistics_are_left_to_the_database_when_the_user_is_not_the_owner(oracle_bank):
-    """Production runs as a user with table grants only: DBMS_STATS refused it on every bulk load."""
     from hindsight_api.engine.db._oracle_helpers import gather_oracle_table_stats
 
     _, backend, _ = oracle_bank
@@ -202,7 +198,6 @@ async def test_statistics_are_left_to_the_database_when_the_user_is_not_the_owne
         owner = await conn.fetchval("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual")
         await conn.execute("ALTER SESSION SET CURRENT_SCHEMA = SYS")
         try:
-            # DUAL is visible to every user and owned by none of them: gathering it raises ORA-20000.
             await gather_oracle_table_stats(conn, ["dual"], timeout=30.0)
         finally:
             await conn.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {owner}")

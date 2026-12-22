@@ -677,7 +677,6 @@ async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch)
     await loop._tick()
     await loop._tick()
     loop._oracle_retention.run.assert_awaited_once_with(cfg)
-    # A bank can set its own window, so the server's 0 does not switch the sweep off.
     cfg.session_retention_days = 0
     assert loop._any_job_enabled()
     cfg.enable_sessions = False

@@ -1,5 +1,3 @@
-"""Equivalence tests for session append, polling, and message/feedback helpers."""
-
 from __future__ import annotations
 
 import json
@@ -14,7 +12,6 @@ import pytest
 from hindsight_api.engine.db.oracle import OracleLiteralStr
 from hindsight_api.engine.sessions import service as svc
 from hindsight_api.engine.sessions import watch as W
-from hindsight_api.engine.sessions._store import SessionKey
 from hindsight_api.engine.sessions.models import (
     FileChange,
     SessionAppendRequest,

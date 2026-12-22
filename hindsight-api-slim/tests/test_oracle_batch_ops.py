@@ -367,7 +367,6 @@ async def test_oracle_gather_table_stats_helper() -> None:
     assert "DBMS_STATS.GATHER_TABLE_STATS" in default_plsql
     for tbl in ORACLE_POST_LOAD_STATS_TABLES:
         assert f"'{tbl}'" in default_plsql
-    # A user that neither owns the schema nor has ANALYZE ANY leaves before the first gather.
     guard = default_plsql.index("SYS_CONTEXT('USERENV', 'SESSION_USER')")
     assert guard < default_plsql.index("RETURN;") < default_plsql.index("DBMS_STATS.GATHER_TABLE_STATS")
 

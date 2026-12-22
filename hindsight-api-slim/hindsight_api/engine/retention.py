@@ -61,7 +61,6 @@ class BankFilter:
     exclude: list[str] | None = None
 
     def args(self) -> list[Any]:
-        """The bind the filter's SQL reads as ``$3``, or nothing when it filters no bank."""
         banks = self.only if self.only is not None else self.exclude
         return [banks] if banks or self.only is not None else []
 
@@ -72,8 +71,6 @@ class BankFilter:
 
 
 def bank_session_days(conn: Any, rows: Iterable[Any]) -> dict[str, int]:
-    """The banks that set ``session_retention_days`` in their config, with the value. One that is not a
-    non-negative integer is ignored: the bank falls back to the server's, as config resolution does."""
     out: dict[str, int] = {}
     for r in rows:
         raw = conn.parse_json(r["config"]) if isinstance(r["config"], str) else r["config"]
@@ -90,8 +87,6 @@ def bank_session_days(conn: Any, rows: Iterable[Any]) -> dict[str, int]:
 
 
 def session_windows(own: dict[str, int], default_days: int) -> list[tuple[int, BankFilter]]:
-    """One purge pass per distinct window: the banks on the server's value, then each group of banks
-    sharing a value of their own. 0 keeps forever."""
     windows = [(default_days, BankFilter(exclude=sorted(own)))] if default_days > 0 else []
     by_days: dict[int, list[str]] = {}
     for bank_id, days in own.items():
@@ -141,7 +136,6 @@ class OracleSessionRetention:
 
     @staticmethod
     def enabled(cfg: ConfigLike) -> bool:
-        # Not gated on the server's session_retention_days: a bank can set its own.
         return cfg.retention_sweep_interval_seconds > 0 and cfg.enable_sessions
 
     async def run(self, cfg: ConfigLike) -> None:
@@ -163,7 +157,6 @@ class OracleSessionRetention:
                 _current_schema.reset(token)
 
     async def _run_schema(self, schema: str, now: datetime, default_days: int) -> None:
-        # Without the banks' own windows the default one could delete turns a bank asked to keep.
         try:
             windows = session_windows(await self._bank_days(), default_days)
         except Exception:
@@ -201,7 +194,6 @@ class OracleSessionRetention:
             return
         select_expired = self._expired_rows_sql(table, column, banks)
         limit = min(1000, BATCH_SIZE)
-        # A UUID-shaped bank id must stay text, or it is bound as RAW and matches nothing.
         args = [cutoff, limit, *([OracleLiteralStr(b) for b in ids] for ids in banks.args())]
         for batch in range(MAX_BATCHES):
             if self._stop.is_set():

@@ -217,7 +217,6 @@ async def fetch_thought_counts(
     end: datetime | None,
     bucket_minutes: int,
 ) -> list[ThoughtCount]:
-    """The bank's (or one session's) thoughts per time bucket and verdict, oldest first."""
     verdict = "JSON_VALUE(thought, '$.feedback.verdict')" if _oracle(conn) else "thought->'feedback'->>'verdict'"
     bucket = epoch_bucket_sql(conn, "at", bucket_minutes * 60)
     where = "bank_id = $1 AND thought_seq IS NOT NULL"

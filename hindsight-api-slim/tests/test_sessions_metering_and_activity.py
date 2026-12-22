@@ -1,6 +1,3 @@
-"""Session behaviour that arrived with upstream v1.4: independent sessions, validator hooks, trace
-tokens, per-bank retention and the activity endpoint."""
-
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -40,7 +37,6 @@ def _fresh_config(monkeypatch):
 
 @pytest_asyncio.fixture(autouse=True)
 async def _remove_banks(memory, request_context, monkeypatch):
-    """Delete every bank a test made: the Autonomous suite refuses to finish with rows left behind."""
     made: list[str] = []
 
     def bank() -> str:
@@ -49,7 +45,7 @@ async def _remove_banks(memory, request_context, monkeypatch):
 
     monkeypatch.setitem(globals(), "_bank", bank)
     yield
-    monkeypatch.undo()  # a test's fake store must not answer for the real delete
+    monkeypatch.undo()
     for bank_id in made:
         await memory.delete_bank(bank_id, request_context=request_context)
 

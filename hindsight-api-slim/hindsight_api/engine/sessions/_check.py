@@ -71,9 +71,7 @@ class ReflectOutcome:
     steps: list[TraceStep]
     reflect_ms: int
     memory_ids: list[str]
-    # The check's own trace, set for a check that failed or timed out too: it points at the calls made.
     trace_id: str | None = None
-    # Why the validator refused the check, when it did: not a failure.
     refused: str | None = None
 
 
@@ -236,8 +234,6 @@ async def run_reflect_check(
     from ..memory_engine import Budget
 
     cfg, rc = config_and_rc
-    # Bound around reflect, which joins a bound run of its own operation and bank, so every model call
-    # it makes is an llm_requests row with this trace_id.
     run = new_trace_context(key.bank_id, "reflect")
     t0 = time.monotonic()
     trace_token = set_trace_context(run)
@@ -262,7 +258,7 @@ async def run_reflect_check(
     except TimeoutError:
         logger.warning(f"session check timed out for {key.bank_id}/{key.session_id} after {cfg.timeout_s}s")
         outcome = _reflect_failure("timeout", t0)
-    except OperationValidationError as exc:  # the validator refused the check: not a failure
+    except OperationValidationError as exc:
         logger.info(f"session check refused for {key.bank_id}/{key.session_id}: {exc.reason}")
         outcome = replace(_reflect_failure(None, t0), refused=exc.reason or "not allowed")
     except Exception as exc:
@@ -315,7 +311,6 @@ async def evaluate_reflect_outcome(
     ctx, reflect = ctx_and_reflect
     cfg, rc, callbacks = runtime
     if reflect.refused:
-        # Taken but not checked: `skipped`, which no count of checks includes.
         return CheckDecision(outcome=f"skipped: {reflect.refused}", text="", repeat=None, source=None)
     if reflect.error:
         return CheckDecision(outcome="error", text=reflect.text, repeat=None, source=None)
