@@ -1723,7 +1723,7 @@ class WorkerPoller:
                 async with self._backend.acquire() as conn:
                     exists = await conn.fetchval(
                         f"SELECT 1 FROM {banks_table} WHERE bank_id = $1",
-                        info.target_bank_id,
+                        OracleLiteralStr(info.target_bank_id),
                     )
                 if exists is None:
                     await self._write_terminal(
