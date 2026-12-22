@@ -414,3 +414,25 @@ async def test_oracle_byte_limits_preserve_character_schemas(column, limit):
     conn.fetch.return_value = []
     await _validate_session_ids(conn, "é" * 256, "é" * 512)
     assert "char_used = 'B'" in conn.fetch.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_the_oracle_session_sweep_runs_on_the_real_guarded_config(monkeypatch):
+    """The Oracle tick must read the server default without the guarded config, which refuses it."""
+    import dataclasses
+
+    import hindsight_api.engine.maintenance as maintenance
+    from hindsight_api.config import StaticConfigProxy, _get_raw_config
+
+    raw = dataclasses.replace(_get_raw_config(), enable_sessions=True, mental_model_refresh_tick_seconds=0)
+    monkeypatch.setattr(maintenance, "_is_oracle", lambda: True)
+    monkeypatch.setattr(maintenance, "get_config", lambda: StaticConfigProxy(raw))
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = []
+    loop = maintenance.MaintenanceLoop(engine)
+    loop._oracle_retention._bank_days = AsyncMock(return_value={})
+    loop._oracle_retention.purge = AsyncMock()
+
+    await loop._tick()
+
+    assert [c.args[0] for c in loop._oracle_retention.purge.await_args_list] == ["session_moments", "session_turns"]
