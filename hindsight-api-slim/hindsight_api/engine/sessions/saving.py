@@ -346,16 +346,6 @@ def session_update_binds(conn: Any) -> tuple[str, str]:
     return ("TO_CLOB($3)", "TO_CLOB($15)") if is_oracle(conn) else ("$3::jsonb", "$15")
 
 
-def goal_match_sql(conn: Any) -> str:
-    """Compare goals ignoring run numbers. Oracle REGEXP_REPLACE returns a CLOB for a CLOB input."""
-    if is_oracle(conn):
-        goal = "JSON_VALUE(watch_state, '$.goal' RETURNING CLOB)"
-        return (
-            f"DBMS_LOB.COMPARE(regexp_replace({goal}, '[0-9]+', '#'), regexp_replace(TO_CLOB($3), '[0-9]+', '#')) = 0"
-        )
-    return "regexp_replace(watch_state->>'goal', '[0-9]+', '#', 'g') = regexp_replace($3, '[0-9]+', '#', 'g')"
-
-
 async def _validate_session_ids(conn: Any, session_id: str, document_id: str) -> None:
     """Only multibyte IDs can fit the API limits but overflow Oracle BYTE columns."""
     if not is_oracle(conn):

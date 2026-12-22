@@ -78,9 +78,7 @@ export function VerdictBadge({ note, t }: { note: SessionThoughtLog; t: Translat
     <span
       className={cn(
         "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium",
-        verdict
-          ? VERDICT_STYLE[verdict]
-          : "border border-dashed border-border text-muted-foreground"
+        verdict ? VERDICT_STYLE[verdict] : "bg-muted text-muted-foreground"
       )}
     >
       {verdict === "used" && <CheckCheck className="h-3 w-3" />}
@@ -300,7 +298,7 @@ export function HeldRow({
   return (
     <button
       type="button"
-      onClick={() => onOpen({ kind: "moment", check, tab: "thought" })}
+      onClick={() => onOpen({ kind: "moment", check })}
       className={cn(
         ROW_BUTTON,
         "rounded-lg border border-dashed border-border px-3 py-2 hover:bg-muted/40"

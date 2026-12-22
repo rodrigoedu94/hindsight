@@ -86,7 +86,11 @@ class AutonomousSuite:
     @pytest_asyncio.fixture
     async def memory(self, request):
         clear_config_cache()
-        inline = request.node.path.name in {"test_sessions_regressions.py", "atp_smoke.py"}
+        inline = request.node.path.name in {
+            "test_sessions_regressions.py",
+            "test_sessions_metering_and_activity.py",
+            "atp_smoke.py",
+        }
         engine = MemoryEngine(
             db_url=self.url,
             memory_llm_provider="mock",
@@ -107,6 +111,16 @@ class AutonomousSuite:
             await engine.close()
             unregister_span_recorder(engine._llm_recorder)
             clear_config_cache()
+
+    @pytest_asyncio.fixture
+    async def api_client(self, memory):
+        import httpx
+
+        from hindsight_api.api import create_app
+
+        transport = httpx.ASGITransport(app=create_app(memory, initialize_memory=False))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            yield client
 
 
 def _migrate(url, owner, emit):

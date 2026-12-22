@@ -69,7 +69,16 @@
     "tests/test_oracle_session_replay.py::test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn[failed]",
     "tests/test_oracle_session_replay.py::test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn[cancelled]",
     "tests/test_sessions_regressions.py::test_session_save_extracts_two_batches_with_per_bank_store_document_text_disabled",
-    "tests/test_sessions_regressions.py::test_other_banks_preserve_append_mode_when_peer_bank_disables_document_text"
+    "tests/test_sessions_regressions.py::test_other_banks_preserve_append_mode_when_peer_bank_disables_document_text",
+    "tests/test_oracle_sessions.py::test_uuid_message_retry_preserves_the_id_and_turn_end",
+    "tests/test_oracle_sessions.py::test_retention_keeps_recent_and_unsaved_turns",
+    "tests/test_oracle_sessions.py::test_each_bank_keeps_its_sessions_for_its_own_retention",
+    "tests/test_oracle_sessions.py::test_statistics_are_left_to_the_database_when_the_user_is_not_the_owner",
+    "tests/test_oracle_sessions.py::test_large_oracle_session_turns_round_trip",
+    "tests/test_sessions_metering_and_activity.py::test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session",
+    "tests/test_sessions_metering_and_activity.py::test_a_new_session_with_the_same_request_still_hears_what_an_earlier_one_set_aside",
+    "tests/test_sessions_metering_and_activity.py::test_a_check_the_validator_refuses_is_skipped_not_failed",
+    "tests/test_sessions_metering_and_activity.py::test_the_validator_is_told_what_appended_turns_weigh"
   ],
   "smoke": [
     "tests/atp_smoke.py::test_bank_retain_recall_and_mental_model"

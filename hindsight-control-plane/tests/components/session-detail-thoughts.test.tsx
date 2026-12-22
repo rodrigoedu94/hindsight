@@ -47,6 +47,7 @@ vi.mock("@/lib/api", () => ({
   client: {
     getSession: (...args: unknown[]) => mockGetSession(...args),
     getSessionTurns: (...args: unknown[]) => mockGetSessionTurns(...args),
+    listSessions: vi.fn().mockResolvedValue({ totals: { verdicts: {} } }),
     searchSessions: vi.fn(),
     updateSession: vi.fn(),
   },
@@ -72,6 +73,10 @@ vi.mock("recharts", () => ({
     </svg>
   ),
   Tooltip: () => null,
+}));
+
+vi.mock("@/components/sessions-ridgeline", () => ({
+  SessionsRidgeline: () => <div data-testid="ridgeline" />,
 }));
 
 globalThis.ResizeObserver ??= class {
@@ -160,9 +165,7 @@ describe("SessionDetail thoughts pipeline, cycles, and moment dialogs", () => {
     render(<SessionDetail sessionId="sess-1" focusSeq={null} onBack={vi.fn()} />);
 
     fireEvent.click(await screen.findByRole("tab", { name: /tabThoughts/ }));
-    expect(screen.getByText("thoughtsOffTitle")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("button", { name: "tabSettings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "settings" }));
     expect(await screen.findByText("flagsTitle")).toBeTruthy();
   });
 
@@ -181,10 +184,10 @@ describe("SessionDetail thoughts pipeline, cycles, and moment dialogs", () => {
 
     fireEvent.click(screen.getByText("Duplicate cache reminder"));
     expect(await screen.findByText("sectionHeld")).toBeTruthy();
-    expect(screen.getByText("repeatWhy.same_words:1")).toBeTruthy();
+    expect(screen.getAllByText("repeatWhy.same_words:1").length).toBeGreaterThan(0);
   });
 
-  it("opens sent thought dialog with remembered source, document link, moment, and tracing tabs", async () => {
+  it("opens sent thought dialog as one page: words, answer, memories, source, steps and full trace", async () => {
     mockGetSession.mockResolvedValue(buildRichThoughtsSession());
     render(<SessionDetail sessionId="sess-1" focusSeq={null} onBack={vi.fn()} />);
 
@@ -202,19 +205,18 @@ describe("SessionDetail thoughts pipeline, cycles, and moment dialogs", () => {
       expect.stringContaining("view=documents&document=doc-src-1")
     );
 
-    fireEvent.click(screen.getByRole("tab", { name: "tabTracing" }));
-    expect(await screen.findByText("traceSeen")).toBeTruthy();
+    expect(screen.getByText(/sumVerdict\.used/)).toBeTruthy();
+    expect(screen.getByText("feed.whyWork")).toBeTruthy();
+    expect(screen.getByText("traceSeen")).toBeTruthy();
     expect(screen.getByText("traceWaited")).toBeTruthy();
     expect(screen.getByText("traceChecked")).toBeTruthy();
     expect(screen.getByText("traceFound:cache invalidation,2")).toBeTruthy();
     expect(screen.getByText("traceKept:1,2")).toBeTruthy();
     expect(screen.getByText("traceSearched")).toBeTruthy();
-    expect(screen.getByText("traceAsked")).toBeTruthy();
-
-    fireEvent.click(screen.getByRole("tab", { name: "tabMoment" }));
-    await waitFor(() => {
-      expect(screen.getByText(/sumCheck\.thought/)).toBeTruthy();
-    });
+    expect(screen.getByText("dialogFullTrace")).toBeTruthy();
+    expect(screen.getByText("Anything relevant?")).toBeTruthy();
+    expect(screen.getByText("Editing cache logic")).toBeTruthy();
+    expect(screen.getByText("feed.conversation")).toBeTruthy();
   });
 
   it("filters cycles by outcome and toggles moments-only view", async () => {

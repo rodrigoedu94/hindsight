@@ -693,6 +693,11 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     #   → JSON_MERGEPATCH(COALESCE(col, TO_CLOB('[]')), :N RETURNING CLOB)
     query = _COALESCE_MERGE_RE.sub(_rewrite_coalesce_merge, query)
 
+    # A JSON bind as a CASE branch: CASE WHEN ... THEN :N::jsonb ELSE col END → THEN TO_CLOB(:N).
+    # Oracle types a CASE from its first branch; the async driver binds the text as CHAR even with
+    # a CLOB input size, and the CLOB column in the ELSE branch is then refused (ORA-00932, #7718).
+    query = re.sub(r"\bTHEN\s+(:\w+)::jsonb\b", r"THEN TO_CLOB(\1)", query, flags=re.IGNORECASE)
+
     # JSONB text extract + boolean cast + comparison (must run BEFORE cast strip)
     query = _JSON_BOOL_RE.sub(_rewrite_json_bool, query)
 

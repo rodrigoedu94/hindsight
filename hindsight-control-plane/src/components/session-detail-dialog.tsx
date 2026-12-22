@@ -1,10 +1,9 @@
 "use client";
 
-import { useState } from "react";
-import { Check, CircleStop } from "lucide-react";
+import { Check, ChevronRight, CircleStop } from "lucide-react";
 import { FEATURE_ICONS } from "@/lib/feature-icons";
 import type { SessionMomentRecord, SessionThoughtLog, SessionTurn } from "@/lib/api";
-import { checkSummary, momentContext, thoughtSummary } from "@/lib/sessions";
+import { checkSummary, momentContext, readableMoment, thoughtSummary } from "@/lib/sessions";
 import {
   Dialog,
   DialogContent,
@@ -12,8 +11,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { CompactMarkdown } from "@/components/compact-markdown";
 import { Spinner } from "@/components/ui/spinner";
-import { UnderlineTabs } from "@/components/ui/underline-tabs";
 import { cn } from "@/lib/utils";
 import { SessionTrace } from "./session-trace";
 import { useMomentTurns } from "./session-detail-hooks";
@@ -23,7 +22,8 @@ import {
   momentOfThought,
   outcomeHead,
   roleLabel,
-  type MomentTab,
+  seconds,
+  VERDICT_DOT,
   type MomentTurns,
   type Opened,
   type Translate,
@@ -36,10 +36,8 @@ import {
   type TraceSubstep,
 } from "./session-detail-trace-model";
 import {
-  Bubble,
   DialogSection,
   NoteRow,
-  OutcomeIcon,
   ToolChips,
   ToolOutput,
   VerdictBadge,
@@ -81,10 +79,9 @@ function resolveOpenedMoment(
   moments: SessionMomentRecord[]
 ) {
   const check = resolveMomentCheck(opened, moments);
-  const tab: MomentTab = opened.kind === "thought" ? "thought" : (opened.tab ?? "moment");
   const thought =
     check.thought_number != null ? notes.find((n) => n.number === check.thought_number) : undefined;
-  return { check, tab, thought };
+  return { check, thought };
 }
 
 export function ItemDialog({
@@ -116,12 +113,11 @@ export function ItemDialog({
         {opened?.kind === "turn" && <TurnDialogBody turn={opened.turn} t={t} locale={locale} />}
         {momentData && (
           <MomentView
-            key={`${checkKey(momentData.check)}:${momentData.tab}`}
+            key={checkKey(momentData.check)}
             sessionId={sessionId}
             check={momentData.check}
             thought={momentData.thought}
             notes={notes}
-            initialTab={momentData.tab}
             t={t}
             locale={locale}
             onOpen={onOpen}
@@ -170,28 +166,6 @@ function ConversationTab({
   );
 }
 
-function MomentOutcomeBadge({ outcome, t }: { outcome: string; t: Translate }) {
-  const head = outcomeHead(outcome);
-  if (!head) return null;
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-xs font-medium">
-      <OutcomeIcon outcome={outcome} />
-      {t(`outcome.${head}`)}
-    </span>
-  );
-}
-
-function MomentThoughtBadge({ thought, t }: { thought: SessionThoughtLog; t: Translate }) {
-  return (
-    <>
-      <span className="text-sm font-normal text-muted-foreground">
-        {t("thoughtTitle", { number: thought.number })}
-      </span>
-      <VerdictBadge note={thought} t={t} />
-    </>
-  );
-}
-
 function MomentHeader({
   check,
   thought,
@@ -203,15 +177,94 @@ function MomentHeader({
   description: string;
   t: Translate;
 }) {
+  const head = outcomeHead(check.outcome);
   return (
-    <DialogHeader>
-      <DialogTitle className="flex flex-wrap items-center gap-2 pr-8">
-        {t(check.trigger === "request" ? "momentRequest" : "momentWork")}
-        <MomentOutcomeBadge outcome={check.outcome} t={t} />
-        {thought && <MomentThoughtBadge thought={thought} t={t} />}
+    <DialogHeader className="space-y-1">
+      <DialogTitle className="flex flex-wrap items-center gap-2 pr-8 text-base">
+        {momentTitle(check, thought, t)}
+        {thought && <VerdictBadge note={thought} t={t} />}
+        {!thought && head && (
+          <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-medium text-muted-foreground">
+            {t(`outcome.${head}`)}
+          </span>
+        )}
       </DialogTitle>
       <DialogDescription>{description}</DialogDescription>
     </DialogHeader>
+  );
+}
+
+function momentTitle(
+  check: SessionMomentRecord,
+  thought: SessionThoughtLog | undefined,
+  t: Translate
+): string {
+  if (thought) return t("thoughtTitle", { number: thought.number });
+  if (check.thought) return t("heldBack");
+  return t(check.trigger === "request" ? "momentRequest" : "momentWork");
+}
+
+/** The words: what reached the agent, what was held back, or what Hindsight did. */
+function MomentWords({
+  check,
+  thought,
+  did,
+  repeated,
+  t,
+  onOpen,
+}: {
+  check: SessionMomentRecord;
+  thought: SessionThoughtLog | undefined;
+  did: string;
+  repeated: SessionThoughtLog | undefined;
+  t: Translate;
+  onOpen: (item: Opened) => void;
+}) {
+  if (thought) {
+    return (
+      <DialogSection title={t("sectionTold")}>
+        <div className="rounded-lg bg-muted/50 px-4 py-3">
+          <CompactMarkdown>{thought.text}</CompactMarkdown>
+        </div>
+      </DialogSection>
+    );
+  }
+  if (check.thought) {
+    return (
+      <DialogSection title={t("sectionHeld")}>
+        <div className="rounded-lg bg-muted/50 px-4 py-3 text-muted-foreground">
+          <CompactMarkdown>{check.thought}</CompactMarkdown>
+        </div>
+        <p className="text-muted-foreground">{did}</p>
+        {repeated && <NoteRow note={repeated} t={t} onOpen={onOpen} />}
+      </DialogSection>
+    );
+  }
+  return (
+    <DialogSection title={t("sectionHindsight")}>
+      <p>{did}</p>
+    </DialogSection>
+  );
+}
+
+function MomentAnswer({
+  thought,
+  momentContent,
+  t,
+}: {
+  thought: SessionThoughtLog;
+  momentContent: string | null;
+  t: Translate;
+}) {
+  const verdict = thoughtSummary(thought, momentContent);
+  const dot = VERDICT_DOT[thought.feedback?.verdict ?? ""] ?? "bg-muted-foreground/30";
+  return (
+    <DialogSection title={t("sectionAnswer")}>
+      <p className="flex items-start gap-2">
+        <span className={cn("mt-1.5 h-2 w-2 shrink-0 rounded-full", dot)} />
+        {t(`sumVerdict.${verdict.verdict}`, { reason: verdict.reason ?? "none" })}
+      </p>
+    </DialogSection>
   );
 }
 
@@ -242,150 +295,149 @@ function MomentDocumentLink({
   );
 }
 
-function MomentSourceBlock({
-  thought,
+function MomentQuote({
+  source,
   locale,
   t,
   onOpenDocument,
 }: {
-  thought: SessionThoughtLog;
+  source: NonNullable<SessionThoughtLog["source"]>;
   locale: string;
   t: Translate;
   onOpenDocument: (id: string) => void;
 }) {
-  const firstMemory = thought.trace?.memories[0];
-  const src = thought.source;
-  const hasRecordedMemory = Boolean(firstMemory || src?.quote);
   return (
-    <DialogSection title={t("sectionRemembered")}>
-      {firstMemory && <p className="line-clamp-3">{firstMemory.text}</p>}
-      {src?.quote && <blockquote className="italic">“{src.quote}”</blockquote>}
-      {src && <MomentDocumentLink source={src} locale={locale} onOpenDocument={onOpenDocument} />}
-      {!hasRecordedMemory && <p className="text-muted-foreground">{t("notRecorded")}</p>}
-    </DialogSection>
-  );
-}
-
-function MomentThoughtSentTab({
-  thought,
-  momentContent,
-  agentAfter,
-  t,
-  locale,
-  onOpenDocument,
-}: {
-  thought: SessionThoughtLog;
-  momentContent: string | null;
-  agentAfter: SessionTurn[];
-  t: Translate;
-  locale: string;
-  onOpenDocument: (id: string) => void;
-}) {
-  const verdict = thoughtSummary(thought, momentContent);
-  return (
-    <div className="space-y-5">
-      <DialogSection title={t("sectionTold")}>
-        <p className="whitespace-pre-wrap break-words">{thought.text}</p>
-      </DialogSection>
-      <MomentSourceBlock thought={thought} locale={locale} t={t} onOpenDocument={onOpenDocument} />
-      <DialogSection title={t("sectionAnswer")}>
-        <p>{t(`sumVerdict.${verdict.verdict}`, { reason: verdict.reason ?? "none" })}</p>
-        {agentAfter.map((turn) => (
-          <Bubble key={turn.seq} turn={turn} t={t} locale={locale} />
-        ))}
-      </DialogSection>
+    <div className="space-y-1">
+      <p className="text-xs text-muted-foreground">{t("dialogQuoted")}</p>
+      <blockquote className="border-l-2 border-border pl-3">
+        <CompactMarkdown className="text-muted-foreground">{source.quote}</CompactMarkdown>
+      </blockquote>
+      <MomentDocumentLink source={source} locale={locale} onOpenDocument={onOpenDocument} />
     </div>
   );
 }
 
-function MomentThoughtHeldTab({
-  check,
-  summaryText,
-  repeated,
-  t,
-  onOpen,
-}: {
-  check: SessionMomentRecord;
-  summaryText: string;
-  repeated: SessionThoughtLog | undefined;
-  t: Translate;
-  onOpen: (item: Opened) => void;
-}) {
+function TraceBlock({ label, text }: { label: string; text: string | null | undefined }) {
+  if (!text) return null;
   return (
-    <div className="space-y-5">
-      <DialogSection title={t("sectionHeld")}>
-        <p className="whitespace-pre-wrap break-words">{check.thought}</p>
-      </DialogSection>
-      <DialogSection title={t("sectionHindsight")}>
-        <p>{summaryText}</p>
-      </DialogSection>
-      {repeated && (
-        <DialogSection title={t("sectionRepeated")}>
-          <NoteRow note={repeated} t={t} onOpen={onOpen} />
-        </DialogSection>
+    <div className="space-y-1">
+      <p className="text-xs text-muted-foreground">{label}</p>
+      <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/50 px-3 py-2 font-mono text-xs">
+        {text}
+      </pre>
+    </div>
+  );
+}
+
+/** Everything the server kept about how the thought was made, as it kept it: the question reflect
+ *  was asked, the context it was given, each step with its raw detail, and the answer it wrote. */
+function FullTrace({ trace, t }: { trace: NonNullable<SessionThoughtLog["trace"]>; t: Translate }) {
+  return (
+    <details className="group pt-1">
+      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground hover:text-foreground">
+        <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+        {t("dialogFullTrace")}
+        <span className="text-xs tabular-nums">· {seconds(trace.reflect_ms)}</span>
+      </summary>
+      <div className="mt-3 space-y-3">
+        <TraceBlock label={t("dialogTraceQuestion")} text={trace.question} />
+        <TraceBlock label={t("dialogTraceContext")} text={trace.context} />
+        {trace.steps.length > 0 && (
+          <div className="space-y-1">
+            <p className="text-xs text-muted-foreground">{t("dialogTraceSteps")}</p>
+            <ol className="space-y-1 rounded-lg bg-muted/50 px-3 py-2 font-mono text-xs">
+              {trace.steps.map((st, i) => (
+                <li key={i} className="flex gap-3">
+                  <span className="shrink-0 text-muted-foreground">{st.kind}</span>
+                  <span className="min-w-0 flex-1 break-words">{st.detail}</span>
+                  <span className="shrink-0 tabular-nums text-muted-foreground">
+                    {seconds(st.ms)}
+                  </span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+        <TraceBlock label={t("dialogTraceAnswer")} text={trace.answer} />
+      </div>
+    </details>
+  );
+}
+
+/** What Hindsight remembered: every memory the check read, in full, and the passage it quoted. */
+function MomentRemembered({
+  thought,
+  locale,
+  t,
+  onOpenDocument,
+}: {
+  thought: SessionThoughtLog | undefined;
+  locale: string;
+  t: Translate;
+  onOpenDocument: (id: string) => void;
+}) {
+  const trace = thought?.trace;
+  const source = thought?.source;
+  const memories = trace?.memories ?? [];
+  if (memories.length === 0 && !source?.quote) return null;
+  return (
+    <div className="space-y-2 pt-1">
+      <p className="text-muted-foreground">{t("sectionRemembered")}</p>
+      {memories.length > 0 && (
+        <ol className="space-y-1.5">
+          {memories.map((m, i) => (
+            <li key={m.id} className="flex gap-2.5 rounded-lg bg-muted/50 px-3 py-2">
+              <span className="shrink-0 tabular-nums text-muted-foreground">{i + 1}.</span>
+              <span className="min-w-0 break-words">{m.text}</span>
+            </li>
+          ))}
+        </ol>
       )}
+      {source?.quote && (
+        <MomentQuote source={source} locale={locale} t={t} onOpenDocument={onOpenDocument} />
+      )}
+      {trace && <FullTrace trace={trace} t={t} />}
     </div>
   );
 }
 
-function resolveInitialMomentTab(initialTab: MomentTab, wrote: boolean): MomentTab {
-  if (initialTab === "thought" && !wrote) return "moment";
-  return initialTab;
-}
-
-function MomentThoughtTab({
+/** Why it spoke up: what the agent was doing, and what Hindsight remembered. */
+function MomentWhy({
   check,
   thought,
-  momentContent,
-  agentAfter,
-  checkDescription,
-  repeated,
-  t,
   locale,
-  onOpen,
+  t,
   onOpenDocument,
 }: {
   check: SessionMomentRecord;
   thought: SessionThoughtLog | undefined;
-  momentContent: string | null;
-  agentAfter: SessionTurn[];
-  checkDescription: string;
-  repeated: SessionThoughtLog | undefined;
-  t: Translate;
   locale: string;
-  onOpen: (item: Opened) => void;
+  t: Translate;
   onOpenDocument: (id: string) => void;
 }) {
-  if (thought) {
-    return (
-      <MomentThoughtSentTab
-        thought={thought}
-        momentContent={momentContent}
-        agentAfter={agentAfter}
-        t={t}
-        locale={locale}
-        onOpenDocument={onOpenDocument}
-      />
-    );
-  }
-  if (!check.thought) return null;
+  const moment = readableMoment(check.moment);
   return (
-    <MomentThoughtHeldTab
-      check={check}
-      summaryText={checkDescription}
-      repeated={repeated}
-      t={t}
-      onOpen={onOpen}
-    />
+    <DialogSection title={t("feed.why")}>
+      <p className="text-muted-foreground">
+        {t(check.trigger === "request" ? "feed.whyRequest" : "feed.whyWork")}
+      </p>
+      <p className="break-words rounded-lg bg-muted/50 px-4 py-2.5">
+        {moment.tool && <span className="mr-1.5 font-mono text-xs">{moment.tool}</span>}
+        {moment.text || check.moment || t("contextUnavailable")}
+      </p>
+      <MomentRemembered thought={thought} locale={locale} t={t} onOpenDocument={onOpenDocument} />
+    </DialogSection>
   );
 }
 
+/** One moment and everything about it, read top to bottom on one page: what Hindsight said (or
+ *  would have said), what the agent did with it, why it spoke up, how it got there, and the
+ *  conversation around it. */
 function MomentView({
   sessionId,
   check,
   thought,
   notes,
-  initialTab,
   t,
   locale,
   onOpen,
@@ -395,61 +447,59 @@ function MomentView({
   check: SessionMomentRecord;
   thought: SessionThoughtLog | undefined;
   notes: SessionThoughtLog[];
-  initialTab: MomentTab;
   t: Translate;
   locale: string;
   onOpen: (item: Opened) => void;
   onOpenDocument: (id: string) => void;
 }) {
-  const header = resolveMomentHeader({ check, thought, notes, t, locale });
-  const [tab, setTab] = useState<MomentTab>(() =>
-    resolveInitialMomentTab(initialTab, header.wrote)
-  );
+  const header = resolveMomentHeader({ check, notes, t, locale });
   const win = useMomentTurns(sessionId, check.turn_seq, check.from_seq);
   const ctx = momentContext(win?.turns ?? [], check.turn_seq, thought?.delivered_at);
   const sum = checkSummary(check);
-  const checkDescription = describeMomentCheck({
-    check,
-    result: sum.result,
-    reason: sum.reason,
-    t,
-  });
+  const did = describeMomentCheck({ check, result: sum.result, reason: sum.reason, t });
 
   return (
     <>
       <MomentHeader check={check} thought={thought} description={header.description} t={t} />
-      <UnderlineTabs tabs={header.tabs} value={tab} onChange={setTab} className="mb-1" />
-
-      {tab === "moment" && (
-        <div className="min-w-0 space-y-3">
-          <p className="text-sm">{checkDescription}</p>
-          <ConversationTab
-            win={win}
-            moment={ctx.moment}
-            fromSeq={check.from_seq}
-            arrives={ctx.arrives}
-            t={t}
-            locale={locale}
-          />
-        </div>
-      )}
-
-      {tab === "thought" && (
-        <MomentThoughtTab
+      <div className="min-w-0 space-y-6 pt-2">
+        <MomentWords
           check={check}
           thought={thought}
-          momentContent={ctx.moment?.content ?? null}
-          agentAfter={ctx.agentAfter}
-          checkDescription={checkDescription}
+          did={did}
           repeated={header.repeated}
           t={t}
-          locale={locale}
           onOpen={onOpen}
+        />
+        {thought && (
+          <MomentAnswer thought={thought} momentContent={ctx.moment?.content ?? null} t={t} />
+        )}
+        <MomentWhy
+          check={check}
+          thought={thought}
+          locale={locale}
+          t={t}
           onOpenDocument={onOpenDocument}
         />
-      )}
-
-      {tab === "tracing" && <Tracing check={check} thought={thought} t={t} locale={locale} />}
+        <DialogSection title={t("feed.how")}>
+          <Tracing check={check} thought={thought} t={t} locale={locale} />
+        </DialogSection>
+        <details className="group">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 text-xs font-bold uppercase text-muted-foreground hover:text-foreground">
+            <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" />
+            {t("feed.conversation")}
+          </summary>
+          <div className="mt-3">
+            <ConversationTab
+              win={win}
+              moment={ctx.moment}
+              fromSeq={check.from_seq}
+              arrives={ctx.arrives}
+              t={t}
+              locale={locale}
+            />
+          </div>
+        </details>
+      </div>
     </>
   );
 }
@@ -484,17 +534,6 @@ function TraceSubstepList({ steps }: { steps: TraceSubstep[] }) {
         </li>
       ))}
     </ul>
-  );
-}
-
-function TraceContextDetails({ context, t }: { context: string; t: Translate }) {
-  return (
-    <details className="rounded-lg border border-border/60 p-3">
-      <summary className="cursor-pointer text-muted-foreground">{t("traceAsked")}</summary>
-      <p className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words text-muted-foreground">
-        {context}
-      </p>
-    </details>
   );
 }
 
@@ -549,7 +588,6 @@ function Tracing({
   locale: string;
 }) {
   const steps = buildTracingSteps({ check, thought, t, locale });
-  const context = thought?.trace?.context;
   return (
     <div className="min-w-0 space-y-4 text-sm">
       <ol className="space-y-0">
@@ -557,7 +595,6 @@ function Tracing({
           <TraceStepRow key={i} step={step} isLast={i === steps.length - 1} />
         ))}
       </ol>
-      {context && <TraceContextDetails context={context} t={t} />}
     </div>
   );
 }

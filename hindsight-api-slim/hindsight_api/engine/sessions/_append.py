@@ -1,4 +1,4 @@
-"""Append transaction workflow, goal-based inheritance, and polling for live sessions."""
+"""Append transaction workflow and polling for live sessions."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import Any
 from ..db_utils import acquire_with_retry
 from . import watch as W
 from ._messages import (
-    INHERIT_MIN_GOAL_CHARS,
     _events_of,
     _settings_of,
     _thoughts_after,
@@ -24,7 +23,6 @@ from ._store import (
     SessionInsert,
     SessionKey,
     insert_session_row,
-    load_inherited_runs,
     load_thoughts,
     load_thoughts_numbered,
     lock_session_for_append,
@@ -52,6 +50,7 @@ from .turns import TurnStore
 class Appended:
     """What an append's transaction leaves for the work after its commit."""
 
+    turns: list[SessionTurn]
     settings: SessionSettings
     state: W.WatchState
     last_seq: int
@@ -76,7 +75,6 @@ class AppendHooks:
     turns: TurnStore
     now: Callable[[], datetime]
     is_checking: Callable[[bool, datetime | None], bool]
-    inherit: Callable[[Any, SessionKey, SessionSettings, W.WatchState], Awaitable[None]]
     record: Callable[[Any, SessionKey, list[MomentRecord]], Awaitable[None]]
 
 
@@ -103,44 +101,6 @@ def is_empty_poll(request: SessionAppendRequest) -> bool:
     if request.messages or request.turn_end:
         return False
     return request.session is None and request.state is None
-
-
-def should_inherit(settings: SessionSettings, state: W.WatchState) -> bool:
-    if not settings.thoughts or state.inherited:
-        return False
-    return len(state.goal) >= INHERIT_MIN_GOAL_CHARS
-
-
-def _merge_kept(existing: list[int], added: list[int]) -> list[int]:
-    return list(dict.fromkeys(existing + added))[-W.SET_ASIDE_KEPT :]
-
-
-def _row_numbers(conn: Any, row: Any, column: str, *, unused_only: bool) -> list[int]:
-    if unused_only:
-        used_count = int(row["used"] or 0)
-        if used_count:
-            return []
-    return list(conn.parse_json(row[column]) or [])
-
-
-def _collect_inherited(conn: Any, rows: list[Any], column: str, *, unused_only: bool) -> list[int]:
-    collected: list[int] = []
-    for row in rows:
-        collected.extend(_row_numbers(conn, row, column, unused_only=unused_only))
-    return collected
-
-
-async def inherit_set_aside(conn: Any, key: SessionKey, settings: SessionSettings, state: W.WatchState) -> None:
-    """Inherit set-aside and outdated thoughts from earlier runs of the same recurring goal."""
-    if not should_inherit(settings, state):
-        return
-    state.inherited = True
-    earlier = await load_inherited_runs(conn, key, state.goal)
-    taken = _collect_inherited(conn, earlier, "set_aside", unused_only=True)
-    state.set_aside = _merge_kept(state.set_aside, taken)
-    wrong = _collect_inherited(conn, earlier, "found_wrong", unused_only=False)
-    state.found_wrong = _merge_kept(state.found_wrong, wrong)
-    state.set_aside = _merge_kept(state.set_aside, wrong)
 
 
 def _filter_fresh(messages: list[SessionMessage], seen: set[str]) -> list[SessionMessage]:
@@ -270,7 +230,6 @@ async def execute_append_tx(conn: Any, key: SessionKey, payload: AppendTxInput, 
 
     verdicts: dict[str, int] = conn.parse_json(row["verdicts"]) or {}
     await _apply_and_save_feedback(conn, key, state, (verdicts, batch.feedback))
-    await hooks.inherit(conn, key, settings, state)
 
     acked = max(int(row["acked_thought"]), request.acked_thought or 0)
     out = await _deliver_waiting_thoughts(conn, key, acked, at)
@@ -296,6 +255,7 @@ async def execute_append_tx(conn: Any, key: SessionKey, payload: AppendTxInput, 
         await hooks.record(conn, key, passed_moment_records(batch.passed, at))
     checking = settings.thoughts and hooks.is_checking(state.pending is not None, row["checking_since"])
     return Appended(
+        turns=batch.turns,
         settings=settings,
         state=state,
         last_seq=batch.last_seq,

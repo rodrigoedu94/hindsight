@@ -37,27 +37,6 @@ export function BackButton({ label, onBack }: { label: string; onBack: () => voi
   );
 }
 
-function SessionStatusBadges({ session, t }: { session: Session; t: Translate }) {
-  const thoughtsBadgeClass = session.settings.thoughts
-    ? "bg-emerald-500/15 font-medium text-emerald-700 dark:text-emerald-400"
-    : "border border-border text-muted-foreground";
-  return (
-    <>
-      <span className={cn("rounded-full px-2.5 py-0.5 text-xs", thoughtsBadgeClass)}>
-        {session.settings.thoughts ? t("thoughtsOn") : t("thoughtsOff")}
-      </span>
-      <span className="rounded-full border border-border px-2.5 py-0.5 text-xs text-muted-foreground">
-        {session.settings.document ? t("documentOn") : t("documentOff")}
-      </span>
-      {session.checking && (
-        <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
-          {t("checking")}
-        </span>
-      )}
-    </>
-  );
-}
-
 function SessionMetaStrip({
   session,
   harnessLabel,
@@ -111,7 +90,11 @@ export function SessionHeader({
           <h1 className="min-w-0 break-all font-mono text-lg font-semibold text-foreground">
             {session.session_id}
           </h1>
-          <SessionStatusBadges session={session} t={t} />
+          {session.checking && (
+            <span className="rounded-full bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+              {t("checking")}
+            </span>
+          )}
         </div>
         <SessionMetaStrip
           session={session}
@@ -189,24 +172,6 @@ export function TraceTabPanel({
           locale={locale}
         />
       )}
-    </div>
-  );
-}
-
-export function ThoughtsOffEmptyState({
-  t,
-  onOpenSettings,
-}: {
-  t: Translate;
-  onOpenSettings: () => void;
-}) {
-  return (
-    <div className="rounded-xl border border-dashed border-border px-4 py-12 text-center">
-      <div className="text-sm font-medium">{t("thoughtsOffTitle")}</div>
-      <p className="mx-auto mt-1 max-w-md text-xs text-muted-foreground">{t("thoughtsOffHint")}</p>
-      <Button variant="outline" size="sm" className="mt-3" onClick={onOpenSettings}>
-        {t("tabSettings")}
-      </Button>
     </div>
   );
 }

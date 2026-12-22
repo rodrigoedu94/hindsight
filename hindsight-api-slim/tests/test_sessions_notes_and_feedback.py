@@ -105,7 +105,6 @@ async def test_thought_lines_give_each_note_its_verdict_and_set_aside_what_was_a
     # The note it set aside is kept so later checks are told not to raise it again.
     state = WatchState.model_validate(await _column(memory, bank, "s1", "watch_state"))
     assert state.set_aside == [unneeded]  # by number: the words are on the thought's row
-    assert state.found_wrong == []  # "no change" is not "outdated": a later conflict may still speak
     # Each note carries what the agent made of it, in the agent's own words.
     feedback = {n.number: n.feedback for n in detail.thoughts}
     assert (feedback[used].verdict, feedback[used].reason) == ("used", "I kept K at 1024.")
@@ -310,13 +309,13 @@ async def test_a_wrong_verdict_mutes_the_note_and_a_later_credit_wins(memory, re
     wrong = f"🧠 Hindsight thought #{n.number} said K is 1000. Wrong: the commit sets 1024."
     await s.append(bank, "s1", _req({"id": "a", "role": "assistant", "text": wrong}), request_context=request_context)
     state = WatchState.model_validate(await _column(memory, bank, "s1", "watch_state"))
-    assert state.found_wrong == [n.number] and state.set_aside == [n.number]
+    assert state.set_aside == [n.number]
     credit = f"> 🧠 **Thanks to Hindsight thought #{n.number}**, I kept K after all."
     await s.append(bank, "s1", _req({"id": "b", "role": "assistant", "text": credit}), request_context=request_context)
     detail = await s.get(bank, "s1", request_context=request_context)
     assert detail.verdicts == {"used": 1, "outdated": 0} and detail.thoughts[0].feedback.verdict == "used"
     state = WatchState.model_validate(await _column(memory, bank, "s1", "watch_state"))
-    assert (state.found_wrong, state.set_aside) == ([], [])
+    assert state.set_aside == []
 
 
 async def test_a_sentence_the_agent_already_sees_is_not_the_quote(memory, request_context, monkeypatch):

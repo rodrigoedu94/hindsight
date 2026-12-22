@@ -6,12 +6,14 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from ...extensions import OperationValidationError
 from ..db_utils import acquire_with_retry
+from ..llm_trace import new_trace_context, reset_trace_context, set_trace_context
 from . import watch as W
 from ._messages import _seen_at, skipped_moment_record
 from ._sources import SourcePick, SourceQuery
@@ -43,6 +45,8 @@ class CheckConfig:
     timeout_s: float
     max_tokens: int
     min_quote_score: float
+    max_llm_calls: int
+    validator_operation: str
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,10 @@ class ReflectOutcome:
     steps: list[TraceStep]
     reflect_ms: int
     memory_ids: list[str]
+    # The check's own trace, set for a check that failed or timed out too: it points at the calls made.
+    trace_id: str | None = None
+    # Why the validator refused the check, when it did: not a failure.
+    refused: str | None = None
 
 
 @dataclass(frozen=True)
@@ -106,7 +114,15 @@ def _tool_trace_step(tool: Any) -> tuple[int, TraceStep]:
 
 
 def _llm_trace_step(call: Any) -> tuple[int, TraceStep]:
-    return call.started_at_ms, TraceStep(kind=call.scope, ms=call.duration_ms)
+    # Reflect's trace carries no tokens for a decision-model call or a failed turn (it records 0):
+    # None, not "billed 0". Their usage is on the check's llm_requests rows (``trace_id``).
+    billed = not call.scope.startswith("decision") and not call.scope.endswith("_err")
+    return call.started_at_ms, TraceStep(
+        kind=call.scope,
+        ms=call.duration_ms,
+        input_tokens=call.input_tokens if billed else None,
+        output_tokens=call.output_tokens if billed else None,
+    )
 
 
 def trace_steps(result: Any) -> list[TraceStep]:
@@ -176,9 +192,8 @@ async def load_check_context(backend: Any, key: SessionKey, moment: W.Moment, st
     set_aside = list(state.set_aside)
     since = datetime.now(timezone.utc) - timedelta(seconds=W.RECENT_REWORD_S)
     async with acquire_with_retry(backend) as conn:
-        aside_notes = await load_thoughts_numbered(conn, key.bank_id, set_aside)
-        session_aside = await load_thoughts_numbered(conn, key.bank_id, set_aside, key.session_id)
-        spent_notes = [n for n in session_aside if _is_spent_note(n)]
+        aside_notes = await load_thoughts_numbered(conn, key.bank_id, set_aside, key.session_id)
+        spent_notes = [n for n in aside_notes if _is_spent_note(n)]
         recent_notes = await load_recent_thoughts(conn, key, since)
     aside = [n.text for n in aside_notes]
     context = W.situation(goal, moment, list(state.sent), aside, state.request_file, list(state.earlier_goals))
@@ -204,7 +219,7 @@ def _reflect_success(result: Any, t0: float) -> ReflectOutcome:
     )
 
 
-def _reflect_failure(error: str, t0: float) -> ReflectOutcome:
+def _reflect_failure(error: str | None, t0: float) -> ReflectOutcome:
     return ReflectOutcome(
         text="",
         error=error,
@@ -221,7 +236,11 @@ async def run_reflect_check(
     from ..memory_engine import Budget
 
     cfg, rc = config_and_rc
+    # Bound around reflect, which joins a bound run of its own operation and bank, so every model call
+    # it makes is an llm_requests row with this trace_id.
+    run = new_trace_context(key.bank_id, "reflect")
     t0 = time.monotonic()
+    trace_token = set_trace_context(run)
     try:
         result = await asyncio.wait_for(
             engine.reflect_async(
@@ -233,17 +252,25 @@ async def run_reflect_check(
                 abstain=True,
                 exclude_mental_models=True,
                 evidence_text_only=True,
+                _max_llm_calls=cfg.max_llm_calls,
+                _validator_operation=cfg.validator_operation,
                 request_context=rc,
             ),
             timeout=cfg.timeout_s,
         )
-        return _reflect_success(result, t0)
+        outcome = _reflect_success(result, t0)
     except TimeoutError:
         logger.warning(f"session check timed out for {key.bank_id}/{key.session_id} after {cfg.timeout_s}s")
-        return _reflect_failure("timeout", t0)
+        outcome = _reflect_failure("timeout", t0)
+    except OperationValidationError as exc:  # the validator refused the check: not a failure
+        logger.info(f"session check refused for {key.bank_id}/{key.session_id}: {exc.reason}")
+        outcome = replace(_reflect_failure(None, t0), refused=exc.reason or "not allowed")
     except Exception as exc:
         logger.warning(f"session check failed for {key.bank_id}/{key.session_id}: {exc}")
-        return _reflect_failure("failed", t0)
+        outcome = _reflect_failure("failed", t0)
+    finally:
+        reset_trace_context(trace_token)
+    return replace(outcome, trace_id=run.trace_id)
 
 
 def _is_stuck_moment(moment: W.Moment) -> bool:
@@ -287,6 +314,9 @@ async def evaluate_reflect_outcome(
 ) -> CheckDecision:
     ctx, reflect = ctx_and_reflect
     cfg, rc, callbacks = runtime
+    if reflect.refused:
+        # Taken but not checked: `skipped`, which no count of checks includes.
+        return CheckDecision(outcome=f"skipped: {reflect.refused}", text="", repeat=None, source=None)
     if reflect.error:
         return CheckDecision(outcome="error", text=reflect.text, repeat=None, source=None)
     if _is_empty_or_dismissed(reflect.text):
@@ -313,6 +343,7 @@ def _trace_for(ctx: CheckContext, reflect: ReflectOutcome, decision: CheckDecisi
         answer=decision.text,
         quote_score=quote_score,
         reflect_ms=reflect.reflect_ms,
+        trace_id=reflect.trace_id,
     )
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import BaseModel
@@ -12,8 +12,9 @@ from pydantic import BaseModel
 from ..db_utils import escape_like
 from ..schema import fq_table
 from ._messages import NOTE_SEARCH_RE, VERDICTS
-from .models import MomentRecord, ThoughtLog
-from .saving import goal_match_sql, is_oracle, lit, lit_opt, lit_pair, session_update_binds
+from .models import MomentRecord, ThoughtCount, ThoughtLog
+from .saving import is_oracle, lit, lit_opt, lit_pair, session_update_binds
+from .turns import EPOCH, epoch_bucket_sql
 
 
 @dataclass(frozen=True)
@@ -193,19 +194,54 @@ async def load_recent_thoughts(conn: Any, key: SessionKey, since: datetime) -> l
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
 
 
-async def load_thoughts_numbered(
-    conn: Any, bank_id: str, numbers: list[int], session_id: str | None = None
-) -> list[ThoughtLog]:
+async def load_thoughts_numbered(conn: Any, bank_id: str, numbers: list[int], session_id: str) -> list[ThoughtLog]:
+    """The session's thoughts by their bank-wide number. Never another session's: sessions are independent."""
     if not numbers:
         return []
-    marks = ", ".join(f"${i + 2}" for i in range(len(numbers)))
-    where = f"bank_id = $1 AND thought_number IN ({marks})"
-    args: list[Any] = [lit(conn, bank_id), *numbers]
-    if session_id is not None:
-        args.append(lit(conn, session_id))
-        where += f" AND session_id = ${len(args)}"
-    rows = await conn.fetch(f"SELECT thought FROM {fq_table('session_moments')} WHERE {where}", *args)
+    marks = ", ".join(f"${i + 3}" for i in range(len(numbers)))
+    rows = await conn.fetch(
+        f"SELECT thought FROM {fq_table('session_moments')}"
+        f" WHERE bank_id = $1 AND session_id = $2 AND thought_number IN ({marks})",
+        *lit_pair(conn, bank_id, session_id),
+        *numbers,
+    )
     return [ThoughtLog.model_validate(conn.parse_json(r["thought"])) for r in rows]
+
+
+async def fetch_thought_counts(
+    conn: Any,
+    bank_id: str,
+    session_id: str | None,
+    *,
+    start: datetime | None,
+    end: datetime | None,
+    bucket_minutes: int,
+) -> list[ThoughtCount]:
+    """The bank's (or one session's) thoughts per time bucket and verdict, oldest first."""
+    verdict = "JSON_VALUE(thought, '$.feedback.verdict')" if _oracle(conn) else "thought->'feedback'->>'verdict'"
+    bucket = epoch_bucket_sql(conn, "at", bucket_minutes * 60)
+    where = "bank_id = $1 AND thought_seq IS NOT NULL"
+    args: list[Any] = [lit(conn, bank_id)]
+    session = None if session_id is None else lit(conn, session_id)
+    for column, op, value in (("session_id", "=", session), ("at", ">=", start), ("at", "<", end)):
+        if value is not None:
+            args.append(value)
+            where += f" AND {column} {op} ${len(args)}"
+    rows = await conn.fetch(
+        f"""
+        SELECT {bucket} AS bucket, {verdict} AS verdict, COUNT(*) AS n FROM {fq_table("session_moments")}
+        WHERE {where} GROUP BY {bucket}, {verdict} ORDER BY {bucket}
+        """,
+        *args,
+    )
+    return [
+        ThoughtCount(
+            at=EPOCH + timedelta(minutes=bucket_minutes) * int(r["bucket"]),
+            verdict=r["verdict"] if r["verdict"] in VERDICTS else None,
+            count=int(r["n"]),
+        )
+        for r in rows
+    ]
 
 
 async def save_thoughts(conn: Any, key: SessionKey, notes: list[ThoughtLog]) -> None:
@@ -297,23 +333,6 @@ async def update_session_after_append(
         lit_opt(conn, update.last_turn_end),
         1 if update.has_pending else 0,
         lit_opt(conn, update.request_file),
-    )
-
-
-async def load_inherited_runs(conn: Any, key: SessionKey, goal: str) -> list[Any]:
-    goal_match = goal_match_sql(conn)
-    return await conn.fetch(
-        f"""
-        SELECT {_json_part(conn, "watch_state", "set_aside")} AS set_aside,
-               {_json_part(conn, "watch_state", "found_wrong")} AS found_wrong,
-               {_json_text(conn, "verdicts", "used")} AS used
-        FROM {fq_table("sessions")}
-        WHERE bank_id = $1 AND session_id <> $2
-          AND {goal_match}
-        ORDER BY updated_at DESC LIMIT 5
-        """,
-        *lit_pair(conn, key.bank_id, key.session_id),
-        goal,
     )
 
 

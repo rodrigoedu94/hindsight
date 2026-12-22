@@ -306,42 +306,6 @@ async def test_turn_store_wraps_uuid_ids_only_on_oracle(backend_type: str):
     _assert_turn_store_binds(conn, (bank_id, session_id), msg_id, content)
 
 
-def _assert_inherit_query(backend_type: str, query: str) -> None:
-    if backend_type == "oracle":
-        assert "DBMS_LOB.COMPARE(" in query
-        assert "TO_CLOB($3)" in query
-        assert ") = 0" in query
-        assert "regexp_replace(" in query
-        assert " = regexp_replace(" not in query
-        rewritten = _rewrite_pg_to_oracle(query).query
-        assert "DBMS_LOB.COMPARE(" in rewritten
-        assert "FETCH FIRST 5 ROWS ONLY" in rewritten
-        return
-    assert "DBMS_LOB.COMPARE" not in query
-    assert "regexp_replace(" in query
-    assert ", 'g')" in query
-    assert " = regexp_replace($3, '[0-9]+', '#', 'g')" in query
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("backend_type", ["oracle", "postgresql"])
-async def test_inherit_uses_dbms_lob_compare_on_oracle_and_preserves_pg(backend_type: str):
-    bank_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())
-    conn = _RecordingConn(backend_type)
-    engine, _ = _make_engine(conn)
-    state = W.WatchState(goal="Investigate the recurring migration issue in workspace run 20261219", inherited=False)
-
-    await SessionService(engine)._inherit(conn, SessionKey(bank_id, session_id), SessionSettings(thoughts=True), state)
-
-    assert state.inherited is True
-    assert len(conn.calls) == 1
-    _, query, args = conn.calls[0]
-    check = _bind_checker(backend_type)
-    check(args[0], bank_id)
-    check(args[1], session_id)
-    _assert_inherit_query(backend_type, query)
-
-
 @pytest.mark.asyncio
 async def test_poll_locks_session_before_thoughts_and_rereads_acked():
     bank_id, session_id = str(uuid.uuid4()), str(uuid.uuid4())

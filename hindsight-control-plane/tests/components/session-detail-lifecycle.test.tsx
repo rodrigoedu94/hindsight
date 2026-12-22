@@ -41,6 +41,10 @@ vi.mock("recharts", () => ({
   Tooltip: () => null,
 }));
 
+vi.mock("@/components/sessions-ridgeline", () => ({
+  SessionsRidgeline: () => <div data-testid="ridgeline" />,
+}));
+
 globalThis.ResizeObserver ??= class {
   observe() {}
   unobserve() {}
@@ -117,7 +121,6 @@ describe("SessionDetail lifecycle, trace, settings, and SSR", () => {
 
     expect(await screen.findByText("sess-nav")).toBeTruthy();
     expect(screen.getByText("checking")).toBeTruthy();
-    expect(screen.getByText("documentOn")).toBeTruthy();
     expect(screen.getByText("turnCount:5")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: /openDocument/ }));

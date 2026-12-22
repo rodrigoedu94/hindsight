@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from hindsight_api.engine.response_models import LLMCallTrace
 from hindsight_api.engine.db.oracle import OracleLiteralStr
 from hindsight_api.engine.sessions import service as svc
 from hindsight_api.engine.sessions import watch as W
@@ -51,7 +52,7 @@ def _reflect_result(text: str, *, facts: list[tuple[str, str]] | None = None) ->
                 output={"facts": fact_objs},
             )
         ],
-        llm_trace=[SimpleNamespace(started_at_ms=10, duration_ms=5, scope="decide")],
+        llm_trace=[LLMCallTrace(started_at_ms=10, duration_ms=5, scope="decide")],
     )
 
 

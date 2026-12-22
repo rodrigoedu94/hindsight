@@ -29,11 +29,10 @@ export const NODE_PADDING = CHIP_HEIGHT + 8;
 export type Translate = ReturnType<typeof useTranslations<"sessionsView">>;
 export type PageTab = "trace" | "thoughts" | "settings";
 export type Outcome = "thought" | "silent" | "repeat" | "skipped" | "error" | "notChecked";
-export type MomentTab = "moment" | "thought" | "tracing";
 
 export type Opened =
   | { kind: "turn"; turn: SessionTurn }
-  | { kind: "moment"; check: SessionMomentRecord; tab?: MomentTab }
+  | { kind: "moment"; check: SessionMomentRecord }
   | { kind: "thought"; note: SessionThoughtLog };
 
 export type MomentTurns = { turns: SessionTurn[]; failed: boolean };
@@ -117,6 +116,14 @@ export const VERDICT_STYLE = {
   outdated: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
 } as const;
 
+// The agent's answer as a dot colour, in the dialog.
+export const VERDICT_DOT: Record<string, string> = {
+  used: "bg-emerald-500",
+  known: "bg-sky-500",
+  all_clear: "bg-muted-foreground/50",
+  outdated: "bg-amber-500",
+};
+
 export const ROW_BUTTON =
   "block w-full min-w-0 text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-primary/50";
 
@@ -132,6 +139,8 @@ const STEP_KINDS = new Set([
   "closing_done",
   "round_query",
   "decision_rank",
+  "decision_pick",
+  "abstain_answer",
 ]);
 
 type StepKind =
@@ -143,7 +152,9 @@ type StepKind =
   | "final_rewrite"
   | "closing_done"
   | "round_query"
-  | "decision_rank";
+  | "decision_rank"
+  | "decision_pick"
+  | "abstain_answer";
 
 const VERDICT_LABEL_KEYS = {
   used: "noteUsed",
@@ -170,7 +181,9 @@ export function outcomeHead(outcome: string): Outcome | null {
 export function stepLabel(t: Translate, step: { kind: string; detail: string }): string {
   if (STEP_KINDS.has(step.kind)) return t(`stepKind.${step.kind as StepKind}`);
   if (/ -> \d+ found$/.test(step.detail)) return t("traceSearched");
-  return step.kind;
+  // A kind with no name yet reads as words, never as "some_step".
+  const words = step.kind.replace(/_/g, " ");
+  return words.charAt(0).toUpperCase() + words.slice(1);
 }
 
 export function stepDetail(t: Translate, detail: string): string {

@@ -17,10 +17,11 @@ import {
   FlagsPanel,
   MetadataPanel,
   SessionHeader,
-  ThoughtsOffEmptyState,
   TraceTabPanel,
 } from "./session-detail-panels";
 import { Pipeline } from "./session-detail-pipeline";
+import { ThoughtsOff } from "./session-thoughts-off";
+import { SessionsRidgeline } from "./sessions-ridgeline";
 
 function scrollToCycles() {
   document.getElementById("session-cycles")?.scrollIntoView({ behavior: "smooth" });
@@ -59,7 +60,9 @@ function ThoughtsTabPanel({
   t,
   onOpen,
   onOpenSettings,
+  bankId,
 }: {
+  bankId: string | null;
   session: Session;
   data: SessionDetailData;
   locale: string;
@@ -67,8 +70,16 @@ function ThoughtsTabPanel({
   onOpen: (item: Opened) => void;
   onOpenSettings: () => void;
 }) {
-  if (!session.settings.thoughts) {
-    return <ThoughtsOffEmptyState t={t} onOpenSettings={onOpenSettings} />;
+  // Off with nothing sent yet: what it would add. Off after some were sent: those stay readable.
+  if (!session.settings.thoughts && session.thoughts.length === 0 && bankId) {
+    return (
+      <ThoughtsOff
+        bankId={bankId}
+        sessionId={session.session_id}
+        onEnabled={data.applySummary}
+        onSettings={onOpenSettings}
+      />
+    );
   }
   return (
     <div className="space-y-4">
@@ -100,6 +111,7 @@ function ThoughtsTabPanel({
 }
 
 function SessionTabContent({
+  bankId,
   tab,
   sessionId,
   session,
@@ -109,6 +121,7 @@ function SessionTabContent({
   onOpen,
   onSelectTab,
 }: {
+  bankId: string | null;
   tab: PageTab;
   sessionId: string;
   session: Session;
@@ -140,6 +153,7 @@ function SessionTabContent({
   if (tab === "thoughts") {
     return (
       <ThoughtsTabPanel
+        bankId={bankId}
         session={session}
         data={data}
         locale={locale}
@@ -220,6 +234,13 @@ export function SessionDetail({
           {t("pollError", { message: error })}
         </div>
       )}
+      {currentBank && (
+        <SessionsRidgeline
+          bankId={currentBank}
+          sessionId={sessionId}
+          refreshKey={session.turn_count}
+        />
+      )}
       <UnderlineTabs
         tabs={buildPageTabs(t, session.settings.thoughts)}
         value={tab}
@@ -227,6 +248,7 @@ export function SessionDetail({
         className="mb-4"
       />
       <SessionTabContent
+        bankId={currentBank}
         tab={tab}
         sessionId={sessionId}
         session={session}

@@ -4,6 +4,7 @@ import json
 import uuid
 from typing import Any
 
+from hindsight_api.engine.llm_trace import current_trace_context
 from hindsight_api.engine.response_models import LLMCallTrace, MemoryFact, ReflectResult, TokenUsage
 from hindsight_api.engine.sessions.models import SessionAppendRequest, SessionMessage, SessionOptions, SessionState
 from tests.session_regression_helpers import complete_stub_retain, set_env
@@ -123,14 +124,16 @@ def _reflect_stub(answers: list[tuple[str, list[str]]], calls: list[dict]):
     """reflect_async that answers in order; each answer is (text, memory ids)."""
 
     async def reflect_async(**kwargs):
-        calls.append(kwargs)
+        # The trace the check bound around reflect: the real reflect's model calls land in it.
+        trace = current_trace_context()
+        calls.append({**kwargs, "trace_id": trace.trace_id if trace else None})
         text, ids = answers.pop(0) if answers else ("", [])
         return ReflectResult(
             text=text,
             abstained=not text,
             based_on={"observation": [MemoryFact(id=i, text="rule", fact_type="observation") for i in ids]},
             usage=TokenUsage(input_tokens=100, output_tokens=10, total_tokens=110),
-            llm_trace=[LLMCallTrace(scope="final", duration_ms=5)],
+            llm_trace=[LLMCallTrace(scope="final", duration_ms=5, input_tokens=100, output_tokens=10)],
         )
 
     return reflect_async

@@ -35,8 +35,9 @@ import {
   takePendingContext,
   type OrphanedCursor,
 } from "./session-cache";
-import { SESSION_HARNESSES } from "./session-events";
+import { SESSION_HARNESSES, type SessionOptions } from "./session-events";
 import { sessionsUnsupported, type SyncResult } from "./session-sync";
+import { turnSessionOptions } from "./session-turns";
 import {
   notesKey,
   sessionScope,
@@ -154,6 +155,8 @@ export async function buildRetain(args: {
   bankId?: string;
   /** Injectable for tests; defaults to the per-session temp file. */
   usageCursors?: UsageCursorStore;
+  /** The session to send the turns to instead of writing them back (core/session-turns.ts). */
+  session?: SessionOptions;
 }): Promise<void> {
   const { harness, sessionId, transcriptPath, client } = args;
   const readTranscript = args.readTranscript ?? readClaudeTranscript;
@@ -201,6 +204,8 @@ export async function buildRetain(args: {
       stamp: args.stamp,
       retryUntil: args.retryUntil,
       transcriptPath,
+      session: args.session,
+      turnEnd: true,
     });
     diag(harness, "retain_ok", { ms: Date.now() - t0, turns: turns.length, session: sessionId });
   } catch (e) {
@@ -309,7 +314,17 @@ export async function replayOrphanedSessions(args: {
         turns,
         turns[0]?.timestamp ?? new Date().toISOString(),
         harness,
-        { cursors, stamp: cursor.stamp, retryUntil: args.deadline, transcriptPath }
+        {
+          cursors,
+          stamp: cursor.stamp,
+          retryUntil: args.deadline,
+          transcriptPath,
+          // A session that went through the sessions API finishes there: written back here as
+          // well, its turns would land in the document twice.
+          ...(cursor.session
+            ? { session: turnSessionOptions(cfg, sessionId, harness, cursor.stamp), turnEnd: true }
+            : {}),
+        }
       );
       diag(harness, "retain_replayed", { ms: Date.now() - t0, session: sessionId });
     } catch (e) {
@@ -491,6 +506,13 @@ export async function runRetainHook(
     });
   }
 
+  const stamp = buildRetainStamp(cfg, {
+    directory: cwd,
+    sessionRoot,
+    harness: spec.harness,
+    bankId,
+    sessionId: sessionId || "no-session",
+  });
   await buildRetain({
     harness: spec.harness,
     sessionId: sessionId || "no-session",
@@ -501,13 +523,11 @@ export async function runRetainHook(
     readLastMessage: spec.readLastMessage,
     retryUntil: hostDeadline,
     bankId,
-    stamp: buildRetainStamp(cfg, {
-      directory: cwd,
-      sessionRoot,
-      harness: spec.harness,
-      bankId,
-      sessionId: sessionId || "no-session",
-    }),
+    stamp,
+    // Claude Code and Codex reach this only when their own stream found no sessions on the server.
+    ...(sessionId && !SESSION_HARNESSES[spec.harness] && usesSessionsApi(cfg, spec.harness)
+      ? { session: turnSessionOptions(cfg, sessionId, spec.harness, stamp) }
+      : {}),
   });
 
   // No client means this Stop saves nothing (write-back off, or a skipped originator), so it

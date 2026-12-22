@@ -677,7 +677,13 @@ async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch)
     await loop._tick()
     await loop._tick()
     loop._oracle_retention.run.assert_awaited_once_with(cfg)
+    # A bank can set its own window, so the server's 0 does not switch the sweep off.
     cfg.session_retention_days = 0
+    assert loop._any_job_enabled()
+    cfg.enable_sessions = False
+    assert not loop._any_job_enabled()
+    cfg.enable_sessions = True
+    cfg.retention_sweep_interval_seconds = 0
     assert not loop._any_job_enabled()
 
 
@@ -692,10 +698,11 @@ async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
     loop = MaintenanceLoop(engine)
     visited = []
 
-    async def purge(table, column, cutoff):
+    async def purge(table, column, cutoff, banks):
         visited.append((_current_schema.get(), table))
 
     loop._oracle_retention.purge = purge
+    loop._oracle_retention._bank_days = AsyncMock(return_value={})
     before = _current_schema.get()
     await loop._oracle_retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
     assert visited == [("lab", "session_moments"), ("lab", "session_turns")]
@@ -714,13 +721,14 @@ async def test_oracle_retention_continues_after_one_table_fails(caplog):
     retention = MaintenanceLoop(engine)._oracle_retention
     visited = []
 
-    async def purge(table, column, cutoff):
+    async def purge(table, column, cutoff, banks):
         schema = _current_schema.get()
         visited.append((schema, table))
         if (schema, table) == ("lab", "session_moments"):
             raise RuntimeError("moments unavailable")
 
     retention.purge = purge
+    retention._bank_days = AsyncMock(return_value={})
     before = _current_schema.get()
     await retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
     assert visited == [
@@ -731,3 +739,17 @@ async def test_oracle_retention_continues_after_one_table_fails(caplog):
     ]
     assert _current_schema.get() == before
     assert "lab.session_moments" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_deletes_nothing_when_bank_windows_cannot_be_read(caplog):
+    from unittest.mock import AsyncMock
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = []
+    retention = MaintenanceLoop(engine)._oracle_retention
+    retention._bank_days = AsyncMock(side_effect=RuntimeError("banks unavailable"))
+    retention.purge = AsyncMock()
+    await retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
+    retention.purge.assert_not_awaited()
+    assert "skipped for Oracle schema lab" in caplog.text

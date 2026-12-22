@@ -211,55 +211,6 @@ async def test_a_note_resting_on_this_sessions_own_turns_is_not_sent(memory, req
     assert detail.outcomes == ({"thought": 1} if noted else {"repeat": 1})
 
 
-async def test_a_rerun_of_the_same_request_inherits_what_earlier_runs_set_aside(memory, request_context):
-    """A scheduled job's runs are separate sessions with one request: what one run set aside, the next is told."""
-    from hindsight_api.engine.sessions.watch import WatchState
-
-    bank, s = _bank(), memory.sessions
-    # Each run's request names its own run folder: only the numbers differ.
-    job = "You are running the scheduled job 'disk-guard'. Read JOB.md and do what it says. Write runs/{}/summary.md."
-    await s.append(
-        bank,
-        "run1",
-        _req({"id": "1", "role": "user", "text": job.format("20261031-025859.367")}, thoughts=True, document=False),
-        request_context=request_context,
-    )
-    backend = await memory._get_backend()
-    async with backend.acquire() as conn:  # an earlier run that set a note aside
-        await conn.execute(
-            "UPDATE sessions SET watch_state = jsonb_set(watch_state, '{set_aside}', '[41]') WHERE bank_id = $1 AND session_id = 'run1'",
-            bank,
-        )
-    await s.append(
-        bank,
-        "run2",
-        _req({"id": "1", "role": "user", "text": job.format("20261031-040756.139")}, thoughts=True, document=False),
-        request_context=request_context,
-    )
-    state = WatchState.model_validate(await _column(memory, bank, "run2", "watch_state"))
-    assert state.set_aside == [41]  # thought #41, by its bank-wide number
-    # Runs that used a note set the other aside as already done: the next attempt still hears it.
-    async with backend.acquire() as conn:
-        await conn.execute(
-            """UPDATE sessions SET verdicts = '{"used": 1}' WHERE bank_id = $1 AND session_id IN ('run1', 'run2')""",
-            bank,
-        )
-    await s.append(
-        bank,
-        "run2b",
-        _req({"id": "1", "role": "user", "text": job.format("20261031-050000.000")}, thoughts=True, document=False),
-        request_context=request_context,
-    )
-    assert WatchState.model_validate(await _column(memory, bank, "run2b", "watch_state")).set_aside == []
-    await s.append(
-        bank,
-        "run3",
-        _req({"id": "1", "role": "user", "text": "go on"}, thoughts=True, document=False),
-        request_context=request_context,
-    )
-    assert WatchState.model_validate(await _column(memory, bank, "run3", "watch_state")).set_aside == []
-
-
 async def test_a_note_keeps_every_step_that_made_it_and_each_check_leaves_a_short_record(
     memory, request_context, monkeypatch
 ):
@@ -267,7 +218,8 @@ async def test_a_note_keeps_every_step_that_made_it_and_each_check_leaves_a_shor
     calls, the memories used). Every check, note or not, leaves a short record."""
     note = "Before you change pay/rounding.py: half cents round down."
     memory_id = str(uuid.uuid4())
-    monkeypatch.setattr(memory, "reflect_async", _reflect_stub([(note, [memory_id]), ("", [])], []))
+    calls: list[dict] = []
+    monkeypatch.setattr(memory, "reflect_async", _reflect_stub([(note, [memory_id]), ("", [])], calls))
     bank, s = _bank(), memory.sessions
     ask = {"id": "1", "role": "user", "text": "Fix the half cent rounding in pay/rounding.py"}
     await s.append(bank, "s1", _req(ask, thoughts=True, document=False), request_context=request_context)
@@ -281,7 +233,11 @@ async def test_a_note_keeps_every_step_that_made_it_and_each_check_leaves_a_shor
     # Reflect picks its own searches: none are handed to it.
     assert "Fix the half cent rounding" in trace.context
     assert [m.id for m in trace.memories] == [memory_id]
-    assert [(st.kind, st.ms) for st in trace.steps] == [("final", 5)]
+    assert [(st.kind, st.ms, st.input_tokens, st.output_tokens) for st in trace.steps] == [("final", 5, 100, 10)]
+    # Each check is its own trace: its model calls are the llm_requests rows with this trace_id.
+    assert trace.trace_id is not None and trace.trace_id == calls[0]["trace_id"]
+    # Three LLM calls at most: the search query, one follow-up search and the answer.
+    assert all(c["_max_llm_calls"] == 3 for c in calls)
     # The work's check stayed silent; its record names the newest step of the batch.
     assert [(c.trigger, c.outcome, c.thought_number) for c in detail.recent_moments] == [
         ("request", "thought", sent.number),
@@ -293,6 +249,7 @@ async def test_a_note_keeps_every_step_that_made_it_and_each_check_leaves_a_shor
     assert detail.recent_moments[0].trace is None
     silent = detail.recent_moments[1].trace
     assert silent is not None and silent.question == QUESTION and silent.answer == ""
+    assert silent.trace_id == calls[1]["trace_id"] != trace.trace_id
     assert "agent said: I changed p (2)" in silent.context
 
 

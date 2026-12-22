@@ -25,6 +25,7 @@ vi.mock("@/lib/api", () => ({
   client: {
     getSession: (...args: unknown[]) => getSession(...args),
     getSessionTurns: (...args: unknown[]) => getSessionTurns(...args),
+    listSessions: vi.fn().mockResolvedValue({ totals: { verdicts: {} } }),
     searchSessions: vi.fn(),
     updateSession: vi.fn(),
   },
@@ -34,6 +35,10 @@ vi.mock("recharts", () => ({
   ResponsiveContainer: ({ children }: { children?: ReactNode }) => <div>{children}</div>,
   Sankey: () => <div data-testid="sankey" />,
   Tooltip: () => null,
+}));
+
+vi.mock("@/components/sessions-ridgeline", () => ({
+  SessionsRidgeline: () => <div data-testid="ridgeline" />,
 }));
 
 globalThis.ResizeObserver ??= class {
@@ -89,14 +94,12 @@ describe("SessionDetail thoughts state", () => {
     getSession.mockResolvedValue(makeSession(enabled));
     render(<SessionDetail sessionId="sess-1" focusSeq={null} onBack={vi.fn()} />);
 
-    const badge = await screen.findByText(enabled ? "thoughtsOn" : "thoughtsOff");
-    expect(badge.className.includes("bg-emerald-500/15")).toBe(enabled);
-    const tab = screen.getByRole("tab", { name: /tabThoughts/ });
+    const tab = await screen.findByRole("tab", { name: /tabThoughts/ });
     expect(tab.textContent?.includes("Off")).toBe(!enabled);
     fireEvent.click(tab);
     await waitFor(() => {
-      expect(Boolean(screen.queryByText("thoughtsOffTitle"))).toBe(!enabled);
-      expect(Boolean(screen.queryByText("thoughtsOffHint"))).toBe(!enabled);
+      expect(Boolean(screen.queryByText("pipelineTitle"))).toBe(enabled);
+      expect(Boolean(screen.queryByText("followsTitle"))).toBe(!enabled);
     });
   });
 });

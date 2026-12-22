@@ -23,7 +23,7 @@ import {
   stepDetail,
   stepLabel,
   timeOf,
-  type MomentTab,
+  triggerLabel,
   type Outcome,
   type SelectedFlowNode,
   type Translate,
@@ -47,9 +47,7 @@ export type CycleStageView = {
 };
 
 export type MomentHeaderInfo = {
-  wrote: boolean;
   repeated: SessionThoughtLog | undefined;
-  tabs: Array<{ id: MomentTab; label: string }>;
   description: string;
 };
 
@@ -232,29 +230,20 @@ export function buildMomentMarks(params: {
   return marks;
 }
 
-function buildMomentTabs(wrote: boolean, t: Translate): Array<{ id: MomentTab; label: string }> {
-  const tabs: Array<{ id: MomentTab; label: string }> = [{ id: "moment", label: t("tabMoment") }];
-  if (wrote) tabs.push({ id: "thought", label: t("tabThought") });
-  tabs.push({ id: "tracing", label: t("tabTracing") });
-  return tabs;
-}
-
 export function resolveMomentHeader(params: {
   check: SessionMomentRecord;
-  thought: SessionThoughtLog | undefined;
   notes: SessionThoughtLog[];
   t: Translate;
   locale: string;
 }): MomentHeaderInfo {
-  const { check, thought, notes, t, locale } = params;
-  const wrote = Boolean(thought || check.thought);
+  const { check, notes, t, locale } = params;
   const repeated =
     check.repeat_of != null ? notes.find((n) => n.number === check.repeat_of) : undefined;
   const turnsLabel = formatMomentTurnsLabel(check, t);
-  const description = [new Date(check.at).toLocaleString(locale), turnsLabel]
+  const description = [new Date(check.at).toLocaleString(locale), triggerLabel(t, check.trigger), turnsLabel]
     .filter(Boolean)
     .join(" · ");
-  return { wrote, repeated, tabs: buildMomentTabs(wrote, t), description };
+  return { repeated, description };
 }
 
 function formatMomentTurnsLabel(check: SessionMomentRecord, t: Translate): string | null {
@@ -329,14 +318,7 @@ function formatTraceSubstep(
 function buildCheckSubsteps(thought: SessionThoughtLog | undefined, t: Translate): TraceSubstep[] {
   const trace = thought?.trace;
   if (!trace) return [];
-  const substeps = trace.steps.map((st) => formatTraceSubstep(st, t));
-  if (trace.memories.length > 0) {
-    substeps.push({
-      label: t("traceMemories", { count: trace.memories.length }),
-      detail: trace.memories.map((m) => m.text).join(" · "),
-    });
-  }
-  return substeps;
+  return trace.steps.map((st) => formatTraceSubstep(st, t));
 }
 
 function formatRepeatDetail(check: SessionMomentRecord, t: Translate): string | undefined {

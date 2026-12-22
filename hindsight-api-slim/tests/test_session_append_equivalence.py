@@ -1,4 +1,4 @@
-"""Equivalence tests for session append, inheritance, polling, and message/feedback helpers."""
+"""Equivalence tests for session append, polling, and message/feedback helpers."""
 
 from __future__ import annotations
 
@@ -176,15 +176,15 @@ def test_apply_feedback_enforces_used_stickiness_and_list_transitions() -> None:
         {10: ThoughtFeedback(verdict="all_clear", reason="a"), 99: ThoughtFeedback(verdict="used", reason="x")},
     )
     assert verdicts == {"all_clear": 1}
-    assert state.set_aside == [10] and state.found_wrong == []
+    assert state.set_aside == [10]
 
     svc.SessionService._apply_feedback(state, verdicts, notes, {10: ThoughtFeedback(verdict="outdated", reason="b")})
     assert verdicts == {"all_clear": 0, "outdated": 1}
-    assert state.set_aside == [10] and state.found_wrong == [10]
+    assert state.set_aside == [10]
 
     svc.SessionService._apply_feedback(state, verdicts, notes, {10: ThoughtFeedback(verdict="used", reason="c")})
     assert verdicts == {"all_clear": 0, "outdated": 0, "used": 1}
-    assert state.set_aside == [] and state.found_wrong == []
+    assert state.set_aside == []
 
     svc.SessionService._apply_feedback(state, verdicts, notes, {10: ThoughtFeedback(verdict="outdated", reason="d")})
     assert notes[0].feedback is not None and notes[0].feedback.verdict == "used"
@@ -305,46 +305,6 @@ async def test_append_save_at_turns_monkeypatch_controls_sync_now(monkeypatch: p
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("backend_type", ["postgresql", "oracle"])
-async def test_inherit_respects_used_runs_and_carries_found_wrong(backend_type: str) -> None:
-    earlier = [
-        {"set_aside": json.dumps([1, 2]), "found_wrong": json.dumps([3]), "used": "0"},
-        {"set_aside": json.dumps([4, 5]), "found_wrong": json.dumps([6]), "used": "2"},
-    ]
-    conn = _ScriptedConn(backend_type, fetch=lambda _q, _a: earlier)
-    engine, _ = _make_engine(conn)
-    state = W.WatchState(
-        goal="Recurring scheduled maintenance job for workspace run 20261221",
-        set_aside=[1],
-        found_wrong=[],
-    )
-
-    await svc.SessionService(engine)._inherit(conn, SessionKey("b1", "s2"), SessionSettings(thoughts=True), state)
-
-    assert state.inherited is True
-    assert state.set_aside == [1, 2, 3, 6]
-    assert state.found_wrong == [3, 6]
-    assert len(conn.calls) == 1
-
-    # Second call is a no-op because state.inherited is now True.
-    await svc.SessionService(engine)._inherit(conn, SessionKey("b1", "s2"), SessionSettings(thoughts=True), state)
-    assert len(conn.calls) == 1
-
-
-@pytest.mark.asyncio
-async def test_inherit_skips_short_goals_or_disabled_thoughts() -> None:
-    conn = _ScriptedConn("postgresql")
-    engine, _ = _make_engine(conn)
-    short = W.WatchState(goal="fix it")
-    await svc.SessionService(engine)._inherit(conn, SessionKey("b1", "s1"), SessionSettings(thoughts=True), short)
-    assert short.inherited is False and conn.calls == []
-
-    long_state = W.WatchState(goal="A" * svc.INHERIT_MIN_GOAL_CHARS)
-    await svc.SessionService(engine)._inherit(conn, SessionKey("b1", "s1"), SessionSettings(thoughts=False), long_state)
-    assert long_state.inherited is False and conn.calls == []
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("backend_type", ["postgresql", "oracle"])
 async def test_list_uses_dialect_verdict_sum_and_thought_number_filter(backend_type: str) -> None:
     agg = {"n": 1, "thoughts": 2, "used": 1, "all_clear": 0, "known": 1, "outdated": 0}
     row = _base_row("s1", "session:s1")
@@ -427,5 +387,5 @@ def test_service_exports_and_reserved_save_methods_remain_intact() -> None:
         "_validate_session_ids",
     ):
         assert hasattr(svc, symbol), f"missing export: {symbol}"
-    for method in ("run_sync", "_save", "_idle_deadline", "append", "_inherit", "_check", "_source_of"):
+    for method in ("run_sync", "_save", "_idle_deadline", "append", "_check", "_source_of"):
         assert callable(getattr(svc.SessionService, method))

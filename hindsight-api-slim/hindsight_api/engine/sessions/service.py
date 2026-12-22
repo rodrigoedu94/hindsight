@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from ...config import get_config
-from ...extensions import BankReadOperation, BankWriteOperation
+from ...extensions import BankReadOperation, BankWriteOperation, SessionSearchResult, SessionTurnsAppended
 from ...worker.exceptions import DeferOperation
 from ..db_utils import acquire_with_retry
 from ..llm_wrapper import sanitize_value
@@ -32,7 +32,6 @@ from ._append import (
     AppendHooks,
     AppendTxInput,
     execute_append_tx,
-    inherit_set_aside,
     is_empty_poll,
     poll_session,
 )
@@ -40,7 +39,6 @@ from ._check import CheckCallbacks, CheckConfig, execute_check, take_next_moment
 from ._messages import (
     CREDIT_RE,
     DISMISS_RE,
-    INHERIT_MIN_GOAL_CHARS,
     MAX_FEEDBACK_REASON,
     NOTE_NUMBER_RE,
     NOTE_SEARCH_RE,
@@ -52,6 +50,7 @@ from ._messages import (
     _saved_lines,
     _seen_at,
     _settings_of,
+    _stored_tokens,
     _text_of,
     _thoughts_after,
     _turn_of,
@@ -71,6 +70,7 @@ from ._store import (
     _json_text,
     _oracle,
     fetch_session_list,
+    fetch_thought_counts,
     load_recent_moments,
     load_recent_thoughts,
     load_thoughts_numbered,
@@ -88,6 +88,7 @@ from .models import (
     MAX_MESSAGES_PER_APPEND,
     FileChange,
     MomentRecord,
+    SessionActivity,
     SessionAppendRequest,
     SessionAppendResponse,
     SessionDetail,
@@ -96,6 +97,7 @@ from .models import (
     SessionSettings,
     SessionSummary,
     SessionTotals,
+    SessionTurn,
     SessionTurnsResponse,
     SessionUpdateRequest,
     ThoughtFeedback,
@@ -106,6 +108,7 @@ from .saving import (
     SaveItemContext,
     _validate_session_ids,
     build_save_batch_item,
+    lit,
     lit_pair,
     resolve_save_target,
 )
@@ -121,7 +124,12 @@ SYNC_TASK = "session_sync"
 MAX_ROUNDS = 4
 CHECKING_STALE_S = 300
 REFLECT_MAX_TOKENS = 600
+# A check's whole LLM spend: one call writes the search query, at most one writes a follow-up search
+# when the decision model judges the first round not enough, and one writes the answer.
+CHECK_MAX_LLM_CALLS = 3
 CHECK_TIMEOUT_S = 120
+# The operation a check is to the validator hooks (ReflectContext.operation): its own, not "reflect".
+SESSION_CHECK_OPERATION = "session_check"
 SAVE_AT_TURNS = 600
 SAVE_MAX_TURNS = 2000
 RECENT_CHECKS = 200
@@ -136,11 +144,11 @@ _trace_steps = trace_steps
 
 __all__ = [
     "CHECKING_STALE_S",
+    "CHECK_MAX_LLM_CALLS",
     "CHECK_TIMEOUT_S",
     "CREDIT_RE",
     "DEFAULT_SAVE_CONTEXT",
     "DISMISS_RE",
-    "INHERIT_MIN_GOAL_CHARS",
     "MAX_FEEDBACK_REASON",
     "MAX_ROUNDS",
     "MIN_QUOTE_SCORE",
@@ -150,6 +158,7 @@ __all__ = [
     "REFLECT_MAX_TOKENS",
     "SAVE_AT_TURNS",
     "SAVE_MAX_TURNS",
+    "SESSION_CHECK_OPERATION",
     "SYNC_TASK",
     "VERDICTS",
     "SavePlan",
@@ -200,16 +209,19 @@ def _now() -> datetime:
 def _checking(pending: bool, checking_since: datetime | None) -> bool:
     if pending:
         return True
-    return checking_since is not None and (_now() - checking_since).total_seconds() < CHECKING_STALE_S
+    if checking_since is None:
+        return False
+    # Oracle returns its TIMESTAMP WITH TIME ZONE columns naive, in UTC.
+    if checking_since.tzinfo is None:
+        checking_since = checking_since.replace(tzinfo=timezone.utc)
+    return (_now() - checking_since).total_seconds() < CHECKING_STALE_S
 
 
 async def _recent_thoughts(conn: Any, bank_id: str, session_id: str, since: datetime) -> list[ThoughtLog]:
     return await load_recent_thoughts(conn, SessionKey(bank_id, session_id), since)
 
 
-async def _thoughts_numbered(
-    conn: Any, bank_id: str, numbers: list[int], session_id: str | None = None
-) -> list[ThoughtLog]:
+async def _thoughts_numbered(conn: Any, bank_id: str, numbers: list[int], session_id: str) -> list[ThoughtLog]:
     return await load_thoughts_numbered(conn, bank_id, numbers, session_id)
 
 
@@ -309,7 +321,6 @@ class SessionService:
             turns=self.turns,
             now=_now,
             is_checking=_checking,
-            inherit=self._inherit,
             record=record_moments,
         )
 
@@ -317,16 +328,38 @@ class SessionService:
             return await execute_append_tx(conn, key, payload, hooks)
 
         done = await self._engine._write_in_bank(bank_id, request_context, _write)
+        if done.turns:
+            await self._turns_appended(bank_id, session_id, done.turns, request_context)
         await self._maybe_queue_sync(bank_id, session_id, done, request_context)
         return SessionAppendResponse(thoughts=done.out, checking=done.checking)
+
+    async def _turns_appended(
+        self, bank_id: str, session_id: str, turns: list[SessionTurn], request_context: RequestContext
+    ) -> None:
+        """Tell the validator what the committed turns weigh (``on_session_turns_appended``)."""
+        validator = self._engine._operation_validator
+        if validator is None:
+            return
+        try:
+            await validator.on_session_turns_appended(
+                SessionTurnsAppended(
+                    bank_id=bank_id,
+                    session_id=session_id,
+                    request_context=request_context,
+                    turns=len(turns),
+                    tokens=sum(_stored_tokens(t) for t in turns),
+                    from_seq=turns[0].seq,
+                    to_seq=turns[-1].seq,
+                )
+            )
+        except Exception as e:  # the turns are committed: a hook that fails must not fail the append
+            logger.warning(f"Post-append session hook error (non-fatal): {e}")
 
     @staticmethod
     def _apply_feedback(
         state: W.WatchState, verdicts: dict[str, int], notes: list[ThoughtLog], feedback: dict[int, ThoughtFeedback]
     ) -> None:
         apply_feedback(state, verdicts, notes, feedback)
-
-    _inherit = staticmethod(inherit_set_aside)
 
     async def _poll(self, bank_id: str, session_id: str, ack: int | None) -> SessionAppendResponse:
         backend = await self._engine._get_backend()
@@ -452,7 +485,13 @@ class SessionService:
         state: W.WatchState,
         rc: RequestContext,
     ) -> None:
-        cfg = CheckConfig(timeout_s=CHECK_TIMEOUT_S, max_tokens=REFLECT_MAX_TOKENS, min_quote_score=MIN_QUOTE_SCORE)
+        cfg = CheckConfig(
+            timeout_s=CHECK_TIMEOUT_S,
+            max_tokens=REFLECT_MAX_TOKENS,
+            min_quote_score=MIN_QUOTE_SCORE,
+            max_llm_calls=CHECK_MAX_LLM_CALLS,
+            validator_operation=SESSION_CHECK_OPERATION,
+        )
         callbacks = CheckCallbacks(
             now=_now,
             from_this_session=self._from_this_session,
@@ -610,7 +649,64 @@ class SessionService:
         await self._authorize(bank_id, request_context, read=BankReadOperation.SEARCH_SESSIONS)
         await self._engine._require_bank_exists(bank_id)
         found = await self.turns.search(bank_id, search)
+        validator = self._engine._operation_validator
+        if validator is not None:
+            try:
+                await validator.on_session_search_complete(
+                    SessionSearchResult(
+                        bank_id=bank_id,
+                        query=search.query,
+                        request_context=request_context,
+                        result_count=len(found.hits),
+                    )
+                )
+            except Exception as e:  # metering is the extension's concern: the search already ran
+                logger.warning(f"Post-session-search hook error (non-fatal): {e}")
         return SessionSearchResponse(hits=found.hits, more=found.more)
+
+    async def activity(
+        self,
+        bank_id: str,
+        *,
+        session_id: str | None = None,
+        role: str | None = "user",
+        start: datetime | None = None,
+        end: datetime | None = None,
+        bucket_minutes: int = 5,
+        request_context: RequestContext,
+    ) -> SessionActivity:
+        """The bank's (or one session's) turns, only ``role``'s when set (the prompts, by default), and
+        thoughts by verdict, counted per ``bucket_minutes`` bucket in ``[start, end)``: what a chart of
+        the days needs, in one read instead of every turn. A thought's time is its moment's (``at``):
+        when the check ended and the thought was written."""
+        await self._authorize(bank_id, request_context, read=BankReadOperation.LIST_SESSIONS)
+        await self._engine._require_bank_exists(bank_id)
+        if session_id is not None:
+            await self._require(bank_id, session_id)
+        backend = await self._engine._get_backend()
+
+        async def all_sessions() -> list[str]:
+            # Only a turn store that reads session by session asks for the list.
+            async with acquire_with_retry(backend) as conn:
+                rows = await conn.fetch(
+                    f"SELECT session_id FROM {fq_table('sessions')} WHERE bank_id = $1", lit(conn, bank_id)
+                )
+            return [r["session_id"] for r in rows]
+
+        async with acquire_with_retry(backend) as conn:
+            thoughts = await fetch_thought_counts(
+                conn, bank_id, session_id, start=start, end=end, bucket_minutes=bucket_minutes
+            )
+        turns = await self.turns.turn_counts(
+            bank_id,
+            session_id,
+            all_sessions=all_sessions,
+            role=role,
+            start=start,
+            end=end,
+            bucket_minutes=bucket_minutes,
+        )
+        return SessionActivity(bucket_minutes=bucket_minutes, turns=turns, thoughts=thoughts)
 
     async def update(
         self, bank_id: str, session_id: str, request: SessionUpdateRequest, *, request_context: RequestContext

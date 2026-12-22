@@ -10,9 +10,11 @@ from typing import Any, get_args
 from pydantic import TypeAdapter
 
 from ..llm_wrapper import sanitize_value
+from ..token_encoding import count_tokens
 from . import watch as W
 from .models import (
     MAX_EVENT_TEXT,
+    AssistantTurn,
     ContentPart,
     MomentRecord,
     SavedTurn,
@@ -27,8 +29,6 @@ from .models import (
     Verdict,
 )
 
-# Short requests ("go on", "fix it") repeat across unrelated sessions: only a longer one names a job.
-INHERIT_MIN_GOAL_CHARS = 40
 CREDIT_RE = re.compile(
     r"From Hindsight memory \(live session (#\d+[^)]*)\)|Hindsight thought (#\d+(?:\s*(?:/|,|and)\s*#\d+)*)\*\*"
 )
@@ -194,6 +194,16 @@ def _turn_of(m: SessionMessage, seq: int, at: datetime) -> SessionTurn | None:
     return _TURN.validate_python(sanitize_value(raw))
 
 
+def _stored_tokens(t: SessionTurn) -> int:
+    """What a turn keeps, in tokens: its text, and each tool call's name and arguments (the
+    ``on_session_turns_appended`` figure)."""
+    n = count_tokens(t.content) if t.content else 0
+    for c in t.tool_calls if isinstance(t, AssistantTurn) else []:
+        args = c.function.arguments
+        n += count_tokens(c.function.name + (args if isinstance(args, str) else json.dumps(args)))
+    return n
+
+
 def _saved_lines(t: SessionTurn) -> list[SavedTurn]:
     """Format a turn as saved document lines (speech plus one compact line per tool call)."""
     at = t.at.isoformat()
@@ -235,12 +245,9 @@ def _update_set_aside_lists(
 ) -> None:
     if fb.verdict == "used":
         state.set_aside = [x for x in state.set_aside if x != note_number]
-        state.found_wrong = [x for x in state.found_wrong if x != note_number]
         return
     if before is None:
         state.set_aside = [*state.set_aside, note_number][-W.SET_ASIDE_KEPT :]
-    if fb.verdict == "outdated" and note_number not in state.found_wrong:
-        state.found_wrong = [*state.found_wrong, note_number][-W.SET_ASIDE_KEPT :]
 
 
 def _apply_note_feedback(state: W.WatchState, verdicts: dict[str, int], note: ThoughtLog, fb: ThoughtFeedback) -> None:

@@ -3,14 +3,18 @@
 Marked `oracle`, so they run only with ORACLE_TEST_DSN set (see conftest's oracle_memory).
 """
 
+import json
 import uuid
 
 import pytest
 
+from hindsight_api.engine.db.oracle import OracleLiteralStr
 from hindsight_api.engine.sessions._store import SessionKey
 from hindsight_api.engine.sessions.models import MAX_EVENT_TEXT, SessionAppendRequest, SessionMessage, SessionOptions
 from tests import test_session_sync_retry as sync_retry
 from tests import test_sessions as pg
+from tests import test_sessions_metering_and_activity as v14
+from tests import test_sessions_watcher_checks as watcher
 from tests.oracle_wave4_support import oracle_bank, oracle_engine  # noqa: F401
 
 pytestmark = pytest.mark.oracle
@@ -135,9 +139,78 @@ async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_uuid_model_pause_records_failure(oracle_bank):
-    from hindsight_api.engine.db.oracle import OracleLiteralStr
+async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
+    """A bank's own ``session_retention_days`` wins over the server's, 0 keeps forever, and an unsaved
+    turn survives every window. Bank ids are UUIDs: the filter must bind them as text."""
+    from datetime import datetime, timedelta, timezone
 
+    from hindsight_api.config import get_config
+    from hindsight_api.engine import maintenance
+
+    engine, backend, _ = oracle_bank
+    now = datetime.now(timezone.utc)
+    own = {"long": 60, "forever": 0, "short": 2, "server": None}
+    banks = {name: str(uuid.uuid4()) for name in own}
+    async with backend.acquire() as conn:
+        for name, days in own.items():
+            config = "{}" if days is None else json.dumps({"session_retention_days": days})
+            await conn.execute(
+                "INSERT INTO banks (bank_id, name, config) VALUES ($1,$2,$3)",
+                OracleLiteralStr(banks[name]),
+                name,
+                config,
+            )
+            await conn.execute(
+                "INSERT INTO sessions (bank_id, session_id, document_id, settings, saved_seq) VALUES ($1,'s','d',$2,1)",
+                OracleLiteralStr(banks[name]),
+                '{"document":true}',
+            )
+            for seq in (1, 2):  # the second turn is not saved yet
+                await conn.execute(
+                    "INSERT INTO session_turns (bank_id, session_id, seq, role, created_at, message_id) "
+                    "VALUES ($1,'s',$2,'user',$3,$4)",
+                    OracleLiteralStr(banks[name]),
+                    seq,
+                    now - timedelta(days=3 if name == "short" else 30),
+                    f"m{seq}",
+                )
+    try:
+        retention = maintenance.MaintenanceLoop(engine)._oracle_retention
+        await retention._run_schema(get_config().database_schema, now, 7)
+        kept = {}
+        async with backend.acquire() as conn:
+            for name, bank in banks.items():
+                rows = await conn.fetch(
+                    "SELECT seq FROM session_turns WHERE bank_id=$1 ORDER BY seq", OracleLiteralStr(bank)
+                )
+                kept[name] = [r["seq"] for r in rows]
+        assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [2]}
+    finally:
+        async with backend.acquire() as conn:
+            for bank in banks.values():
+                for table in ("session_turns", "sessions", "banks"):
+                    await conn.execute(f"DELETE FROM {table} WHERE bank_id=$1", OracleLiteralStr(bank))
+
+
+@pytest.mark.asyncio
+async def test_statistics_are_left_to_the_database_when_the_user_is_not_the_owner(oracle_bank):
+    """Production runs as a user with table grants only: DBMS_STATS refused it on every bulk load."""
+    from hindsight_api.engine.db._oracle_helpers import gather_oracle_table_stats
+
+    _, backend, _ = oracle_bank
+    async with backend.acquire() as conn:
+        owner = await conn.fetchval("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM dual")
+        await conn.execute("ALTER SESSION SET CURRENT_SCHEMA = SYS")
+        try:
+            # DUAL is visible to every user and owned by none of them: gathering it raises ORA-20000.
+            await gather_oracle_table_stats(conn, ["dual"], timeout=30.0)
+        finally:
+            await conn.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {owner}")
+        await gather_oracle_table_stats(conn, ["session_turns"], timeout=30.0)
+
+
+@pytest.mark.asyncio
+async def test_uuid_model_pause_records_failure(oracle_bank):
     engine, backend, bank = oracle_bank
     mid = str(uuid.uuid4())
     async with backend.acquire() as conn:
@@ -180,20 +253,9 @@ async def test_large_oracle_session_turns_round_trip(oracle_bank):
     assert page == turns
 
 
-@pytest.mark.asyncio
-async def test_session_inherits_long_goals_across_run_numbers(oracle_bank):
-    from hindsight_api.engine.sessions.models import SessionSettings
-    from hindsight_api.engine.sessions.watch import WatchState
-
-    engine, backend, bank = oracle_bank
-    goal = "Check a new report in this folder. " * 150
-    old = WatchState(goal=goal + "20261218", set_aside=[17])
-    new = WatchState(goal=goal + "20261219")
-    async with backend.acquire() as conn:
-        await conn.execute(
-            "INSERT INTO sessions(bank_id, session_id, document_id, watch_state) VALUES ($1,'previous','doc',$2)",
-            bank,
-            old.model_dump_json(),
-        )
-        await engine.sessions._inherit(conn, SessionKey(bank, "current"), SessionSettings(thoughts=True), new)
-    assert new.set_aside == [17]
+test_the_file_a_request_points_to_has_its_own_column_and_is_not_rewritten_with_the_state = (
+    watcher.test_the_file_a_request_points_to_has_its_own_column_and_is_not_rewritten_with_the_state
+)
+test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session = (
+    v14.test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session
+)
