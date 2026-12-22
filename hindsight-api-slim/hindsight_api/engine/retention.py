@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from ..config import ConfigLike, normalize_config_dict
+from ..config import ConfigLike, _get_raw_config, normalize_config_dict
 from ..schema_context import _current_schema
 from .db.oracle import OracleLiteralStr
 from .db_utils import acquire_with_retry
@@ -142,6 +142,8 @@ class OracleSessionRetention:
         if self._engine is None:
             return
         now = datetime.now(timezone.utc)
+        # Per-bank field: the guarded config refuses it. This is only the server default (#7781).
+        default_days = _get_raw_config().session_retention_days
         try:
             tenants = await self._engine._tenant_extension.list_tenants()
         except Exception:
@@ -152,7 +154,7 @@ class OracleSessionRetention:
         for schema in dict.fromkeys([cfg.database_schema, *(t.schema for t in tenants)]):
             token = _current_schema.set(schema)
             try:
-                await self._run_schema(schema, now, cfg.session_retention_days)
+                await self._run_schema(schema, now, default_days)
             finally:
                 _current_schema.reset(token)
 
