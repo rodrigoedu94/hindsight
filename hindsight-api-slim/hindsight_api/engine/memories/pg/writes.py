@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 from ....config import get_config
+from ...db.oracle import OracleLiteralStr
 from ...document_history import note_observations_removed
 from ..base import StoredMemory
 from ..ora import is_oracle_conn
@@ -144,6 +146,20 @@ async def insert_facts(
     )
 
 
+_TEXT_WHERE_PREFIX_RE = re.compile(r"^\s*(?:document_id|chunk_id|fact_type)\b", re.IGNORECASE)
+
+
+def _oracle_where_arg(where: str, arg: Any) -> Any:
+    """Keep text predicate values literal on Oracle so UUID-shaped IDs stay VARCHAR2."""
+    if not _TEXT_WHERE_PREFIX_RE.match(where) and "::text" not in where.lower():
+        return arg
+    if isinstance(arg, str):
+        return OracleLiteralStr(arg)
+    if isinstance(arg, (list, tuple)) and all(isinstance(item, str) for item in arg):
+        return [OracleLiteralStr(item) for item in arg]
+    return arg
+
+
 async def lock_memories_for_delete(*, conn, fq_table: Callable[[str], str], bank_id: str, where: str, arg) -> None:
     """Lock, in id order, the memory rows a DELETE or FK cascade is about to remove.
 
@@ -153,11 +169,41 @@ async def lock_memories_for_delete(*, conn, fq_table: Callable[[str], str], bank
     is the lock the delete takes on each row anyway; taking it here only fixes the order.
     ``where`` selects the rows, with ``$2`` bound to ``arg``.
     """
+    mu_table = fq_table("memory_units")
+    if is_oracle_conn(conn):
+        from ...db._oracle_helpers import lock_rows_in_id_order
+
+        rows = await conn.fetch(
+            f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND {where} ORDER BY id",
+            _bank_param(conn, bank_id),
+            _oracle_where_arg(where, arg),
+        )
+        await lock_rows_in_id_order(conn, mu_table, sorted({str(row["id"]) for row in rows}))
+        return
     await conn.execute(
-        f"SELECT id FROM {fq_table('memory_units')} WHERE bank_id = $1 AND {where} ORDER BY id FOR UPDATE",
+        f"SELECT id FROM {mu_table} WHERE bank_id = $1 AND {where} ORDER BY id FOR UPDATE",
         bank_id,
         arg,
     )
+
+
+async def lock_memory_ids_for_delete(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, unit_ids: Sequence[str | uuid.UUID]
+) -> None:
+    """Lock ``unit_ids`` for delete, in id order, before their links are deleted (#7388).
+
+    A relinker locks both ends of a link (``FOR KEY SHARE``) and then inserts it. A delete
+    that drops a memory's links first and locks the memory last can hold a link row the
+    relinker's insert waits on while waiting on the relinker's lock: a deadlock. Locking the
+    memories first makes the delete wait before it holds any link.
+    In sorted groups of 1,000, each above the one before, so the order holds across them
+    (Oracle caps an IN list at 1,000).
+    """
+    ids = sorted(set(_unit_uuids(unit_ids)))
+    for start in range(0, len(ids), 1000):
+        await lock_memories_for_delete(
+            conn=conn, fq_table=fq_table, bank_id=bank_id, where="id = ANY($2::uuid[])", arg=ids[start : start + 1000]
+        )
 
 
 async def delete_document(*, conn, fq_table: Callable[[str], str], bank_id: str, document_id: str) -> None:
@@ -177,6 +223,9 @@ async def delete_document(*, conn, fq_table: Callable[[str], str], bank_id: str,
     await lock_memories_for_delete(
         conn=conn, fq_table=fq_table, bank_id=bank_id, where="document_id = $2", arg=document_id
     )
+    bank_id = _bank_param(conn, bank_id)
+    if is_oracle_conn(conn):
+        document_id = OracleLiteralStr(document_id)
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE document_id = $1 AND bank_id = $2",
         document_id,
@@ -191,10 +240,15 @@ async def delete_observations(*, conn, fq_table: Callable[[str], str], bank_id: 
     ``consolidated_at``) and resetting the bank's consolidation timestamp belong
     to the caller, which owns the bank row.
     """
+    bank_id = _bank_param(conn, bank_id)
     await conn.execute(
         f"DELETE FROM {fq_table('memory_units')} WHERE bank_id = $1 AND fact_type = 'observation'",
         bank_id,
     )
+
+
+def _unit_uuids(ids: Sequence[str | uuid.UUID]) -> list[uuid.UUID]:
+    return [uid if isinstance(uid, uuid.UUID) else uuid.UUID(str(uid)) for uid in ids]
 
 
 async def observations_for_sources(
@@ -216,7 +270,8 @@ async def observations_for_sources(
     if not unit_ids:
         return []
 
-    fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in unit_ids]
+    bank_id = _bank_param(conn, bank_id)
+    fact_uuids = _unit_uuids(unit_ids)
 
     if ops is not None and not ops.uses_observation_sources_table:
         # PG: use native array overlap operator
@@ -315,43 +370,51 @@ async def delete_stale_observations(
     if not fact_ids and not also_lock:
         return 0
 
-    fact_uuids = [uuid.UUID(str(fid)) if not isinstance(fid, uuid.UUID) else fid for fid in fact_ids]
-
-    affected_obs = (
-        await observations_for_sources(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids)
-        if fact_uuids
-        else []
-    )
-    # The rows go for good below; the change history keeps their ids (#5638).
-    note_observations_removed({obs.unit_id: list(obs.source_memory_ids) for obs in affected_obs}, fact_uuids)
+    fact_uuids = _unit_uuids(fact_ids)
 
     deleted_set = {str(uid) for uid in fact_uuids}
-    obs_ids = [uuid.UUID(obs.unit_id) for obs in affected_obs]
-    seen_remaining: set[str] = set()
-    remaining_source_ids: list[uuid.UUID] = []
-    for obs in affected_obs:
-        for src_str in obs.source_memory_ids:
-            if src_str not in deleted_set and src_str not in seen_remaining:
-                remaining_source_ids.append(uuid.UUID(src_str))
-                seen_remaining.add(src_str)
+    locked: set[uuid.UUID] = set()
+    # Read the citing observations, then lock. A consolidation that checked these facts
+    # FOR SHARE before the lock may have committed an observation citing them after the read,
+    # so read again under the lock: once the facts are held no new observation can cite them,
+    # and the loop ends on the first read that finds nothing new to lock (#7435).
+    while True:
+        affected_obs = (
+            await observations_for_sources(conn=conn, ops=ops, fq_table=fq_table, bank_id=bank_id, unit_ids=fact_uuids)
+            if fact_uuids
+            else []
+        )
+        obs_ids = [uuid.UUID(obs.unit_id) for obs in affected_obs]
+        remaining_source_ids = list(
+            dict.fromkeys(
+                uuid.UUID(src) for obs in affected_obs for src in obs.source_memory_ids if src not in deleted_set
+            )
+        )
 
-    # Lock every row this sweep touches — the outgoing facts, the observations and their
-    # surviving co-sources, which belong to OTHER documents, plus the caller's `also_lock`
-    # rows — in one id order before writing any of them. Two sweeps over a shared observation otherwise each hold rows the other
-    # writes next and deadlock (#4251). The engine's delete, edit and invalidate paths, which
-    # write their facts first, therefore also sweep before that write, so their locks are
-    # taken in this order too.
-    # The facts only need a writer lock here: their keys are unchanged until the
-    # caller's later delete. FOR UPDATE also blocks the relinker's FOR KEY SHARE
-    # parent locks while it holds graph_maintenance_queue rows that our caller
-    # next enqueues, forming a cross-table deadlock. NO KEY UPDATE still excludes
-    # concurrent sweeps and consolidation's FOR SHARE, but lets those FK guards
-    # finish; actual DELETEs acquire the stronger lock when they remove a row.
-    # In sorted groups of 1,000, each above the one before, so the order holds across them:
-    # Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795), and a tag
-    # update's own units are every unit of the document.
-    to_lock = sorted({*fact_uuids, *also_lock, *obs_ids, *remaining_source_ids})
-    await _lock_memory_units_in_order(conn, fq_table("memory_units"), bank_id, to_lock)
+        # Lock every row this sweep touches — the outgoing facts, the observations and their
+        # surviving co-sources, which belong to OTHER documents, plus the caller's `also_lock`
+        # rows — in one id order before writing any of them. Two sweeps over a shared observation
+        # otherwise each hold rows the other writes next and deadlock (#4251). The engine's delete,
+        # edit and invalidate paths, which write their facts first, therefore also sweep before that
+        # write, so their locks are taken in this order too. Only a racing observation found by the
+        # re-read is locked after the rest, out of that order.
+        # The facts only need a writer lock here: their keys are unchanged until the
+        # caller's later delete. FOR UPDATE also blocks the relinker's FOR KEY SHARE
+        # parent locks while it holds graph_maintenance_queue rows that our caller
+        # next enqueues, forming a cross-table deadlock. NO KEY UPDATE still excludes
+        # concurrent sweeps and consolidation's FOR SHARE, but lets those FK guards
+        # finish; actual DELETEs acquire the stronger lock when they remove a row.
+        # In sorted groups of 1,000, each above the one before, so the order holds across them:
+        # Oracle expands `= ANY` into an IN list, which caps at 1,000 (ORA-01795), and a tag
+        # update's own units are every unit of the document.
+        to_lock = sorted({*fact_uuids, *also_lock, *obs_ids, *remaining_source_ids} - locked)
+        if not to_lock:
+            break
+        await _lock_memory_units_in_order(conn, fq_table("memory_units"), bank_id, to_lock)
+        locked.update(to_lock)
+
+    # The rows go for good below; the change history keeps their ids (#5638).
+    note_observations_removed({obs.unit_id: list(obs.source_memory_ids) for obs in affected_obs}, fact_uuids)
     if not obs_ids:
         return 0
 
@@ -365,7 +428,7 @@ async def delete_stale_observations(
     # deleted observations' snapshots explicitly rather than leaving them to accumulate.
     await conn.execute(
         f"DELETE FROM {fq_table('observation_history')} WHERE bank_id = $1 AND observation_id = ANY($2::uuid[])",
-        bank_id,
+        _bank_param(conn, bank_id),
         obs_ids,
     )
 
@@ -401,46 +464,27 @@ async def delete_stale_observations(
 # (embedding dimension, search backend), so keeping them out of the INSERT…SELECT
 # round-trip makes a model or text-backend switch structurally unable to trip a
 # type/dimension mismatch (#2209, #2503); each is recomputed on revert.
-_ARCHIVE_OMITTED = frozenset({"embedding", "search_vector"})
+_ARCHIVE_OMITTED = {"embedding", "search_vector"}
 
 
-async def _oracle_archive_catalog(conn) -> list[Any]:
-    # The pool can set CURRENT_SCHEMA to a different owner than the session user.
-    # ALL_TAB_COLUMNS still omits system-generated hidden columns.
-    rows = await conn.fetch(
-        "SELECT column_name AS attname FROM all_tab_columns "
-        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
-        "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
-    )
-    if not rows:
-        raise RuntimeError("No archive columns found for memory_units in the active schema")
-    return rows
-
-
-async def _memory_unit_columns(conn, fq_table: Callable[[str], str]) -> str:
-    """The quoted, ordinal column list of `memory_units`.
-
-    Read from the catalog rather than hardcoded so a schema migration cannot make
-    the archive round-trip drift from the live table (the archive is created via
-    ``LIKE memory_units``, so the lists line up).
-    """
+async def _archive_columns(conn, fq_table: Callable[[str], str]) -> str:
+    """Read live columns in schema order, excluding values recomputed on restore."""
     if is_oracle_conn(conn):
-        rows = await _oracle_archive_catalog(conn)
+        rows = await conn.fetch(
+            "SELECT column_name AS attname FROM all_tab_columns "
+            "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
+            "AND table_name = 'MEMORY_UNITS' ORDER BY column_id"
+        )
     else:
         rows = await conn.fetch(
             f"SELECT a.attname FROM pg_attribute a "
             f"WHERE a.attrelid = '{fq_table('memory_units')}'::regclass "
             f"AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum"
         )
-    return ", ".join(f'"{r["attname"]}"' for r in rows)
-
-
-async def _archive_columns(conn, fq_table: Callable[[str], str]) -> str:
-    """`_memory_unit_columns` minus the two the archive does not carry."""
-    collist = await _memory_unit_columns(conn, fq_table)
-    cols = (s.strip() for s in collist.split(","))
-    # Compare unquoted and case-folded: Oracle stores the names upper case, PostgreSQL lower case.
-    return ", ".join(c for c in cols if c.strip('"').lower() not in _ARCHIVE_OMITTED)
+    columns = [row["attname"] for row in rows if row["attname"].lower() not in _ARCHIVE_OMITTED]
+    if not columns:
+        raise RuntimeError("No archive columns found for memory_units in the active schema")
+    return ", ".join('"' + name.replace('"', '""') + '"' for name in columns)
 
 
 _ARCHIVE_SELECT = (
@@ -472,7 +516,13 @@ def _archived_stored(row: Any) -> StoredMemory:
     )
 
 
+def _bank_param(conn, bank_id: str) -> str:
+    """A UUID-shaped bank name is still text, unlike the RAW memory id."""
+    return OracleLiteralStr(bank_id) if is_oracle_conn(conn) else bank_id
+
+
 async def get_archived_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> StoredMemory | None:
+    bank_id = _bank_param(conn, bank_id)
     row = await conn.fetchrow(
         f"SELECT {_ARCHIVE_SELECT} FROM {fq_table('invalidated_memory_units')} WHERE id = $1 AND bank_id = $2",
         str(unit_id),
@@ -481,86 +531,105 @@ async def get_archived_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> 
     return _archived_stored(row) if row else None
 
 
-async def _archive_oracle_row(
-    conn, archive_table: str, sql: str, params: tuple[str, str | None, list[Any], str, str]
-) -> None:
-    # Oracle does not accept INSERT ... SELECT ... RETURNING. Prove the copy exists before
-    # the caller removes the live row, while its row lock is still held.
-    unit_id, _, _, bank_id, _ = params
-    await conn.execute(sql, *params)
-    archived = await conn.fetchval(f"SELECT id FROM {archive_table} WHERE id = $1 AND bank_id = $2", unit_id, bank_id)
-    if archived is None:
-        raise RuntimeError("Incomplete archive insert; refusing to delete the live memory")
-
-
 async def invalidate_memory(*, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> bool:
+    return bool(
+        await invalidate_memories(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=[unit_id], reason=reason)
+    )
+
+
+def _reason_param(conn, reason: str | None) -> str | None:
+    return OracleLiteralStr(reason) if reason is not None and is_oracle_conn(conn) else reason
+
+
+async def _matching_ids(conn, table: str, bank_id: str, ids: list[uuid.UUID]) -> list[str]:
+    rows = await conn.fetch(f"SELECT id FROM {table} WHERE id = ANY($1::uuid[]) AND bank_id = $2", ids, bank_id)
+    return sorted(str(row["id"]) for row in rows)
+
+
+async def _snapshot_entities(conn, table: str, ids: list[uuid.UUID]) -> dict[str, list]:
+    """Preserve entity postings before the delete cascade removes them."""
+    entities: dict[str, list] = {}
+    rows = await conn.fetch(
+        f"SELECT unit_id, entity_id FROM {table} WHERE unit_id = ANY($1::uuid[]) ORDER BY unit_id, entity_id", ids
+    )
+    for row in rows:
+        entities.setdefault(str(row["unit_id"]), []).append(row["entity_id"])
+    return entities
+
+
+async def invalidate_memories(
+    *, conn, fq_table, bank_id: str, unit_ids: Sequence[str], reason: str | None
+) -> list[str]:
+    """Move the live ``unit_ids`` to the archive; returns the ids that were live and moved.
+
+    Every archive row is written (and its causal edges snapshotted) before any link is
+    dropped, so an edge between two memories of the same batch lands on both archive rows.
+    Each step is one statement for the whole batch (the archive insert one executemany).
+    """
+    bank_id = _bank_param(conn, bank_id)
+    reason = _reason_param(conn, reason)
     mu = fq_table("memory_units")
     arch = fq_table("invalidated_memory_units")
-    ue = fq_table("unit_entities")
     arch_cols = await _archive_columns(conn, fq_table)
+    from .links import snapshot_causal_links
 
-    # Lock the target memory row first before touching postings/links/archive so
-    # invalidation serializes deterministically with consolidation, graph maintenance,
-    # and relinker KEY SHARE checks (#7388) — FOR NO KEY UPDATE would allow a relinker
-    # to take KEY SHARE and deadlock against the subsequent link/unit delete.
-    locked = await conn.fetchval(
-        f"SELECT id FROM {mu} WHERE id = $1 AND bank_id = $2 FOR UPDATE",
-        str(unit_id),
-        bank_id,
-    )
-    if locked is None:
-        return False
-
-    # Snapshot the entity ids in deterministic order for the archive payload before the
-    # delete cascade removes `unit_entities`, so revert can restore them.
-    entity_ids = [
-        r["entity_id"]
-        for r in await conn.fetch(
-            f"SELECT entity_id FROM {ue} WHERE unit_id = $1 ORDER BY entity_id",
-            str(unit_id),
-        )
-    ]
+    id_list = _unit_uuids(sorted({str(u) for u in unit_ids}))
+    # Lock the rows (in id order, before any link — see delete_unit_links) and only then read
+    # which are live, so none can vanish between this read and the archive insert. The single
+    # form used to learn that from INSERT ... RETURNING; executemany returns nothing.
+    await lock_memory_ids_for_delete(conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=id_list)
+    moved = await _matching_ids(conn, mu, bank_id, id_list)
+    if not moved:
+        return []
+    moved_ids = _unit_uuids(moved)
+    entity_ids = await _snapshot_entities(conn, fq_table("unit_entities"), moved_ids)
     # Causal edges are retain-time extraction output the FK cascade would destroy for good —
     # unlike temporal/semantic links they can't be recomputed, so snapshot their descriptors onto
     # the archive row and revert rematerializes them (#2864).
-    from .links import snapshot_causal_links
-
-    causal_links = await snapshot_causal_links(conn, bank_id, str(unit_id))
-    archive_sql = (
+    causal_links = await snapshot_causal_links(conn, bank_id, moved)
+    # One statement for the batch: executemany is pipelined on asyncpg and array-bound on
+    # Oracle. Previously one INSERT ... RETURNING per id, plus two snapshot reads per id
+    # (about 3,000 round trips for a 1,000-id request).
+    await conn.executemany(
         f"INSERT INTO {arch} ({arch_cols}, invalidation_reason, invalidated_at, entity_ids, causal_links) "
-        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4"
-    )
-    archive_args = (
-        str(unit_id),
-        reason,
-        entity_ids,
-        bank_id,
-        json.dumps([descriptor.as_json_dict() for descriptor in causal_links]),
+        f"SELECT {arch_cols}, $2, now(), $3::uuid[], $5::jsonb FROM {mu} WHERE id = $1 AND bank_id = $4",
+        [
+            (
+                u,
+                reason,
+                entity_ids.get(u, []),
+                bank_id,
+                json.dumps([descriptor.as_json_dict() for descriptor in causal_links[u]]),
+            )
+            for u in moved
+        ],
     )
     if is_oracle_conn(conn):
-        await _archive_oracle_row(conn, arch, archive_sql, archive_args)
-    elif await conn.fetchval(f"{archive_sql} RETURNING id", *archive_args) is None:
-        return False
-    # Links in lock order (see delete_unit_links) — after the causal snapshot above reads them.
+        # Array DML can succeed with zero rows for one input. Fail inside the transaction before deleting.
+        if await _matching_ids(conn, arch, bank_id, moved_ids) != moved:
+            raise RuntimeError("Incomplete archive batch; refusing to delete live memories")
+    # The links go after the causal snapshots above read them.
     from .graph import _ops_for
 
-    await _ops_for(conn).delete_unit_links(conn, fq_table("memory_links"), bank_id, [str(unit_id)])
-    # The cascade prunes `unit_entities` with the row.
-    await conn.execute(f"DELETE FROM {mu} WHERE id = $1 AND bank_id = $2", str(unit_id), bank_id)
-    return True
+    await _ops_for(conn).delete_unit_links(conn, fq_table("memory_links"), bank_id, moved)
+    # The cascade prunes `unit_entities` with the rows.
+    await conn.execute(f"DELETE FROM {mu} WHERE id = ANY($1::uuid[]) AND bank_id = $2", moved_ids, bank_id)
+    return moved
 
 
 async def set_invalidation_reason(*, conn, fq_table, bank_id: str, unit_id: str, reason: str | None) -> None:
+    bank_id = _bank_param(conn, bank_id)
     await conn.execute(
         f"UPDATE {fq_table('invalidated_memory_units')} SET invalidation_reason = $3, updated_at = now() "
         f"WHERE id = $1 AND bank_id = $2",
         str(unit_id),
         bank_id,
-        reason,
+        _reason_param(conn, reason),
     )
 
 
 async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> StoredMemory | None:
+    bank_id = _bank_param(conn, bank_id)
     mu = fq_table("memory_units")
     arch = fq_table("invalidated_memory_units")
     ue = fq_table("unit_entities")
@@ -585,9 +654,6 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
     # means the backend indexes base columns directly and leaves it empty.
     from ...db.ops_postgresql import pg_search_vector_expr
 
-    # PostgreSQL only: Oracle's ``memory_units`` has no ``search_vector`` column (its text index sits on the
-    # base columns), and the native expression's ``::regconfig`` cast would reach the driver as an unbound
-    # ``:REGCONFIG`` placeholder (DPY-4010). Same guard as ``apply_edit`` (#3021).
     sv_expr = None if is_oracle_conn(conn) else pg_search_vector_expr(get_config())
     if sv_expr is not None:
         await conn.execute(
@@ -637,6 +703,7 @@ async def restore_memory(*, conn, fq_table, bank_id: str, unit_id: str) -> Store
 
 
 async def set_memory_embedding(*, conn, fq_table, bank_id: str, unit_id: str, embedding) -> None:
+    bank_id = _bank_param(conn, bank_id)
     await conn.execute(
         f"UPDATE {fq_table('memory_units')} SET embedding = $3::vector, updated_at = now() "
         f"WHERE id = $1 AND bank_id = $2",
@@ -693,7 +760,7 @@ async def apply_edit(
     # spares a store whose write is not a row update a second write of this row.
     params: list = [
         str(unit_id),
-        bank_id,
+        _bank_param(conn, bank_id),
         text,
         context,
         fact_type,

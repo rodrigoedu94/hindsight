@@ -11,13 +11,15 @@ breaking ``_fetch_entities_by_names``.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from hindsight_api.engine.db.ops_oracle import OracleOps
-from hindsight_api.engine.db.oracle import OracleConnection, _convert_args
+from hindsight_api.engine.db.oracle import OracleConnection, _convert_args, _convert_row_from_oracle
+from hindsight_api.engine.db.result import DictResultRow
 
 # Byte 2 is 0xfd — invalid UTF-8 start byte reproducing the exact production UnicodeDecodeError.
 _UUID_NON_UTF8 = "0123fd45-717b-4141-9372-ab3cbe949ca6"
@@ -27,43 +29,38 @@ _UUID_UNIT_B = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff"
 _UUID_ENTITY = "cccccccc-dddd-4eee-8fff-111111111111"
 
 
-class _RecordingOracleConn:
+class _RecordingOracleConn(OracleConnection):
     """Test double that runs OracleConnection's real bind conversion on every SQL call."""
 
     def __init__(self, *, fetch_rows: list[dict[str, Any]] | None = None) -> None:
+        super().__init__(None)
         self.batch_calls: list[tuple[str, list[dict[str, Any]]]] = []
         self.single_calls: list[tuple[str, tuple[Any, ...]]] = []
-        self._fetch_rows = fetch_rows or []
-        self._converter = object.__new__(OracleConnection)
+        self._fetch_rows = [DictResultRow(row) for row in fetch_rows or []]
 
-    async def execute(self, query: str, *args: Any) -> str:
+    async def execute(self, query: str, *args: Any, timeout: float | None = None) -> str:
         self.single_calls.append((query, _convert_args(args)))
         return "OK"
 
-    async def fetchval(self, query: str, *args: Any) -> Any:
+    async def fetchval(self, query: str, *args: Any, column: int = 0, timeout: float | None = None) -> Any:
         self.single_calls.append((query, _convert_args(args)))
         return "__pending__"
 
-    async def fetch(self, query: str, *args: Any) -> list[dict[str, Any]]:
+    async def fetch(self, query: str, *args: Any, timeout: float | None = None) -> list[DictResultRow]:
         self.single_calls.append((query, _convert_args(args)))
         return list(self._fetch_rows)
 
-    async def executemany(self, query: str, args: list[tuple[Any, ...]]) -> None:
-        self.batch_calls.append((query, self._converter._prepare_batch_dicts(query, args)))
+    async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
+        self.batch_calls.append((query, self._prepare_batch_dicts(query, args)))
 
-    async def bulk_insert_from_arrays(
+    async def executemany_filtered(
         self,
-        table: str,
-        columns: list[str],
-        arrays: list[list[Any]],
-        **_kwargs: Any,
-    ) -> str:
-        n_rows = len(arrays[0]) if arrays else 0
-        placeholders = ", ".join(f"${i + 1}" for i in range(len(columns)))
-        query = f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})"
-        rows_data = [tuple(arrays[c][r] for c in range(len(columns))) for r in range(n_rows)]
-        await self.executemany(query, rows_data)
-        return f"INSERT 0 {n_rows}"
+        query: str,
+        args: list[tuple[Any, ...]],
+        *,
+        is_ignored_error: Callable[[Any], bool],
+    ) -> None:
+        await self.executemany(query, args)
 
 
 @pytest.mark.asyncio
@@ -192,11 +189,11 @@ async def test_links_queue_and_worker_ops_keep_bank_and_keys_literal() -> None:
         _UUID_BANK,
         "00000000-0000-0000-0000-000000000000",
     )
-    link_args = conn.single_calls[-1][1]
-    assert link_args[0] == uuid.UUID(_UUID_UNIT_A).bytes
-    assert link_args[1] == uuid.UUID(_UUID_UNIT_B).bytes
-    assert link_args[4] == uuid.UUID(_UUID_ENTITY).bytes
-    assert link_args[5] == _UUID_BANK
+    [link_args] = conn.batch_calls[-1][1]
+    assert link_args["1"] == uuid.UUID(_UUID_UNIT_A).bytes
+    assert link_args["2"] == uuid.UUID(_UUID_UNIT_B).bytes
+    assert link_args["5"] == uuid.UUID(_UUID_ENTITY).bytes
+    assert link_args["6"] == _UUID_BANK
 
     await ops.enqueue_graph_maintenance(conn, "graph_maintenance_queue", _UUID_BANK, [_UUID_UNIT_A])
     assert conn.batch_calls[-1][1][0]["1"] == _UUID_BANK
@@ -239,3 +236,37 @@ async def test_entity_maintenance_ops_keep_uuid_bank_id_literal() -> None:
 
     await ops.prune_orphan_entities(conn, "entities", "unit_entities", _UUID_BANK, [_UUID_ENTITY])
     assert conn.single_calls[-1][1][0] == _UUID_BANK
+
+
+@pytest.mark.asyncio
+async def test_empty_chunk_text_initializes_a_non_null_clob_without_storing_source_text() -> None:
+    conn = _RecordingOracleConn()
+    texts = ["", "正文", "x" * 7200]
+    await OracleOps().bulk_upsert_chunks(
+        conn,
+        "chunks",
+        ["empty", "multibyte", "long"],
+        [_UUID_NON_UTF8] * 3,
+        [_UUID_BANK] * 3,
+        texts,
+        [0, 1, 2],
+        ["empty-hash", "multibyte-hash", "long-hash"],
+    )
+    [(query, rows)] = conn.batch_calls
+    assert "EMPTY_CLOB()" in query.upper()
+    assert [r["4"] for r in rows] == texts
+    assert all(r["2"] == _UUID_NON_UTF8 and r["3"] == _UUID_BANK for r in rows)
+
+
+def test_empty_chunk_lob_reads_as_empty_text_without_changing_nullable_documents() -> None:
+    fields = ["chunk_text", "original_text", "metadata", "content"]
+    assert _convert_row_from_oracle(fields, (None, None, None, None)) == ("", None, None, None)
+    assert _convert_row_from_oracle(["chunk_text"], ("正文",)) == ("正文",)
+
+
+def test_raw_uuid_decoding_requires_both_column_and_width() -> None:
+    uid = uuid.UUID(_UUID_ENTITY)
+    raw = uid.bytes
+    columns = ["id", "internal_id", "content", "id", "metadata"]
+    values = (raw, raw, raw, raw[:-1], '{"ok": true}')
+    assert _convert_row_from_oracle(columns, values) == (uid, uid, raw, raw[:-1], {"ok": True})

@@ -37,6 +37,7 @@ from .ops import (
     bank_serialization_sql,
     key_serialization_sql,
     memory_unit_columns,
+    sibling_table,
 )
 from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection, OracleLiteralStr
 from .result import DictResultRow as ResultRow
@@ -54,6 +55,62 @@ _PGQ_LOGGER = logging.getLogger(__name__)
 def _lit_opt(value: Any) -> Any:
     """Keep VARCHAR2/CLOB string binds literal even when shaped like a UUID."""
     return OracleLiteralStr(value) if isinstance(value, str) else value
+
+
+def _prunable_receipt_sql(table: str) -> str:
+    """Retain children still needed for rollup and receipts of unconfirmed session saves."""
+    open_plan_guard = _open_save_plan_guard_sql(sibling_table(table, "sessions"))
+    return f"""(
+                  candidate_operation.status = 'cancelled'
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM {table} parent
+                      WHERE parent.operation_id = CASE
+                          WHEN REGEXP_LIKE(
+                              JSON_VALUE(
+                                  candidate_operation.result_metadata,
+                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
+                              ),
+                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
+                          )
+                          THEN HEXTORAW(REPLACE(
+                              JSON_VALUE(
+                                  candidate_operation.result_metadata,
+                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
+                              ),
+                              '-',
+                              ''
+                          ))
+                          ELSE NULL
+                      END
+                        AND parent.bank_id = candidate_operation.bank_id
+                  )
+              )
+              AND {open_plan_guard}"""
+
+
+def _open_save_plan_guard_sql(sessions_table: str) -> str:
+    plan_op_id = "JSON_VALUE(s.save_plan, '$.operation_id' RETURNING VARCHAR2(36) NULL ON ERROR)"
+    child_parent_id = (
+        "JSON_VALUE(candidate_operation.result_metadata, '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR)"
+    )
+    return f"""NOT EXISTS (
+                  SELECT 1
+                  FROM {sessions_table} s
+                  WHERE s.bank_id = candidate_operation.bank_id
+                    AND s.save_plan IS NOT NULL
+                    AND (
+                        candidate_operation.operation_id = CASE
+                            WHEN REGEXP_LIKE(
+                                {plan_op_id},
+                                '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
+                            )
+                            THEN HEXTORAW(REPLACE({plan_op_id}, '-', ''))
+                            ELSE NULL
+                        END
+                        OR LOWER({plan_op_id}) = LOWER({child_parent_id})
+                    )
+              )"""
 
 
 class OracleOps(DataAccessOps):
@@ -117,21 +174,17 @@ class OracleOps(DataAccessOps):
         chunk_indices: list[int],
         content_hashes: list[str],
     ) -> None:
-        # Oracle's thin-client executemany with array binds is already well-optimized —
-        # it batches network round-trips into a single call, so INSERT ALL or other
-        # patterns would not provide a meaningful improvement.
-        await conn.bulk_insert_from_arrays(
-            table,
-            ["chunk_id", "document_id", "bank_id", "chunk_text", "chunk_index", "content_hash"],
-            [
-                [_lit_opt(v) for v in chunk_ids],
-                [_lit_opt(v) for v in document_ids],
-                [_lit_opt(v) for v in bank_ids],
-                [_lit_opt(v) for v in chunk_texts],
-                chunk_indices,
-                [_lit_opt(v) for v in content_hashes],
-            ],
-            column_types=["text[]", "text[]", "text[]", "text[]", "integer[]", "text[]"],
+        """Keep withheld text as a non-null, zero-length CLOB even in mixed batches."""
+        rows = [
+            (_lit_opt(chunk), _lit_opt(doc), _lit_opt(bank), _lit_opt(text), index, _lit_opt(digest))
+            for chunk, doc, bank, text, index, digest in zip(
+                chunk_ids, document_ids, bank_ids, chunk_texts, chunk_indices, content_hashes, strict=True
+            )
+        ]
+        await conn.executemany(
+            f"INSERT INTO {table} (chunk_id, document_id, bank_id, chunk_text, chunk_index, content_hash) "
+            "VALUES ($1, $2, $3, NVL(TO_CLOB($4), EMPTY_CLOB()), $5, $6)",
+            rows,
         )
 
     async def lock_document_for_write(
@@ -1382,32 +1435,7 @@ class OracleOps(DataAccessOps):
             FROM {table} candidate_operation
             WHERE candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $1
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN REGEXP_LIKE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
-                          )
-                          THEN HEXTORAW(REPLACE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '-',
-                              ''
-                          ))
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             LIMIT $2
             """,
@@ -1425,32 +1453,7 @@ class OracleOps(DataAccessOps):
             WHERE candidate_operation.operation_id = ANY($1)
               AND candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $2
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN REGEXP_LIKE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '^[0-9A-Fa-f]{{8}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{4}}-[0-9A-Fa-f]{{12}}$'
-                          )
-                          THEN HEXTORAW(REPLACE(
-                              JSON_VALUE(
-                                  candidate_operation.result_metadata,
-                                  '$.parent_operation_id' RETURNING VARCHAR2(36) NULL ON ERROR
-                              ),
-                              '-',
-                              ''
-                          ))
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             FOR UPDATE OF candidate_operation.operation_id SKIP LOCKED
             """,
@@ -1871,14 +1874,14 @@ class OracleOps(DataAccessOps):
         # native FETCH FIRST form on RU 23.26.4+, or ROWNUM on older servers.
         return await conn.fetch(
             f"""
-            SELECT operation_id, task_payload, retry_count
+            SELECT operation_id, task_payload, retry_count,
+                   CASE WHEN next_retry_at IS NULL OR next_retry_at <= NOW() THEN 1 ELSE 0 END AS ready
             FROM {table}
             WHERE status = 'pending'
               AND task_payload IS NOT NULL
               AND operation_type = 'retain'
               AND bank_id = $1
               AND serialization_key = $2
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
             ORDER BY created_at, operation_id
             LIMIT $3
             FOR UPDATE SKIP LOCKED

@@ -23,7 +23,7 @@ deployment.
 
 | Requirement | Details |
 |-------------|---------|
-| Oracle Database | **23ai** (23.4+) or **Oracle AI Database 26ai** (23.26). [Oracle Database Free](https://www.oracle.com/database/free/) is the local development and CI regression target. For Autonomous deployments, use a separate instance for [backend acceptance](#oracle-validation-policy). |
+| Oracle Database | **23ai** (23.4+) or **Oracle AI Database 26ai** (23.26). [Oracle Database Free](https://www.oracle.com/database/free/) is a local development target. For Autonomous deployments, use a separate instance for [backend acceptance](#oracle-validation-policy). |
 | `VECTOR` type | Used for embeddings. Requires the schema to live in an **ASSM tablespace** (see below). |
 | Oracle Text | Full-text search uses Oracle Text indexes. The schema user needs the `CTXAPP` role. |
 | Driver | [`python-oracledb`](https://python-oracledb.readthedocs.io/) ≥ 2.5.0, running in **thin mode** — pure Python, no Oracle Instant Client required. |
@@ -84,19 +84,18 @@ export HINDSIGHT_API_DATABASE_SCHEMA=HINDSIGHT_TEST
 
 Then run migrations and start the API (see the steps below). Setting the schema
 is required on Oracle — see [step 3](#3-configure-hindsight). The local helper is
-a quick start, not a substitute for the CI workflow or Autonomous acceptance.
+a quick start, not a substitute for Autonomous acceptance.
 
 ## Oracle validation policy
 
 | Stage | Target | What a pass establishes |
 |-------|--------|-------------------------|
-| CI regression | Disposable Oracle Free container with synthetic data. The fork's `oracle-integration-fork` workflow currently runs with `oracle-tests` on the PR or by manual dispatch. | The selected Oracle regression tests passed on that commit. Unit tests, skips and cancelled checks do not count as live results. |
-| Backend acceptance | Dedicated non-production Oracle Autonomous AI Database, separate from production and other workloads. | The candidate API image works with the Autonomous profile expected at rollout. Oracle Free results do not transfer to this stage. |
+| CI contract | No database. The fork's `oracle-integration-fork` workflow verifies the signed Autonomous evidence for the exact commit, tree and image digest. | The trusted runner executed every case in `hindsight-api-slim/tests/atp_cases.json` on that artifact. Missing evidence fails the check. |
+| Backend acceptance | Dedicated non-production Oracle Autonomous AI Database, separate from production and other workloads. | The candidate API image works with the Autonomous profile expected at rollout. Results from Oracle Free do not count. |
 
-For Oracle-relevant changes, require the Free regression result and record the
-container image digest and database version as well as the commit. Qualify a
-versioned image on the architectures in use before pinning it in both CI and
-the local helper. Do not apply Free-specific bootstrap settings to Autonomous.
+The live Oracle cases run only on the Autonomous target; the fork no longer runs
+an Oracle Free container in CI. Record the image digest and database version as
+well as the commit. Do not apply Free-specific bootstrap settings to Autonomous.
 
 For Autonomous acceptance:
 

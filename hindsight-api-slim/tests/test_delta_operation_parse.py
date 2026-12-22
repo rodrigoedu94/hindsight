@@ -190,8 +190,13 @@ def test_blocks_coercion_does_not_touch_non_block_text_fields():
         parse_delta_operation_list(raw)
 
 
-def test_parse_delta_operation_list_empty():
-    assert parse_delta_operation_list("").operations == []
+@pytest.mark.parametrize("raw", [None, "", "   \n", {}, "{}"])
+def test_parse_delta_operation_list_blank_reply_is_refused(raw):
+    """#7453: a reply with no operations array decided nothing. Taking it as zero
+    ops let the refresh advance its watermark past facts nobody read; refusing it
+    sends it to the fallback model and the re-ask instead."""
+    with pytest.raises(ValueError):
+        parse_delta_operation_list(raw)
 
 
 def test_parse_delta_operation_list_empty_operations_is_noop():
@@ -361,6 +366,21 @@ async def test_request_delta_operations_retries_unparseable_json_too():
     llm = _ScriptedLLM("I cannot do that.", _GOOD)
     op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
     assert len(op_list.operations) == 1
+    assert len(llm.calls) == 2
+
+
+@pytest.mark.parametrize("blank", [None, "   ", {}])
+async def test_request_delta_operations_asks_again_after_a_blank_reply(blank):
+    """#7453: a blank reply gets the second chance a bad one does, for the edit and
+    the retraction pass alike; a re-ask that comes back blank too is a failure."""
+    llm = _ScriptedLLM(blank, _GOOD)
+    op_list = await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
+    assert len(op_list.operations) == 1
+    assert len(llm.calls) == 2
+
+    llm = _ScriptedLLM(blank, blank)
+    with pytest.raises(ValueError):
+        await request_delta_operations(llm, system_prompt="sys", user_prompt="usr", scope="test")
     assert len(llm.calls) == 2
 
 
@@ -639,7 +659,18 @@ def test_retraction_schema_allows_only_subtraction_and_replacement():
             parse_delta_operation_list({"operations": [forbidden_op]}, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
 
 
-async def test_request_delta_operations_retraction_schema_retries_forbidden_append():
+def test_retraction_revalidates_typed_deltas_before_accepting_them():
+    remove = RemoveBlockOp(section_id="s", block_id="b1")
+    for reply in (RetractionOperationList(operations=[remove]), DeltaOperationList(operations=[remove])):
+        parsed = parse_delta_operation_list(reply, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
+        assert parsed == DeltaOperationList(operations=[remove])
+
+    mixed = DeltaOperationList(operations=[remove, AppendBlockOp(section_id="s", text="new")])
+    with pytest.raises(DeltaOperationsInvalidError):
+        parse_delta_operation_list(mixed, operation_adapter=_RETRACTION_OPERATION_ADAPTER)
+
+
+async def test_request_delta_operations_retraction_schema_retries_forbidden_append(caplog):
     bad_retraction = '{"operations": [{"op": "append_block", "section_id": "prefs", "text": "Note: removed."}]}'
     good_retraction = '{"operations": [{"op": "remove_block", "section_id": "prefs", "block_id": "b1"}]}'
     llm = _ScriptedLLM(bad_retraction, good_retraction)
@@ -653,3 +684,9 @@ async def test_request_delta_operations_retraction_schema_retries_forbidden_appe
     assert len(llm.calls) == 2
     assert len(op_list.operations) == 1
     assert isinstance(op_list.operations[0], RemoveBlockOp)
+    assert "mental_model_retraction_ops reply refused" in caplog.text
+    caplog.clear()
+    accept = llm.kwargs[0]["accept_reply"]
+    assert not accept(LLMCallResult(content=bad_retraction))
+    assert accept(LLMCallResult(content=good_retraction))
+    assert "reply refused" not in caplog.text

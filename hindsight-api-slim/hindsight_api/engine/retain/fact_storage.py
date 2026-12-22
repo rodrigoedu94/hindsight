@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
+from ..db_utils import text_param
 from ..schema import fq_table
 from .bank_utils import create_bank_row_on_conn
 from .fact_extraction import _sanitize_text
@@ -429,24 +430,26 @@ async def sync_document_attachments(
     """
     from .attachment_content import iter_placeholder_ids
 
+    bank_param = text_param(conn, bank_id)
+    document_param = text_param(conn, document_id)
     referenced = sorted(set(iter_placeholder_ids(text or "")))
     if referenced:
         await conn.execute(
             f"DELETE FROM {fq_table('attachments')} "
             f"WHERE bank_id = $1 AND document_id = $2 AND NOT (short_id = ANY($3::text[]))",
-            bank_id,
-            document_id,
+            bank_param,
+            document_param,
             referenced,
         )
     else:
         await conn.execute(
             f"DELETE FROM {fq_table('attachments')} WHERE bank_id = $1 AND document_id = $2",
-            bank_id,
-            document_id,
+            bank_param,
+            document_param,
         )
 
     restated = [
-        (bank_id, document_id, short_id, name)
+        (bank_param, document_param, short_id, text_param(conn, name))
         for short_id, name in (filenames or {}).items()
         if short_id in set(referenced) and name
     ]

@@ -238,6 +238,7 @@ async def test_oracle_knowledge_store_respects_vector_mode_in_both_vector_arms(
                     "start_ms": None,
                     "end_ms": None,
                     "media_key": None,
+                    "view_of": None,
                     "language": None,
                     "score": 0.9,
                 }

@@ -31,6 +31,7 @@ from ..config import (
     get_config,
 )
 from ..engine.db.oracle import OracleLiteralStr
+from ..engine.operation_metadata import batch_is_terminal, has_all_children
 from ..engine.permit_wait import excluding_permit_wait
 from ..engine.schema import fq_table_explicit as fq_table
 from ..metrics import OperationOutcome, get_metrics_collector
@@ -1013,6 +1014,10 @@ class WorkerPoller:
                 serialization_key,
                 max_peers,
             )
+            # Fold only up to the first peer waiting out a retry or deferral: taking the
+            # ready ones behind it would store their turns before its own (#7449).
+            first_waiting = next((i for i, p in enumerate(peer_rows) if not p["ready"]), len(peer_rows))
+            peer_rows = peer_rows[:first_waiting]
             if not peer_rows:
                 return []
 
@@ -1103,7 +1108,19 @@ class WorkerPoller:
 
     async def _schedule_retry_all(self, task: ClaimedTask, retry_at, reason: str) -> None:
         for operation_id in task.all_operation_ids:
-            await self._schedule_retry(operation_id, retry_at, reason, task.schema)
+            await self._schedule_retry(
+                operation_id,
+                retry_at,
+                reason,
+                task.schema,
+                expected_claimed_at=self._expected_claim_for_task(task, operation_id),
+            )
+
+    @staticmethod
+    def _expected_claim_for_task(task: ClaimedTask, operation_id: str) -> datetime | None:
+        if operation_id in task.member_claimed_at:
+            return task.member_claimed_at[operation_id]
+        return task.claimed_at if operation_id == task.operation_id else None
 
     async def _mark_completed(self, operation_id: str, schema: str | None):
         """Mark a processing task as completed, then propagate to parent if needed."""
@@ -1185,7 +1202,7 @@ class WorkerPoller:
             # is left alone: the operator cancelled the whole batch, and a child
             # that finished afterwards must not flip it back to completed/failed.
             parent_row = await conn.fetchrow(
-                f"SELECT operation_id FROM {table} WHERE operation_id = $1 AND bank_id = $2 "
+                f"SELECT operation_id, result_metadata FROM {table} WHERE operation_id = $1 AND bank_id = $2 "
                 f"AND status <> 'cancelled' FOR UPDATE",
                 uuid.UUID(parent_operation_id),
                 lit_bank_id,
@@ -1210,7 +1227,7 @@ class WorkerPoller:
             # 'cancelled' counts as done (issue #4131): an operator can cancel an
             # individual child, and leaving it out of this set strands the parent in
             # 'processing' forever. Mirrors MemoryEngine._maybe_update_parent_operation.
-            if not siblings or not all(s["status"] in ("completed", "failed", "cancelled") for s in siblings):
+            if not batch_is_terminal(siblings, parent_row.get("result_metadata")):
                 return
 
             parent_status = await _finalize_parent_from_siblings(conn, table, uuid.UUID(parent_operation_id), siblings)
@@ -1221,15 +1238,36 @@ class WorkerPoller:
             # the next run or via monitoring.
             logger.error(f"Failed to update parent operation for child {child_operation_id}: {e}")
 
-    async def _schedule_retry(self, operation_id: str, retry_at: "Any", error_message: str, schema: str | None):
-        """Reset task to pending with a future retry timestamp.
+    async def _schedule_retry(
+        self,
+        operation_id: str,
+        retry_at: "Any",
+        error_message: str,
+        schema: str | None,
+        *,
+        expected_claimed_at: datetime | None = None,
+    ):
+        """Reset a still-claimed processing task to pending with a future retry timestamp.
 
-        Guarded against 'cancelled' (issue #4131) — this is the write that would
-        actually resurrect cancelled work: without the guard a task that fails
-        after being cancelled goes back to 'pending' and gets re-claimed.
+        Guarded to the active 'processing' attempt (status, worker_id, claimed_at):
+        a late retry from a cancelled or superseded attempt must never reopen
+        completed/cancelled/failed work or overwrite a row reclaimed by another attempt.
         """
         table = fq_table("async_operations", schema)
         error_message = error_message[:5000] if len(error_message) > 5000 else error_message
+        params: list[Any] = [
+            operation_id,
+            retry_at,
+            error_message,
+            # Kept here because completion clears error_message (#4858).
+            json.dumps({"last_retry_error": error_message}),
+            OracleLiteralStr(self._worker_id),
+        ]
+        clauses = ["operation_id = $1", "status = 'processing'", "worker_id = $5"]
+        if expected_claimed_at is not None:
+            params.append(expected_claimed_at)
+            clauses.append(f"claimed_at = ${len(params)}")
+        where_sql = " AND ".join(clauses)
         async with self._backend.acquire() as conn:
             result = await conn.execute(
                 f"""
@@ -1237,16 +1275,12 @@ class WorkerPoller:
                 SET status = 'pending', next_retry_at = $2, worker_id = NULL, claimed_at = NULL,
                     retry_count = retry_count + 1, error_message = $3, updated_at = now(),
                     result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $4::jsonb
-                WHERE operation_id = $1 AND status <> 'cancelled'
+                WHERE {where_sql}
                 """,
-                operation_id,
-                retry_at,
-                error_message,
-                # Kept here because completion clears error_message (#4858).
-                json.dumps({"last_retry_error": error_message}),
+                *params,
             )
         if not _updated_row_count(result):
-            logger.info(f"Task {operation_id} was cancelled or deleted, not scheduling a retry")
+            logger.info(f"Task {operation_id} is no longer processing for this attempt, not scheduling a retry")
             return
         logger.warning(f"Task {operation_id} scheduled for retry at {retry_at}: {error_message}")
 
@@ -1689,7 +1723,7 @@ class WorkerPoller:
                 async with self._backend.acquire() as conn:
                     exists = await conn.fetchval(
                         f"SELECT 1 FROM {banks_table} WHERE bank_id = $1",
-                        info.target_bank_id,
+                        OracleLiteralStr(info.target_bank_id),
                     )
                 if exists is None:
                     await self._write_terminal(
@@ -2342,7 +2376,7 @@ class WorkerPoller:
 
           * children present, all terminal -> completed / failed (mirrors the
             aggregator, inheriting a representative child error on failure),
-          * no children at all -> failed, with an explicit reason so an operator
+          * missing children -> failed, with an explicit reason so an operator
             can see the loss and resubmit the source documents.
 
         Parents with at least one still-live child are left untouched — the
@@ -2368,7 +2402,7 @@ class WorkerPoller:
                         # Re-read under a row lock: skip if the normal aggregation
                         # path (or another worker) already moved it off 'pending'.
                         locked = await conn.fetchrow(
-                            f"SELECT status FROM {table} WHERE operation_id = $1 FOR UPDATE",
+                            f"SELECT status, result_metadata FROM {table} WHERE operation_id = $1 FOR UPDATE",
                             parent_id,
                         )
                         if locked is None or locked["status"] != "pending":
@@ -2388,7 +2422,7 @@ class WorkerPoller:
                         if any(s["status"] not in ("completed", "failed", "cancelled") for s in siblings):
                             continue
 
-                        if not siblings:
+                        if not has_all_children(siblings, locked.get("result_metadata")):
                             await conn.execute(
                                 f"""
                                 UPDATE {table}
@@ -2397,9 +2431,7 @@ class WorkerPoller:
                                 WHERE operation_id = $1
                                 """,
                                 parent_id,
-                                "orphaned batch_retain parent: no child sub-batches were "
-                                "persisted (worker crashed mid-submission); resubmit the "
-                                "source documents",
+                                "orphaned batch_retain parent: missing child sub-batches; resubmit the source documents",
                             )
                         else:
                             await _finalize_parent_from_siblings(conn, table, parent_id, siblings)

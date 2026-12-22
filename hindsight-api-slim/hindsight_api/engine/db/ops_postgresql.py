@@ -20,6 +20,7 @@ from .ops import (
     bank_serialization_sql,
     key_serialization_sql,
     memory_unit_columns,
+    sibling_table,
 )
 from .result import ResultRow
 
@@ -104,6 +105,37 @@ def pg_search_vector_expr(
     if config.text_search_extension == "native" and native_inline:
         return f"to_tsvector('{config.text_search_extension_native_language}'::regconfig, {combined})"
     return None
+
+
+def _prunable_receipt_sql(table: str) -> str:
+    """Retain children still needed for rollup and receipts of unconfirmed session saves."""
+    sessions_table = sibling_table(table, "sessions")
+    return f"""(
+                  candidate_operation.status = 'cancelled'
+                  OR NOT EXISTS (
+                      SELECT 1
+                      FROM {table} parent
+                      WHERE parent.operation_id = CASE
+                          WHEN candidate_operation.result_metadata->>'parent_operation_id'
+                              ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
+                          THEN (candidate_operation.result_metadata->>'parent_operation_id')::uuid
+                          ELSE NULL
+                      END
+                        AND parent.bank_id = candidate_operation.bank_id
+                  )
+              )
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM {sessions_table} s
+                  WHERE s.bank_id = candidate_operation.bank_id
+                    AND s.save_plan IS NOT NULL
+                    AND (
+                        LOWER(s.save_plan->>'operation_id') = candidate_operation.operation_id::text
+                        OR LOWER(s.save_plan->>'operation_id') = LOWER(
+                            candidate_operation.result_metadata->>'parent_operation_id'
+                        )
+                    )
+              )"""
 
 
 class PostgreSQLOps(DataAccessOps):
@@ -1271,8 +1303,16 @@ class PostgreSQLOps(DataAccessOps):
         # for the rows that survive its LIMIT (issue #7314). `candidates` used to
         # carry text/context/tags/source_memory_ids and was read twice, so
         # PostgreSQL materialized it: thousands of wide rows that spilled to temp
-        # files under the default 4MB work_mem on most calls. Now it is read once
-        # (by `scored`), so it is inlined, and only the top $2 ids are joined back.
+        # files under the default 4MB work_mem on most calls. Now it carries only
+        # id and source_memory_ids, and only the top $2 ids are joined back.
+        #
+        # Keep `candidates` MATERIALIZED (issue #7542). Read once, PostgreSQL
+        # inlines it into `scored`, plans the per-source probe and the scoring
+        # join as one tree, and underestimates the join's outer side ~40x; at the
+        # default random_page_cost = 4 it then picks the nested loop over
+        # connected_sources from #3510 again: 1.2-4s and tens of millions of
+        # rejected rows where the materialized CTE takes ~30-110ms with a hash
+        # join, same rows. The narrow CTE does not spill.
         # Ranking ties break on id, so the same rows make the cut on every plan.
         all_rows = await conn.fetch(
             f"""
@@ -1314,7 +1354,7 @@ class PostgreSQLOps(DataAccessOps):
                     OFFSET 0
                 ) o
             ),
-            candidates AS (
+            candidates AS MATERIALIZED (
                 SELECT mu.id, mu.source_memory_ids
                 FROM {mu_table} mu
                 JOIN candidate_ids ci ON ci.id = mu.id
@@ -1618,20 +1658,7 @@ class PostgreSQLOps(DataAccessOps):
             FROM {table} candidate_operation
             WHERE candidate_operation.status IN ('completed', 'failed', 'cancelled')
               AND candidate_operation.updated_at < $1
-              AND (
-                  candidate_operation.status = 'cancelled'
-                  OR NOT EXISTS (
-                      SELECT 1
-                      FROM {table} parent
-                      WHERE parent.operation_id = CASE
-                          WHEN candidate_operation.result_metadata->>'parent_operation_id'
-                              ~* '^[0-9a-f]{{8}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{4}}-[0-9a-f]{{12}}$'
-                          THEN (candidate_operation.result_metadata->>'parent_operation_id')::uuid
-                          ELSE NULL
-                      END
-                        AND parent.bank_id = candidate_operation.bank_id
-                  )
-              )
+              AND {_prunable_receipt_sql(table)}
             ORDER BY candidate_operation.updated_at, candidate_operation.operation_id
             LIMIT $2
             FOR UPDATE OF candidate_operation SKIP LOCKED
@@ -2121,14 +2148,14 @@ class PostgreSQLOps(DataAccessOps):
             return []
         return await conn.fetch(
             f"""
-            SELECT operation_id, task_payload, retry_count
+            SELECT operation_id, task_payload, retry_count,
+                   CASE WHEN next_retry_at IS NULL OR next_retry_at <= NOW() THEN 1 ELSE 0 END AS ready
             FROM {table}
             WHERE status = 'pending'
               AND task_payload IS NOT NULL
               AND operation_type = 'retain'
               AND bank_id = $1
               AND serialization_key = $2
-              AND (next_retry_at IS NULL OR next_retry_at <= NOW())
             ORDER BY created_at, operation_id
             LIMIT $3
             FOR UPDATE SKIP LOCKED

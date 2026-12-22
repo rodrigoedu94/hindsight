@@ -15,7 +15,7 @@ on the list fusion actually receives.
 import asyncio
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -74,7 +74,7 @@ async def _run_recall(
     engine._config_resolver = _ConfigResolver()
     engine._search_semaphore = asyncio.Semaphore(1)
     engine._initialized = True
-    engine._read_backend = object()
+    engine._read_backend = engine._backend = MagicMock()
     engine.embeddings = object()
     engine.query_analyzer = object()
     engine._cross_encoder_reranker = _Reranker()

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "hindsight-api-slim"
-version = "1.3.2"
+version = "1.4.0"
 description = "Hindsight: Agent Memory That Learns"
 license = "MIT"
 readme = "README.md"
@@ -75,6 +75,7 @@ dependencies = [
     "regex>=2026.9.3",
     "google-genai>=1.72.0",
     "google-auth>=2.0.0",
+    "azure-identity>=1.19.0",  # Entra ID sign-in to Azure OpenAI / Foundry (#7609)
     "anthropic>=0.99.0",
     "typer>=0.9.0",
     "cohere>=5.0.0",
@@ -217,7 +218,7 @@ log_cli_format = "%(asctime)s - %(levelname)s - %(name)s - %(message)s"
 log_cli_date_format = "%Y-%m-%d %H:%M:%S"
 addopts = "--timeout 300 -n 8 --dist loadgroup --durations=10 -v"
 markers = [
-    "oracle: Oracle 23ai integration tests (require ORACLE_TEST_DSN env var)",
+    "oracle: Live Oracle Autonomous tests through the isolated ATP runner only",
     "hs_llm_mat: LLM minimum acceptance tests — run in CI matrix across multiple providers",
     "hs_llm_core: Core pipeline tests that need a real LLM but only one provider",
     "integration: Live external-API integration tests (require provider credentials; skipped without)",

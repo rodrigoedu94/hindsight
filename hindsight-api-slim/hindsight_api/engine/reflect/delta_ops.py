@@ -172,7 +172,11 @@ class RemoveBlockOp(_OpBase):
 
 
 class AddSectionOp(_OpBase):
-    """Add a new section with its blocks, after after_section_id (an existing section's id) or at the end when null."""
+    """Add a new section with its blocks, after after_section_id or at the end when null.
+
+    after_section_id is a section's id, or the heading of a section added earlier in this
+    reply. Sections sent with the same after_section_id keep the order they were sent in.
+    """
 
     # ``new_id``, when omitted, is the heading slugified and disambiguated
     # against the ids already in use.
@@ -379,22 +383,28 @@ def _operations_of(payload: dict[str, Any]) -> Any:
             f"the reply has top-level key(s) {stray} beside operations; every operation "
             "must be one more object inside the operations array, never keys next to it"
         )
-    return payload.get("operations", [])
+    # A reply with no ``operations`` at all is no answer, not a no-op: taking it as
+    # ``[]`` would let the refresh advance its watermark past facts nobody read (#7453).
+    if "operations" not in payload:
+        raise ValueError("delta payload must be an object with an operations array")
+    return payload["operations"]
+
+
+def _normalize_delta_reply(raw: Any, adapter: TypeAdapter[Any]) -> Any:
+    """Revalidate a full delta against the narrower schema on a retraction pass."""
+    if isinstance(raw, RetractionOperationList):
+        return DeltaOperationList(operations=list(raw.operations))
+    if isinstance(raw, DeltaOperationList) and adapter is not _OPERATION_ADAPTER:
+        return [op.model_dump() for op in raw.operations]
+    return raw
 
 
 def parse_delta_operation_list(
     raw: Any, *, operation_adapter: TypeAdapter[Any] = _OPERATION_ADAPTER
 ) -> DeltaOperationList:
     """Parse structured-delta LLM output into a validated operation list."""
-    if isinstance(raw, RetractionOperationList):
-        return DeltaOperationList(operations=list(raw.operations))
+    raw = _normalize_delta_reply(raw, operation_adapter)
     if isinstance(raw, DeltaOperationList):
-        if operation_adapter is not _OPERATION_ADAPTER:
-            return DeltaOperationList(
-                operations=_validate_operations_list(
-                    [op.model_dump() for op in raw.operations], adapter=operation_adapter
-                )
-            )
         return raw
     if isinstance(raw, dict):
         return DeltaOperationList(operations=_validate_operations_list(_operations_of(raw), adapter=operation_adapter))
@@ -410,7 +420,9 @@ def parse_delta_operation_list(
 
     text = (raw or "").strip()
     if not text:
-        return DeltaOperationList()
+        # A blank reply decided nothing. Only an explicit ``{"operations": []}`` is a
+        # no-op; refusing this sends it to the fallback model and the re-ask (#7453).
+        raise ValueError("the reply is empty; send an object with an operations array")
 
     candidates: list[str] = [text]
     extracted = _extract_balanced_json_object(text)
@@ -612,10 +624,10 @@ async def request_delta_operations(
     # On a fallback chain, a reply this would refuse goes to the next member first
     # (#7313); only when every member's reply is refused does the re-ask below run.
     call_kwargs["accept_reply"] = (
-        lambda result: _refusal(result.content, document, scope, operation_adapter=op_adapter) is None
+        lambda result: _refusal(result.content, document, operation_adapter=op_adapter) is None
     )
     first = await _call_resampling_a_runaway(llm, messages, scope, **call_kwargs)
-    correction = _refusal(first.content, document, scope, log=True, operation_adapter=op_adapter)
+    correction = _refusal(first.content, document, scope, operation_adapter=op_adapter)
     if correction is None:
         return parse_delta_operation_list(first.content, operation_adapter=op_adapter)
     second = await _call_resampling_a_runaway(
@@ -627,9 +639,8 @@ async def request_delta_operations(
 def _refusal(
     content: str | None,
     document: StructuredDocument | None,
-    scope: str,
+    scope: str | None = None,
     *,
-    log: bool = False,
     operation_adapter: TypeAdapter[Any] = _OPERATION_ADAPTER,
 ) -> str | None:
     """The correction to send back for a reply that cannot be used, or ``None`` if it can.
@@ -638,6 +649,7 @@ def _refusal(
     operation names a section or block the document does not have (see
     ``request_delta_operations``).
     """
+    log = scope is not None
     try:
         op_list = parse_delta_operation_list(content, operation_adapter=operation_adapter)
     except (ValueError, TypeError) as exc:  # DeltaOperationsInvalidError and JSON errors are ValueErrors
@@ -718,6 +730,29 @@ def _is_orphan_table_rows(text: str) -> bool:
     return _all_table_rows(text) and not any(_TABLE_SEPARATOR_RX.match(line) for line in text.splitlines())
 
 
+def _insert_after_descendants(
+    sections: list[Section], index: int, new_section: Section, parents: dict[str, str]
+) -> None:
+    anchor = sections[index].id
+    subtree = {anchor}
+    index += 1
+    while index < len(sections) and parents.get(sections[index].id) in subtree:
+        subtree.add(sections[index].id)
+        index += 1
+    sections.insert(index, new_section)
+    parents[new_section.id] = anchor
+
+
+def _remove_section_anchor(parents: dict[str, str], removed: str) -> None:
+    parent = parents.pop(removed, None)
+    children = [child for child, anchor in parents.items() if anchor == removed]
+    for child in children:
+        if parent is None:
+            del parents[child]
+        else:
+            parents[child] = parent
+
+
 def apply_operations(
     doc: StructuredDocument,
     operations: list[Operation],
@@ -739,6 +774,7 @@ def apply_operations(
     # the collision-safe id assigned below. Remember headings created earlier
     # in this batch so a chain of add_section operations can target them.
     added_section_ids: dict[str, str] = {}
+    added_section_parents: dict[str, str] = {}
 
     def skip(op: Operation, reason: str) -> None:
         entry = _op_summary(op)
@@ -878,7 +914,7 @@ def apply_operations(
                 if idx is None:
                     skip(op, f"unknown after_section_id: {op.after_section_id}")
                     continue
-                new_doc.sections.insert(idx + 1, new_section)
+                _insert_after_descendants(new_doc.sections, idx, new_section, added_section_parents)
             entry = _op_summary(op)
             entry["assigned_id"] = section_id
             applied.append(entry)
@@ -893,6 +929,7 @@ def apply_operations(
                 skip(op, f"unknown section_id: {op.section_id}")
                 continue
             new_doc.sections.pop(idx)
+            _remove_section_anchor(added_section_parents, op.section_id)
             applied.append(_op_summary(op))
             continue
 

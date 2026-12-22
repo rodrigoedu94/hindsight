@@ -42,6 +42,7 @@ async def test_a_chunkless_document_sends_an_empty_body_part_ahead_of_its_facts(
     monkeypatch.setattr(orchestrator, "_streaming_session_retain", facts_part)
 
     await importer._write_documents_to_store(
+        backend=MagicMock(),
         store=store,
         entity_resolver=None,
         config=None,

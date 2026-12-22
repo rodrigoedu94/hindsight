@@ -20,7 +20,7 @@ user, the fallback may silently miss runtime grantees. For complete discovery, g
 the migration user read access to ``DBA_TAB_PRIVS`` or run as the schema owner.
 """
 
-GRANT_KB_TABLES_PLSQL = """
+_GRANT_TABLES_PLSQL = """
 DECLARE
   l_rc SYS_REFCURSOR;
   l_grantee VARCHAR2(128);
@@ -50,11 +50,7 @@ BEGIN
     FOR t IN (
       SELECT column_value AS tbl
       FROM TABLE(SYS.ODCIVARCHAR2LIST(
-        'KB_DOCUMENTS',
-        'KB_PASSAGES',
-        'KB_PASSAGE_VECTORS',
-        'KB_STAGED_PASSAGES',
-        'KB_STAGED_PASSAGE_VECTORS'
+        {tables}
       ))
     ) LOOP
       BEGIN
@@ -79,6 +75,11 @@ EXCEPTION
     RAISE;
 END;
 """
+
+GRANT_KB_TABLES_PLSQL = _GRANT_TABLES_PLSQL.format(
+    tables="'KB_DOCUMENTS', 'KB_PASSAGES', 'KB_PASSAGE_VECTORS', 'KB_STAGED_PASSAGES', 'KB_STAGED_PASSAGE_VECTORS'"
+)
+GRANT_SESSION_TABLES_PLSQL = _GRANT_TABLES_PLSQL.format(tables="'SESSIONS', 'SESSION_TURNS', 'SESSION_MOMENTS'")
 
 GRANT_PROPERTY_GRAPH_PLSQL = """
 DECLARE

@@ -3,8 +3,10 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { buildPageTools } from "./page-tools";
+import { z } from "zod";
+import { buildLiveTools, buildPageTools } from "./page-tools";
 import { DEFAULT_REFLECT_TOOL_TIMEOUT_MS } from "./config";
+import { THOUGHT_QUERY } from "./session-sync";
 import type { HindsightClient } from "./hindsight";
 
 /** Minimal stub of the HindsightClient surface the tools call — no SDK, no network. */
@@ -155,9 +157,8 @@ describe("buildPageTools", () => {
           name: "Uploader guide",
           source_query: "How do uploads recover from failures?",
           snippet: "Uploads retry with backoff…",
-          score: 0.031,
         },
-        { id: "p2", name: "Auth notes", snippet: "Tokens rotate daily.", score: 0.012 },
+        { id: "p2", name: "Auth notes", snippet: "Tokens rotate daily." },
       ]),
     });
     const tools = buildPageTools(client, "repo-a");
@@ -186,7 +187,9 @@ describe("buildPageTools", () => {
 
   it("hindsight_search_pages adds toolGuideExtra after the crediting note (#4791)", async () => {
     const extra = "Memory is a past record: verify it against the code first.";
-    const client = stubClient({ searchPages: vi.fn(async () => []) });
+    const client = stubClient({
+      searchPages: vi.fn(async () => [{ id: "p1", name: "Notes", snippet: "…" }]),
+    });
     const tool = findTool(
       buildPageTools(client, "repo-a", { toolGuideExtra: extra }),
       "hindsight_search_pages"
@@ -198,6 +201,20 @@ describe("buildPageTools", () => {
     expect(crediting).not.toContain(extra);
     expect(tool.description).toContain("From Hindsight memory");
     expect(tool.description.endsWith(extra)).toBe(true);
+  });
+
+  it("hindsight_search_pages says plainly when no page is relevant", async () => {
+    const client = stubClient({ searchPages: vi.fn(async () => []) });
+    const tool = findTool(buildPageTools(client, "repo-a"), "hindsight_search_pages");
+    const result = await tool.handler({ query: "x" });
+    expect(result.isError).toBeFalsy();
+    const payload = JSON.parse(result.content[0].text);
+    expect(payload.pages).toEqual([]);
+    expect(payload.message).toContain("No relevant page");
+    // Nothing to credit: no crediting rule rides an empty result.
+    expect(payload.crediting).toBeUndefined();
+    // The description matches: an empty list is an answer, not a broken search (#5721).
+    expect(tool.description).toContain("an empty list means no page covers it");
   });
 
   it("hindsight_search_pages returns isError:true when the server search throws", async () => {
@@ -237,11 +254,24 @@ describe("buildPageTools", () => {
     const tool = findTool(buildPageTools(client, "repo-a"), "hindsight_reflect");
     const result = await tool.handler({ query: "why is X 3?" });
     expect(result.isError).toBeFalsy();
-    expect(client.reflect).toHaveBeenCalledWith("why is X 3?", {
+    expect(client.reflect).toHaveBeenCalledWith(`why is X 3?\n\nAlso: ${THOUGHT_QUERY}`, {
       budget: "high",
       timeoutMs: DEFAULT_REFLECT_TOOL_TIMEOUT_MS,
     });
     expect(JSON.parse(result.content[0].text)).toBe("the decided rule is X=3");
+  });
+
+  // sde-bench, 2026-12-18: the server's prompt lost its code-is-state rule, and an agent checking a
+  // thought got the current buggy code back as the decision. The agent's question carries it now.
+  it("hindsight_reflect asks for decisions, never the current code, after the agent's question", async () => {
+    const client = stubClient({ reflect: vi.fn(async () => "answer") });
+    await findTool(buildPageTools(client, "repo-a"), "hindsight_reflect").handler({
+      query: "what was decided about rounding?",
+    });
+    const sent = (client.reflect as unknown as ReturnType<typeof vi.fn>).mock.calls[0][0] as string;
+    expect(sent.startsWith("what was decided about rounding?\n\nAlso: ")).toBe(true);
+    expect(sent).toContain("what the code does");
+    expect(sent).toContain("is a state, never a decision");
   });
 
   // #3590: the handler used to pass NO timeout, so the client fell back to a hardcoded 120s and
@@ -253,7 +283,10 @@ describe("buildPageTools", () => {
       "hindsight_reflect"
     );
     await tool.handler({ query: "why?" });
-    expect(client.reflect).toHaveBeenCalledWith("why?", { budget: "mid", timeoutMs: 660_000 });
+    expect(client.reflect).toHaveBeenCalledWith(`why?\n\nAlso: ${THOUGHT_QUERY}`, {
+      budget: "mid",
+      timeoutMs: 660_000,
+    });
   });
 
   it("hindsight_reflect never leaves the timeout unset (the client default would abort at 120s)", async () => {
@@ -518,5 +551,78 @@ describe("writeTools: false (#6487)", () => {
     } finally {
       vi.unstubAllEnvs();
     }
+  });
+});
+
+describe("opt-in reflect sources and ingest entities (#7270, #7271)", () => {
+  const SOURCES = { answer: "A", sources: [{ id: "m1", document_id: "notes", text: "t" }] };
+
+  it("hindsight_reflect returns the answer alone unless reflectIncludeSources is on", async () => {
+    const client = stubClient({
+      reflect: vi.fn(async () => "A"),
+      reflectWithSources: vi.fn(async () => SOURCES),
+    });
+    const off = await findTool(buildPageTools(client, "r"), "hindsight_reflect").handler({
+      query: "q",
+    });
+    expect(JSON.parse(off.content[0].text)).toBe("A");
+    for (const tools of [buildPageTools(client, "r"), buildLiveTools(client)])
+      expect(findTool(tools, "hindsight_reflect").description).not.toContain("sources");
+    for (const tools of [
+      buildPageTools(client, "r", { reflectIncludeSources: true }),
+      buildLiveTools(client, { reflectIncludeSources: true }),
+    ])
+      expect(findTool(tools, "hindsight_reflect").description).toContain("{answer, sources}");
+    const liveOff = await findTool(buildLiveTools(client), "hindsight_reflect").handler({
+      query: "q",
+    });
+    expect(JSON.parse(liveOff.content[0].text)).toEqual({ answer: "A" });
+    expect(client.reflectWithSources).not.toHaveBeenCalled();
+
+    const on = await findTool(
+      buildPageTools(client, "r", { reflectIncludeSources: true }),
+      "hindsight_reflect"
+    ).handler({ query: "q" });
+    expect(JSON.parse(on.content[0].text)).toEqual(SOURCES);
+    const liveOn = await findTool(
+      buildLiveTools(client, { reflectIncludeSources: true }),
+      "hindsight_reflect"
+    ).handler({ query: "q" });
+    expect(JSON.parse(liveOn.content[0].text)).toEqual(SOURCES);
+    // Sources on must ask the same question as sources off, coding rules included.
+    const offQuery = vi.mocked(client.reflect).mock.calls.at(-1)?.[0];
+    expect(offQuery).toMatch(/^q\n/);
+    expect(client.reflectWithSources).toHaveBeenLastCalledWith(offQuery, {
+      budget: "high",
+      timeoutMs: DEFAULT_REFLECT_TOOL_TIMEOUT_MS,
+      observationsOnly: true,
+    });
+  });
+
+  it("hindsight_ingest_document passes entities through, and keeps them optional", async () => {
+    const client = stubClient();
+    const tool = findTool(buildPageTools(client, "r"), "hindsight_ingest_document");
+    expect((tool.inputSchema.entities as z.ZodType).isOptional()).toBe(true);
+    const entities = [{ text: "build-server", type: "HOST" }, { text: "deploy" }];
+    await tool.handler({ title: "T", content: "c", entities });
+    expect(client.retain).toHaveBeenLastCalledWith(
+      "c",
+      "ingested document",
+      "t",
+      ["source:upload"],
+      "document",
+      {
+        entities,
+      }
+    );
+    await tool.handler({ title: "T", content: "c", entities: [] });
+    expect(client.retain).toHaveBeenLastCalledWith(
+      "c",
+      "ingested document",
+      "t",
+      ["source:upload"],
+      "document",
+      {}
+    );
   });
 });

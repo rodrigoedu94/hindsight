@@ -370,6 +370,26 @@ def _is_uuid_column(col: str) -> bool:
     return col in _UUID_COL_EXACT or any(col.endswith(s) for s in _UUID_COL_SUFFIXES)
 
 
+def _decode_oracle_raw(col: str, val: bytes) -> bytes | _uuid_mod.UUID:
+    if len(val) == 16 and _is_uuid_column(col):
+        return _uuid_mod.UUID(bytes=val)
+    return val
+
+
+def _decode_oracle_value(col: str, val: Any) -> Any:
+    """The thin driver reads an empty, non-null chunk CLOB as None."""
+    if val is None:
+        return "" if col == "chunk_text" else None
+    if isinstance(val, bytes):
+        return _decode_oracle_raw(col, val)
+    if isinstance(val, str) and col in _JSON_COL_NAMES:
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val
+    return ensure_utc_datetime(val)
+
+
 def _convert_row_from_oracle(columns: list[str], row: tuple) -> tuple:
     """Convert Oracle result row values back to Python-friendly types.
 
@@ -377,22 +397,7 @@ def _convert_row_from_oracle(columns: list[str], row: tuple) -> tuple:
     representation into Python objects so that Pydantic models and engine code
     receive the same types as asyncpg provides for PG jsonb columns.
     """
-    result = []
-    for i, val in enumerate(row):
-        col = columns[i] if i < len(columns) else ""
-        if isinstance(val, bytes) and len(val) == 16:
-            if _is_uuid_column(col):
-                try:
-                    val = _uuid_mod.UUID(bytes=val)
-                except Exception:
-                    pass
-        elif isinstance(val, str) and col in _JSON_COL_NAMES:
-            try:
-                val = json.loads(val)
-            except (json.JSONDecodeError, TypeError):
-                pass
-        result.append(ensure_utc_datetime(val))
-    return tuple(result)
+    return tuple(_decode_oracle_value(columns[i] if i < len(columns) else "", val) for i, val in enumerate(row))
 
 
 # ---------------------------------------------------------------------------
@@ -688,6 +693,11 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     #   → JSON_MERGEPATCH(COALESCE(col, TO_CLOB('[]')), :N RETURNING CLOB)
     query = _COALESCE_MERGE_RE.sub(_rewrite_coalesce_merge, query)
 
+    # A JSON bind as a CASE branch: CASE WHEN ... THEN :N::jsonb ELSE col END → THEN TO_CLOB(:N).
+    # Oracle types a CASE from its first branch; the async driver binds the text as CHAR even with
+    # a CLOB input size, and the CLOB column in the ELSE branch is then refused (ORA-00932, #7718).
+    query = re.sub(r"\bTHEN\s+(:\w+)::jsonb\b", r"THEN TO_CLOB(\1)", query, flags=re.IGNORECASE)
+
     # JSONB text extract + boolean cast + comparison (must run BEFORE cast strip)
     query = _JSON_BOOL_RE.sub(_rewrite_json_bool, query)
 
@@ -902,7 +912,11 @@ def _resolve_drcp_cclass(dsn: str, query_params: dict[str, list[str]]) -> str | 
     if not _is_drcp_dsn(dsn):
         return None
     explicit = query_params.get("cclass", [""])[0].strip()
-    return explicit or os.environ.get("HINDSIGHT_API_ORACLE_DRCP_CCLASS", "HINDSIGHT").strip() or None
+    if explicit:
+        return explicit
+    from ...config import oracle_drcp_cclass_from_env
+
+    return oracle_drcp_cclass_from_env()
 
 
 def _is_drcp_dsn(dsn: str) -> bool:
@@ -1594,28 +1608,36 @@ class OracleConnection(DatabaseConnection):
             exc.offset = getattr(err, "offset", None)
             raise exc
 
-    async def _execute_ignore_dup_lob_row(self, cursor: Any, query: str, params: dict[str, Any]) -> None:
+    async def _execute_lob_row(self, cursor: Any, query: str, params: dict[str, Any], *, ignore_dup: bool) -> None:
         await self._bind_large_values_as_lobs(params)
         self._apply_clob_input_sizes(cursor, query, params)
-        await execute_ignoring_dup(cursor, query, params)
+        if ignore_dup:
+            await execute_ignoring_dup(cursor, query, params)
+        else:
+            await cursor.execute(query, params)
 
-    async def _executemany_ignore_dup(self, cursor: Any, query: str, converted_dicts: list[dict[str, Any]]) -> None:
-        async def _flush_batch(batch_rows: list[dict[str, Any]]) -> None:
-            if not batch_rows:
+    async def _executemany_with_lobs(
+        self, cursor: Any, query: str, rows: list[dict[str, Any]], *, ignore_dup: bool
+    ) -> None:
+        # Both SELECT and VALUES expressions can reject a LONG bind (ORA-01461).
+        # Split only at temporary LOBs so ordinary rows stay batched in input order.
+        async def flush(batch: list[dict[str, Any]]) -> None:
+            if not batch:
                 return
-            self._set_batch_clob_inputsizes(cursor, batch_rows, query)
-            await cursor.executemany(query, batch_rows, batcherrors=True)
-            self._raise_unexpected_batch_errors(cursor, query, True)
-
-        pending_batch: list[dict[str, Any]] = []
-        for params in converted_dicts:
-            if any(_needs_blob_bind(v) or _needs_clob_lob(v) for v in params.values()):
-                await _flush_batch(pending_batch)
-                pending_batch.clear()
-                await self._execute_ignore_dup_lob_row(cursor, query, params)
+            self._set_batch_clob_inputsizes(cursor, batch, query)
+            if ignore_dup:
+                await cursor.executemany(query, batch, batcherrors=True)
+                self._raise_unexpected_batch_errors(cursor, query, True)
             else:
-                pending_batch.append(params)
-        await _flush_batch(pending_batch)
+                await cursor.executemany(query, batch)
+
+        start = 0
+        for i, params in enumerate(rows):
+            if any(_needs_blob_bind(v) or _needs_clob_lob(v) for v in params.values()):
+                await flush(rows[start:i])
+                await self._execute_lob_row(cursor, query, params, ignore_dup=ignore_dup)
+                start = i + 1
+        await flush(rows[start:])
 
     async def executemany(self, query: str, args: list[tuple[Any, ...]], *, timeout: float | None = None) -> None:
         if getattr(self, "_closed_on_cancel", False):
@@ -1631,12 +1653,8 @@ class OracleConnection(DatabaseConnection):
         cursor = self._conn.cursor()
         try:
             async with self._call_scope(timeout):
-                if ignore_dup:
-                    await self._executemany_ignore_dup(cursor, query, converted_dicts)
-                    return
-                self._set_batch_clob_inputsizes(cursor, converted_dicts, query)
                 try:
-                    await cursor.executemany(query, converted_dicts)
+                    await self._executemany_with_lobs(cursor, query, converted_dicts, ignore_dup=ignore_dup)
                 except Exception as e:
                     logger.error("Oracle executemany failed. Query: %s\nError: %s", query[:500], e)
                     raise

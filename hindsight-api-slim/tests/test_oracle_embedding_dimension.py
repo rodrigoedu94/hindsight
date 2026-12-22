@@ -410,7 +410,8 @@ def test_missing_table_is_skipped():
 @pytest.fixture()
 def oracle_cursor(oracle_db_url):
     """A live cursor on the test schema plus a scratch table name, dropped afterwards."""
-    oracledb = pytest.importorskip("oracledb")
+    import oracledb
+
     conn = oracledb.connect(**_oracle_connect_params(oracle_db_url))
     conn.autocommit = True
     cursor = conn.cursor()
@@ -522,8 +523,9 @@ def test_live_resize_preserves_a_custom_index_distance_and_accuracy(oracle_curso
         f"CREATE VECTOR INDEX {table}_IVF ON {table} (embedding) ORGANIZATION NEIGHBOR PARTITIONS "
         "DISTANCE EUCLIDEAN WITH TARGET ACCURACY 80"
     )
-    if _vector_index_params(cursor, table).get(f"{table}_IVF") is None:
-        pytest.skip("no vector-index catalog is readable from this account")
+    assert _vector_index_params(cursor, table).get(f"{table}_IVF") is not None, (
+        "no vector-index catalog (ALL_VECTOR_INDEXES or V$VECTOR_INDEX) is readable from this account"
+    )
 
     _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
 

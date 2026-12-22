@@ -16,6 +16,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
+from ...db_utils import text_param
 from ...search.tags import TagClause, TagGroup, build_tag_groups_where_clause
 from ..base import NameCount, StatsSummaryAggregates, SummaryMemory
 
@@ -146,8 +147,8 @@ async def document_memory_counts(
         WHERE bank_id = $1 AND document_id = ANY($2::text[])
         GROUP BY document_id
         """,
-        bank_id,
-        list(document_ids),
+        text_param(conn, bank_id),
+        [text_param(conn, doc_id) for doc_id in document_ids],
     )
     return {row["document_id"]: row["unit_count"] for row in rows}
 

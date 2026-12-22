@@ -73,6 +73,7 @@ from typing import TYPE_CHECKING, Any
 from ..config import ConfigLike, get_config
 from ..models import RequestContext
 from ..schema_context import _current_schema
+from . import retention
 from .db_utils import acquire_with_retry
 from .memories.ora.maintenance_discovery import (
     discover_oracle_mm_refresh_rows,
@@ -96,31 +97,9 @@ _STOP_GRACE_SECONDS = 5.0
 # cancellation (a call that does not yield, a cleanup that catches CancelledError) is
 # left behind after this rather than waited on.
 _STOP_CANCEL_GRACE_SECONDS = 5.0
-# ── retention sweep pacing ────────────────────────────────────────────────────
-# Retention used to issue one unbounded `DELETE FROM <table> WHERE started_at <
-# cutoff` per schema. On a table with a real backlog that is a single statement
-# holding row locks for minutes while it reads the whole expired range — and the
-# maintenance loop runs in every API/worker process with no leader election, so
-# every pod issued it at the same hourly boundary. Observed as two concurrent
-# 330s+ deletes pinned on IO.DataFileRead, blocking each other on row locks,
-# saturating RDS I/O and tripling recall latency.
-#
-# The fix is to design the collision out rather than elect one sweeper: each chunk
-# claims its rows with FOR UPDATE SKIP LOCKED, so concurrent sweepers take
-# *disjoint* chunks instead of waiting on each other, and the total work stays the
-# number of expired rows however many pods join in. Chunks are short, index-driven
-# transactions with a pause between them, so no statement holds locks for long and
-# the deletes never monopolise disk I/O.
-_RETENTION_BATCH_SIZE = 2000
-# Ceiling on chunks per table per schema per run: a backstop against looping
-# forever on a table that is filling faster than it drains. A full run therefore
-# removes at most 2M rows per schema, and the next sweep (whose cadence is
-# HINDSIGHT_API_RETENTION_SWEEP_INTERVAL_SECONDS, default hourly) continues.
-_RETENTION_MAX_BATCHES = 1000
-# Breather between chunks. Paces one process at ~8k rows/s worst case; several
-# pods sweeping at once multiply that, which is still orders of magnitude gentler
-# than the unbounded delete this replaces.
-_RETENTION_BATCH_PAUSE_SECONDS = 0.25
+# The seq bound that reaches every turn of a session (a store's seq is a uint64).
+_EVERY_TURN = 2**63 - 1
+
 # ── attachment sweep ──────────────────────────────────────────────────────────
 # A retain's attachments are stored before the retain runs; one its document
 # still does not reference a day later — the document was never created, or an
@@ -207,6 +186,7 @@ class MaintenanceLoop:
         self._engine = engine
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
+        self._oracle_retention = retention.OracleSessionRetention(engine, self._stop)
         # Monotonic timestamps of the last run per job, keyed by job name.
         self._last_run: dict[str, float] = {}
 
@@ -260,11 +240,8 @@ class MaintenanceLoop:
     def _any_job_enabled() -> bool:
         cfg = get_config()
         mm_refresh_on = cfg.mental_model_refresh_tick_seconds > 0
-        # On Oracle, PG-only retention/reconcile/sweep routines are absent, but
-        # scheduled mental-model refresh (cron + failed-refresh cooldown recovery)
-        # runs directly against Oracle tables.
         if _is_oracle():
-            return mm_refresh_on
+            return mm_refresh_on or retention.OracleSessionRetention.enabled(cfg)
         return mm_refresh_on or MaintenanceLoop._pg_only_job_enabled(cfg)
 
     @staticmethod
@@ -275,7 +252,9 @@ class MaintenanceLoop:
         if cfg.retention_sweep_interval_seconds <= 0:
             return False
         llm_on = cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0
-        return cfg.audit_log_retention_days > 0 or llm_on
+        # Not gated on the server's session_retention_days: a bank can set its own (per-bank config),
+        # so a bank may keep its sessions for a while on a server that keeps them forever.
+        return cfg.audit_log_retention_days > 0 or llm_on or cfg.enable_sessions
 
     @staticmethod
     def _pg_only_job_enabled(cfg: ConfigLike) -> bool:
@@ -347,8 +326,14 @@ class MaintenanceLoop:
     async def _tick(self) -> None:
         cfg = get_config()
         if _is_oracle():
-            # The only job on Oracle: the PG-only routines/tables behind the others are absent there.
             await self._tick_mm_refresh(cfg)
+            if self._oracle_retention.enabled(cfg):
+                await self._run_if_due(
+                    "retention",
+                    cfg.retention_sweep_interval_seconds,
+                    "session retention",
+                    lambda: self._oracle_retention.run(cfg),
+                )
             return
         await self._run_if_due(
             "retention", cfg.retention_sweep_interval_seconds, "retention", lambda: self._run_retention(cfg)
@@ -389,12 +374,18 @@ class MaintenanceLoop:
             await self._purge_expired("audit_log", "started_at", cfg.audit_log_retention_days)
         if cfg.llm_trace_enabled and cfg.llm_trace_retention_days > 0:
             await self._purge_expired("llm_requests", "started_at", cfg.llm_trace_retention_days)
+        # Only while sessions are on: with them off the tables are empty, and the sweep stays as it was.
+        if cfg.enable_sessions:
+            await self._purge_expired_sessions("session_moments", "at", cfg.session_retention_days)
+            await self._purge_expired_sessions("session_turns", "created_at", cfg.session_retention_days)
+            await self._expire_store_turns(cfg.session_retention_days)
 
     async def _purge_expired(self, table: str, ts_col: str, days: int) -> int:
         """Delete rows older than ``days`` from ``table`` across every tenant schema.
 
-        Only for the retention tables (``audit_log``, ``llm_requests``): chunking
-        deletes by primary key assumes the ``id`` column both of them carry.
+        For the retention tables: ``audit_log`` and ``llm_requests`` (chunked by
+        their ``id``), and the sessions' ``session_moments`` and ``session_turns``
+        (keyed by session and ``seq``; see ``retention.SESSION_TABLES``).
         Returns the number of rows deleted by *this* process.
         """
         backend = self._engine._backend
@@ -425,7 +416,129 @@ class MaintenanceLoop:
                 logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
         return total
 
-    async def _purge_table_in_batches(self, table: str, ts_col: str, cutoff: datetime) -> int:
+    async def _purge_expired_sessions(self, table: str, ts_col: str, default_days: int) -> int:
+        """``_purge_expired`` for a session table, by each bank's ``session_retention_days``.
+
+        A bank's own value (per-bank config) wins over the server's ``default_days``; 0 keeps forever.
+        Discovery asks for rows older than ``retention.SESSION_MIN_DISCOVERY_DAYS`` rather than the server's
+        window, so a schema whose banks keep sessions shorter than the server is still found. Per
+        schema found: one read of the banks that set a value, then one bounded purge per distinct
+        window (the banks on the server's value, then each group of banks sharing a value of their own).
+        Returns the number of rows deleted by *this* process.
+        """
+        backend = self._engine._backend
+        try:
+            async with acquire_with_retry(backend, max_retries=1) as conn:
+                rows = await conn.fetch(
+                    f"SELECT * FROM {fq_routine('schemas_with_expired_rows')}($1, $2, $3)",
+                    table,
+                    ts_col,
+                    retention.SESSION_MIN_DISCOVERY_DAYS,
+                )
+        except Exception as e:
+            logger.warning(f"Retention sweep discovery failed for {table}: {e}")
+            return 0
+
+        now = datetime.now(timezone.utc)
+        total = 0
+        for row in rows:
+            schema = row[0]
+            qschema = '"' + schema.replace('"', '""') + '"'
+            try:
+                own = await self._bank_session_retention(schema)
+                deleted = 0
+                for days, banks in retention.session_windows(own, default_days):
+                    deleted += await self._purge_table_in_batches(
+                        f"{qschema}.{table}", ts_col, now - timedelta(days=days), banks=banks
+                    )
+            except Exception as e:
+                logger.warning(f"Retention sweep failed for {schema}.{table}: {e}")
+                continue
+            if deleted:
+                total += deleted
+                logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
+        return total
+
+    async def _bank_session_retention(self, schema: str) -> dict[str, int]:
+        """The banks of ``schema`` that set ``session_retention_days`` in their config, with the value.
+
+        Read straight off ``banks.config`` (either key form: the field name or its env var name), so
+        the sweep needs no request context per bank. The text match only narrows the rows read; the
+        value comes from the parsed config, and one that is not a non-negative integer is ignored
+        (the bank falls back to the server's value, as config resolution does).
+        """
+        async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
+            rows = await conn.fetch(
+                f"SELECT bank_id, config FROM {fq_table_explicit('banks', schema)} "
+                "WHERE config IS NOT NULL AND config::text ILIKE '%session_retention_days%'"
+            )
+            return retention.bank_session_days(conn, rows)
+
+    async def _expire_store_turns(self, days: int) -> None:
+        """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
+        which the SQL above never sees: per bank, one ``TurnStore.expire`` naming each session and
+        the seq its turns may expire up to — ``saved_seq``, or every turn when the session keeps no
+        document — the bound the SQL reads off ``sessions``. The store expires only turns stored
+        before the call, as the SQL deletes only rows there when it runs.
+
+        ponytail: every session of every store-kept bank on each run, as the store has no index by
+        ``at`` to ask; a session idle past the cutoff could be skipped once one sweep has covered it.
+        """
+        from .memories import get_memories
+        from .memories.base import MemoriesExtension
+        from .sessions.turns import store_turn_store
+
+        # A store that keeps no turns leaves them all to the SQL above: skip reading every session.
+        keeps = getattr(type(get_memories()), "session_turn_store", MemoriesExtension.session_turn_store)
+        if keeps is MemoriesExtension.session_turn_store:
+            return
+        engine = self._engine
+        try:
+            tenants = await engine._tenant_extension.list_tenants()
+        except Exception as e:
+            logger.warning(f"Store turn retention tenant discovery failed: {e}")
+            return
+        now = datetime.now(timezone.utc)
+        for schema in sorted({t.schema for t in tenants} | {get_config().database_schema}):
+            # The store derives where a bank's turns live from the schema, as a request sets it.
+            token = _current_schema.set(schema)
+            try:
+                by_bank: dict[str, dict[str, int]] = {}
+                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
+                    rows = await conn.fetch(
+                        "SELECT bank_id, session_id, saved_seq, last_seq, settings "
+                        f"FROM {fq_table_explicit('sessions', schema)} WHERE last_seq > 0"
+                    )
+                    for r in rows:
+                        settings = conn.parse_json(r["settings"]) or {}
+                        # As the SQL reads it: `settings->>'document' = 'false'`.
+                        bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
+                        if bound > 0:
+                            by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
+                own = await self._bank_session_retention(schema) if by_bank else {}
+                expired = 0
+                for bank_id, sessions in by_bank.items():
+                    store = store_turn_store(bank_id)
+                    if store is None:
+                        continue
+                    bank_days = own.get(bank_id, days)
+                    if bank_days <= 0:  # this bank (or the server, for a bank on its value) keeps forever
+                        continue
+                    try:
+                        await store.expire(bank_id, now - timedelta(days=bank_days), sessions)
+                        expired += 1
+                    except Exception as e:
+                        logger.warning(f"Store turn retention failed for bank {bank_id} in {schema}: {e}")
+                if expired:
+                    logger.info(f"Store turn retention {schema}: {expired} bank(s)")
+            except Exception as e:
+                logger.warning(f"Store turn retention failed for schema {schema}: {e}")
+            finally:
+                _current_schema.reset(token)
+
+    async def _purge_table_in_batches(
+        self, table: str, ts_col: str, cutoff: datetime, banks: retention.BankFilter | None = None
+    ) -> int:
         """Delete expired rows from one qualified table in bounded chunks.
 
         Rows are claimed oldest-first off the ``(started_at)`` index with FOR UPDATE
@@ -437,32 +550,27 @@ class MaintenanceLoop:
         """
         backend = self._engine._backend
         deleted = 0
-        for batch in range(_RETENTION_MAX_BATCHES):
+        expired_sql, delete_sql = retention.purge_table_sql(table, ts_col, banks)
+        bank_args = [] if banks is None else banks.args()
+        for batch in range(retention.MAX_BATCHES):
             if self._stop.is_set():
                 break
             if batch:
-                await asyncio.sleep(_RETENTION_BATCH_PAUSE_SECONDS)
+                await asyncio.sleep(retention.BATCH_PAUSE_SECONDS)
             async with acquire_with_retry(backend, max_retries=1) as conn, conn.transaction():
                 removed = await conn.fetchval(
                     f"""
-                    WITH expired AS (
-                        SELECT id FROM {table}
-                        WHERE {ts_col} < $1
-                        ORDER BY {ts_col}
-                        LIMIT $2
-                        FOR UPDATE SKIP LOCKED
-                    ), removed AS (
-                        DELETE FROM {table} t USING expired e WHERE t.id = e.id RETURNING 1
-                    )
+                    WITH expired AS ({expired_sql}), removed AS ({delete_sql})
                     SELECT count(*) FROM removed
                     """,
                     cutoff,
-                    _RETENTION_BATCH_SIZE,
+                    retention.BATCH_SIZE,
+                    *bank_args,
                 )
             deleted += removed
             # A short chunk means the expired range is drained — or that another
             # sweeper holds the rest, which is equally a reason to stop.
-            if removed < _RETENTION_BATCH_SIZE:
+            if removed < retention.BATCH_SIZE:
                 break
         else:
             logger.warning(

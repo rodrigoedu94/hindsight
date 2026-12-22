@@ -1,7 +1,7 @@
 """Shared doubles, fixtures and row writers for the Oracle Wave-4 test modules.
 
 The doubles stand in for the external ML/LLM edges only (embeddings, cross-encoder, LLM);
-every database path in the E2E tests runs against a live Oracle 26ai (``ORACLE_TEST_DSN``).
+every database path in the E2E tests runs against the verified Autonomous test connection.
 """
 
 from __future__ import annotations
@@ -195,3 +195,14 @@ async def insert_unit(conn: Any, bank_id: str, **row: Any) -> None:
         len(source_ids) if source_ids else 1,
         row["event_date"],
     )
+
+
+def assert_no_connection_details(text: str, url: str) -> None:
+    """Check for connection information without displaying any credential on failure."""
+    from hindsight_api.engine.db.oracle import _oracle_connect_params
+
+    params = _oracle_connect_params(url)
+    fields = {"url": url, **{key: params[key] for key in ("user", "password", "dsn")}}
+    assert "oracle" not in text.lower()
+    leaked = [label for label, value in fields.items() if value and value in text]
+    assert not leaked, f"Unexpected connection fields in response: {leaked}"

@@ -55,6 +55,7 @@ from ..retain.types import (
     pack_embedding,
 )
 from ..schema import fq_table
+from ..sessions.turns import index_restored_turns, restore_store_turns, store_turn_store
 from ._merge_knowledge import (
     MergeKnowledgeOptions,
     RestoredMentalModels,
@@ -75,6 +76,7 @@ from ._merge_knowledge import (
     topological_page_order,
     validate_page_parent_ownership,
 )
+from ._session_rows import _decode_json_object, _imported_session_moments, _imported_sessions
 from .schema import (
     HISTORY_TABLES,
     SCHEMA_VERSION,
@@ -966,6 +968,7 @@ class BankImportResult:
     #: not reproduce are dropped rather than restored against a stale id.
     maintenance_queue_rows_imported: int = 0
     invalidated_memories_imported: int = 0
+    sessions_imported: int = 0
     #: Source document id -> new unit id per fact ordinal, for the post-retain hook (as on ImportResult).
     fact_unit_ids: dict[str, list[str | None]] = field(default_factory=dict)
     cancelled: bool = False
@@ -1411,17 +1414,6 @@ class _RestoredOperational:
     queue_rows: int = 0
 
 
-def _remapped_document_id(row: dict, document_id_map: dict[str, str]) -> str | None:
-    """The target's id for the document this row belongs to.
-
-    Unchanged unless the import wrote the document under a fresh id (``new-id``).
-    """
-    document_id = row.get("document_id")
-    if not isinstance(document_id, str):
-        return None
-    return document_id_map.get(document_id, document_id)
-
-
 def _drop_ids(rows: list[dict], column: str = "id") -> None:
     """Drop a globally-unique surrogate id so the column DEFAULT mints a fresh one.
 
@@ -1760,6 +1752,68 @@ async def import_bank(
     return result
 
 
+@dataclass(frozen=True, slots=True)
+class _SessionRestore:
+    """Identifiers and cancellation check for restoring one bank's sessions."""
+
+    bank_id: str
+    document_id_map: dict[str, str]
+    unit_id_map: dict[str, str]
+    bank_rows_json_encoding: BankRowsJSONEncoding
+    check_alive: Callable[[], Awaitable[bool]] | None = None
+
+
+def _keep_unit_ids(parsed: ParsedBankArchive, zf: zipfile.ZipFile) -> set[str]:
+    """Every unit id cited by rows restored after replay, including sessions."""
+    return _referenced_ids(
+        parsed.bank_rows.get("mental_models", []),
+        _iter_json_array(zf, "mental_model_history.json"),
+        _iter_json_array(zf, "data/graph_maintenance_queue.json"),
+        _iter_json_array(zf, "data/invalidated_memory_units.json"),
+        _iter_json_array(zf, "data/sessions.json"),
+        _iter_json_array(zf, "data/session_moments.json"),
+    )
+
+
+async def _restore_sessions(target: Any, zf: zipfile.ZipFile, ctx: _SessionRestore) -> int:
+    """Restore session metadata and moments together with their remapped turns."""
+    await _ensure_restore_active(target, ctx.bank_id, ctx.check_alive)
+    # After the documents they save into.
+    count = await _restore_rows(
+        target,
+        "sessions",
+        _imported_sessions(
+            _iter_data_rows(zf, "sessions", ctx.bank_id),
+            ctx.document_id_map,
+            unit_id_map=ctx.unit_id_map,
+        ),
+        bank_rows_json_encoding=ctx.bank_rows_json_encoding,
+    )
+    # Into wherever the bank keeps its turns: the table, or its memories store.
+    turn_store = store_turn_store(ctx.bank_id)
+    if turn_store is None:
+        await _restore_rows(
+            target,
+            "session_turns",
+            _iter_data_rows(zf, "session_turns", ctx.bank_id),
+            bank_rows_json_encoding=ctx.bank_rows_json_encoding,
+        )
+        await index_restored_turns(target, ctx.bank_id)
+    else:
+        await restore_store_turns(turn_store, ctx.bank_id, _iter_data_rows(zf, "session_turns", ctx.bank_id))
+    await _restore_rows(
+        target,
+        "session_moments",
+        _imported_session_moments(
+            _iter_data_rows(zf, "session_moments", ctx.bank_id),
+            ctx.unit_id_map,
+            ctx.document_id_map,
+        ),
+        bank_rows_json_encoding=ctx.bank_rows_json_encoding,
+    )
+    return count
+
+
 async def _restore_bank(
     zf: zipfile.ZipFile,
     *,
@@ -1924,12 +1978,7 @@ async def _restore_bank(
                 ops=ops,
                 outbox_callback_factory=None,
                 # Every unit id the rows restored below can cite, so only those are remapped.
-                keep_unit_ids=_referenced_ids(
-                    parsed.bank_rows.get("mental_models", []),
-                    _iter_json_array(zf, "mental_model_history.json"),
-                    _iter_json_array(zf, "data/graph_maintenance_queue.json"),
-                    _iter_json_array(zf, "data/invalidated_memory_units.json"),
-                ),
+                keep_unit_ids=_keep_unit_ids(parsed, zf),
                 check_alive=check_alive,
             )
             result.documents_imported = doc_result.documents_imported
@@ -2007,7 +2056,11 @@ async def _restore_bank(
                             bank_rows_json_encoding=bank_rows_json_encoding,
                         )
 
-                        await _ensure_restore_active(target, bank_id, check_alive)
+                        session_ctx = _SessionRestore(
+                            bank_id, document_id_map, unit_id_map, bank_rows_json_encoding, check_alive
+                        )
+                        result.sessions_imported = await _restore_sessions(target, zf, session_ctx)
+
                         # Synthesized knowledge rides with the memories: the evidence remapped
                         # just above points at the facts the replay has now written, so these
                         # rows are only coherent alongside them.
@@ -2756,21 +2809,6 @@ def _remap_mental_model_evidence(rows: Iterable[dict], unit_id_map: dict[str, st
                 _remap_based_on_ids(previous, unit_id_map)
                 content["previous_reflect_response"] = previous
                 row["content"] = content
-
-
-def _decode_json_object(value: Any) -> Any:
-    """Accept decoded JSONB values and one or more serialized JSON layers."""
-    for _ in range(3):
-        if not isinstance(value, str):
-            return value
-        try:
-            decoded = json.loads(value)
-        except json.JSONDecodeError:
-            return value
-        if decoded == value:
-            return value
-        value = decoded
-    return value
 
 
 def _observation_mentioned_at(obs: TransferObservation) -> datetime | None:

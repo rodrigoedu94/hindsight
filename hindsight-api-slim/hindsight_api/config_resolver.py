@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from hindsight_api.config import (
     MCP_SERVER_INSTRUCTIONS_MAX_CHARS,
     RECALL_BUDGET_FUNCTIONS,
+    RETAIN_CHUNKING_MODES,
     HindsightConfig,
     _get_raw_config,
     normalize_config_dict,
@@ -29,6 +30,7 @@ from hindsight_api.config import (
     validate_retain_completion_token_budget,
     validate_retain_image_chunking_config,
 )
+from hindsight_api.engine.db_utils import text_param
 from hindsight_api.engine.response_models import MentalModelTrigger, ReflectDefaultOptions
 from hindsight_api.engine.schema import fq_table
 from hindsight_api.extensions.tenant import TenantExtension
@@ -102,6 +104,24 @@ def _detached(value: Any) -> Any:
     return value
 
 
+def _validate_strategy_limits(resolved: HindsightConfig) -> None:
+    validate_retain_chunking_config(
+        resolved.retain_chunk_size,
+        resolved.retain_structured_chunk_size,
+    )
+    validate_retain_image_chunking_config(
+        resolved.retain_max_attachments_per_chunk,
+    )
+    validate_retain_completion_token_budget(
+        llm_provider=resolved.llm_provider,
+        retain_max_completion_tokens=resolved.retain_max_completion_tokens,
+        retain_chunk_size=resolved.retain_chunk_size,
+        retain_llm_model=resolved.retain_llm_model,
+        llm_model=resolved.llm_model,
+        retain_llm_provider=resolved.retain_llm_provider,
+    )
+
+
 def _validate_retain_strategy_chunking(base_config: HindsightConfig, strategies: Any) -> None:
     """Validate retain strategy chunking with the same semantics as apply_strategy()."""
     if not isinstance(strategies, dict):
@@ -115,21 +135,7 @@ def _validate_retain_strategy_chunking(base_config: HindsightConfig, strategies:
             continue
         try:
             resolved = replace(base_config, **filtered)
-            validate_retain_chunking_config(
-                resolved.retain_chunk_size,
-                resolved.retain_structured_chunk_size,
-            )
-            validate_retain_image_chunking_config(
-                resolved.retain_max_attachments_per_chunk,
-            )
-            validate_retain_completion_token_budget(
-                llm_provider=resolved.llm_provider,
-                retain_max_completion_tokens=resolved.retain_max_completion_tokens,
-                retain_chunk_size=resolved.retain_chunk_size,
-                retain_llm_model=resolved.retain_llm_model,
-                llm_model=resolved.llm_model,
-                retain_llm_provider=resolved.retain_llm_provider,
-            )
+            _validate_strategy_limits(resolved)
         except ValueError as e:
             raise ValueError(f"Invalid retain strategy {strategy_name!r}: {e}") from e
 
@@ -421,7 +427,7 @@ class ConfigResolver:
                         f"""
                         SELECT config FROM {fq_table("banks")} WHERE bank_id = $1
                         """,
-                        bank_id,
+                        text_param(conn, bank_id),
                     )
                 # Wrapped in a dict because the cache stores dicts; `{}` means "no row, or no
                 # config", which is also what this function returns for that case anyway.
@@ -475,7 +481,7 @@ class ConfigResolver:
                     f"""
                     SELECT bank_id, config FROM {fq_table("banks")} WHERE bank_id = ANY($1)
                     """,
-                    bank_ids,
+                    [text_param(conn, bank_id) for bank_id in bank_ids],
                 )
                 for row in rows:
                     overrides = self._active_bank_overrides(row["bank_id"], row["config"])
@@ -574,6 +580,7 @@ class ConfigResolver:
         # field-specific checks below, so a wrong-shaped value is reported as such
         # instead of tripping a structural validator with a confusing message.
         _validate_config_value_types(normalized_updates)
+        _validate_retain_chunking_value(normalized_updates)
 
         # Validate entity_labels structure
         if "entity_labels" in normalized_updates and normalized_updates["entity_labels"] is not None:
@@ -607,6 +614,7 @@ class ConfigResolver:
                 try:
                     normalized_overrides = normalize_config_dict(strategy_overrides)
                     _validate_config_value_types(normalized_overrides)
+                    _validate_retain_chunking_value(normalized_overrides)
                     # The type check above only sees "str | list"; a strategy's default scopes are
                     # stamped onto its items, so they need the same shape check as the top level.
                     if normalized_overrides.get("default_observation_scopes") is not None:
@@ -628,6 +636,9 @@ class ConfigResolver:
 
         # Validate recall budget fields
         _validate_recall_budget_updates(normalized_updates)
+        days = normalized_updates.get("session_retention_days")
+        if days is not None and (isinstance(days, bool) or not isinstance(days, int) or days < 0):
+            raise ValueError(f"session_retention_days ({days!r}) must be an integer >= 0 (0 keeps sessions forever)")
 
         # Clients put these instructions in the model's context on every connection.
         instructions = normalized_updates.get("mcp_server_instructions")
@@ -709,7 +720,7 @@ class ConfigResolver:
                 f"""
                 SELECT config FROM {fq_table("banks")} WHERE bank_id = $1 FOR UPDATE
                 """,
-                bank_id,
+                text_param(conn, bank_id),
             )
             if row is None:
                 raise BankConfigPersistenceConflictError(bank_id)
@@ -732,7 +743,7 @@ class ConfigResolver:
                 WHERE bank_id = $2
                 """,
                 json.dumps(validated.updates),
-                bank_id,
+                text_param(conn, bank_id),
             )
 
         # The config column just changed; the next read must not serve the entry loaded before it.
@@ -762,7 +773,7 @@ class ConfigResolver:
                     updated_at = now()
                 WHERE bank_id = $1
                 """,
-                bank_id,
+                text_param(conn, bank_id),
             )
 
         # The config column just changed; the next read must not serve the entry loaded before it.
@@ -915,9 +926,8 @@ def _coerce_stored_bank_overrides(bank_id: str, overrides: dict[str, Any], where
     ``_validate_config_value_types`` rejects bad types at write time, but banks
     configured before that landed can still hold e.g. a JSON object in a
     string-typed field. Every consumer that treats such a value as text blows up
-    identically on every run (``escape_for_prompt`` -> ``re.sub`` ->
-    "expected string or bytes-like object, got 'dict'"), so the bank's
-    consolidation never recovers on its own (issue #3218).
+    identically on every run (e.g. "expected string or bytes-like object, got
+    'dict'"), so the bank's consolidation never recovers on its own (issue #3218).
 
     String fields are JSON-encoded, which preserves the author's intent — the
     structure still reaches the prompt, as text. Anything else is dropped so the
@@ -1054,6 +1064,14 @@ def _validate_reflect_kb_search_updates(updates: dict[str, Any]) -> None:
             )
 
 
+def _validate_retain_chunking_value(updates: dict[str, Any]) -> None:
+    """Only the exact mode names: the type check sees a str, and any other string (a typo like "scann") would be
+    stored and then silently run as fixed chunking."""
+    value = updates.get("retain_chunking")
+    if value is not None and value not in RETAIN_CHUNKING_MODES:
+        raise ValueError(f"Invalid retain_chunking {value!r}: must be one of {RETAIN_CHUNKING_MODES}")
+
+
 def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConfig:
     """
     Apply a named retain strategy's overrides on top of a resolved config.
@@ -1064,6 +1082,8 @@ def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConf
     retain_structured_chunk_size, entity_labels,
     entities_allow_free_form, etc.
 
+    A strategy may disable storage of document text, but cannot enable it when
+    the resolved bank config forbids it.
     Unknown strategy names log a warning and return config unchanged.
     Unknown or non-hierarchical fields in the strategy are silently ignored.
     """
@@ -1079,25 +1099,13 @@ def apply_strategy(config: HindsightConfig, strategy_name: str) -> HindsightConf
 
     configurable = HindsightConfig.get_configurable_fields()
     filtered = {k: v for k, v in overrides.items() if k in configurable}
+    if not config.store_document_text:
+        filtered.pop("store_document_text", None)
 
     if not filtered:
         return config
 
     logger.debug(f"Applying retain strategy '{strategy_name}': {list(filtered.keys())}")
     resolved = replace(config, **filtered)
-    validate_retain_chunking_config(
-        resolved.retain_chunk_size,
-        resolved.retain_structured_chunk_size,
-    )
-    validate_retain_image_chunking_config(
-        resolved.retain_max_attachments_per_chunk,
-    )
-    validate_retain_completion_token_budget(
-        llm_provider=resolved.llm_provider,
-        retain_max_completion_tokens=resolved.retain_max_completion_tokens,
-        retain_chunk_size=resolved.retain_chunk_size,
-        retain_llm_model=resolved.retain_llm_model,
-        llm_model=resolved.llm_model,
-        retain_llm_provider=resolved.retain_llm_provider,
-    )
+    _validate_strategy_limits(resolved)
     return resolved

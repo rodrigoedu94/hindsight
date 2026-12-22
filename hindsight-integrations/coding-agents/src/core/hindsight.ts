@@ -19,11 +19,30 @@ import {
   pageTriggerDrifted,
   pageTriggerFor,
   pageTriggerPatch,
+  RETAIN_STRATEGIES,
   type RetainExtractionMode,
 } from "./missions";
 import { version as PKG_VERSION } from "../../package.json";
 import { pool, semverGte, sleep } from "./util";
 import type { RetainStamp } from "./retain-stamp";
+import type { AppendResult, SessionAppend, SessionThought } from "./session-events";
+
+/**
+ * `d` as ISO 8601 local wall-clock time with its numeric UTC offset, e.g. `2026-12-06T00:30:00+08:00`.
+ * Recall sends it as `query_timestamp` so "yesterday" means the user's yesterday (#7276): the server
+ * reads the calendar fields as the caller's local day, so `toISOString()` (always UTC `Z`) would put
+ * a UTC+8 user one day behind from 00:00 to 07:59 every day.
+ */
+export function localIsoTimestamp(d: Date = new Date()): string {
+  const p = (n: number): string => String(n).padStart(2, "0");
+  const off = -d.getTimezoneOffset();
+  const abs = Math.abs(off);
+  return (
+    `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}` +
+    `T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}` +
+    `${off < 0 ? "-" : "+"}${p(Math.floor(abs / 60))}:${p(abs % 60)}`
+  );
+}
 
 /** Sent on every request so the server can tell which integration is calling. */
 export const USER_AGENT = `hindsight-coding-agents/${PKG_VERSION}`;
@@ -154,6 +173,9 @@ export interface ClientOpts {
   /** Pages one page search returns. Default `DEFAULT_PAGE_SEARCH_LIMIT`. Lives on the
    *  client so every caller — the hook's injection and the MCP tool — shares one value. */
   pageSearchLimit?: number;
+  /** Score floors every page search sends as `min_scores` (config `pageSearchMinScores`, which
+   *  supplies `DEFAULT_PAGE_SEARCH_MIN_SCORES` when unset). Absent here = no floor. */
+  pageSearchMinScores?: PageSearchMinScores;
   /** Recall-body overrides, merged key-by-key over `DEFAULT_RECALL_OPTIONS`. Passed through to
    *  the API as given (`types`, `max_tokens`, `budget`, …); `query` is never overridable. */
   recallOptions?: Record<string, unknown>;
@@ -165,11 +187,18 @@ export interface ClientOpts {
    *  `apiToken` alone is a construction-time snapshot: a long-lived host (dsh, Cline, Kilo, the
    *  MCP server, any persistent plugin) kept signing with it forever, so enabling auth or rotating
    *  the key mid-session 401'd every call until the host restarted (#3600). Consulted only on a
-   *  401, so the happy path never touches the filesystem. See `core/host-client.ts`. */
+   *  401/403 or an off-host redirect, so the happy path never touches the filesystem. See
+   *  `core/host-client.ts`. */
   tokenProvider?: () => string | undefined;
   /** Extra headers sent with every request (config `apiHeaders`, e.g. a Cloudflare Access service
    *  token, #6651). The plugin's own `Authorization` wins over one set here when a token is set. */
   headers?: Record<string, string>;
+  /** Headers whose values come from running commands (config `apiHeadersCommand`, e.g. a
+   *  short-lived Cloudflare Access SSO token, #7286), applied over `headers`. Called with
+   *  `refresh: false` before each request (the provider caches) and `refresh: true` after a
+   *  401/403 or a redirect to another host, so an expired value is replaced and the request
+   *  replayed once. See `core/header-command.ts`. */
+  headersProvider?: (refresh: boolean) => Promise<Record<string, string>>;
   /** How long one request may spend waiting out rate limits (HTTP 429) before it throws
    *  `RateLimitedError`. Default 0: a hook answers to its host's deadline and must fail fast.
    *  Background work that has nobody waiting on it (deepen) sets this, because a 429 it does not
@@ -183,6 +212,13 @@ export interface ClientOpts {
 export const TAGS_MATCH_MODES = ["any", "all", "any_strict", "all_strict"] as const;
 export type TagsMatch = (typeof TAGS_MATCH_MODES)[number];
 
+/** The `min_scores` floors page search accepts (#7576): only these two, since it runs no reranker
+ *  and its `final` score is a rank, not a relevance. Each prunes only its own search arm. */
+export interface PageSearchMinScores {
+  semantic?: number;
+  keyword?: number;
+}
+
 export interface RetainOpts {
   timestamp?: string; // when the content occurred (temporal ranking)
   metadata?: Record<string, string>; // source provenance (returned with recalls)
@@ -192,6 +228,23 @@ export interface RetainOpts {
   /** Deterministic operation id: re-submitting the same payload returns the original operation
    *  instead of admitting a second one. Ignored by servers older than 0.8.6. */
   operationId?: string;
+  /** Entities the caller names for this content (#7271), stored as given alongside the ones
+   *  extraction finds. Sent only when non-empty. */
+  entities?: { text: string; type?: string }[];
+}
+
+/** Longest stretch of a source memory's text `reflectWithSources` hands back: a reflect can rest on
+ *  dozens of memories, and an unbounded list blew up the server's own MCP reflect tool (#1586). The
+ *  id lets a caller fetch the whole memory from the API. */
+export const REFLECT_SOURCE_MAX_CHARS = 500;
+
+/** One memory a reflect answer is based on: the fields kept from a `based_on.memories` entry. The
+ *  server sends a missing one as null. */
+export interface ReflectSource {
+  id?: string | null;
+  document_id?: string | null;
+  type?: string | null;
+  text: string;
 }
 
 /** First release whose retain endpoint honours a caller-supplied `operation_id` (#2937, v0.8.6).
@@ -353,6 +406,18 @@ export const DEFAULT_MAX_PARALLEL_RETAINS = 10;
  *  "Conventions") and a three-hit cut drops one. Ten snippets is a few hundred tokens on a call the
  *  agent made deliberately. */
 export const DEFAULT_PAGE_SEARCH_LIMIT = 10;
+/** Hard cap on one request when the caller gives none (see `req`). */
+const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+/** The floor page search sends when `pageSearchMinScores` is unset (#5721). Search ranks pages, it
+ *  does not grade them, so with no floor every query gets every page back and the agent reads
+ *  unrelated openings as answers. Measured on the server's default embedder (bge-small-en-v1.5):
+ *  unrelated or nonsense queries scored 0.37-0.53 against every page, the right page for a real
+ *  question 0.63-0.76; 0.55 sits between them. Semantic only: the keyword half matches ANY shared
+ *  word, so it bites on short queries (the agent's own tool calls) more than on the hook's
+ *  injection, whose long prompt usually shares a word with most pages. No keyword floor, because
+ *  BM25's scale depends on the server's text-search backend. Other embedders score on other
+ *  scales, which is what the setting is for. */
+export const DEFAULT_PAGE_SEARCH_MIN_SCORES: Readonly<PageSearchMinScores> = { semantic: 0.55 };
 /**
  * The recall body this client sends when `recallOptions` overrides nothing — one object rather
  * than a field per parameter, so a new recall parameter needs no plumbing here.
@@ -493,6 +558,119 @@ function signalOnlyDispatcher(timeoutMs = CONNECT_TIMEOUT_MS): unknown {
   );
 }
 
+function unsafeRedirect(from: URL, to: URL): boolean {
+  return to.hostname !== from.hostname || (from.protocol === "https:" && to.protocol !== "https:");
+}
+
+interface RedirectState {
+  target: string;
+  method: string;
+  body: RequestInit["body"];
+  crossOrigin: boolean;
+  bodyDropped: boolean;
+}
+
+interface RedirectResult {
+  response: Response;
+  offHost?: URL;
+}
+
+interface FetchAttemptCtx {
+  dispatcher?: unknown;
+  bunTimeout: { timeout?: false };
+  fromCommands: Record<string, string>;
+}
+
+function buildBunTimeout(init: RequestInit): { timeout?: false } {
+  // Bun has its own 300s socket-idle timeout below fetch and ignores undici dispatchers (#6431).
+  if (init.signal && "Bun" in globalThis) return { timeout: false as const };
+  return {};
+}
+
+function stripHopHeaders(
+  headers: Record<string, string>,
+  state: RedirectState
+): Record<string, string> {
+  for (const key of Object.keys(headers)) {
+    const name = key.toLowerCase();
+    const dropCrossOrigin = state.crossOrigin && CROSS_ORIGIN_DROPPED.has(name);
+    const dropBody = state.bodyDropped && BODY_HEADERS.has(name);
+    if (dropCrossOrigin || dropBody) delete headers[key];
+  }
+  return headers;
+}
+
+function blockedFollowedRedirect(response: Response, from: URL): URL | undefined {
+  // Hosts whose fetch ignores `redirect: "manual"` already followed it (#7286).
+  if (!response.redirected) return undefined;
+  const finalUrl = new URL(response.url);
+  return unsafeRedirect(from, finalUrl) ? finalUrl : undefined;
+}
+
+function inspectLocationRedirect(
+  response: Response,
+  from: URL
+): { next?: URL; blocked?: URL } {
+  const location = REDIRECT_STATUSES.has(response.status)
+    ? response.headers.get("location")
+    : null;
+  if (!location) return {};
+  const next = new URL(location, from);
+  return unsafeRedirect(from, next) ? { blocked: next } : { next };
+}
+
+function shouldDropBodyOnRedirect(status: number, method: string): boolean {
+  if (status === 303) return method !== "GET" && method !== "HEAD";
+  return status <= 302 && method === "POST";
+}
+
+function advanceRedirectState(
+  state: RedirectState,
+  status: number,
+  from: URL,
+  next: URL
+): RedirectState {
+  const dropBody = shouldDropBodyOnRedirect(status, state.method);
+  return {
+    target: next.href,
+    method: dropBody ? "GET" : state.method,
+    body: dropBody ? undefined : state.body,
+    bodyDropped: state.bodyDropped || dropBody,
+    crossOrigin: state.crossOrigin || next.origin !== from.origin,
+  };
+}
+
+function shouldRetryAuth(status: number, offHost?: URL): boolean {
+  return status === 401 || status === 403 || offHost !== undefined;
+}
+
+function buildRedirectError(method: string, url: string, offHost: URL, host: string): Error {
+  const why =
+    offHost.hostname === host
+      ? "plain http, refused so the credentials are not sent unencrypted. Use the https URL " +
+        "as apiUrl in ~/.hindsight/coding-agent.json"
+      : "most likely an auth proxy (e.g. Cloudflare Access) sending an expired or missing " +
+        "credential to its login page. Check apiHeaders / apiHeadersCommand in " +
+        "~/.hindsight/coding-agent.json";
+  return new Error(
+    `${method} ${url.split("?")[0]} was redirected to ${offHost.origin} ` +
+      `and never reached Hindsight — ${why}`
+  );
+}
+
+/** The statuses fetch itself follows (Fetch spec "redirect status"). */
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+/** Same-host redirects followed per request before giving up; fetch's own cap is 20. */
+const MAX_REDIRECTS = 5;
+/** Headers fetch removes once a redirect changes origin, and once one drops the body. */
+const CROSS_ORIGIN_DROPPED = new Set(["authorization", "proxy-authorization", "cookie"]);
+const BODY_HEADERS = new Set([
+  "content-type",
+  "content-encoding",
+  "content-language",
+  "content-location",
+]);
+
 export class HindsightClient {
   readonly apiUrl: string;
   /** The credential the NEXT request will sign with — NOT the one the config file holds. The two
@@ -500,6 +678,7 @@ export class HindsightClient {
   private token: string | undefined;
   private readonly tokenProvider?: () => string | undefined;
   private readonly extraHeaders: Record<string, string>;
+  private readonly headersProvider?: (refresh: boolean) => Promise<Record<string, string>>;
   readonly bank: string;
   readonly project?: string;
   private readonly pageScope?: string;
@@ -512,6 +691,8 @@ export class HindsightClient {
   readonly maxParallelRetains: number;
   readonly observationScopes: ObservationScopes;
   readonly pageSearchLimit: number;
+  /** Cleared once the server refused the floors (a bank whose pages an external store searches). */
+  private pageSearchMinScores?: PageSearchMinScores;
   readonly recallOptions: Record<string, unknown>;
   /** The tag filter recall and reflect send: `{}` when no recallTags are configured. */
   private readonly tagFilter: { tags?: string[]; tags_match?: TagsMatch };
@@ -522,6 +703,7 @@ export class HindsightClient {
     this.token = o.apiToken;
     this.tokenProvider = o.tokenProvider;
     this.extraHeaders = o.headers ?? {};
+    this.headersProvider = o.headersProvider;
     this.bank = o.bank;
     this.project = o.project;
     this.pageScope = o.pageScope;
@@ -529,6 +711,7 @@ export class HindsightClient {
     this.maxParallelRetains = o.maxParallelRetains || DEFAULT_MAX_PARALLEL_RETAINS;
     this.observationScopes = o.observationScopes ?? DEFAULT_OBSERVATION_SCOPES;
     this.pageSearchLimit = o.pageSearchLimit || DEFAULT_PAGE_SEARCH_LIMIT;
+    this.pageSearchMinScores = o.pageSearchMinScores;
     // Merged once here, not per call, and copied rather than aliased: the default is a
     // module-level object, and handing every client the same reference makes one caller's
     // mutation everyone's.
@@ -544,7 +727,7 @@ export class HindsightClient {
     return this.token;
   }
 
-  private headers(): Record<string, string> {
+  private headers(fromCommands: Record<string, string>): Record<string, string> {
     // `identity`: the server gzips bodies >= 1 KB, and some hosts (DSH runs plugins on its own
     // fetch) hand back the compressed bytes undecoded, so `.json()` dies on the gzip magic (#4868).
     const h: Record<string, string> = {
@@ -552,6 +735,7 @@ export class HindsightClient {
       "Accept-Encoding": "identity",
       "User-Agent": USER_AGENT,
       ...this.extraHeaders,
+      ...fromCommands,
     };
     if (this.token) {
       // Header names are case-insensitive: a configured `authorization` would otherwise travel
@@ -578,40 +762,115 @@ export class HindsightClient {
     return true;
   }
 
+  private async sendHop(
+    state: RedirectState,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<Response> {
+    const headers = stripHopHeaders(this.headers(ctx.fromCommands), state);
+    return fetch(state.target, {
+      ...init,
+      method: state.method,
+      body: state.body,
+      headers,
+      redirect: "manual",
+      ...ctx.bunTimeout,
+      ...(ctx.dispatcher ? { dispatcher: ctx.dispatcher } : {}),
+    } as RequestInit);
+  }
+
+  private async sendWithRedirects(
+    url: string,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<RedirectResult> {
+    const initialMethod = init.method ?? "GET";
+    let state: RedirectState = {
+      target: url,
+      method: initialMethod,
+      body: init.body,
+      crossOrigin: false,
+      bodyDropped: false,
+    };
+    for (let hops = 0; ; hops++) {
+      const response = await this.sendHop(state, init, ctx);
+      const from = new URL(state.target);
+      const followed = blockedFollowedRedirect(response, from);
+      if (followed) return { response, offHost: followed };
+      const redirect = inspectLocationRedirect(response, from);
+      if (redirect.blocked) return { response, offHost: redirect.blocked };
+      if (!redirect.next) return { response };
+      await response.body?.cancel();
+      if (hops === MAX_REDIRECTS) {
+        throw new Error(
+          `${initialMethod} ${url.split("?")[0]} redirected more than ${MAX_REDIRECTS} times`
+        );
+      }
+      state = advanceRedirectState(state, response.status, from, redirect.next);
+    }
+  }
+
+  private async replayIfCredentialsChanged(
+    result: RedirectResult,
+    url: string,
+    init: RequestInit,
+    ctx: FetchAttemptCtx
+  ): Promise<RedirectResult> {
+    const tokenChanged = this.refreshToken();
+    const fresh = (await this.headersProvider?.(true)) ?? {};
+    const headersChanged = JSON.stringify(fresh) !== JSON.stringify(ctx.fromCommands);
+    if (!tokenChanged && !headersChanged) return result;
+    ctx.fromCommands = fresh;
+    await result.response.body?.cancel();
+    return this.sendWithRedirects(url, init, ctx);
+  }
+
   /**
    * The ONE place a request is signed. Every fetch goes through it — the generic `req`, the drain
    * poll and `reflect` — because a 401 recovery wired into only one of them leaves the others
    * failing forever, which is how #3600 read from the outside: hooks worked, in-session tools did
    * not.
    *
-   * On a 401 the credential is re-resolved and the request replayed ONCE (its body is already a
-   * string, so replay is exact). A 401 means the server did nothing, so replaying is side-effect
-   * free even for retain. The retry shares the caller's `signal`, deliberately: one deadline still
-   * bounds the whole call.
+   * On a 401 or 403 the credential and the command headers are re-resolved and the request
+   * replayed ONCE if either changed (its body is already a string, so replay is exact). Neither
+   * status means the server did anything, so replaying is side-effect free even for retain. The
+   * retry shares the caller's `signal`, deliberately: one deadline still bounds the whole call.
+   *
+   * A redirect to ANOTHER host is treated the same way, then thrown if it persists. An auth proxy
+   * (Cloudflare Access) answers an expired token with a 302 to its login page; fetch followed it
+   * and got a 200 HTML page, which every caller read as success, so a session save was marked done
+   * and the transcript lost (#7286). Redirects are followed here, not by fetch: fetch drops only
+   * `Authorization` when it follows one to another host, so `apiHeaders` and the header command's
+   * output (Cloudflare Access secrets) reached it (#7675). Same-host redirects (http -> https, a
+   * moved path) are followed with fetch's method and header rules; another host is never sent a
+   * request, and neither is a plain-http downgrade of the API's own host.
    */
   private async fetchWithAuth(
     url: string,
     init: RequestInit,
     timeoutMs?: number
   ): Promise<Response> {
-    // Only a request with its own deadline drops undici's timeouts; the drain poll has none.
-    const dispatcher = init.signal ? signalOnlyDispatcher(timeoutMs) : undefined;
-    // Bun has its own 300s socket-idle timeout below fetch, and ignores the undici dispatcher, so
-    // a reflect configured above 300s still died there under opencode (#6431). A request with an
-    // AbortSignal already has the caller's deadline, so disable that lower timeout just as the
-    // dispatcher does for undici; the signal still aborts on time. `timeout` is a Bun RequestInit
-    // extension; other runtimes ignore the extra field.
-    const bunTimeout = init.signal && "Bun" in globalThis ? { timeout: false as const } : {};
-    const send = () =>
-      fetch(url, {
-        ...init,
-        headers: this.headers(),
-        ...bunTimeout,
-        ...(dispatcher ? { dispatcher } : {}),
-      } as RequestInit);
-    const r = await send();
-    if (r.status !== 401 || !this.refreshToken()) return r;
-    return send();
+    const ctx: FetchAttemptCtx = {
+      dispatcher: init.signal ? signalOnlyDispatcher(timeoutMs) : undefined,
+      bunTimeout: buildBunTimeout(init),
+      fromCommands: (await this.headersProvider?.(false)) ?? {},
+    };
+    const host = new URL(url).hostname;
+    let result = await this.sendWithRedirects(url, init, ctx);
+    // 403 too, not only 401: auth proxies reject stale headers with 403.
+    if (shouldRetryAuth(result.response.status, result.offHost)) {
+      result = await this.replayIfCredentialsChanged(result, url, init, ctx);
+    }
+    if (result.offHost) {
+      await result.response.body?.cancel();
+      throw buildRedirectError(
+        init.method ?? "GET",
+        url,
+        result.offHost,
+        host
+      );
+    }
+    return result.response;
   }
 
   /** A 401 with no `Authorization` header is a different failure from a rejected key, and the
@@ -633,7 +892,7 @@ export class HindsightClient {
     url: string,
     body?: unknown,
     tolerate: number[] = [],
-    timeoutMs = 15_000
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS
   ): Promise<Response> {
     // Hard cap on EVERY request: a stalled server (pool deadlock, network) must degrade to a
     // memoryless turn — never hang a host that awaits us (opencode blocks its BOOT on plugin init).
@@ -691,6 +950,7 @@ export class HindsightClient {
     if (opts.timestamp) item.timestamp = opts.timestamp;
     if (opts.metadata) item.metadata = opts.metadata;
     if (opts.updateMode) item.update_mode = opts.updateMode;
+    if (opts.entities?.length) item.entities = opts.entities;
     const body: Record<string, unknown> = { items: [item], async: true };
     if (opts.operationId) body.operation_id = opts.operationId;
     const r = await this.req("POST", this.bankUrl("/memories"), body);
@@ -797,15 +1057,18 @@ export class HindsightClient {
   }
 
   /**
-   * The tags on one document, or undefined when the bank holds none with that id. Read from the
-   * document LISTING narrowed by `q` (a substring match on the id, so the exact id is picked out of
-   * the page) rather than GET /documents/{id}, which also sends the document's full text: the
-   * caller, the git-log freshness check on SessionStart, reads a ~100k-character document for one tag.
+   * The tags on one document, or undefined when the bank holds none with that id among the
+   * documents tagged `scopeTag` (a tag the document always carries). Read from the document
+   * LISTING narrowed by that tag rather than GET /documents/{id}, which also sends the document's
+   * full text: the caller, the git-log freshness check on SessionStart, reads a ~100k-character
+   * document for one tag. Not narrowed by `q`: the server matches it against the id AND the stored
+   * text of every document, with no index, which in a bank of git diffs outlasts the timeout (#7214).
    */
-  async documentTags(documentId: string): Promise<string[] | undefined> {
+  async documentTags(documentId: string, scopeTag: string): Promise<string[] | undefined> {
     const limit = 100;
+    const tag = encodeURIComponent(scopeTag);
     for (let offset = 0; ; offset += limit) {
-      const q = `?q=${encodeURIComponent(documentId)}&limit=${limit}&offset=${offset}`;
+      const q = `?tags=${tag}&tags_match=all_strict&limit=${limit}&offset=${offset}`;
       const r = await this.req("GET", this.bankUrl(`/documents${q}`));
       const j = (await r.json()) as { items?: { id?: string; tags?: string[] }[]; total?: number };
       const items = j.items ?? [];
@@ -886,7 +1149,26 @@ export class HindsightClient {
       if (!manifest) {
         this.log(`[bank] ${this.bank} already carries the coding structure — nothing to apply`);
       } else {
-        await this.req("POST", this.bankUrl("/import"), manifest);
+        const r = await this.req("POST", this.bankUrl("/import"), manifest, [400]);
+        if (r.status === 400) {
+          // Servers before #7278 compared the strategies' chunk size (characters) with their
+          // output-token cap, so a low cap rejects the whole import. Retry without the chunk
+          // sizes of the plugin's own strategies: they keep their missions and use the bank's
+          // chunk size. That sticks after a server upgrade (the manifest only adds what is
+          // missing), which costs bigger chunks, not a working bank.
+          const detail = await r.text();
+          const strategies = manifest.bank.retain_strategies as
+            | Record<string, Record<string, unknown>>
+            | undefined;
+          if (!strategies || !detail.includes("retain_chunk_size"))
+            throw new Error(`POST ${this.bankUrl("/import")} -> 400 ${detail}`);
+          this.log(
+            `[bank] ${this.bank} rejected the strategy chunk sizes, retrying without: ${detail}`
+          );
+          for (const name of Object.keys(RETAIN_STRATEGIES))
+            delete strategies[name]?.retain_chunk_size;
+          await this.req("POST", this.bankUrl("/import"), manifest);
+        }
         this.log(`[bank] applied to ${this.bank}: ${Object.keys(manifest.bank).sort().join(", ")}`);
       }
     }
@@ -1005,7 +1287,42 @@ export class HindsightClient {
    * tool (minutes, on a populated bank). This used to default to 120s, which silently overrode the
    * tool's configured window and aborted every high-budget synthesis mid-flight (#3590).
    */
-  async reflect(query: string, opts: { budget?: string; timeoutMs: number }): Promise<string> {
+  async reflect(
+    query: string,
+    opts: { budget?: string; timeoutMs: number; observationsOnly?: boolean }
+  ): Promise<string> {
+    return (await this.postReflect(query, opts, false)).text;
+  }
+
+  /**
+   * `reflect`, plus the memories the answer rests on (#7270, config `reflectIncludeSources`), so an
+   * agent can check a claim against the note it came from. Each source's text is cut to
+   * REFLECT_SOURCE_MAX_CHARS.
+   */
+  async reflectWithSources(
+    query: string,
+    opts: { budget?: string; timeoutMs: number; observationsOnly?: boolean }
+  ): Promise<{ answer: string; sources: ReflectSource[] }> {
+    const { text, memories } = await this.postReflect(query, opts, true);
+    return {
+      answer: text,
+      sources: memories.map((m) => ({
+        id: m.id,
+        document_id: m.document_id,
+        type: m.type,
+        text:
+          m.text.length > REFLECT_SOURCE_MAX_CHARS
+            ? `${m.text.slice(0, REFLECT_SOURCE_MAX_CHARS)}…`
+            : m.text,
+      })),
+    };
+  }
+
+  private async postReflect(
+    query: string,
+    opts: { budget?: string; timeoutMs: number; observationsOnly?: boolean },
+    includeFacts: boolean
+  ): Promise<{ text: string; memories: ReflectSource[] }> {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs);
     try {
@@ -1013,7 +1330,16 @@ export class HindsightClient {
         this.bankUrl("/reflect"),
         {
           method: "POST",
-          body: JSON.stringify({ query, budget: opts.budget ?? "high", ...this.tagFilter }),
+          body: JSON.stringify({
+            query,
+            budget: opts.budget ?? "high",
+            // A live session's tool reads what its thoughts read: observations, no pages.
+            ...(opts.observationsOnly
+              ? { fact_types: ["observation"], exclude_mental_models: true }
+              : {}),
+            ...this.tagFilter,
+            ...(includeFacts ? { include: { facts: {} } } : {}),
+          }),
           signal: ctrl.signal,
         },
         opts.timeoutMs
@@ -1025,8 +1351,14 @@ export class HindsightClient {
           resp.status,
           false
         );
-      const data = (await resp.json()) as { text?: string };
-      return (data.text || "").trim();
+      const data = (await resp.json()) as {
+        text?: string;
+        based_on?: { memories?: ReflectSource[] } | null;
+      };
+      return {
+        text: (data.text || "").trim(),
+        memories: (data.based_on?.memories ?? []).filter((m) => typeof m?.text === "string"),
+      };
     } catch (e) {
       // Our own deadline surfaces as a generic "This operation was aborted"; name it.
       if (ctrl.signal.aborted)
@@ -1037,6 +1369,29 @@ export class HindsightClient {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Send a live session what happened since the last append, and take the notes it has (see
+   * core/session-sync.ts). `supported: false` when the server predates sessions: the route is
+   * unknown (404, or 405 where the path exists for other methods), since on a server that has it an append
+   * creates the session it names.
+   */
+  async appendSession(
+    sessionId: string,
+    body: SessionAppend,
+    timeoutMs: number
+  ): Promise<AppendResult> {
+    const r = await this.req(
+      "POST",
+      this.bankUrl(`/sessions/${encodeURIComponent(sessionId)}`),
+      body,
+      [405],
+      timeoutMs
+    );
+    if (r.status === 404 || r.status === 405) return { supported: false };
+    const data = (await r.json()) as { thoughts?: SessionThought[]; checking?: boolean };
+    return { supported: true, thoughts: data.thoughts ?? [], checking: data.checking === true };
   }
 
   /**
@@ -1058,7 +1413,8 @@ export class HindsightClient {
       // wrong question on every turn.
       // The tag filter wins over a `tags` in recallOptions: recallTags is the setting that also
       // narrows reflect, and two settings answering differently would be a silent split.
-      { ...this.recallOptions, ...this.tagFilter, query },
+      // `query_timestamp` goes BEFORE the spread so a pinned one in recallOptions still wins.
+      { query_timestamp: localIsoTimestamp(), ...this.recallOptions, ...this.tagFilter, query },
       [],
       opts.timeoutMs
     );
@@ -1200,12 +1556,44 @@ export class HindsightClient {
   async searchPages(
     query: string,
     opts: { limit?: number; timeoutMs?: number } = {}
-  ): Promise<
-    { id: string; name: string; source_query?: string; snippet: string; score: number }[]
-  > {
+  ): Promise<{ id: string; name: string; source_query?: string; snippet: string }[]> {
     if (this.pagesSupported === false) throw new PagesUnavailableError();
-    const q = `?q=${encodeURIComponent(query)}&limit=${opts.limit ?? this.pageSearchLimit}`;
-    const r = await this.pagesReq("GET", `/search${q}`, undefined, [], opts.timeoutMs);
+    const q = new URLSearchParams({ q: query, limit: String(opts.limit ?? this.pageSearchLimit) });
+    // No `recallTags` here (#6967): seeded pages carry `knowledge:*` topic tags, not repo tags, so
+    // a repo filter would hide every one of them.
+    // A GET carries no body, so the floors ride JSON-encoded (#7576). Older servers ignore it.
+    const floors = this.pageSearchMinScores;
+    if (floors) q.set("min_scores", JSON.stringify(floors));
+    const t0 = Date.now();
+    let r = await this.pagesReq(
+      "GET",
+      `/search?${q}`,
+      undefined,
+      floors ? [400] : [],
+      opts.timeoutMs
+    );
+    if (floors && r?.status === 400) {
+      // A bank whose pages an external store searches refuses any floor, and with one on by
+      // default every search there would fail. Retry without it only for that 400 (its detail
+      // names min_scores); the floors are dropped only once the retry worked. Remembered per
+      // process only: a hook harness starts one per prompt, so such a bank pays a second request
+      // per injection. Rare enough to accept; the retry gets only the time left, so the hook's
+      // injectTimeoutMs still bounds both.
+      const detail = await r.text();
+      if (!detail.includes("min_scores"))
+        throw new Error(
+          // Same shape as `req`'s error, so a 400 reads the same whichever path raised it.
+          `GET ${this.bankUrl(pagesPath("/search", this.legacyPagesPaths))} -> 400 ${detail}${this.authHint(400)}`
+        );
+      const left = (opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS) - (Date.now() - t0);
+      if (left <= 0) throw new Error("page search timed out after the server refused min_scores");
+      q.delete("min_scores");
+      r = await this.pagesReq("GET", `/search?${q}`, undefined, [], left);
+      if (r?.ok) {
+        this.log(`[pages] server refused min_scores for ${this.bank}; searching without a floor`);
+        this.pageSearchMinScores = undefined;
+      }
+    }
     // Routed through the same check as every other page endpoint. Without it a server with no
     // pages API parsed its own 404 body into zero hits and reported "nothing matched"
     // forever, which reads as an empty bank rather than a missing feature.
@@ -1217,7 +1605,6 @@ export class HindsightClient {
         name: string;
         source_query?: string | null;
         snippet?: string;
-        score?: number;
       }[];
     };
     return (j.results ?? []).map((x) => ({
@@ -1225,7 +1612,6 @@ export class HindsightClient {
       name: x.name,
       ...(x.source_query ? { source_query: x.source_query } : {}),
       snippet: x.snippet ?? "",
-      score: x.score ?? 0,
     }));
   }
 

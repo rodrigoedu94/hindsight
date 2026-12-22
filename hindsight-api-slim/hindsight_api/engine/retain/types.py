@@ -136,6 +136,9 @@ class RetainContentDict(TypedDict, total=False):
             is already stored (optional, default False). Internal — set by
             ``reprocess_document``, not accepted on the public retain API. See
             ``retain_batch`` for the two skips it suppresses.
+        append_operation_id: The queued operation an ``append`` item was submitted as
+            (optional). Internal — set by the worker's task handler, so that the operation
+            running again does not append the same text twice (#7444).
     """
 
     content: str  # Required
@@ -151,6 +154,7 @@ class RetainContentDict(TypedDict, total=False):
     )  # Observation scopes for consolidation
     update_mode: Literal["replace", "append"]
     force_reextract: bool
+    append_operation_id: str
 
 
 @dataclass
@@ -198,6 +202,10 @@ class RetainContent:
     #: streaming and delta paths; trimmed to ``retain_chunk_context_tokens`` at prompt time.
     context_before: str = ""
     context_after: str = ""
+    #: The document's text before this append, set by an append on a scan bank. Scan picks from it the earlier turns
+    #: the new ones continue, contiguous or not, and shows them as context: "the earlier thing" four topics back is
+    #: never in the neighbouring chunk.
+    earlier_text: str = ""
     #: Where this item sits in its document when it is one chunk already cut from a longer
     #: one, so extraction labels it "Chunk: 3/5" rather than "1/1" (#7305). None for an item
     #: that is a whole document: extraction then numbers the chunks it cuts itself. The count is

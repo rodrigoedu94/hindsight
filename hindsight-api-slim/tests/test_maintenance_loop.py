@@ -59,6 +59,8 @@ def _tick_cfg(**overrides):
         "audit_log_retention_days": 0,
         "llm_trace_enabled": False,
         "llm_trace_retention_days": 0,
+        "enable_sessions": False,
+        "session_retention_days": 0,
         "mental_model_refresh_tick_seconds": 0,
         "retention_sweep_interval_seconds": 3600,
         "operation_retention_days": 0,
@@ -394,9 +396,9 @@ class TestRetentionSweepPacing:
     async def test_chunked_delete_drains_every_expired_row(self, memory: MemoryEngine, monkeypatch):
         """Chunking is a pacing device, not a cap: the sweep keeps going until the
         expired range is gone, and never touches rows inside the window."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
         table = await self._make_probe_table(memory, expired=5, recent=1)
         try:
             deleted = await MaintenanceLoop(memory)._purge_expired(table, "started_at", 7)
@@ -409,10 +411,10 @@ class TestRetentionSweepPacing:
     @pytest.mark.asyncio
     async def test_per_run_batch_ceiling_bounds_one_sweep(self, memory: MemoryEngine, monkeypatch):
         """A backlog is drained over several runs rather than in one long statement."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_MAX_BATCHES", 1)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "MAX_BATCHES", 1)
         table = await self._make_probe_table(memory, expired=5, recent=1)
         try:
             await MaintenanceLoop(memory)._purge_expired(table, "started_at", 7)
@@ -427,9 +429,9 @@ class TestRetentionSweepPacing:
         """The point of SKIP LOCKED: with no leader, several pods sweep at once and
         each row is deleted exactly once — the deletes partition the backlog instead
         of waiting on each other's row locks."""
-        import hindsight_api.engine.maintenance as maintenance_mod
+        from hindsight_api.engine import retention
 
-        monkeypatch.setattr(maintenance_mod, "_RETENTION_BATCH_SIZE", 2)
+        monkeypatch.setattr(retention, "BATCH_SIZE", 2)
         table = await self._make_probe_table(memory, expired=20, recent=1)
         try:
             sweepers = [MaintenanceLoop(memory)._purge_expired(table, "started_at", 7) for _ in range(3)]
@@ -658,3 +660,95 @@ async def test_attachment_sweep_cadence_is_configurable(monkeypatch):
     await loop._tick()
     await loop._tick()
     loop._run_attachment_sweep.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import hindsight_api.engine.maintenance as maintenance
+
+    cfg = _tick_cfg(enable_sessions=True, session_retention_days=7)
+    monkeypatch.setattr(maintenance, "_is_oracle", lambda: True)
+    monkeypatch.setattr(maintenance, "get_config", lambda: cfg)
+    loop = MaintenanceLoop(engine=None)
+    loop._oracle_retention.run = AsyncMock()
+    assert loop._any_job_enabled()
+    await loop._tick()
+    await loop._tick()
+    loop._oracle_retention.run.assert_awaited_once_with(cfg)
+    cfg.session_retention_days = 0
+    assert loop._any_job_enabled()
+    cfg.enable_sessions = False
+    assert not loop._any_job_enabled()
+    cfg.enable_sessions = True
+    cfg.retention_sweep_interval_seconds = 0
+    assert not loop._any_job_enabled()
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.engine.maintenance import _current_schema
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.side_effect = RuntimeError("unavailable")
+    loop = MaintenanceLoop(engine)
+    visited = []
+
+    async def purge(table, column, cutoff, banks):
+        visited.append((_current_schema.get(), table))
+
+    loop._oracle_retention.purge = purge
+    loop._oracle_retention._bank_days = AsyncMock(return_value={})
+    before = _current_schema.get()
+    await loop._oracle_retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
+    assert visited == [("lab", "session_moments"), ("lab", "session_turns")]
+    assert _current_schema.get() == before
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_continues_after_one_table_fails(caplog):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.schema_context import _current_schema
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = [SimpleNamespace(schema="second")]
+    retention = MaintenanceLoop(engine)._oracle_retention
+    visited = []
+
+    async def purge(table, column, cutoff, banks):
+        schema = _current_schema.get()
+        visited.append((schema, table))
+        if (schema, table) == ("lab", "session_moments"):
+            raise RuntimeError("moments unavailable")
+
+    retention.purge = purge
+    retention._bank_days = AsyncMock(return_value={})
+    before = _current_schema.get()
+    await retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
+    assert visited == [
+        ("lab", "session_moments"),
+        ("lab", "session_turns"),
+        ("second", "session_moments"),
+        ("second", "session_turns"),
+    ]
+    assert _current_schema.get() == before
+    assert "lab.session_moments" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_deletes_nothing_when_bank_windows_cannot_be_read(caplog):
+    from unittest.mock import AsyncMock
+
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = []
+    retention = MaintenanceLoop(engine)._oracle_retention
+    retention._bank_days = AsyncMock(side_effect=RuntimeError("banks unavailable"))
+    retention.purge = AsyncMock()
+    await retention.run(_tick_cfg(database_schema="lab", session_retention_days=7))
+    retention.purge.assert_not_awaited()
+    assert "skipped for Oracle schema lab" in caplog.text

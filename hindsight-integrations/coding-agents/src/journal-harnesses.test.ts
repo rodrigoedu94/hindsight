@@ -36,7 +36,9 @@ vi.mock("./core/config", async (importOriginal) => {
   const actual = await importOriginal<typeof import("./core/config")>();
   return {
     ...actual,
-    loadConfig: () => actual.resolveConfig({ apiToken: "test-key", ...rawConfig }),
+    // The per-turn write-back is what these tests pin; the sessions path is session-turns.test.ts.
+    loadConfig: () =>
+      actual.resolveConfig({ apiToken: "test-key", sessionsApi: false, ...rawConfig }),
   };
 });
 
@@ -101,6 +103,35 @@ describe("ZCode write-back", () => {
       ["user", "we use zod for validation"],
       ["assistant", "noted — zod it is"],
     ]);
+  });
+
+  it("with sessionsApi on, sends the turn to the session instead of writing it back", async () => {
+    rawConfig = { sessionsApi: true };
+    promptTurn("we use zod for validation");
+    stdin = JSON.stringify(stopEvent({ responseText: "noted — zod it is" }));
+    const retain = vi.fn();
+    const appendSession = vi.fn().mockResolvedValue({ supported: true, thoughts: [] });
+    await runRetainHook(zcode.retain, (() => ({
+      retain,
+      appendSession,
+      bank: "b",
+      supportsAppendRetain: async () => false,
+    })) as never);
+
+    expect(retain).not.toHaveBeenCalled();
+    const [id, body] = appendSession.mock.calls[0];
+    expect(id).toBe(sessionId);
+    expect(
+      body.messages.map((m: { role: string; content: string }) => [m.role, m.content])
+    ).toEqual([
+      ["user", "we use zod for validation"],
+      ["assistant", "noted — zod it is"],
+    ]);
+    expect(body).toMatchObject({
+      turn_end: true,
+      session: { document_id: `conversation:${sessionId}` },
+    });
+    expect(body.session.tags).toContain("harness:zcode");
   });
 
   /** The reason the journal exists: `retainLiveSession` re-reads the FULL conversation each time
@@ -199,16 +230,17 @@ describe("ZCode write-back", () => {
  * `journalPrompt` but never reaches that line retains assistant-only sessions with no error.
  */
 describe("ZCode prompt hook", () => {
-  const promptEvent = (prompt: string) =>
+  const promptEvent = (prompt: string, extra: Record<string, unknown> = {}) =>
     JSON.stringify({
       prompt,
       cwd: root,
       session_id: sessionId,
       hook_event_name: "UserPromptSubmit",
+      ...extra,
     });
 
-  const runPrompt = async (prompt: string) => {
-    stdin = promptEvent(prompt);
+  const runPrompt = async (prompt: string, extra: Record<string, unknown> = {}) => {
+    stdin = promptEvent(prompt, extra);
     const write = vi.spyOn(process.stdout, "write").mockReturnValue(true);
     try {
       await runHook(zcode.prompt, () => ({

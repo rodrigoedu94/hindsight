@@ -100,14 +100,19 @@ class PassageDraft:
     embed_text: str | None = None
     # A text passage's window: the stretch of text around it it is also found by (``split_text``).
     window_text: str | None = None
+    # Which thing this picture or clip is one view of (``OutputPassage.view_of``); set by ingest extensions only.
+    view_of: str | None = None
 
     def __post_init__(self) -> None:
         # Postgres text cannot hold NUL, and one NUL failed every document in the same ingest
         # batch (BRIGHT-Pro economics lost 100). Every passage is built here, so strip it once.
-        for name in ("text", "embed_text", "window_text"):
+        for name in ("text", "embed_text", "window_text", "view_of"):
             value = getattr(self, name)
             if value and "\x00" in value:
                 object.__setattr__(self, name, value.replace("\x00", ""))
+        # An empty name (or one that was only NUL) marks nothing: it would group unrelated pictures.
+        if self.view_of == "":
+            object.__setattr__(self, "view_of", None)
 
     @property
     def extension(self) -> str:
@@ -614,8 +619,12 @@ def _worker_address_space() -> int:
 
 def _first_to_kill(address_space: int) -> None:
     """In the worker: its address space is capped (``_worker_address_space``), and when memory runs out
-    anyway the kernel kills this process, not the server it works for. Linux only; elsewhere a no-op."""
-    import resource
+    anyway the kernel kills this process, not the server it works for. Linux only; elsewhere a no-op
+    (Windows has no ``resource`` module, #7732)."""
+    try:
+        import resource
+    except ImportError:
+        return
 
     if address_space > 0:
         with contextlib.suppress(OSError, ValueError):

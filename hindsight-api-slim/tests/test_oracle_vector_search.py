@@ -42,11 +42,11 @@ class _IndexedTable:
 
 
 def _indexed_table(oracle_db_url, index_clause: str):
-    oracledb = pytest.importorskip("oracledb")
+    import oracledb
+
     from hindsight_api.engine.db.oracle import _oracle_connect_params
 
-    # oracle_db_url is the test user, whose tablespace is ASSM; the admin user's default is SYSTEM on
-    # Oracle Free/XE, which rejects VECTOR columns (ORA-43853).
+    # oracle_db_url is the dedicated ATP test user, whose tablespace is ASSM.
     conn = oracledb.connect(**_oracle_connect_params(oracle_db_url))
     conn.autocommit = True
     cursor = conn.cursor()
@@ -142,9 +142,8 @@ def test_exact_mode_ignores_the_vector_index_and_returns_the_true_top_k(indexed_
 
 
 def test_approx_mode_reads_the_vector_index(ivf_table, monkeypatch):
-    # Global IVF only. On a partitioned table with a LOCAL HNSW index the optimizer plans
-    # TABLE ACCESS FULL for FETCH APPROX on Oracle Free 23.26.3 even with the index populated,
-    # so the plan assertion cannot hold there; bank isolation for that shape is checked below.
+    # Global IVF only. On a partitioned table with a LOCAL HNSW index, FETCH APPROX plan selection
+    # is shape- and edition-dependent; bank isolation for that shape is checked below.
     indexed_table = ivf_table
     sql = _arm(indexed_table.name, "approx", monkeypatch)
     binds = {"1": array.array("f", indexed_table.query), "2": "bank-0"}

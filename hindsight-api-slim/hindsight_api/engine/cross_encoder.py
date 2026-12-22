@@ -24,17 +24,15 @@ from pydantic import BaseModel
 from .._cross_loop import CrossLoopSemaphore
 from .._thread_limits import bound_onnx_session, onnx_intra_op_threads
 from ..config import (
-    DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS,
     DEFAULT_LITELLM_API_BASE,
+    DEFAULT_RERANKER_ALIBABA_BASE_URL,
     DEFAULT_RERANKER_ALIBABA_MODEL,
     DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
     DEFAULT_RERANKER_COHERE_MODEL,
-    DEFAULT_RERANKER_COHERE_TIMEOUT,
     DEFAULT_RERANKER_FLASHRANK_BATCH_SIZE,
     DEFAULT_RERANKER_FLASHRANK_CACHE_DIR,
     DEFAULT_RERANKER_FLASHRANK_MODEL,
     DEFAULT_RERANKER_GOOGLE_MODEL,
-    DEFAULT_RERANKER_HINDSIGHT_MODEL,
     DEFAULT_RERANKER_LITELLM_MODEL,
     DEFAULT_RERANKER_LITELLM_SDK_MODEL,
     DEFAULT_RERANKER_LOCAL_BATCH_SIZE,
@@ -54,18 +52,14 @@ from ..config import (
     DEFAULT_RERANKER_SILICONFLOW_MODEL,
     DEFAULT_RERANKER_TEI_BATCH_SIZE,
     DEFAULT_RERANKER_TEI_MAX_CONCURRENT,
-    DEFAULT_RERANKER_TYPESAFE_BASE_URL,
-    DEFAULT_RERANKER_TYPESAFE_MAX_CONCURRENT,
-    DEFAULT_RERANKER_TYPESAFE_MODEL,
     DEFAULT_RERANKER_ZEROENTROPY_MODEL,
     DEFAULT_ZEROENTROPY_BASE_URL,
-    HINDSIGHT_INFERENCE_URL,
     RerankerMemberConfig,
 )
 from .aiohttp_session import LoopLocal, LoopLocalSession, UpstreamHTTPError, per_phase_timeout, raise_for_status
+from .azure_entra import azure_entra_token, is_azure_entra
 from .bank_attribution import reranker_bank_attribution_headers
-from .decision_model import DecisionModel
-from .llm_trace import RERANK_SCOPE, trace_model_call
+from .llm_trace import RERANK_SCOPE, record_retried_model_attempt, trace_model_call
 from .local_device import (
     LOCAL_MODEL_BUILD_LOCK,
     align_local_model_weights,
@@ -602,6 +596,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
 
         async with semaphore:
             for attempt in range(self.max_retries + 1):
+                attempt_started = time.monotonic()
                 try:
                     async with session.request(method, url, **kwargs) as response:
                         await raise_for_status(response)
@@ -613,6 +608,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except aiohttp.ClientError as e:
@@ -624,6 +620,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except OSError as e:
@@ -635,6 +632,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI request failed (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {delay}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(delay)
                         delay *= 2  # Exponential backoff
                 except UpstreamHTTPError as e:
@@ -651,6 +649,7 @@ class RemoteTEICrossEncoder(CrossEncoderModel):
                             f"TEI transient error (attempt {attempt + 1}/{self.max_retries + 1}): {e}. "
                             f"Retrying in {sleep_delay:.2f}s..."
                         )
+                        record_retried_model_attempt(e, attempt_started)
                         await asyncio.sleep(sleep_delay)
                         delay *= 2
                     else:
@@ -788,6 +787,7 @@ class CohereCompatibleRerankClient:
         timeout: float = 60.0,
         include_top_n: bool = True,
         include_return_documents: bool = False,
+        extra_body: dict[str, Any] | None = None,
     ):
         self.api_key = api_key
         self.model = model
@@ -795,13 +795,15 @@ class CohereCompatibleRerankClient:
         self.timeout = timeout
         self.include_top_n = include_top_n
         self.include_return_documents = include_return_documents
+        # Operator-supplied JSON merged last into every request (e.g. OpenRouter's
+        # {"provider": {"zdr": true}} routing, #7055), so it can override the fields above.
+        self.extra_body = extra_body
         self.initialized = False
         self._session = LoopLocalSession(
             timeout=per_phase_timeout(timeout),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-            },
+            headers={"Content-Type": "application/json"}
+            if is_azure_entra(api_key)
+            else {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
         )
 
     async def initialize(self) -> None:
@@ -842,10 +844,15 @@ class CohereCompatibleRerankClient:
         }
         if self.include_top_n:
             body["top_n"] = len(documents)
+        if self.extra_body:
+            body.update(self.extra_body)
 
+        headers = reranker_bank_attribution_headers()
+        if is_azure_entra(self.api_key):
+            headers = {**headers, "Authorization": f"Bearer {await azure_entra_token()}"}
         async with self._session.get().post(
             self.rerank_url,
-            headers=reranker_bank_attribution_headers(),
+            headers=headers,
             json=body,
         ) as response:
             await raise_for_status(response)
@@ -871,6 +878,7 @@ class CohereCrossEncoder(CrossEncoderModel):
         base_url: str | None = None,
         timeout: float = 60.0,
         max_concurrent: int = DEFAULT_RERANKER_COHERE_MAX_CONCURRENT,
+        extra_body: dict[str, Any] | None = None,
     ):
         """
         Initialize Cohere cross-encoder client.
@@ -882,6 +890,8 @@ class CohereCrossEncoder(CrossEncoderModel):
             timeout: Request timeout in seconds (default: 60.0)
             max_concurrent: Rerank requests in flight at once across every recall in the
                 process; the rest wait here before sending.
+            extra_body: JSON merged into every request body. Only sent when base_url is set
+                (OpenRouter always sets it); the Cohere SDK path has no equivalent.
         """
         self.api_key = api_key
         self.model = model
@@ -904,6 +914,7 @@ class CohereCrossEncoder(CrossEncoderModel):
                 rerank_url=base_url,
                 timeout=timeout,
                 include_top_n=False,
+                extra_body=extra_body,
             )
             if base_url
             else None
@@ -2128,31 +2139,107 @@ class GoogleCrossEncoder(CrossEncoderModel):
         return all_scores
 
 
+class _DashScopeRerankResult(BaseModel):
+    index: int
+    relevance_score: float
+
+
+class _DashScopeCompatibleResponse(BaseModel):
+    results: list[_DashScopeRerankResult] = []
+
+
+class _DashScopeNativeOutput(BaseModel):
+    results: list[_DashScopeRerankResult] = []
+
+
+class _DashScopeNativeResponse(BaseModel):
+    output: _DashScopeNativeOutput
+
+
+class DashScopeRerankClient(CohereCompatibleRerankClient):
+    """DashScope rerank client speaking whichever format the configured URL serves.
+
+    DashScope has two rerank endpoints. The compatible one (``.../compatible-api/v1/reranks``)
+    takes the flat Cohere body and answers ``{results: [...]}``. The native one
+    (``.../api/v1/services/rerank/text-rerank/text-rerank``) nests the request under
+    ``input`` / ``parameters`` and answers ``{output: {results: [...]}}``; some models
+    (gte-rerank-v2, qwen3-vl-rerank) are only served there. The format follows the URL
+    path, so pasting the URL from Alibaba's docs is the only setting needed (#5491).
+    """
+
+    NATIVE_PATH_MARKER = "/services/rerank/"
+
+    def __init__(self, api_key: str, model: str, rerank_url: str, timeout: float, instruct: str | None):
+        super().__init__(api_key=api_key, model=model, rerank_url=rerank_url, timeout=timeout)
+        self.instruct = instruct
+        self.native = self.NATIVE_PATH_MARKER in rerank_url
+
+    async def scores(self, query: str | dict[str, str], documents: list[str | dict[str, str]]) -> list[float]:
+        if self.native:
+            # return_documents is left out: DashScope does not list it for qwen3.7-text-rerank,
+            # and it defaults to false anyway.
+            parameters: dict[str, object] = {"top_n": len(documents)}
+            if self.instruct:
+                parameters["instruct"] = self.instruct
+            body: dict[str, object] = {
+                "model": self.model,
+                "input": {"query": query, "documents": documents},
+                "parameters": parameters,
+            }
+        else:
+            body = {
+                "model": self.model,
+                "query": query,
+                "documents": documents,
+                "top_n": len(documents),
+                "return_documents": False,
+            }
+            if self.instruct:
+                body["instruct"] = self.instruct
+
+        async with self._session.get().post(
+            self.rerank_url,
+            headers=reranker_bank_attribution_headers(),
+            json=body,
+        ) as response:
+            await raise_for_status(response)
+            payload = await response.json(content_type=None)
+
+        if self.native:
+            results = _DashScopeNativeResponse.model_validate(payload).output.results
+        else:
+            results = _DashScopeCompatibleResponse.model_validate(payload).results
+        scores = [0.0] * len(documents)
+        for item in results:
+            scores[item.index] = item.relevance_score
+        return scores
+
+
 class AlibabaCloudCrossEncoder(CrossEncoderModel):
     """
     Alibaba Cloud DashScope text reranking API.
 
-    Uses the Cohere-compatible /reranks endpoint, which is the standard interface
-    for qwen3-rerank. Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY
-    (or DASHSCOPE_API_KEY as a fallback).
+    Talks to ``rerank_url``: by default the Cohere-compatible /reranks endpoint (qwen3-rerank),
+    or the native DashScope endpoint when the URL points at one (see DashScopeRerankClient).
+    Authentication via HINDSIGHT_API_RERANKER_ALIBABA_API_KEY.
     See: https://help.aliyun.com/zh/model-studio/text-rerank-api
     """
-
-    RERANK_URL = "https://dashscope.aliyuncs.com/compatible-api/v1/reranks"
 
     def __init__(
         self,
         api_key: str,
         model: str = DEFAULT_RERANKER_ALIBABA_MODEL,
         timeout: float = 60.0,
+        rerank_url: str = DEFAULT_RERANKER_ALIBABA_BASE_URL,
+        instruct: str | None = None,
     ):
         self.model = model
-        self._client = CohereCompatibleRerankClient(
+        self._client = DashScopeRerankClient(
             api_key=api_key,
             model=model,
-            rerank_url=self.RERANK_URL,
+            rerank_url=rerank_url,
             timeout=timeout,
-            include_return_documents=False,
+            instruct=instruct,
         )
 
     @property
@@ -2352,224 +2439,13 @@ def create_cross_encoder(member: RerankerMemberConfig) -> CrossEncoderModel:
     Returns:
         Configured CrossEncoderModel instance
     """
-    encoder = _create_cross_encoder_backend(member)
+    from .reranker_factory import create_backend
+
+    encoder = create_backend(member)
     encoder.max_tokens_per_candidate = member.max_tokens_per_candidate
     if member.provider.lower() not in _RERANKER_PROVIDERS_WITHOUT_RETRY:
         encoder.retry_policy = reranker_retry_policy()
     return encoder
-
-
-def _create_cross_encoder_backend(member: RerankerMemberConfig) -> CrossEncoderModel:
-    """Construct the provider backend itself, before any retry policy is attached."""
-    provider = member.provider.lower()
-
-    if provider == "tei":
-        url = member.tei_url
-        if not url:
-            raise ValueError(f"{member.env_name('TEI_URL')} is required when {member.env_name('PROVIDER')} is 'tei'")
-        return RemoteTEICrossEncoder(
-            base_url=url,
-            timeout=member.tei_http_timeout,
-            batch_size=member.tei_batch_size,
-            max_concurrent=member.tei_max_concurrent,
-        )
-    elif provider == "local":
-        return LocalSTCrossEncoder(
-            model_name=member.local_model,
-            max_concurrent=member.local_max_concurrent,
-            force_cpu=member.local_force_cpu,
-            trust_remote_code=member.local_trust_remote_code,
-            fp16=member.local_fp16,
-            bucket_batching=member.local_bucket_batching,
-            batch_size=member.local_batch_size,
-            timeout=member.local_timeout,
-        )
-    elif provider == "cohere":
-        api_key = member.cohere_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('COHERE_API_KEY')} is required when {member.env_name('PROVIDER')} is 'cohere'"
-            )
-        return CohereCrossEncoder(
-            api_key=api_key,
-            model=member.cohere_model,
-            base_url=member.cohere_base_url,
-            timeout=member.cohere_timeout,
-            max_concurrent=member.cohere_max_concurrent,
-        )
-    elif provider == "openrouter":
-        api_key = member.openrouter_api_key
-        if not api_key:
-            shared = ", HINDSIGHT_API_OPENROUTER_API_KEY, or HINDSIGHT_API_LLM_API_KEY" if member.index == 0 else ""
-            raise ValueError(
-                f"{member.env_name('OPENROUTER_API_KEY')}{shared} is required "
-                f"when {member.env_name('PROVIDER')} is 'openrouter'"
-            )
-        return CohereCrossEncoder(
-            api_key=api_key,
-            model=member.openrouter_model,
-            base_url=member.openrouter_base_url,
-            timeout=member.openrouter_timeout,
-        )
-    elif provider == "flashrank":
-        return FlashRankCrossEncoder(
-            model_name=member.flashrank_model,
-            cache_dir=member.flashrank_cache_dir,
-            cpu_mem_arena=member.flashrank_cpu_mem_arena,
-            batch_size=member.flashrank_batch_size,
-        )
-    elif provider == "onnx":
-        onnx = member.onnx
-        return OnnxCrossEncoder(
-            model_id=onnx.model_id,
-            model_path=onnx.model_path,
-            tokenizer_name_or_path=onnx.tokenizer_name_or_path,
-            onnx_file=onnx.file,
-            max_tokens=onnx.max_tokens,
-            batch_size=onnx.batch_size,
-            threads=onnx.threads,
-            max_concurrent=onnx.max_concurrent,
-            cpu_mem_arena=onnx.cpu_mem_arena,
-            timeout=onnx.timeout,
-        )
-    elif provider == "litellm":
-        return LiteLLMCrossEncoder(
-            api_base=member.litellm_api_base,
-            api_key=member.litellm_api_key,
-            model=member.litellm_model,
-            timeout=member.litellm_timeout,
-        )
-    elif provider == "litellm-sdk":
-        return LiteLLMSDKCrossEncoder(
-            api_key=member.litellm_sdk_api_key or None,
-            model=member.litellm_sdk_model,
-            api_base=member.litellm_sdk_api_base,
-            timeout=member.litellm_sdk_timeout,
-        )
-    elif provider == "zeroentropy":
-        api_key = member.zeroentropy_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('ZEROENTROPY_API_KEY')} is required "
-                f"when {member.env_name('PROVIDER')} is 'zeroentropy'"
-            )
-        return ZeroEntropyCrossEncoder(
-            api_key=api_key,
-            model=member.zeroentropy_model,
-            base_url=member.zeroentropy_base_url,
-            timeout=member.zeroentropy_timeout,
-        )
-    elif provider == "siliconflow":
-        api_key = member.siliconflow_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('SILICONFLOW_API_KEY')} is required "
-                f"when {member.env_name('PROVIDER')} is 'siliconflow'"
-            )
-        return SiliconFlowCrossEncoder(
-            api_key=api_key,
-            model=member.siliconflow_model,
-            base_url=member.siliconflow_base_url,
-            timeout=member.siliconflow_timeout,
-        )
-    elif provider == "nvidia":
-        api_key = member.nvidia_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('NVIDIA_API_KEY')} is required when {member.env_name('PROVIDER')} is 'nvidia'"
-            )
-        return NvidiaCrossEncoder(
-            api_key=api_key,
-            model=member.nvidia_model,
-            base_url=member.nvidia_base_url,
-            timeout=member.nvidia_timeout,
-            batch_size=member.nvidia_batch_size,
-            max_concurrent=member.nvidia_max_concurrent,
-        )
-    elif provider == "google":
-        project_id = member.google_project_id
-        if not project_id:
-            shared = " (or HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID)" if member.index == 0 else ""
-            raise ValueError(
-                f"{member.env_name('GOOGLE_PROJECT_ID')}{shared} "
-                f"is required when {member.env_name('PROVIDER')} is 'google'"
-            )
-        return GoogleCrossEncoder(
-            project_id=project_id,
-            model=member.google_model,
-            service_account_key=member.google_service_account_key,
-            timeout=member.google_timeout,
-        )
-    elif provider == "alibaba":
-        api_key = member.alibaba_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('ALIBABA_API_KEY')} is required when {member.env_name('PROVIDER')} is 'alibaba'"
-            )
-        return AlibabaCloudCrossEncoder(
-            api_key=api_key,
-            model=member.alibaba_model,
-            timeout=member.alibaba_timeout,
-        )
-    elif provider == "typesafe":
-        logger.warning(
-            "Reranker provider 'typesafe' is deprecated and will be removed in a future release. "
-            "Set up the shared decision model instead (HINDSIGHT_API_DECISION_MODEL_PROVIDER=typesafe "
-            "and HINDSIGHT_API_DECISION_MODEL_API_KEY): recall then ranks with it in place of the reranker."
-        )
-        api_key = member.typesafe_api_key
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('TYPESAFE_API_KEY')} is required when {member.env_name('PROVIDER')} is 'typesafe'"
-            )
-        # Imported here: the decision rerankers subclass CrossEncoderModel from this module.
-        from .search.decision_reranker import ListwiseDecisionReranker
-
-        engine = DecisionModel(
-            provider="typesafe",
-            api_key=api_key,
-            # Tolerate an unset-but-present value ("VAR=" in a compose file) by falling back.
-            model=member.typesafe_model or DEFAULT_RERANKER_TYPESAFE_MODEL,
-            base_url=member.typesafe_base_url or DEFAULT_RERANKER_TYPESAFE_BASE_URL,
-            timeout=member.typesafe_timeout,
-            max_concurrent=member.typesafe_max_concurrent or DEFAULT_RERANKER_TYPESAFE_MAX_CONCURRENT,
-            # Jev's own window, less a margin (counted with HINDSIGHT_API_TOKENIZER_ENCODING). Named, not
-            # None: None means an endpoint that fits requests itself, and then nothing is cut (#6555).
-            max_request_tokens=DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS,
-            tokenizer=None,
-            # predict() retries the whole call with the reranker's policy, as for every remote member.
-            retry_policy=RetryPolicy(max_retries=0),
-        )
-        return ListwiseDecisionReranker(engine, prune=member.typesafe_prune_candidates)
-    elif provider == "hindsight":
-        # Imported here: cloud_auth pulls in aiohttp's server, which only this provider needs.
-        from .providers.cloud_auth import saved_api_key
-
-        api_key = member.hindsight_api_key or saved_api_key()
-        if not api_key:
-            raise ValueError(
-                f"{member.env_name('HINDSIGHT_API_KEY')} is required when {member.env_name('PROVIDER')} is "
-                "'hindsight' (or run `hindsight-admin cloud login`)"
-            )
-        # Hindsight Inference speaks Cohere's /v1/rerank, so the Cohere-compatible client serves it.
-        return CohereCrossEncoder(
-            api_key=api_key,
-            model=DEFAULT_RERANKER_HINDSIGHT_MODEL,
-            base_url=f"{HINDSIGHT_INFERENCE_URL}/v1/rerank",
-            timeout=DEFAULT_RERANKER_COHERE_TIMEOUT,
-        )
-    elif provider == "rrf":
-        return RRFPassthroughCrossEncoder()
-    elif provider == "jina-mlx":
-        return JinaMLXCrossEncoder()
-    elif provider == "oracle":
-        from .oracle_indb import create_oracle_cross_encoder
-
-        return create_oracle_cross_encoder(member)
-    else:
-        raise ValueError(
-            f"Unknown reranker provider: {provider}. Supported: 'local', 'tei', 'cohere', 'zeroentropy', 'siliconflow', 'nvidia', 'typesafe', 'hindsight', 'alibaba', 'google', 'flashrank', 'onnx', 'oracle', 'litellm', 'litellm-sdk', 'rrf', 'jina-mlx'"
-        )
 
 
 def create_cross_encoder_from_env() -> CrossEncoderModel:

@@ -7,6 +7,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildMcpServer, resolveHarness, resolveProjectCwd, selectTools } from "./mcp-server";
 import { resolveConfig } from "./core/config";
 import type { HindsightClient } from "./core/hindsight";
+import { THOUGHT_QUERY } from "./core/session-sync";
 
 // Plain stub — no SDK, no network. selectTools only needs a client reference to hand to
 // buildPageTools when enabled; it never calls any client method itself.
@@ -16,6 +17,39 @@ describe("selectTools", () => {
   it("returns [] when cfg.disabled is true — a disabled Hindsight exposes NO tools", () => {
     const cfg = resolveConfig({ disabled: true });
     expect(selectTools(cfg, stubClient, "b")).toEqual([]);
+  });
+
+  it("gives a live session two reads, recall and reflect, and nothing that writes", () => {
+    const cfg = resolveConfig({ harness: "claude-code", autoInject: "thoughts" });
+    const tools = selectTools(cfg, stubClient, "b");
+    expect(tools.map((t) => t.name)).toEqual(["hindsight_recall", "hindsight_reflect"]);
+    expect(tools.every((t) => t.annotations.readOnlyHint)).toBe(true);
+  });
+
+  it("live reflect reads observations only, and recall returns the memories", async () => {
+    const calls: unknown[] = [];
+    const client = {
+      reflect: async (q: string, o: unknown) => (
+        calls.push([q, o]),
+        "Ask the dev inference key in ~/.sdebench/env."
+      ),
+      recallObservations: async (q: string) => (
+        calls.push([q]),
+        ["The key lives in ~/.sdebench/env."]
+      ),
+    } as unknown as HindsightClient;
+    const cfg = resolveConfig({ harness: "claude-code", autoInject: "thoughts" });
+    const [recall, reflect] = selectTools(cfg, client, "b");
+    expect(JSON.parse((await recall.handler({ query: "gemma key" })).content[0].text)).toEqual({
+      memories: ["The key lives in ~/.sdebench/env."],
+    });
+    const r = await reflect.handler({ query: "where is the gemma key?" });
+    expect(JSON.parse(r.content[0].text).answer).toContain("~/.sdebench/env");
+    // The agent's question stays first; the coding rules follow it, as on a session's checks.
+    expect(calls[1]).toEqual([
+      `where is the gemma key?\n\nAlso: ${THOUGHT_QUERY}`,
+      expect.objectContaining({ observationsOnly: true }),
+    ]);
   });
 
   it("returns the eight hindsight_* tool specs when enabled", () => {
@@ -36,7 +70,7 @@ describe("selectTools", () => {
   });
 
   it("propagates the configured harness to diagnostics", async () => {
-    const cfg = resolveConfig({ harness: "codex" });
+    const cfg = resolveConfig({ harness: "codex", autoInject: "reflect" });
     const tools = selectTools(cfg, stubClient, "b");
     const diagnose = tools.find((tool) => tool.name === "hindsight_diagnose");
 
@@ -54,7 +88,10 @@ describe("selectTools", () => {
     const tools = selectTools(cfg, client, "b");
 
     await tools.find((tool) => tool.name === "hindsight_reflect")!.handler({ query: "why?" });
-    expect(reflect).toHaveBeenCalledWith("why?", { budget: "mid", timeoutMs: 660_000 });
+    expect(reflect).toHaveBeenCalledWith(expect.stringMatching(/^why\?/), {
+      budget: "mid",
+      timeoutMs: 660_000,
+    });
   });
 
   it("also attributes documents ingested through the MCP tool to that harness", async () => {
@@ -63,7 +100,11 @@ describe("selectTools", () => {
     // so MCP-ingested documents used to show up unattributed.
     const retain = vi.fn().mockResolvedValue(undefined);
     const client = { retain } as unknown as HindsightClient;
-    const tools = selectTools(resolveConfig({ harness: "codex" }), client, "b");
+    const tools = selectTools(
+      resolveConfig({ harness: "codex", autoInject: "reflect" }),
+      client,
+      "b"
+    );
     const ingest = tools.find((tool) => tool.name === "hindsight_ingest_document");
 
     await ingest!.handler({ title: "Runbook", content: "steps" });

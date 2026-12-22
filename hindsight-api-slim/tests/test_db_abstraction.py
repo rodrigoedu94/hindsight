@@ -213,6 +213,25 @@ class TestPostgreSQLDialect:
         assert "LIMIT 100" in arm
         assert "'semantic' AS source" in arm
 
+    def test_build_semantic_arm_floors_the_nearest_rows_not_the_scan(self, d):
+        """Inside the scan, a floor few rows clear keeps the ANN scan from meeting its LIMIT, and it
+        walks the whole index (#7005). The floor goes on the nearest ``fetch_limit`` rows instead."""
+        arm = d.build_semantic_arm(
+            table="schema.memory_units",
+            cols="id, text",
+            fact_type="world",
+            embedding_param="$1",
+            bank_id_param="$2",
+            fetch_limit=100,
+            min_similarity=0.58,
+            tags_clause="AND tags && $5",
+        )
+        inner, _, outer = arm.partition("LIMIT 100")
+        assert ">= 0.58" not in inner
+        assert "AND tags && $5" in inner
+        assert "ORDER BY embedding <=> $1::vector" in inner
+        assert "WHERE similarity >= 0.58 ORDER BY similarity DESC" in outer
+
     def test_build_bm25_arm_native(self, d):
         arm = d.build_bm25_arm(
             table="schema.memory_units",
@@ -305,7 +324,8 @@ class TestPostgreSQLDialect:
             text_param="$4",
             text_search_extension="pg_textsearch",
         )
-        expected_distance = "text <@> to_bm25query($4, 'idx_memory_units_text_search')"
+        # The index in the table's schema: search_path does not hold a tenant's schema.
+        expected_distance = "text <@> to_bm25query($4, 'schema.idx_memory_units_text_search')"
         assert f"-({expected_distance}) AS bm25_score" in arm
         assert f"ORDER BY {expected_distance} ASC" in arm
         assert "$4 <@>" not in arm
@@ -320,10 +340,10 @@ class TestPostgreSQLDialect:
             text_param="$4",
             text_search_extension="pgroonga",
         )
-        # pgroonga uses the &@~ operator + pgroonga_score for ranking with inline
-        # pgroonga_tokenize aggregation.
-        assert "&@~ (SELECT string_agg(pgroonga_query_escape(elem->>'value'), ' OR ')" in arm
-        assert "pgroonga_tokenize($4, 'tokenizer', 'TokenBigram', 'normalizer', 'NormalizerNFKC150')" in arm
+        # pgroonga uses the &@~ operator + pgroonga_score for ranking. $4 holds the query
+        # recall built once with pgroonga_query_expr, not re-counted in every arm (#7440).
+        assert "&@~ $4" in arm
+        assert "pgroonga_tokenize" not in arm
         assert "pgroonga_score(tableoid, ctid)" in arm
         assert "to_tsquery" not in arm
 
@@ -959,6 +979,14 @@ class TestOracleQueryRewriter:
             "UPDATE banks SET config = COALESCE(config, '{}'::jsonb) || $1::jsonb WHERE bank_id = $2"
         )
         assert "JSON_MERGEPATCH(COALESCE(config, TO_CLOB('{}')), :1 RETURNING CLOB)" in query
+
+    def test_jsonb_bind_in_a_case_branch_is_a_clob(self):
+        # #7718: a CASE takes its type from the first branch; a bare text bind there refuses the
+        # CLOB column in the ELSE branch (ORA-00932), so a JSON bind in a branch becomes a CLOB.
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle("SET w = CASE WHEN $2 = 1 THEN $1::jsonb ELSE w END")
+        assert "CASE WHEN :2 = 1 THEN TO_CLOB(:1) ELSE w END" in query
 
     def test_jsonb_merge_returning_clob_is_not_a_returning_clause(self):
         # The function-level RETURNING CLOB must not be mistaken for a PG RETURNING clause.

@@ -17,6 +17,7 @@ import pytest
 from asyncpg.exceptions import DeadlockDetectedError
 
 from hindsight_api.engine.bank_life import BankDeletedError, bind_job_bank
+from hindsight_api.engine.db.oracle import _convert_arg
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.transfer import importer
 from hindsight_api.extensions.operation_validator import OperationValidationError
@@ -354,6 +355,8 @@ async def test_oracle_connection_fetch_enforces_cumulative_timeout_across_fetchm
 
 def _make_stub_engine_for_delete() -> MemoryEngine:
     engine = MemoryEngine.__new__(MemoryEngine)
+    engine.sessions = MagicMock()
+    engine.sessions.turns.bank_deleted = AsyncMock()
     engine._initialized = True
     engine._operation_validator = None
     engine._tenant_extension = None
@@ -1151,7 +1154,20 @@ async def test_poller_cancel_bank_operations_isolates_tenant_schemas() -> None:
 
 
 @pytest.mark.asyncio
-async def test_failed_delete_bank_releases_gate_and_requeues_interrupted_tasks() -> None:
+@pytest.mark.parametrize(
+    ("task_banks", "deleted_bank"),
+    [
+        ({"bank_id": "bank-keep"}, "bank-keep"),
+        (
+            {"bank_id": "bank-source", "target_bank_id": "7b0c1c9e-2f43-4c56-9a57-0d1f5a3e8b21"},
+            "7b0c1c9e-2f43-4c56-9a57-0d1f5a3e8b21",
+        ),
+    ],
+    ids=["own-bank", "uuid-shaped-target-bank"],
+)
+async def test_failed_delete_bank_releases_gate_and_requeues_interrupted_tasks(
+    task_banks: dict[str, str], deleted_bank: str
+) -> None:
     op_id = str(uuid.uuid4())
     status_by_id = {op_id: "processing"}
 
@@ -1165,8 +1181,8 @@ async def test_failed_delete_bank_releases_gate_and_requeues_interrupted_tasks()
                 async def transaction(self):
                     yield self
 
-                async def fetchval(self, *_args):
-                    return 1
+                async def fetchval(self, _query: str, bank_id: str):
+                    return 1 if _convert_arg(bank_id) == deleted_bank else None
 
                 async def fetch(self, query: str, *args):
                     if "SELECT operation_id, status" in query:
@@ -1200,7 +1216,7 @@ async def test_failed_delete_bank_releases_gate_and_requeues_interrupted_tasks()
     await poller.execute_task(
         ClaimedTask(
             operation_id=op_id,
-            task_dict={"type": "batch_retain", "operation_id": op_id, "bank_id": "bank-keep"},
+            task_dict={"type": "batch_retain", "operation_id": op_id, **task_banks},
             schema=None,
         )
     )
@@ -1221,7 +1237,7 @@ async def test_failed_delete_bank_releases_gate_and_requeues_interrupted_tasks()
         patch("hindsight_api.engine.retain.bank_utils.bank_kind", AsyncMock(return_value="memory")),
         pytest.raises(Exception, match="Failed to delete agent data: RuntimeError: boom in delete"),
     ):
-        await engine.delete_bank("bank-keep", request_context=RequestContext(internal=True))
+        await engine.delete_bank(deleted_bank, request_context=RequestContext(internal=True))
 
     await _wait_until(lambda: not poller._active_tasks and status_by_id[op_id] == "pending")
     assert poller._deleting_banks == {}
@@ -2343,7 +2359,7 @@ def _replay_harness(
     )
 
 
-async def _replay(zf_bytes: bytes, *, on_conflict: str, check_alive, checkpoint, saved: list[dict]):
+async def _replay(zf_bytes: bytes, *, on_conflict: importer.OnConflict, check_alive, checkpoint, saved: list[dict]):
     async def save(progress: importer.ImportCheckpoint) -> None:
         saved.append(progress.model_dump(mode="json"))
 

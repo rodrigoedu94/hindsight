@@ -22,7 +22,7 @@
  */
 import type { TransportTurn } from "./chat";
 import { readJsonl } from "./jsonl";
-import { stripInjectedMemory, toolTurn } from "./transcript-util";
+import { ownSessionLines, stripInjectedMemory, toolTurn } from "./transcript-util";
 
 interface ContentBlock {
   type?: string;
@@ -142,39 +142,18 @@ export function readClaudeTranscript(path: string): TransportTurn[] {
     }
   }
 
-  // A forked session (`/fork`, `--fork-session`) starts with a copy of its parent's history, under
-  // the fork's own sessionId. That history is already in the parent's document, so saving it again
-  // stored and extracted every inherited turn twice (#6642). Claude Code stamps each copied
-  // assistant line with the session that produced it (`requestSessionId`); the last line naming
-  // another session marks the end of the inherited part, and only what follows is the fork's own.
-  let start = 0;
-  lines.forEach((l, i) => {
-    if (l.requestSessionId && l.sessionId && l.requestSessionId !== l.sessionId) start = i + 1;
-  });
-  // A session Claude Code continues under a new id starts with a byte-for-byte copy of the old
-  // file, its lines keeping the OLD sessionId and no requestSessionId, so the check above misses
-  // it and the whole old history was saved again under the new id (#6960). The file's last
-  // sessionId is the session being read; a line naming any other was copied in.
-  let own: string | undefined;
-  for (const l of lines) own = l.sessionId ?? own;
-
-  for (const line of lines.slice(start)) {
-    if (line.sessionId && line.sessionId !== own) continue;
+  // Only the session's own lines: a fork's or a continuation's copied history is already saved.
+  for (const line of ownSessionLines(lines)) {
     // A message the human typed while a turn was still running is NOT a type:"user" line: Claude
     // Code stores it only as a `queued_command` attachment. Keep the human ones as user turns at
     // their position; other origins (e.g. `task-notification`) are not the human speaking (#6480).
     // A Channels message sent while the agent was busy is queued the same way, still wrapped in its
     // `<channel …>` tag (#6481).
-    const queued = line.type === "attachment" ? line.attachment : undefined;
-    const kind = queued?.origin?.kind;
-    if (queued?.type === "queued_command" && (kind === "human" || kind === "channel")) {
-      const prompt = typeof queued.prompt === "string" ? queued.prompt : "";
-      const text = stripInjectedMemory(kind === "channel" ? unwrapChannel(prompt) : prompt).trim();
-      if (text) {
-        const turn: TransportTurn = { role: "user", content: text };
-        if (typeof line.timestamp === "string") turn.timestamp = line.timestamp;
-        turns.push(turn);
-      }
+    const queued = queuedPrompt(line);
+    if (queued) {
+      const turn: TransportTurn = { role: "user", content: queued };
+      if (typeof line.timestamp === "string") turn.timestamp = line.timestamp;
+      turns.push(turn);
       continue;
     }
 
@@ -205,6 +184,19 @@ export function readClaudeTranscript(path: string): TransportTurn[] {
   return turns;
 }
 
+export function queuedPrompt(line: TranscriptLine): string {
+  const queued = line.type === "attachment" ? line.attachment : undefined;
+  if (queued?.type !== "queued_command" || typeof queued.prompt !== "string") return "";
+  switch (queued.origin?.kind) {
+    case "human":
+      return stripInjectedMemory(queued.prompt).trim();
+    case "channel":
+      return stripInjectedMemory(unwrapChannel(queued.prompt)).trim();
+    default:
+      return "";
+  }
+}
+
 /** The message inside a Channels line: Claude Code wraps it in `<channel source="…" …>…</channel>`. */
 function channelText(
   content: string | ContentBlock[] | undefined
@@ -218,7 +210,7 @@ function channelText(
 
 /** One `<channel …>…</channel>` text without its tag. The sender is kept in front (`alice: …`):
  *  in a group chat it is who said it. */
-function unwrapChannel(t: string): string {
+export function unwrapChannel(t: string): string {
   return t
     .replace(/^\s*<channel\b([^>]*)>\s*/, (_, attrs: string) => {
       const user = /\buser="([^"]*)"/.exec(attrs)?.[1];

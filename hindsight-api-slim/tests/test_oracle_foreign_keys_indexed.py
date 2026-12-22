@@ -9,6 +9,8 @@ d3f8a1c6e9b2 indexed the keys that had the gap; this keeps a new table from addi
 
 import pytest
 
+_FOREIGN_KEY_COUNT = "SELECT COUNT(*) FROM user_constraints WHERE constraint_type = 'R' AND table_name NOT LIKE 'BIN$%'"
+
 _UNINDEXED_FOREIGN_KEYS = """
 SELECT c.table_name, c.constraint_name,
        LISTAGG(cc.column_name, ',') WITHIN GROUP (ORDER BY cc.position) AS cols
@@ -38,6 +40,9 @@ def test_every_foreign_key_has_a_leading_index(oracle_db_url: str) -> None:
     from hindsight_api.engine.db.oracle import _oracle_connect_params
 
     with oracledb.connect(**_oracle_connect_params(oracle_db_url)) as conn:
-        rows = conn.cursor().execute(_UNINDEXED_FOREIGN_KEYS).fetchall()
+        cursor = conn.cursor()
+        fk_count = cursor.execute(_FOREIGN_KEY_COUNT).fetchone()[0]
+        rows = cursor.execute(_UNINDEXED_FOREIGN_KEYS).fetchall()
 
+    assert fk_count > 0, "no foreign keys found; run migrations before this test"
     assert rows == [], f"foreign keys with no index leading with their columns: {rows}"

@@ -348,6 +348,12 @@ def build_gather_table_stats_plsql(
         "    v_owner VARCHAR2(128) := SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA');\n"
         "    v_exists NUMBER;\n"
         "BEGIN\n"
+        # DBMS_STATS only serves the table owner or a user with ANALYZE ANY. A least-privilege runtime
+        # user is neither, and leaves statistics to the database's own collection.
+        "    IF v_owner <> SYS_CONTEXT('USERENV', 'SESSION_USER') THEN\n"
+        "        SELECT COUNT(*) INTO v_exists FROM session_privs WHERE privilege = 'ANALYZE ANY';\n"
+        "        IF v_exists = 0 THEN RETURN; END IF;\n"
+        "    END IF;\n"
         f"    {body}\n"
         "END;"
     )

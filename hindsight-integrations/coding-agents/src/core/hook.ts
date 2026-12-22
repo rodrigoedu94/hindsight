@@ -26,11 +26,11 @@
 import { existsSync } from "node:fs";
 import { deriveBankIdOrSkip } from "./bank";
 import type { Config } from "./config";
-import { applyBankConfig, loadConfig } from "./config";
+import { applyBankConfig, loadConfig, isLive } from "./config";
 import { diag, diagFilePath, readHookEvent } from "./diag";
 import { describeError, log, setLogLevel } from "./log";
 import { startBackgroundSeed } from "./seed";
-import { stripInjectedMemory } from "./transcript-util";
+import { promptQuery, stripInjectedMemory } from "./transcript-util";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient, ReflectError } from "./hindsight";
 import { brandWord } from "./brand";
@@ -55,6 +55,8 @@ import {
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
 import { resolveRecallTags } from "./retain-stamp";
+import { notesKey, startSync } from "./live-entry";
+import { commandHeaders } from "./header-command";
 
 export interface HookEventFields {
   prompt?: string;
@@ -83,6 +85,14 @@ export interface HookSpec {
   /** The host paints terminal color codes in `notice` (Claude Code does). Left unset, the notice
    *  is plain text: a host that does not paint them shows the raw codes as text (#6502). */
   color?: boolean;
+  /** The host hands the SessionStart hook's context to the model, and nothing resets the turn count
+   *  without a fresh SessionStart (a host that reports a compaction re-runs it with `source:
+   *  "compact"`). That context already carries the full tool guide, so when this session's
+   *  SessionStart delivered it (SessionCache.preambleDelivered), the turn-1 roster refresh would
+   *  send it a second time (#7222) — and on Claude Code push the turn-1 block past its inline
+   *  limit, so the memories never reached the model. Unset (Grok, Kimi, Antigravity, Cursor): turn
+   *  1's refresh is the model's only copy of the guide, so it stays. */
+  sessionStartReachesModel?: boolean;
   /** For a host that only hands a TOOL hook's context to the model (Grok Build, #5467): the
    *  turn's context is stashed for the session instead of emitted, and the next event this
    *  accepts (a tool hook routed to the same entry) delivers it once through `emit`. */
@@ -230,240 +240,484 @@ export interface HookOutput {
    *  SessionStart preamble from this too, so a turn can no longer be told both "no pages yet" and
    *  a list of pages in the same context (#4607). Empty also signals a bank the engine never built. */
   pages: PageRef[];
+  /** This session's turn number, from the session cache (1 on its first prompt, and again after a
+   *  compaction resets the cache). Plugin hosts gate their once-per-session preamble on it: an
+   *  in-process counter restarted at 1 with the host and re-sent the preamble into a resumed
+   *  session (#7039). */
+  turns: number;
+}
+
+function rosterCache(
+  cached: SessionCache,
+  pages: PageRef[],
+  turn: number,
+  refresh: boolean,
+  live: boolean
+): SessionCache["pages"] {
+  if (live) return cached.pages;
+  return { atTurn: refresh ? turn : (cached.pages?.atTurn ?? turn), list: pages };
+}
+
+function needsSeed(cfg: Config, harness: string, client: HookClient, pages: PageRef[]): boolean {
+  if (isLive(cfg, harness) || cfg.autoSeed === false) return false;
+  return client.pagesSupported !== false && pages.length === 0;
+}
+
+interface BuildHookArgs {
+  harness: string;
+  prompt: string;
+  cfg: Config;
+  client: HookClient;
+  cacheFile: string;
+  preambleOnFirstTurn?: boolean;
+  sessionStartReachesModel?: boolean;
+  color?: boolean;
+}
+
+interface RosterOutcome {
+  list?: PageRef[];
+  error?: unknown;
+  ms: number;
+}
+
+interface InjectState {
+  answer?: string;
+  attempts: number;
+  ranThisTurn: boolean;
+  failed: boolean;
+  fallback?: string | null;
+  refreshing: boolean;
+}
+
+interface HookContext {
+  spec: HookSpec;
+  cfg: Config;
+  ev: Record<string, unknown>;
+  cwd: string;
+  prompt: string;
+  sessionId?: string;
+  sessionRoot: string;
+  bankId: string;
+}
+
+function truncateQuery(prompt: string, max?: number): string {
+  return max === undefined ? prompt : Array.from(prompt).slice(0, max).join("");
+}
+
+function hasPreambleOnFirstTurn(args: BuildHookArgs, cached: SessionCache): boolean {
+  if (args.preambleOnFirstTurn === true) return true;
+  return args.sessionStartReachesModel === true && cached.preambleDelivered === true;
+}
+
+function shouldRefreshRoster(
+  live: boolean,
+  cached: SessionCache,
+  turns: number,
+  cadence: number
+): boolean {
+  if (live) return false;
+  if (!cached.pages) return true;
+  return cadence > 0 && turns - cached.pages.atTurn >= cadence;
+}
+
+function startRosterFetch(
+  client: HookClient,
+  timeoutMs: number,
+  stale: boolean
+): Promise<RosterOutcome> | undefined {
+  if (!stale) return undefined;
+  const startedAt = Date.now();
+  return client
+    .listPages({ timeoutMs })
+    .then((raw) => ({ list: parsePageList(raw), ms: Date.now() - startedAt }))
+    .catch((error: unknown) => ({ error, ms: Date.now() - startedAt }));
+}
+
+function isRefreshDue(
+  cfg: Config,
+  cached: SessionCache,
+  turns: number,
+  answer?: string
+): boolean {
+  const every = cfg.autoInject === "reflect" ? 0 : cfg.autoInjectEveryTurns;
+  if (every <= 0) return false;
+  if (answer === undefined || cached.injectedAtTurn === undefined) return false;
+  return turns - cached.injectedAtTurn >= every;
+}
+
+function initInjectState(cfg: Config, cached: SessionCache, turns: number): InjectState {
+  const refreshing = isRefreshDue(cfg, cached, turns, cached.reflectAnswer);
+  return {
+    answer: refreshing ? undefined : cached.reflectAnswer,
+    attempts: refreshing ? 0 : (cached.reflectAttempts ?? 0),
+    ranThisTurn: false,
+    failed: false,
+    refreshing,
+  };
+}
+
+async function runRetrievalInject(
+  source: "pages" | "recall",
+  args: { harness: string; query: string; client: HookClient; timeoutMs: number },
+  attempts: number
+): Promise<Partial<InjectState>> {
+  const got =
+    source === "pages"
+      ? await injectPages(
+          args.harness,
+          args.query,
+          args.client,
+          args.timeoutMs,
+          "inject_pages",
+          PAGE_INJECT_LEAD
+        )
+      : await injectRecall(
+          args.harness,
+          args.query,
+          args.client,
+          args.timeoutMs,
+          "inject_recall",
+          RECALL_INJECT_LEAD
+        );
+  return {
+    ranThisTurn: true,
+    attempts,
+    failed: got === undefined,
+    answer: resolveInjection(got, attempts),
+  };
+}
+
+async function handleReflectFailure(
+  error: unknown,
+  args: { harness: string; prompt: string; query: string; cfg: Config; client: HookClient },
+  meta: { attempts: number; elapsedMs: number; timeoutMs: number }
+): Promise<Partial<InjectState>> {
+  const permanent = error instanceof ReflectError && error.permanent;
+  let answer = permanent ? "" : resolveInjection(undefined, meta.attempts);
+  log.warn(args.harness, "reflect failed — session runs without memory", {
+    error: describeError(error),
+  });
+  diag(args.harness, "reflect_failed", {
+    ms: meta.elapsedMs,
+    bank: args.client.bank,
+    timeoutMs: meta.timeoutMs,
+    error: describeError(error, 1500),
+    query: args.prompt.slice(0, 80),
+  });
+  let fallback: string | null | undefined;
+  if (error instanceof ReflectError && error.fallbackEligible) {
+    fallback = await reflectFallback(args.harness, args.query, args.client, args.cfg.injectTimeoutMs);
+    if (fallback) answer = fallback;
+  }
+  return { ranThisTurn: true, attempts: meta.attempts, failed: true, answer, fallback };
+}
+
+async function runReflectInject(
+  args: { harness: string; prompt: string; query: string; cfg: Config; client: HookClient },
+  attempts: number
+): Promise<Partial<InjectState>> {
+  const startedAt = Date.now();
+  const timeoutMs = args.cfg.reflectTimeoutMs;
+  try {
+    const answer = await args.client.reflect(buildReflectQuery(args.prompt), {
+      budget: "low",
+      timeoutMs,
+    });
+    diag(args.harness, answer ? "reflect_ok" : "reflect_empty", {
+      ms: Date.now() - startedAt,
+      chars: answer.length,
+      query: args.prompt.slice(0, 80),
+      answer: answer.slice(0, 8000),
+    });
+    return { ranThisTurn: true, attempts, answer };
+  } catch (error) {
+    const elapsedMs = Date.now() - startedAt;
+    return handleReflectFailure(error, args, { attempts, elapsedMs, timeoutMs });
+  }
+}
+
+async function runAutoInject(
+  args: { harness: string; prompt: string; query: string; cfg: Config; client: HookClient },
+  cached: SessionCache,
+  turns: number
+): Promise<InjectState> {
+  const state = initInjectState(args.cfg, cached, turns);
+  if (cached.deferInitialReflect === true) {
+    diag(args.harness, "reflect_deferred_new_bank", { query: args.prompt.slice(0, 80) });
+    return state;
+  }
+  if (state.answer !== undefined) return state;
+  const attempts = state.attempts + 1;
+  const mode = args.cfg.autoInject;
+  if (mode === "pages" || mode === "recall") {
+    const patch = await runRetrievalInject(
+      mode,
+      { harness: args.harness, query: args.query, client: args.client, timeoutMs: args.cfg.injectTimeoutMs },
+      attempts
+    );
+    return { ...state, ...patch };
+  }
+  if (mode === "reflect") {
+    return { ...state, ...(await runReflectInject(args, attempts)) };
+  }
+  return state;
+}
+
+async function resolveRoster(
+  cached: SessionCache,
+  roster: Promise<RosterOutcome> | undefined,
+  harness: string,
+  client: HookClient
+): Promise<PageRef[]> {
+  const fallback = cached.pages?.list ?? [];
+  if (!roster) return fallback;
+  const got = await roster;
+  if (got.list) {
+    diag(harness, "pages_ok", { ms: got.ms, count: got.list.length });
+    return got.list;
+  }
+  const event = client.pagesSupported === false ? "pages_unavailable" : "pages_failed";
+  diag(harness, event, { ms: got.ms, error: describeError(got.error) });
+  return fallback;
+}
+
+function shouldEmitRosterRefresh(opts: {
+  live: boolean;
+  cadence: number;
+  turns: number;
+  preambleOnFirstTurn: boolean;
+}): boolean {
+  if (opts.live || opts.cadence <= 0) return false;
+  if (opts.turns % opts.cadence !== 0) return false;
+  return !(opts.turns === 1 && opts.preambleOnFirstTurn);
+}
+
+function buildContextBlocks(
+  opts: { cfg: Config; pages: PageRef[]; live: boolean; turns: number; preambleOnFirstTurn: boolean },
+  inject: InjectState
+): string | undefined {
+  const blocks: string[] = [];
+  if (inject.answer && inject.ranThisTurn) {
+    blocks.push(buildSystemInjection(inject.answer, { writeTools: opts.cfg.writeTools }));
+  }
+  const cadence = opts.cfg.pageRefreshEveryTurns;
+  if (shouldEmitRosterRefresh({ live: opts.live, cadence, turns: opts.turns, preambleOnFirstTurn: opts.preambleOnFirstTurn })) {
+    const short = opts.preambleOnFirstTurn || opts.turns > cadence;
+    blocks.push(buildRosterRefresh(opts.pages, { ...toolGuideOpts(opts.cfg), short }));
+  }
+  const kept = blocks.filter(Boolean);
+  return kept.length ? kept.join("\n\n") : undefined;
+}
+
+function shouldShowSuccessNotice(cfg: Config, inject: InjectState): boolean {
+  if (!cfg.showHookNotices || inject.refreshing) return false;
+  return inject.ranThisTurn && Boolean(inject.answer);
+}
+
+function formatSuccessNotice(prompt: string, cfg: Config, answer: string, color: boolean): string {
+  const q = prompt.replace(/\s+/g, " ").trim();
+  const excerpt = q.length > 48 ? `${q.slice(0, 48)}…` : q;
+  const body = cfg.autoInject === "reflect" ? answer : answer.split("\n").slice(1).join("\n");
+  const preview = body.replace(/\s+/g, " ").trim();
+  const tail = preview.length > 140 ? `${preview.slice(0, 140)}…` : preview;
+  return `${brandWord(color)} · goal: recall this repo's past decisions about “${excerpt}”\n↳ ${tail}`;
+}
+
+function formatHookNotice(
+  args: { prompt: string; cfg: Config; color: boolean },
+  inject: InjectState
+): string | undefined {
+  if (inject.fallback) return undefined;
+  if (shouldShowSuccessNotice(args.cfg, inject) && inject.answer) {
+    return formatSuccessNotice(args.prompt, args.cfg, inject.answer, args.color);
+  }
+  if (inject.failed) {
+    return `${brandWord(args.color)} · no memory this turn — see ${diagFilePath()}`;
+  }
+  return undefined;
 }
 
 /**
  * Pure hook logic: auto-inject on the first prompt (cached; again every autoInjectEveryTurns for
  * recall/pages); the roster refresh on its cadence. Returns the injection plus a per-turn user-facing notice.
  */
-export async function buildHookOutput(args: {
-  harness: string;
-  prompt: string;
-  cfg: Config;
-  client: HookClient;
-  cacheFile: string;
-  /** The caller injects the full page preamble on turn 1 (plugin hosts), which already carries
-   *  the roster and tool guide, so the turn-1 roster refresh would repeat it (#5977). Hook
-   *  harnesses leave it off: some (Grok) never hand the SessionStart text to the model, so the
-   *  turn-1 refresh is their only copy of the guide. */
-  preambleOnFirstTurn?: boolean;
-  /** Paint the brand word in the notice — HookSpec.color. */
-  color?: boolean;
-}): Promise<HookOutput> {
+export async function buildHookOutput(args: BuildHookArgs): Promise<HookOutput> {
   const { harness, prompt, cfg, client, cacheFile } = args;
-  // What page search and recall search with: the first injectQueryMaxChars characters, counted in
-  // code points so a surrogate pair is never split. Their own bounds still apply on top, and
-  // reflect still gets the whole prompt as its goal. A long question let a CPU reranker spend the
-  // whole injectTimeoutMs, so no memory arrived (#5089).
-  const max = cfg.injectQueryMaxChars;
-  const query = max === undefined ? prompt : Array.from(prompt).slice(0, max).join("");
-
+  const query = truncateQuery(prompt, cfg.injectQueryMaxChars);
   const cached = readSessionCache(cacheFile);
   const turns = (cached.turns ?? 0) + 1;
-
-  // ── page roster (ids + titles only): refreshed on the cadence ────────
-  // Started HERE, alongside the auto-inject below, which it does not depend on, and bounded by
-  // injectTimeoutMs. Run after reflect with no limit, it pushed the hook past the host's 30s
-  // window, which then discarded the whole turn's output (#6167).
+  const preambleOnFirstTurn = hasPreambleOnFirstTurn(args, cached);
+  const live = isLive(cfg, harness);
   const cadence = cfg.pageRefreshEveryTurns;
-  const stale = !cached.pages || (cadence > 0 && turns - cached.pages.atTurn >= cadence);
-  const rosterT0 = Date.now();
-  const roster = stale
-    ? client
-        .listPages({ timeoutMs: cfg.injectTimeoutMs })
-        .then((raw) => ({ list: parsePageList(raw), ms: Date.now() - rosterT0 }))
-        .catch((e: unknown) => ({ error: e, ms: Date.now() - rosterT0 }))
-    : undefined;
-
-  // ── auto-inject: once per session, on the first prompt ────────────────────────
-  // cfg.autoInject picks the source: a reflect synthesis, a page search, or a recall of
-  // observations. "none" = tool-only mode: the roster's tool guide instead sends new goals through
-  // pages first and reserves reflection for gaps. Whatever the source, its body is
-  // cached as `reflectAnswer` (the field name predates the other sources).
-  let reflectAnswer = cached.reflectAnswer;
-  let reflectAttempts = cached.reflectAttempts ?? 0;
-  // autoInjectEveryTurns (#5713): once due, the cached answer is dropped and the source runs again
-  // on THIS prompt with a fresh attempt budget, so a long session's memory follows its topic.
-  // Not for reflect: a synthesis every few turns would put an LLM call in front of those prompts.
-  const every = cfg.autoInject === "reflect" ? 0 : cfg.autoInjectEveryTurns;
-  const refreshing =
-    every > 0 &&
-    reflectAnswer !== undefined &&
-    cached.injectedAtTurn !== undefined &&
-    turns - cached.injectedAtTurn >= every;
-  if (refreshing) {
-    reflectAnswer = undefined;
-    reflectAttempts = 0;
-  }
-  let reflectRanThisTurn = false;
-  // Set by whichever source actually FAILED — reflect's catch, or a pages/recall helper returning
-  // undefined. An empty answer is not a failure: a source can legitimately have nothing to say on a
-  // sparse bank (diag records reflect_empty), and reporting that would tell the user the plugin
-  // broke on exactly the sessions where it did not.
-  let reflectFailed = false;
-  // Set when reflect timed out / 5xx'd and a retrieval-only fallback supplied the memory instead.
-  let fallback: string | null | undefined;
-  const deferInitialReflect = cached.deferInitialReflect === true;
-  if (deferInitialReflect) {
-    // A new bank has no useful history yet. Do not burn the once-per-session synthesis on prompt
-    // one; this marker is deliberately consumed below so prompt two remains eligible to reflect.
-    diag(harness, "reflect_deferred_new_bank", { query: prompt.slice(0, 80) });
-  } else if (cfg.autoInject === "pages" && reflectAnswer === undefined) {
-    reflectRanThisTurn = true;
-    reflectAttempts++;
-    const got = await injectPages(
-      harness,
-      query,
-      client,
-      cfg.injectTimeoutMs,
-      "inject_pages",
-      PAGE_INJECT_LEAD
-    );
-    // `undefined` is the search FAILING, distinct from `null` (it ran, nothing matched). These
-    // modes stayed silent on a failure while reflect announced one — the same turn looked healthy
-    // whether memory was unavailable or simply had nothing to say.
-    if (got === undefined) reflectFailed = true;
-    reflectAnswer = resolveInjection(got, reflectAttempts);
-  } else if (cfg.autoInject === "recall" && reflectAnswer === undefined) {
-    reflectRanThisTurn = true;
-    reflectAttempts++;
-    const got = await injectRecall(
-      harness,
-      query,
-      client,
-      cfg.injectTimeoutMs,
-      "inject_recall",
-      RECALL_INJECT_LEAD
-    );
-    if (got === undefined) reflectFailed = true; // see the pages branch above
-    reflectAnswer = resolveInjection(got, reflectAttempts);
-  } else if (cfg.autoInject === "reflect" && reflectAnswer === undefined) {
-    reflectRanThisTurn = true;
-    reflectAttempts++;
-    const t0 = Date.now();
-    // Previously clamped to a hardcoded 20s, which made a raised reflectTimeoutMs dead config on
-    // this path (#4398); the 20s now lives in the default instead. Not clamped: a user who raises reflectTimeoutMs past the host's prompt-hook timeout (30s on
-    // the hook harnesses) must raise that too — see the README's reflectTimeoutMs row.
-    const timeoutMs = cfg.reflectTimeoutMs;
-    try {
-      reflectAnswer = await client.reflect(buildReflectQuery(prompt), {
-        // Automatic reflection runs inside the host's hook window. Hindsight's low budget is the
-        // supported default for bounded reflect calls; callers that explicitly invoke the MCP
-        // tool still get the deeper high-budget path.
-        budget: "low",
-        timeoutMs,
-      });
-      diag(harness, reflectAnswer ? "reflect_ok" : "reflect_empty", {
-        ms: Date.now() - t0,
-        chars: reflectAnswer.length,
-        query: prompt.slice(0, 80),
-        // Verbatim injected synthesis — the ONLY durable record of what the agent actually saw
-        // (post-mortems otherwise depend on the harness happening to persist hook context).
-        answer: reflectAnswer.slice(0, 8000),
-      });
-    } catch (e) {
-      // A failure is RETRYABLE, not an answer — `resolveInjection` leaves it unresolved until the
-      // budget is spent. Caching "" here meant one timeout on the session's first prompt disabled
-      // synthesis for the ENTIRE session, and against a real server a reflect near the timeout is a
-      // coin flip, not an edge case (#4607).
-      // ...except a permanent 4xx, which fails identically on every later turn: resolve it now
-      // rather than spend the session's second attempt on a call that cannot succeed (#5207).
-      reflectAnswer =
-        e instanceof ReflectError && e.permanent
-          ? ""
-          : resolveInjection(undefined, reflectAttempts);
-      reflectFailed = true;
-      log.warn(harness, "reflect failed — session runs without memory", {
-        error: describeError(e),
-      });
-      diag(harness, "reflect_failed", {
-        ms: Date.now() - t0,
-        bank: client.bank,
-        timeoutMs,
-        // Wider than describeError's default: the server's error body is the useful part.
-        error: describeError(e, 1500),
-        query: prompt.slice(0, 80),
-      });
-      if (e instanceof ReflectError && e.fallbackEligible) {
-        fallback = await reflectFallback(harness, query, client, cfg.injectTimeoutMs);
-        // The fallback body is cached exactly like a reflect answer: injected once, not retried.
-        if (fallback) reflectAnswer = fallback;
-      }
-    }
-  }
-
-  let pages = cached.pages?.list ?? [];
-  if (roster) {
-    const got = await roster;
-    if ("list" in got) {
-      pages = got.list;
-      diag(harness, "pages_ok", { ms: got.ms, count: pages.length });
-    } else {
-      diag(harness, client.pagesSupported === false ? "pages_unavailable" : "pages_failed", {
-        ms: got.ms,
-        error: describeError(got.error),
-      });
-    }
-  }
+  const stale = shouldRefreshRoster(live, cached, turns, cadence);
+  const roster = startRosterFetch(client, cfg.injectTimeoutMs, stale);
+  const inject = await runAutoInject({ harness, prompt, query, cfg, client }, cached, turns);
+  const pages = await resolveRoster(cached, roster, harness, client);
 
   writeSessionCache(cacheFile, {
     turns,
-    reflectAnswer,
-    reflectAttempts,
-    injectedAtTurn: reflectRanThisTurn ? turns : cached.injectedAtTurn,
-    pages: { atTurn: stale ? turns : (cached.pages?.atTurn ?? turns), list: pages },
+    reflectAnswer: inject.answer,
+    reflectAttempts: inject.attempts,
+    injectedAtTurn: inject.ranThisTurn ? turns : cached.injectedAtTurn,
+    pages: rosterCache(cached, pages, turns, stale, live),
   } satisfies SessionCache);
 
-  const blocks: string[] = [];
-  // Hook-injected context lands in the USER MESSAGE and persists in the transcript — unlike a
-  // system prompt, it accumulates. The memory block is injected only on a turn its source RAN —
-  // never replayed: the turn-1 answer at a later turn reads as random noise once the session
-  // drifts. A fresh one comes from autoInjectEveryTurns (a new query for the current prompt), or
-  // from the agent calling hindsight_reflect.
-  if (reflectAnswer && reflectRanThisTurn)
-    blocks.push(buildSystemInjection(reflectAnswer, { writeTools: cfg.writeTools }));
-  // Pages are NOT auto-injected: the agent pulls them through
-  // hindsight_search_pages when a question warrants it — an unprompted injection on
-  // every turn (even a plain "yes") read as phantom research. The roster below keeps the tool
-  // and the page names in front of the agent.
-  if (cadence > 0 && turns % cadence === 0 && !(turns === 1 && args.preambleOnFirstTurn)) {
-    // The full guide goes out once per session: in the turn-1 preamble on plugin hosts, else in the
-    // FIRST refresh — hook hosts' copy, since some never show SessionStart text to the model. Later
-    // refreshes are one line: re-sending ~5 KB the model already has was 90% of each block (#6597).
-    const short = args.preambleOnFirstTurn === true || turns > cadence;
-    blocks.push(buildRosterRefresh(pages, { ...toolGuideOpts(cfg), short }));
-  }
-  const kept = blocks.filter(Boolean);
+  const context = buildContextBlocks({ cfg, pages, live, turns, preambleOnFirstTurn }, inject);
+  const notice = formatHookNotice({ prompt, cfg, color: args.color === true }, inject);
+  return { context, notice, pages, turns };
+}
 
-  // User-facing notice ONLY on a turn that actually ran a source (reflect, pages or recall),
-  // showing its assigned goal and a preview of what came back. Ordinary turns stay silent — page
-  // content is pulled via the hindsight_search_pages tool, a visible tool call.
-  let notice: string | undefined;
-  if (fallback) {
-    // Silent: the session still got memory, just not a synthesis. The notice used to say which
-    // source answered and point at the diag file, but that read as an error on a turn that
-    // worked; reflect_failed + reflect_fallback_* in the diag trail carry the details.
-  } else if (reflectRanThisTurn && reflectAnswer && !refreshing) {
-    // A refresh (autoInjectEveryTurns) stays silent: a notice every few turns is noise, not news.
-    const q = prompt.replace(/\s+/g, " ").trim();
-    const excerpt = q.length > 48 ? `${q.slice(0, 48)}…` : q;
-    // Page/recall bodies open with a fixed lead line; preview what came back, not that.
-    const body =
-      cfg.autoInject === "reflect" ? reflectAnswer : reflectAnswer.split("\n").slice(1).join("\n");
-    const preview = body.replace(/\s+/g, " ").trim();
-    notice =
-      `${brandWord(args.color === true)} · goal: recall this repo's past decisions about “${excerpt}”\n` +
-      `↳ ${preview.length > 140 ? `${preview.slice(0, 140)}…` : preview}`;
-  } else if (reflectFailed) {
-    // The failure is already in the diag trail and plugin.log, but both are files nobody is
-    // tailing mid-session, so a memory-less session looked exactly like a healthy one (#3443).
-    // One terse line pointing at the trail — not an explanation, and not advice to the agent:
-    // this fires only on a turn that actually attempted a source, so at most
-    // HOOK_INJECT_ATTEMPTS times per session.
-    notice = `${brandWord(args.color === true)} · no memory this turn — see ${diagFilePath()}`;
-  }
+function handleToolHook(spec: HookSpec, ev: Record<string, unknown>, sessionId?: string): boolean {
+  if (!spec.toolHook?.accept(ev)) return false;
+  const pending = sessionId ? takePendingContext(spec.harness, sessionId) : undefined;
+  if (pending) process.stdout.write(JSON.stringify(spec.toolHook.emit(pending)));
+  return true;
+}
 
-  return { context: kept.length ? kept.join("\n\n") : undefined, notice, pages };
+function readPromptFields(
+  spec: HookSpec,
+  ev: Record<string, unknown>
+): { prompt: string; cwd: string; sessionId?: string } | undefined {
+  const { prompt: rawPrompt, cwd: rawCwd, sessionId } = spec.parse(ev);
+  if (handleToolHook(spec, ev, sessionId)) return undefined;
+  if (spec.requireCwd && !rawCwd) return undefined;
+  const prompt = stripInjectedMemory(rawPrompt || "").trim();
+  if (!prompt) return undefined;
+  return { prompt, cwd: rawCwd || process.cwd(), sessionId };
+}
+
+function resolveBankForHook(
+  cfg: Config,
+  spec: HookSpec,
+  fields: { cwd: string; sessionId?: string }
+): { cfg: Config; bankId: string; sessionRoot: string } | undefined {
+  const sessionRoot = sessionRootDir(spec.harness, fields.sessionId, fields.cwd);
+  const derived = deriveBankIdOrSkip(cfg, fields.cwd, spec.harness, sessionRoot);
+  if (derived === null) return undefined;
+  const resolved = applyBankConfig(cfg, derived, fields.cwd);
+  if (resolved.cfg.disabled) {
+    log.debug(
+      spec.harness,
+      "hook skipped: memory off for this directory (disabled, optInOnly, requireGitRepo or a banks override)",
+      { bank: resolved.bankId }
+    );
+    return undefined;
+  }
+  return { cfg: resolved.cfg, bankId: resolved.bankId, sessionRoot };
+}
+
+function readEnabledConfig(spec: HookSpec): Config | undefined {
+  const cfg = loadConfig({ harness: spec.harness });
+  setLogLevel(cfg.logLevel);
+  if (!cfg.disabled) return cfg;
+  log.debug(spec.harness, "hook skipped: disabled");
+  return undefined;
+}
+
+function maybeJournalPrompt(
+  spec: HookSpec,
+  fields: { prompt: string; sessionId?: string }
+): void {
+  if (!spec.journalPrompt) return;
+  appendJournalTurn(journalPath(spec.harness, fields.sessionId), {
+    role: "user",
+    content: fields.prompt,
+  });
+}
+
+function readAcceptedEvent(spec: HookSpec): Record<string, unknown> | undefined {
+  if (process.env.HINDSIGHT_DISABLE_HOOKS) return undefined;
+  const ev = readHookEvent(spec.harness);
+  if (!ev) return undefined;
+  if (spec.accept && !spec.accept(ev)) return undefined;
+  return ev;
+}
+
+function resolveHookContext(spec: HookSpec): HookContext | undefined {
+  const ev = readAcceptedEvent(spec);
+  if (!ev) return undefined;
+  const fields = readPromptFields(spec, ev);
+  if (!fields) return undefined;
+  const cfg = readEnabledConfig(spec);
+  if (!cfg) return undefined;
+  maybeJournalPrompt(spec, fields);
+  const bank = resolveBankForHook(cfg, spec, fields);
+  if (!bank) return undefined;
+  return { spec, cfg: bank.cfg, ev, ...fields, sessionRoot: bank.sessionRoot, bankId: bank.bankId };
+}
+
+function shouldStartLiveSync(ctx: HookContext): boolean {
+  if (!ctx.sessionId || ctx.ev.source === "poll_event") return false;
+  return isLive(ctx.cfg, ctx.spec.harness);
+}
+
+function maybeStartLiveSync(ctx: HookContext): string | undefined {
+  if (!shouldStartLiveSync(ctx) || !ctx.sessionId) return undefined;
+  const transcriptPath = (ctx.ev as { transcript_path?: unknown }).transcript_path;
+  startSync(ctx.spec.harness, {
+    session_id: ctx.sessionId,
+    transcript_path: typeof transcriptPath === "string" ? transcriptPath : undefined,
+    cwd: ctx.cwd,
+    prompt: ctx.prompt,
+  });
+  return takePendingContext(notesKey(ctx.spec.harness), ctx.sessionId);
+}
+
+function createHookClient(
+  ctx: HookContext,
+  makeClient: (opts: ClientOpts) => HookClient
+): HookClient {
+  const { cfg, spec, bankId, cwd, sessionRoot, sessionId } = ctx;
+  return makeClient({
+    apiUrl: cfg.apiUrl,
+    apiToken: cfg.apiToken,
+    headers: cfg.apiHeaders,
+    headersProvider: commandHeaders(cfg.apiHeadersCommand),
+    bank: bankId,
+    maxParallelRetains: cfg.maxParallelRetains,
+    observationScopes: cfg.observationScopes,
+    pageSearchLimit: cfg.pageSearchLimit,
+    pageSearchMinScores: cfg.pageSearchMinScores,
+    recallOptions: cfg.recallOptions,
+    recallTags: resolveRecallTags(
+      cfg.recallTags,
+      {
+        directory: cwd,
+        sessionRoot,
+        harness: spec.harness,
+        bankId,
+        sessionId,
+      },
+      cfg.recallTagGroups,
+      cfg.recallTagsMatch
+    ),
+    recallTagsMatch: cfg.recallTagsMatch,
+  });
+}
+
+function maybeSeedHookBank(ctx: HookContext, cacheFile: string): void {
+  if (ctx.cfg.autoSeed !== false && !existsSync(cacheFile)) {
+    startBackgroundSeed(ctx.cwd, { limit: ctx.cfg.seedLimit, harness: ctx.spec.harness });
+  }
+}
+
+function maybeStashForToolHook(ctx: HookContext, context?: string): string | undefined {
+  if (!context || !ctx.sessionId) return context;
+  if (!ctx.spec.toolHook) return context;
+  stashPendingContext(ctx.spec.harness, ctx.sessionId, context);
+  return undefined;
+}
+
+function deliverHookOutput(
+  ctx: HookContext,
+  liveNotes: string | undefined,
+  output: HookOutput
+): void {
+  const joined = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;
+  const context = maybeStashForToolHook(ctx, joined);
+  if (context || output.notice) {
+    process.stdout.write(JSON.stringify(ctx.spec.emit(context ?? "", output.notice, ctx.ev)));
+  }
 }
 
 /** Run one hook invocation: stdin event in, (maybe) an injection object on stdout. */
@@ -471,101 +725,24 @@ export async function runHook(
   spec: HookSpec,
   makeClient: (opts: ClientOpts) => HookClient = (o) => new HindsightClient(o)
 ): Promise<void> {
-  // Anti-recursion: the codebase survey's own headless session sets this so its hooks are a no-op.
-  if (process.env.HINDSIGHT_DISABLE_HOOKS) return;
-
-  const ev = readHookEvent(spec.harness);
-  if (!ev) return;
-  if (spec.accept && !spec.accept(ev)) return;
-  const { prompt: rawPrompt, cwd: rawCwd, sessionId } = spec.parse(ev);
-  if (spec.toolHook?.accept(ev)) {
-    // Runs on every tool call, so it does nothing but hand over what a prompt hook stashed.
-    const pending = sessionId ? takePendingContext(spec.harness, sessionId) : undefined;
-    if (pending) process.stdout.write(JSON.stringify(spec.toolHook.emit(pending)));
-    return;
-  }
-  if (spec.requireCwd && !rawCwd) return;
-  const cwd = rawCwd || process.cwd();
-  // Hosts may put their own tagged blocks (a <system-reminder>, a task notification) before the
-  // user's words. Left in, they fill the head of the reflect goal and the length-capped recall
-  // query, so the search runs on boilerplate and never reaches what the user asked (#6488).
-  const prompt = stripInjectedMemory(rawPrompt || "").trim();
-  if (!prompt) return;
-
-  let cfg = loadConfig({ harness: spec.harness });
-  setLogLevel(cfg.logLevel);
-  if (cfg.disabled) {
-    log.debug(spec.harness, "hook skipped: disabled");
-    return;
-  }
-
-  // Before any network work, and deliberately before the bank is resolved: the journal is this
-  // session's only record of what the user said, and a slow or unreachable server must not be able
-  // to cost the turn. Journaling under `retainSessions: false` writes a temp file nothing reads,
-  // which is cheaper than threading that decision through two processes to find out.
-  if (spec.journalPrompt) {
-    appendJournalTurn(journalPath(spec.harness, sessionId), { role: "user", content: prompt });
-  }
-
-  const out = (context: string | undefined, notice?: string) =>
-    process.stdout.write(JSON.stringify(spec.emit(context ?? "", notice, ev)));
-
-  const sessionRoot = sessionRootDir(spec.harness, sessionId, cwd);
-  const derived = deriveBankIdOrSkip(cfg, cwd, spec.harness, sessionRoot);
-  if (derived === null) return; // repository unidentifiable: stay silent rather than invent a bank
-  const resolved = applyBankConfig(cfg, derived, cwd);
-  cfg = resolved.cfg;
-  const bankId = resolved.bankId;
-  if (cfg.disabled) {
-    log.debug(spec.harness, "hook skipped: bank disabled via banks override", { bank: bankId });
-    return;
-  }
-  const client = makeClient({
-    apiUrl: cfg.apiUrl,
-    apiToken: cfg.apiToken,
-    headers: cfg.apiHeaders,
-    bank: bankId,
-    maxParallelRetains: cfg.maxParallelRetains,
-    observationScopes: cfg.observationScopes,
-    pageSearchLimit: cfg.pageSearchLimit,
-    recallOptions: cfg.recallOptions,
-    recallTags: resolveRecallTags(cfg.recallTags, {
-      directory: cwd,
-      sessionRoot,
-      harness: spec.harness,
-      bankId,
-      sessionId,
-    }),
-    recallTagsMatch: cfg.recallTagsMatch,
-  });
-  const cacheFile = sessionCacheFile(spec.harness, sessionId || "no-session");
-
-  // Safety net on EVERY harness: on the session's FIRST prompt (no cache file yet), fire the
-  // ingestion engine. Normally the shared SessionStart lifecycle already did — the engine's
-  // per-bank lock makes this a no-op — but a session that predates installation never received
-  // SessionStart. This limited fallback heals that case without duplicating any survey logic.
-  if (cfg.autoSeed !== false && !existsSync(cacheFile)) {
-    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
-  }
+  const ctx = resolveHookContext(spec);
+  if (!ctx) return;
+  const liveNotes = maybeStartLiveSync(ctx);
+  const client = createHookClient(ctx, makeClient);
+  const cacheFile = sessionCacheFile(spec.harness, ctx.sessionId || "no-session");
+  maybeSeedHookBank(ctx, cacheFile);
 
   const output = await buildHookOutput({
     harness: spec.harness,
-    prompt,
-    cfg,
+    prompt: promptQuery(ctx.prompt, ctx.cfg.injectQueryStrip),
+    cfg: ctx.cfg,
     client,
     cacheFile,
     color: spec.color,
+    sessionStartReachesModel: spec.sessionStartReachesModel,
   });
-  // Mid-session heal: a bank with ZERO pages means the engine never built it (e.g. the session
-  // predates the install, so no SessionStart and the first-prompt net already passed). Fire the
-  // idempotent engine — the per-bank lock makes repeats free while it builds.
-  if (cfg.autoSeed !== false && client.pagesSupported !== false && output.pages.length === 0) {
-    startBackgroundSeed(cwd, { limit: cfg.seedLimit, harness: spec.harness });
+  if (needsSeed(ctx.cfg, spec.harness, client, output.pages)) {
+    startBackgroundSeed(ctx.cwd, { limit: ctx.cfg.seedLimit, harness: spec.harness });
   }
-  let context = output.context;
-  if (context && spec.toolHook && sessionId) {
-    stashPendingContext(spec.harness, sessionId, context);
-    context = undefined;
-  }
-  if (context || output.notice) out(context, output.notice);
+  deliverHookOutput(ctx, liveNotes, output);
 }

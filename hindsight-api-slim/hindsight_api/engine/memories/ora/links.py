@@ -65,3 +65,26 @@ async def ann_rows_ora(
             candidates.append((seed_uid, str(row["id"]), row["similarity"]))
 
     return candidates
+
+
+def archived_causal_links_sql() -> str:
+    """Project archived JSON descriptors as RAW endpoints, matching the live half of the UNION."""
+    return f"""
+        SELECT d.from_unit_id, d.to_unit_id, d.link_type, d.weight
+        FROM (
+            SELECT a.bank_id,
+                   CASE WHEN REGEXP_LIKE(REPLACE(j.src, '-', ''), '^[0-9A-Fa-f]{{32}}$')
+                        THEN HEXTORAW(REPLACE(j.src, '-', '')) END AS from_unit_id,
+                   CASE WHEN REGEXP_LIKE(REPLACE(j.dst, '-', ''), '^[0-9A-Fa-f]{{32}}$')
+                        THEN HEXTORAW(REPLACE(j.dst, '-', '')) END AS to_unit_id,
+                   j.link_type, j.weight
+            FROM {fq_table("invalidated_memory_units")} a,
+                 JSON_TABLE(a.causal_links, '$[*]' COLUMNS (
+                     src VARCHAR2(36) PATH '$.from_unit_id',
+                     dst VARCHAR2(36) PATH '$.to_unit_id',
+                     link_type VARCHAR2(64) PATH '$.link_type',
+                     weight NUMBER PATH '$.weight'
+                 )) j
+        ) d
+        WHERE d.bank_id = $2
+    """

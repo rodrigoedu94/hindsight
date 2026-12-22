@@ -119,7 +119,11 @@ const startupKinds = new Set([
   "plugins.usage_instructions",
 ]);
 
-function fallbackUserText(payload: Payload): string {
+export function isPrivateMessage(payload: Payload): boolean {
+  return [payload.channel, payload.phase].some((v) => v === "analysis" || v === "reasoning");
+}
+
+export function fallbackUserText(payload: Payload): string {
   const content = payload.content;
   const kinds = payload.internal_chat_message_metadata_passthrough?.content_item_kinds;
   // Validate against ALL content positions before removing images or joining text. Unknown
@@ -157,7 +161,7 @@ function isToolItemEvent(line: RolloutLine): boolean {
   );
 }
 
-function parseArgs(raw: unknown): unknown {
+export function parseArgs(raw: unknown): unknown {
   if (typeof raw !== "string") return raw;
   try {
     return JSON.parse(raw);
@@ -169,7 +173,7 @@ function parseArgs(raw: unknown): unknown {
 const SHELL_RE = /(?:^|\/)(?:sh|bash|zsh|dash|ksh|fish)$/;
 
 /** The script of a `["/bin/zsh", "-lc", script]` style wrapper; other argv is joined as is. */
-function commandText(command: unknown): string {
+export function commandText(command: unknown): string {
   if (typeof command === "string") return command;
   if (!Array.isArray(command) || !command.every((c) => typeof c === "string")) return "";
   const argv: string[] = command;
@@ -178,6 +182,11 @@ function commandText(command: unknown): string {
 }
 
 /** MCP tools are named `mcp__<server>__<tool>`, as in Claude transcripts. */
+export function mcpToolName({ server, tool }: { server?: unknown; tool?: unknown }): string {
+  if (typeof tool !== "string" || !tool) return "";
+  return typeof server === "string" && server ? `mcp__${server}__${tool}` : tool;
+}
+
 function toolItemTurn(
   item: NonNullable<Payload["item"]>
 ): { role: string; content: string } | undefined {
@@ -185,12 +194,8 @@ function toolItemTurn(
   // ran was never said (#6633). Not `!== "completed"`: some items carry no status at all.
   const undelivered = item.status === "failed" || item.status === "declined";
   if (item.type === "McpToolCall") {
-    if (typeof item.tool !== "string" || !item.tool) return undefined;
-    const name =
-      typeof item.server === "string" && item.server
-        ? `mcp__${item.server}__${item.tool}`
-        : item.tool;
-    return toolTurn(name, parseArgs(item.arguments), undelivered);
+    const name = mcpToolName(item);
+    return name ? toolTurn(name, parseArgs(item.arguments), undelivered) : undefined;
   }
   const command = commandText(item.command).trim();
   return command ? toolTurn("exec_command", { command }, undelivered) : undefined;
@@ -247,13 +252,7 @@ export function readCodexTranscript(path: string): TransportTurn[] {
       if (p.role === "assistant") {
         // analysis/reasoning is the model thinking out loud, not what it told the user; retaining it
         // would extract facts from discarded hypotheses. Either field may carry the marker.
-        if (
-          p.channel === "analysis" ||
-          p.channel === "reasoning" ||
-          p.phase === "analysis" ||
-          p.phase === "reasoning"
-        )
-          continue;
+        if (isPrivateMessage(p)) continue;
         push("assistant", contentText(p.content), stampOf(line));
       } else if (p.role === "user") {
         push("user", fallbackUserText(p), stampOf(line), "userEvents");

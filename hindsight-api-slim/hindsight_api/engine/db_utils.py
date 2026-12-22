@@ -14,6 +14,26 @@ from ..config import _get_raw_config
 
 logger = logging.getLogger(__name__)
 
+
+def text_param(conn: Any, value: str | None) -> str | None:
+    """Bind a text column verbatim even when its value looks like a UUID."""
+    if value is None or getattr(conn, "backend_type", None) != "oracle":
+        return value
+    from .db.oracle import OracleLiteralStr
+
+    return OracleLiteralStr(value)
+
+
+def escape_like(text: str) -> str:
+    """``text`` as a literal inside a LIKE/ILIKE pattern: its ``%`` and ``_`` match themselves.
+
+    Pair it with ``ESCAPE '!'`` in the SQL. "!" rather than backslash: it needs no quoting in
+    either dialect, Oracle has no default escape character, and UPPER() (the Oracle ILIKE
+    rewrite) leaves it alone. Unescaped, a search for "%" matches every row.
+    """
+    return text.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+
+
 # Default retry configuration for database operations
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_BASE_DELAY = 0.5  # seconds

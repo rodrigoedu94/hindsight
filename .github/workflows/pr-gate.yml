@@ -17,8 +17,29 @@ permissions:
   contents: read
 
 jobs:
+  atp-evidence:
+    name: Verify ATP release receipt
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout for evidence verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify signed Autonomous ATP build and acceptance
+        env:
+          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: release
+        run: /usr/bin/python3 -I .github/scripts/atp_receipt.py
+
   pr-gate:
     name: Deterministic Quality Gate
+    needs: [atp-evidence]
+    if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -77,6 +98,9 @@ jobs:
                   sys.exit(1)
               print(f"Validated YAML: {coderabbit}")
           PY
+
+      - name: Test ATP acceptance contract
+        run: /usr/bin/python3 -I -m unittest discover -s .github/scripts -p 'test_atp_*.py'
 
       - name: Detect fork-scoped changes
         id: changes
@@ -202,6 +226,11 @@ jobs:
           ORACLE_TEST_DSN: ""
         run: |
           uv run --extra oracle pytest tests/test_db_abstraction.py tests/test_oracle_*.py -m "not oracle" -q
+
+      - name: Require the ATP verdict
+        env:
+          ATP_VERDICT: ${{ needs.atp-evidence.result }}
+        run: test "$ATP_VERDICT" = success
 
   notify-t3-reviewer:
     name: Notify T3 Code PR Reviewer (Post-Gate)
