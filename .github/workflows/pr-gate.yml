@@ -72,7 +72,6 @@ jobs:
 
           workflows = [
               Path(".github/workflows/pr-gate.yml"),
-              Path(".github/workflows/claude-review.yml"),
               Path(".github/workflows/cs-refactoring-agent.yml"),
               Path(".github/workflows/oracle-integration-fork.yml"),
           ]
