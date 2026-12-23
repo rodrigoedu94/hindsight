@@ -169,6 +169,18 @@ const secretHash = (s: string): string => createHash("sha256").update(s).digest(
  *  transcript keeps its newline. */
 const textHash = (s: string): string => hash(s.trim());
 
+// Only the last message read in this sync can mirror the Codex prompt.
+// Keep its rollout ID and avoid suppressing the next intentional repetition.
+function hookPrompt(
+  args: { harness: string; prompt?: { text: string } },
+  messages: SessionMessage[]
+): string {
+  const text = stripInjectedMemory(args.prompt?.text ?? "");
+  if (args.harness !== "codex" || !text) return text;
+  const last = messages.at(-1);
+  return last?.role === "user" && last.content?.trim() === text.trim() ? "" : text;
+}
+
 const buildScope = (input: SessionScopeInput): SessionScope => ({
   session: secretHash(input.sessionId),
   bank: input.bankId,
@@ -850,7 +862,7 @@ export async function syncSession(
     const turn = reconcileTranscript(own, state, scope, replyHash);
     const messages = own.flatMap((line) => line.events);
     const replayedExplicitStop = Boolean(args.stopId && state.stops?.includes(args.stopId));
-    const said = replayedExplicitStop ? "" : stripInjectedMemory(args.prompt?.text ?? "");
+    const said = replayedExplicitStop ? "" : hookPrompt(args, messages);
     const prompt = preparePrompt(
       state,
       said,
