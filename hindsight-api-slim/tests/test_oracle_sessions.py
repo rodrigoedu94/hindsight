@@ -5,6 +5,7 @@ Marked `oracle`, so they run only with ORACLE_TEST_DSN set (see conftest's oracl
 
 import json
 import uuid
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -137,8 +138,8 @@ async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch
         assert [r["seq"] for r in rows] == [3, 3]
 
 
-@pytest.mark.asyncio
-async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
+async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = False) -> dict[str, list[int]]:
+    """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved."""
     from datetime import datetime, timedelta, timezone
 
     from hindsight_api.config import get_config
@@ -175,6 +176,8 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
                 )
     try:
         retention = maintenance.MaintenanceLoop(engine)._oracle_retention
+        if windows_read_too_early:  # As if the banks had been created just after the sweep read them.
+            retention._bank_days = AsyncMock(return_value={})
         await retention._run_schema(get_config().database_schema, now, 7)
         kept = {}
         async with backend.acquire() as conn:
@@ -183,12 +186,25 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
                     "SELECT seq FROM session_turns WHERE bank_id=$1 ORDER BY seq", OracleLiteralStr(bank)
                 )
                 kept[name] = [r["seq"] for r in rows]
-        assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [2]}
+        return kept
     finally:
         async with backend.acquire() as conn:
             for bank in banks.values():
                 for table in ("session_turns", "sessions", "banks"):
                     await conn.execute(f"DELETE FROM {table} WHERE bank_id=$1", OracleLiteralStr(bank))
+
+
+@pytest.mark.asyncio
+async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
+    kept = await _turns_kept_by_a_sweep(oracle_bank)
+    assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [2]}
+
+
+@pytest.mark.asyncio
+async def test_a_bank_created_while_the_sweep_runs_keeps_its_sessions(oracle_bank):
+    # The short window waits for the next sweep. The longer ones are not cut to the server's.
+    kept = await _turns_kept_by_a_sweep(oracle_bank, windows_read_too_early=True)
+    assert kept == {"long": [1, 2], "forever": [1, 2], "short": [1, 2], "server": [2]}
 
 
 @pytest.mark.asyncio

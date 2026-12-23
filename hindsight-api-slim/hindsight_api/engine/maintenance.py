@@ -448,7 +448,7 @@ class MaintenanceLoop:
             schema = row[0]
             qschema = '"' + schema.replace('"', '""') + '"'
             try:
-                own = await self._bank_session_retention(schema)
+                own = await self._bank_session_retention(schema, default_days)
                 deleted = 0
                 for days, banks in retention.session_windows(own, default_days):
                     deleted += await self._purge_table_in_batches(
@@ -462,20 +462,17 @@ class MaintenanceLoop:
                 logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
         return total
 
-    async def _bank_session_retention(self, schema: str) -> dict[str, int]:
-        """The banks of ``schema`` that set ``session_retention_days`` in their config, with the value.
+    async def _bank_session_retention(self, schema: str, default_days: int) -> dict[str, int]:
+        """The banks of ``schema`` that set ``session_retention_days`` in their config, with their window.
 
-        Read straight off ``banks.config`` (either key form: the field name or its env var name), so
-        the sweep needs no request context per bank. The text match only narrows the rows read; the
-        value comes from the parsed config, and one that is not a non-negative integer is ignored
-        (the bank falls back to the server's value, as config resolution does).
+        Read straight off ``banks.config``, so the sweep needs no request context per bank.
         """
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
             rows = await conn.fetch(
                 f"SELECT bank_id, config FROM {fq_table_explicit('banks', schema)} "
-                "WHERE config IS NOT NULL AND config::text ILIKE '%session_retention_days%'"
+                f"WHERE {retention.MAY_SET_SESSION_DAYS}"
             )
-            return retention.bank_session_days(conn, rows)
+            return retention.bank_session_days(conn, rows, default_days)
 
     async def _expire_store_turns(self, days: int) -> None:
         """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
@@ -518,7 +515,7 @@ class MaintenanceLoop:
                         bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
                         if bound > 0:
                             by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
-                own = await self._bank_session_retention(schema) if by_bank else {}
+                own = await self._bank_session_retention(schema, days) if by_bank else {}
                 expired = 0
                 for bank_id, sessions in by_bank.items():
                     store = store_turn_store(bank_id)
@@ -540,7 +537,7 @@ class MaintenanceLoop:
                 _current_schema.reset(token)
 
     async def _purge_table_in_batches(
-        self, table: str, ts_col: str, cutoff: datetime, banks: retention.BankFilter | None = None
+        self, table: str, ts_col: str, cutoff: datetime, banks: list[str] | None = None
     ) -> int:
         """Delete expired rows from one qualified table in bounded chunks.
 
@@ -554,7 +551,7 @@ class MaintenanceLoop:
         backend = self._engine._backend
         deleted = 0
         expired_sql, delete_sql = retention.purge_table_sql(table, ts_col, banks)
-        bank_args = [] if banks is None else banks.args()
+        bank_args = [] if banks is None else [banks]
         for batch in range(retention.MAX_BATCHES):
             if self._stop.is_set():
                 break
