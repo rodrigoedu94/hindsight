@@ -22,23 +22,17 @@ jobs:
   adb-free:
     name: Autonomous container
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
 
-      - name: Free disk space
-        run: |
-          nproc; free -g; df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
-          df -h /
-
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
       - name: Pull image
         run: |
-          (cd hindsight-api-slim && uv venv -q --python 3.12 "$STATE-venv" && uv pip install -q --python "$STATE-venv" -e '.[oracle]') &
+          (cd hindsight-api-slim && uv venv -q --python 3.12 "$STATE-venv" && uv pip install -q --torch-backend cpu --python "$STATE-venv" -e '.[oracle,local-ml,test]') &
           docker pull -q "$IMAGE"
           wait $!
 
@@ -54,6 +48,14 @@ jobs:
 
       - name: Wait, check SQL features and migrate
         run: '"$STATE-venv/bin/python" .github/scripts/adb_free_check.py'
+
+      - name: Oracle tests
+        if: ${{ !cancelled() }}
+        timeout-minutes: 45
+        working-directory: hindsight-api-slim
+        env:
+          ADB_FREE_STATE: ${{ env.STATE }}
+        run: '"$STATE-venv/bin/python" -m tests.oracle_container -q --tb=short --show-capture=no --durations=15 -rfEs $(grep -rl mark.oracle tests/test_*.py)'
 
       - name: Resources
         if: always()
