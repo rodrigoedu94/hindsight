@@ -44,6 +44,7 @@ vector-serialization-bench = "benchmarks.micro.vector_serialization:main"
 semantic-within-batch-bench = "benchmarks.micro.semantic_within_batch:main"
 entity-resolver-bench = "benchmarks.micro.entity_resolver_bench:main"
 transfer-streaming-bench = "benchmarks.micro.transfer_streaming_bench:main"
+decision-batch-bench = "benchmarks.micro.decision_batch:main"
 find-duplicate-observations = "hindsight_dev.obs_dedup.cli:main"
 
 [dependency-groups]
