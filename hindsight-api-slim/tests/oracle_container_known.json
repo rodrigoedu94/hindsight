@@ -204,6 +204,7 @@
     "tests/test_maintenance_routines.py::test_schemas_with_expired_operations",
     "tests/test_maintenance_routines.py::test_schemas_with_expired_rows",
     "tests/test_sessions_metering_and_activity.py::test_a_bank_keeps_its_sessions_for_its_own_retention",
+    "tests/test_sessions_metering_and_activity.py::test_a_window_set_while_the_sweep_runs_is_kept",
     "tests/test_sessions_metering_and_activity.py::test_a_store_that_keeps_turns_gets_each_banks_own_cutoff",
     "tests/test_sessions_metering_and_activity.py::test_bank_retention_applies_when_the_server_keeps_sessions_forever",
     "tests/test_sessions_metering_and_activity.py::test_retention_asks_a_store_that_keeps_turns_for_what_the_sql_would_delete",
