@@ -40,4 +40,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Earlier code reads a missing date. Restoring NOT NULL would need invented dates."""
+    # Earlier code reads a missing date, and restoring NOT NULL would need invented dates.
+    run_for_dialect()
