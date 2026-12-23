@@ -246,6 +246,7 @@ async def test_pages_of_a_bank_named_with_a_uuid(oracle_bank, request_context):
         async with backend.acquire() as conn, conn.transaction():
             # The row every tree writer locks: no row would mean no lock.
             assert await conn.fetchrow("SELECT bank_id FROM banks WHERE bank_id = $1 FOR NO KEY UPDATE", bank)
+            assert await conn.fetchval("SELECT COUNT(*) FROM banks WHERE bank_id = ANY($1::text[])", [bank]) == 1
     finally:
         await engine.delete_bank(bank, request_context=request_context)
 

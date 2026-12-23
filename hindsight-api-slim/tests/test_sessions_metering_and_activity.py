@@ -393,12 +393,23 @@ async def test_a_store_that_keeps_turns_gets_each_banks_own_cutoff(memory, reque
         async def expire(self, bank_id, before, sessions):
             asked[bank_id] = before
 
+    loop = maintenance.MaintenanceLoop(memory)
+    read = loop._bank_session_retention
+    windows_read: list[set[str]] = []
+
+    async def record(*args):
+        own = await read(*args)
+        windows_read.append(set(own))
+        return own
+
+    monkeypatch.setattr(loop, "_bank_session_retention", record)
     ours = {long, forever, server}
     monkeypatch.setattr(
         type(get_memories()), "session_turn_store", lambda self, b: Store() if b in ours else None, raising=False
     )
-    await maintenance.MaintenanceLoop(memory)._expire_store_turns(7)
+    await loop._expire_store_turns(7)
 
+    assert sorted(windows_read, key=sorted) == sorted([{long}, {forever}, set()], key=sorted)
     now = datetime.now(timezone.utc)
     assert set(asked) == {long, server}
     assert abs(asked[long] - (now - timedelta(days=60))) < timedelta(minutes=1)

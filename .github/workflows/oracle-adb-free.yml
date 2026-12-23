@@ -3,8 +3,6 @@ name: oracle-adb-free
 # Pre-test on a disposable Autonomous container. It does not issue a receipt and
 # does not replace the signed ATP acceptance (AGENTS.md). LIN-837.
 on:
-  push:
-    branches: ['chore/LIN-837-**']
   workflow_dispatch:
 
 permissions:
@@ -110,9 +108,9 @@ jobs:
           uv venv -q --python 3.12 "$STATE-venv"
           uv pip install -q --torch-backend cpu --python "$STATE-venv" -e './hindsight-api-slim[oracle,local-ml,embedded-db,test]' pytest-split pytest-rerunfailures
 
-      # Tests that judge a real LLM fail in both, so a red test only counts when the base passes it.
+      # Tests that judge a real LLM fail in both, so a red test (exit 1) only counts when the base
+      # passes it. Any other exit is a run that did not finish.
       - name: Tests
-        continue-on-error: true
         timeout-minutes: 38
         working-directory: hindsight-api-slim
         env:
@@ -121,7 +119,7 @@ jobs:
         run: >-
           "$STATE-venv/bin/python" -m pytest tests -o log_cli=false -n 4 -q --tb=short --show-capture=no
           -m "not hs_llm_mat and not hs_llm_core and not oracle and not integration and not slow"
-          --splits 4 --group ${{ matrix.part }} --junitxml=${{ runner.temp }}/junit.xml
+          --splits 4 --group ${{ matrix.part }} --junitxml=${{ runner.temp }}/junit.xml || test $? -eq 1
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
@@ -143,4 +141,5 @@ jobs:
         with:
           pattern: postgresql-*
           path: results
+      - run: python3 -I -m unittest discover -s .github/scripts -p test_compare_junit.py
       - run: python3 .github/scripts/compare_junit.py results 4

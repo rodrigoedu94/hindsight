@@ -76,9 +76,15 @@ def bank_session_days(conn: Any, rows: Iterable[Any], default_days: int) -> dict
     return out
 
 
-async def read_bank_days(conn: Any, banks_table: str, default_days: int) -> dict[str, int]:
-    """The window of each bank that may set its own, straight off ``banks.config``."""
-    rows = await conn.fetch(f"SELECT bank_id, config FROM {banks_table} WHERE {MAY_SET_SESSION_DAYS}")
+async def read_bank_days(
+    conn: Any, banks_table: str, default_days: int, banks: list[str] | None = None
+) -> dict[str, int]:
+    """The window of each bank that may set its own, straight off ``banks.config``; only of ``banks`` when given."""
+    query = f"SELECT bank_id, config FROM {banks_table} WHERE {MAY_SET_SESSION_DAYS}"
+    if banks is None:
+        rows = await conn.fetch(query)
+    else:
+        rows = await conn.fetch(f"{query} AND bank_id = ANY($1::text[])", banks)
     return bank_session_days(conn, rows, default_days)
 
 
@@ -98,7 +104,7 @@ class SessionWindow:
         """``banks`` without those whose window changed since the sweep read it; the next sweep takes them."""
         if self.banks is None:
             return None
-        own = await read_bank_days(conn, self.banks_table, self.default_days)
+        own = await read_bank_days(conn, self.banks_table, self.default_days, self.banks)
         return [bank for bank in self.banks if own.get(bank) == self.days]
 
 

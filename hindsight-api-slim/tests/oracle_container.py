@@ -37,6 +37,7 @@ from tests.conftest import (  # noqa: F401  # fixtures re-exported to pytest
     query_analyzer,
     request_context,
 )
+from tests.conftest import pytest_collection_modifyitems as close_sessions_after_async_tests
 
 ALIAS = "myatp_tp"
 LOOPBACK = {"localhost", "127.0.0.1"}
@@ -112,10 +113,12 @@ def disposable_owner(container):
         if cursor.execute(IDENTITY).fetchone() != (None,):
             raise ValueError("Refusing a database with an OCI identity")
         cursor.execute(f'CREATE USER {owner} IDENTIFIED BY "{password}" DEFAULT TABLESPACE DATA')
-        cursor.execute(f"ALTER USER {owner} QUOTA UNLIMITED ON DATA")
-        cursor.execute(f"GRANT {OWNER_PRIVILEGES} TO {owner}")
-        cursor.execute(f"GRANT SELECT ON SYS.V_$VECTOR_INDEX TO {owner}")
     try:
+        with container.connect("ADMIN", container.secret("ADMIN")) as admin:
+            cursor = admin.cursor()
+            cursor.execute(f"ALTER USER {owner} QUOTA UNLIMITED ON DATA")
+            cursor.execute(f"GRANT {OWNER_PRIVILEGES} TO {owner}")
+            cursor.execute(f"GRANT SELECT ON SYS.V_$VECTOR_INDEX TO {owner}")
         yield container.url(owner, password)
     finally:
         with container.connect("ADMIN", container.secret("ADMIN")) as admin:
@@ -248,8 +251,8 @@ def _mark(item, known_reason):
     if known_reason.startswith("PostgreSQL only"):
         item.add_marker(pytest.mark.skip(reason=known_reason))
     elif known_reason:
-        # Strict, so a test that starts passing has to leave the list.
-        item.add_marker(pytest.mark.xfail(reason=known_reason, strict=True))
+        # Strict, so a test that starts passing has to leave the list. Any other error is a new failure.
+        item.add_marker(pytest.mark.xfail(reason=known_reason, raises=AssertionError, strict=True))
     if item.nodeid in NEEDS_REAL_LLM:
         item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
 
@@ -274,6 +277,7 @@ def pytest_collection_modifyitems(config, items):
     known = _known_failures()
     for item in items:
         _mark(item, known.get(item.nodeid, ""))
+    close_sessions_after_async_tests(config, items)
 
 
 def oracle_files():

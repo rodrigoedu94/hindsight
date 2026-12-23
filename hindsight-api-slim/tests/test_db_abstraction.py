@@ -2291,9 +2291,24 @@ class TestOracleSessionAndClobBinding:
             "INSERT INTO documents (id, bank_id) VALUES (:1, :2)": {2},
             "MERGE INTO t USING (SELECT :1 AS id, :2 AS bank_id FROM DUAL) s ON (t.id = s.id)": {2},
             "UPDATE t SET internal_bank_id = :1, bank_id = :2": {2},
+            "INSERT INTO t (bank_id) VALUES (:1) RETURNING (:2) INTO :ret_0": {1},
         }.items():
             bound = OracleConnection._keep_bank_ids_as_text(sql, (value, value))
             assert {i for i, v in enumerate(bound, 1) if isinstance(v, OracleLiteralStr)} == text_keys, sql
+
+    def test_a_list_of_banks_named_with_uuids_is_bound_as_text_and_ids_stay_raw(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr, _rewrite_pg_to_oracle
+
+        value = "11111111-2222-3333-4444-555555555555"
+        query = _rewrite_pg_to_oracle(
+            "SELECT 1 FROM t b WHERE b.bank_id = ANY($1::text[]) AND id = ANY($2) AND bank_id != ALL($3)"
+        )[0]
+        bound = OracleConnection._keep_bank_ids_as_text(query, ([value, "named"], [value], [value]))
+        assert [[type(v) for v in values] for values in bound] == [
+            [OracleLiteralStr, OracleLiteralStr],
+            [str],
+            [OracleLiteralStr],
+        ]
 
     def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
         from hindsight_api.engine.db.oracle import OracleConnection

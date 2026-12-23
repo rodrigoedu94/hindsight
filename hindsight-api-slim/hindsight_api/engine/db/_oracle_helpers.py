@@ -457,20 +457,22 @@ async def maybe_gather_oracle_post_load_stats(
         inflight.discard(schema)
 
 
-async def finish_oracle_post_load_stats(backend: Any, timeout: float = DEFAULT_POST_LOAD_STATS_CONFIG.timeout) -> None:
+async def finish_oracle_post_load_stats(backend: Any, timeout: float = DEFAULT_POST_LOAD_STATS_CONFIG.timeout) -> bool:
     """Wait for the background gathers of ``backend`` before its pool closes; cancel those past ``timeout``.
 
-    A gather still on its connection when the pool goes away crashes the interpreter.
+    A gather still on its connection when the pool goes away crashes the interpreter. Returns False
+    when a cancelled one has not let go of its connection yet.
     """
     loop = asyncio.get_running_loop()
     tasks = [task for task in _BACKGROUND_POST_LOAD_STATS_TASKS.get(backend, ()) if task.get_loop() is loop]
     if not tasks:
-        return
+        return True
     _, late = await asyncio.wait(tasks, timeout=timeout)
     for task in late:
         task.cancel()
     if late:
-        await asyncio.wait(late, timeout=_CANCELLED_STATS_GRACE_S)
+        _, late = await asyncio.wait(late, timeout=_CANCELLED_STATS_GRACE_S)
+    return not late
 
 
 def schedule_oracle_post_load_stats(
