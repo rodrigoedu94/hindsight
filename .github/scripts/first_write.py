@@ -1,4 +1,4 @@
-"""Time synthetic session writes on a disposable schema. Codex 2026-12-23 18:51 UTC."""
+"""Time synthetic session writes on a disposable schema. Codex 2026-12-23 18:51 UTC. Updated 18:57 UTC."""
 
 import asyncio
 import logging
@@ -122,17 +122,23 @@ def verify(cur, sid, expected):
     emit("verified", sid, len(ids), hits, round((CLOCK() - start) * 1000, 3))
 
 
-def prime(cur):
-    # Only the turn store is touched. Verify the insert leaves no rows behind.
-    start = CLOCK()
-    cur.execute(
-        "INSERT INTO session_turns (bank_id,session_id,seq,role,text,data,message_id) "
+def reserve(cur, mode):
+    # Materialize segments without storing fixture rows. Use different SQL from the engine.
+    inserts = {
+        "session_turns": "INSERT INTO session_turns (bank_id,session_id,seq,role,text,data,message_id) "
         "VALUES (:1,'preflight',1,'user','juniper preflight','{}','prime')",
-        [BANK],
-    )
-    cur.connection.rollback()
-    emit("preflight", "insert_rollback", 1, round((CLOCK() - start) * 1000, 3))
-    require(cur.execute("SELECT COUNT(*) FROM session_turns").fetchone()[0] == 0)
+        "sessions": "INSERT INTO sessions (bank_id,session_id,document_id) VALUES (:1,'preflight','prime')",
+        "session_moments": "INSERT INTO session_moments (bank_id,session_id,seq,record) VALUES (:1,'preflight',1,'{}')",
+    }
+    targets = ["session_turns"] if mode == "prime" else list(inserts)
+    for table in targets:
+        start = CLOCK()
+        try:
+            cur.execute(inserts[table], [BANK])
+        finally:
+            cur.connection.rollback()
+        emit("preflight", table, 1, round((CLOCK() - start) * 1000, 3))
+        require(cur.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0)
 
 
 def batch(number):
@@ -167,8 +173,8 @@ async def exercise(engine, rc, cur, mode):
         meter.report(label)
 
     segments(cur, "before")
-    if mode == "prime":
-        prime(cur)
+    if mode != "cold":
+        reserve(cur, mode)
         segments(cur, "reserved")
     first, second = batch(1), batch(2)
     first_ids = {m.id for m in first.messages}
@@ -185,6 +191,7 @@ async def exercise(engine, rc, cur, mode):
             await append(f"next{i}", sid, second)
             await append(f"retry{i}", sid, second)
             verify(cur, sid, all_ids)
+    segments(cur, "final")
     emit("complete", mode, "sessions", 5, "unique", 30, "retried", 15)
 
 
@@ -213,7 +220,7 @@ async def test_flow(url, owner, mode="cold"):
     from hindsight_api.engine.db.oracle import _oracle_connect_params
     from hindsight_api.models import RequestContext
 
-    require(mode in ("cold", "prime"))
+    require(mode in ("cold", "prime", "all"))
     require(os.environ["HINDSIGHT_API_DATABASE_URL"] == url and os.environ["HINDSIGHT_API_DATABASE_SCHEMA"] == owner)
     require(owner == "HS_CI" or re.fullmatch(r"HS_TEST_133_[A-F0-9]{10}", owner))
     clear_config_cache()
