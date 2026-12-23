@@ -1210,7 +1210,9 @@ def _is_duplicate_mental_model(e: Exception) -> bool:
 
 
 class _PageNameTakenError(Exception):
-    """A page of that name is already in the folder."""
+    """A page of that name is already in the folder. Named like PostgreSQL's index, so both are handled alike."""
+
+    constraint_name = "uq_kp_folder_pagename"
 
 
 def _is_oracledb_integrity_error(e: Exception) -> bool:
@@ -22093,6 +22095,33 @@ class MemoryEngine(MemoryEngineInterface):
         if getattr(conn, "backend_type", None) == "oracle":
             await self._kp_lock_bank(conn, bank_id)
 
+    async def _kp_refuse_cycle(self, conn, bank_id: str, node_id: str, new_parent: str | None) -> None:
+        """Raise ``ValueError`` if ``new_parent`` is ``node_id`` or below it. The caller holds ``_kp_lock_bank``.
+
+        Walks up in Python so the check stays dialect-agnostic (no recursive CTE).
+        """
+        if new_parent is None:
+            return
+        parents = {
+            r["id"]: r["parent_id"]
+            for r in await conn.fetch(
+                f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
+                bank_id,
+            )
+        }
+        # `seen` bounds the walk. The lock stops a new loop, but a tree corrupted
+        # before the lock existed (or restored from such an export) would otherwise
+        # spin here forever, holding a connection and an open transaction.
+        seen: set[str] = set()
+        cursor: str | None = new_parent
+        while cursor is not None:
+            if cursor == node_id:
+                raise ValueError("Cannot move a node into its own subtree")
+            if cursor in seen:
+                raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
+            seen.add(cursor)
+            cursor = parents.get(cursor)
+
     async def _kp_refuse_taken_page_name(
         self, conn, bank_id: str, parent_id: str | None, name: str, *, node_id: str | None = None
     ) -> None:
@@ -22253,9 +22282,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             await self._write_in_bank(bank_id, request_context, _write)
-        except _PageNameTakenError:
-            return None
-        except asyncpg.UniqueViolationError as exc:
+        except (asyncpg.UniqueViolationError, _PageNameTakenError) as exc:
             if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
             # The transaction already rolled the MM back; preserve the existing
@@ -22957,6 +22984,7 @@ class MemoryEngine(MemoryEngineInterface):
         backend = await self._get_backend()
         # The name the node ends up with, for the conflict message below.
         target_name = name
+        renaming_or_moving = moving or name is not None
         try:
             async with acquire_with_retry(backend) as conn:
                 async with conn.transaction():
@@ -22986,37 +23014,14 @@ class MemoryEngine(MemoryEngineInterface):
 
                     if moving:
                         await self._kp_assert_folder_parent(conn, bank_id, new_parent)
-                        # Cycle guard: walk up from the new parent; if we reach node_id,
-                        # the move would create a loop. Done in Python so the check stays
-                        # dialect-agnostic (no recursive CTE).
-                        if new_parent is not None:
-                            parents = {
-                                r["id"]: r["parent_id"]
-                                for r in await conn.fetch(
-                                    f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
-                                    bank_id,
-                                )
-                            }
-                            # `seen` bounds the walk. The lock above stops this process
-                            # from creating a loop, but a tree corrupted before the lock
-                            # existed (or restored from such an export) would otherwise
-                            # spin here forever, holding a connection and an open
-                            # transaction. Refuse the move instead of hanging.
-                            seen: set[str] = set()
-                            cursor: str | None = new_parent
-                            while cursor is not None:
-                                if cursor == node_id:
-                                    raise ValueError("Cannot move a node into its own subtree")
-                                if cursor in seen:
-                                    raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
-                                seen.add(cursor)
-                                cursor = parents.get(cursor)
+                        await self._kp_refuse_cycle(conn, bank_id, node_id, new_parent)
 
-                    if row["kind"] == "page" and (moving or name is not None):
+                    if renaming_or_moving:
                         target_parent = new_parent if moving else row["parent_id"]
-                        await self._kp_refuse_taken_page_name(
-                            conn, bank_id, target_parent, target_name, node_id=node_id
-                        )
+                        if row["kind"] == "page":  # A folder's name may repeat.
+                            await self._kp_refuse_taken_page_name(
+                                conn, bank_id, target_parent, target_name, node_id=node_id
+                            )
 
                     node_updates: list[str] = []
                     node_params: list[Any] = [bank_id, node_id]
@@ -23067,10 +23072,7 @@ class MemoryEngine(MemoryEngineInterface):
                         node_id,
                     )
         except (asyncpg.UniqueViolationError, _PageNameTakenError) as exc:
-            if (
-                not isinstance(exc, _PageNameTakenError)
-                and getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename"
-            ):
+            if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
             # The transaction rolled the whole patch back. A taken name is the
             # caller's conflict, answered with the same 409 a create into that
