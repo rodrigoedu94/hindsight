@@ -497,13 +497,15 @@ class DecisionModel:
         *,
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
+        halves_in_turn: bool = False,
     ) -> DecisionResponse:
         """Ask ``questions`` (keyed by caller-chosen ids) about ``state`` in one request.
 
         Retried on its own when it fails transiently — a 429 above all, which a single
         endpoint replica returns as soon as a few recalls overlap. A request the endpoint
         finds longer than its window is asked again in two halves, until one question
-        alone is too long, which raises. Every attempt is traced under ``scope``, a
+        alone is too long, which raises. ``halves_in_turn`` sends the second half only after the
+        first is answered, for a caller that limits its own requests in flight. Every attempt is traced under ``scope``, a
         ``decision_*`` name for what the caller is deciding. Each request carries the bank
         attribution header when it is on (see ``_ask_once``).
         """
@@ -528,10 +530,15 @@ class DecisionModel:
         items = list(questions.items())
         half = len(items) // 2
         logger.warning(f"Decision model: {len(items)} questions overflowed the window, asking them in two halves")
-        first, second = await asyncio.gather(
-            self.ask(state, dict(items[:half]), scope=scope, assets=assets),
-            self.ask(state, dict(items[half:]), scope=scope, assets=assets),
-        )
+
+        def ask_part(part: list[tuple[str, DecisionQuestion]]) -> Awaitable[DecisionResponse]:
+            return self.ask(state, dict(part), scope=scope, assets=assets, halves_in_turn=halves_in_turn)
+
+        if halves_in_turn:
+            first = await ask_part(items[:half])
+            second = await ask_part(items[half:])
+        else:
+            first, second = await asyncio.gather(ask_part(items[:half]), ask_part(items[half:]))
         return DecisionResponse(
             answers={**first.answers, **second.answers},
             usage=DecisionUsage(
@@ -869,7 +876,8 @@ class DecisionModel:
             # flight, and it raises when one part fails, losing the answers the others gave.
             for part in self._split(state, questions):
                 try:
-                    answers.update((await self.ask(state, part, scope="decision_page_impact")).answers)
+                    reply = await self.ask(state, part, scope="decision_page_impact", halves_in_turn=True)
+                    answers.update(reply.answers)
                 except Exception as e:
                     if not answers:
                         raise

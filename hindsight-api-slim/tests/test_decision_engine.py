@@ -412,7 +412,8 @@ class TestPageImpactBatch:
         assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [False, True]
 
     @pytest.mark.asyncio
-    async def test_a_split_batch_goes_out_one_request_at_a_time(self):
+    @pytest.mark.parametrize("split_by", ["our limit", "the endpoint's window"])
+    async def test_a_split_batch_goes_out_one_request_at_a_time(self, split_by):
         session = _PageImpactBatchSession({f"m{i}": {"choice": "yes"} for i in range(4)})
         in_flight = peak = 0
         answer = session._post
@@ -422,13 +423,17 @@ class TestPageImpactBatch:
             nonlocal in_flight, peak
             in_flight += 1
             peak = max(peak, in_flight)
-            await asyncio.sleep(0.01)
-            async with answer(url, headers=headers, json=json) as response:
-                yield response
-            in_flight -= 1
+            try:
+                await asyncio.sleep(0.01)
+                if len(json["questions"]) > 1:
+                    raise session.refusal
+                async with answer(url, headers=headers, json=json) as response:
+                    yield response
+            finally:
+                in_flight -= 1
 
         session._post = counted  # type: ignore[method-assign]
-        engine = _engine(session, max_questions=1)
+        engine = _engine(session, max_questions=1 if split_by == "our limit" else None)
         assert await engine.could_change_page_batch("topic", "page", list("abcd")) == [True] * 4
         assert len(session.posted) == 4 and peak == 1
 
