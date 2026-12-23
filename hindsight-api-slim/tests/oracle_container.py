@@ -99,7 +99,8 @@ class Container:
 
 @contextmanager
 def disposable_owner(container):
-    """Each test file gets its own schema: they create clashing tables and fill their quota."""
+    """Each test file gets its own schema: their tables clash, and every bank reserves
+    partitions of 8 MB per segment, which fills the 20 GB the image allows."""
     import oracledb
 
     owner, password = f"HS_TEST_{secrets.token_hex(5).upper()}", "Hs9" + secrets.token_hex(11)
@@ -121,12 +122,7 @@ def disposable_owner(container):
                 warnings.warn(f"{owner} was not dropped: {exc.args[0].full_code}", stacklevel=2)
 
 
-def _schema_scope(fixture_name, config):
-    """General tests isolate themselves by bank, so each worker keeps one schema."""
-    return "session" if config.getoption("--general") else "module"
-
-
-@pytest.fixture(scope=_schema_scope)
+@pytest.fixture(scope="module")
 def oracle_db_url(request):
     import oracledb
 
@@ -134,9 +130,41 @@ def oracle_db_url(request):
 
     oracledb.defaults.fetch_lobs = False
     with disposable_owner(Container.from_env()) as url:
-        if request.scope == "session" or request.path.name not in UNMIGRATED:
+        if request.path.name not in UNMIGRATED:
             run_migrations(url)
         yield url
+
+
+class PoolBridge:
+    """The asyncpg pool calls tests make on ``memory._pool``, through the Oracle backend.
+
+    Its connections translate PostgreSQL placeholders and types, as they do for the engine.
+    """
+
+    def __init__(self, backend):
+        self._backend = backend
+
+    def __getattr__(self, name):
+        return getattr(self._backend.get_pool(), name)
+
+    def acquire(self, **_):
+        return self._backend.acquire()
+
+    async def _call(self, method, query, *args):
+        async with self._backend.acquire() as conn:
+            return await getattr(conn, method)(query, *args)
+
+    async def execute(self, query, *args):
+        return await self._call("execute", query, *args)
+
+    async def fetch(self, query, *args):
+        return await self._call("fetch", query, *args)
+
+    async def fetchrow(self, query, *args):
+        return await self._call("fetchrow", query, *args)
+
+    async def fetchval(self, query, *args):
+        return await self._call("fetchval", query, *args)
 
 
 @pytest_asyncio.fixture
@@ -164,12 +192,13 @@ async def oracle_memory(oracle_db_url, embeddings, cross_encoder, engine_query_a
 
 @pytest.fixture
 def memory(oracle_memory):
+    oracle_memory._pool = PoolBridge(oracle_memory._backend)
     return oracle_memory
 
 
 @pytest.fixture
-def memory_no_llm_verify(oracle_memory):
-    return oracle_memory
+def memory_no_llm_verify(memory):
+    return memory
 
 
 def signed_cases():

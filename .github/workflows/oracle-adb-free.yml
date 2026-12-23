@@ -65,13 +65,13 @@ jobs:
           ADB_FREE_STATE: ${{ env.STATE }}
         run: >-
           "$STATE-venv/bin/python" -m tests.oracle_container ${{ matrix.arguments }} -n 4 --dist loadfile
-          -q --tb=short --show-capture=no --durations=15 -rfEs --junitxml="$STATE/junit.xml"
+          -q --tb=short --show-capture=no --durations=15 -rfEs --junitxml=${{ runner.temp }}/junit.xml
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: junit-${{ matrix.suite }}
-          path: ${{ env.STATE }}/junit.xml
+          path: ${{ runner.temp }}/junit.xml
           if-no-files-found: ignore
 
       - name: Resources
