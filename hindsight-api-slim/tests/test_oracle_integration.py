@@ -25,6 +25,7 @@ from tests import consolidation_actions
 from tests.test_bank_config_atomicity import (
     assert_one_sided_budget_update_sees_stored_state,
     assert_recall_budget_race_is_serialized,
+    assert_retain_chunking_race_is_serialized,
 )
 
 pytestmark = pytest.mark.oracle
@@ -395,13 +396,11 @@ class TestBankConfigAtomicity:
     ):
         await assert_recall_budget_race_is_serialized(oracle_memory, request_context)
 
-    # The retain-chunking scenario from that module is deliberately PG-only. It
-    # wedges the config by *replacing* retain_strategies so a nested chunk-size
-    # pin disappears, and only PostgreSQL does that: `config || $1::jsonb`
-    # concatenates at the top level, while the Oracle rewrite of the same
-    # statement (JSON_MERGEPATCH, RFC 7396) merges into the nested object and
-    # keeps the pin. The recall-budget scenarios here cover the same atomicity
-    # property with top-level scalars, which both dialects store identically.
+    @pytest.mark.asyncio
+    async def test_concurrent_updates_cannot_persist_invalid_retain_chunking(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        await assert_retain_chunking_race_is_serialized(oracle_memory, request_context)
 
     @pytest.mark.asyncio
     async def test_one_sided_recall_budget_update_is_validated_against_stored_state(
@@ -1277,8 +1276,8 @@ class TestAdvancedFeatures:
             page = await oracle_memory.list_observation_scopes(bank_id, request_context=request_context)
             assert page["scopes"] == [
                 {"tags": ["a", "b"], "count": 2},
-                {"tags": ["a", "a"], "count": 1},
                 {"tags": [], "count": 1},
+                {"tags": ["a", "a"], "count": 1},
             ]
             assert page["total"] == 3
 

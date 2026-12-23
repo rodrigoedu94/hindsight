@@ -114,7 +114,8 @@ async def memory_attachment_refs(
         list(unit_ids),
     )
     return {
-        row["id"]: AttachmentRef(row["document_id"], ids)
+        # str(): the Oracle adapter reads an id column back as a UUID, cast or not.
+        str(row["id"]): AttachmentRef(row["document_id"], ids)
         for row in rows
         if (ids := _attachment_ids_of(row["attachment_ids"]))
     }

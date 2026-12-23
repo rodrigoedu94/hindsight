@@ -93,9 +93,8 @@ async def assert_recall_budget_race_is_serialized(memory: MemoryEngine, request_
 async def assert_retain_chunking_race_is_serialized(memory: MemoryEngine, request_context: RequestContext) -> None:
     """Concurrent chunk-size and strategy updates cannot wedge the retain config.
 
-    PostgreSQL only: the wedge depends on a ``retain_strategies`` write replacing
-    the whole map, which is what ``config || $1::jsonb`` does. Oracle rewrites
-    that statement to JSON_MERGEPATCH and merges into the nested object instead.
+    The wedge depends on a ``retain_strategies`` write replacing the whole map,
+    which is what ``config || $1::jsonb`` does on both databases.
     """
     bank = bank_id("chunking")
     resolved = await memory._config_resolver.resolve_full_config(bank, request_context)

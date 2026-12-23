@@ -1201,6 +1201,25 @@ def _is_oracledb_connection_error(e: Exception) -> bool:
     return isinstance(e, (oracledb.InterfaceError, oracledb.OperationalError))
 
 
+def _is_duplicate_mental_model(e: Exception) -> bool:
+    """Whether ``e`` is a unique violation on ``mental_models``, on either database."""
+    if isinstance(e, asyncpg.UniqueViolationError):
+        return getattr(e, "table_name", None) == "mental_models"
+    # Oracle names the constraint only in the message: ORA-00001: ... (SCHEMA.PK_MENTAL_MODELS) violated
+    return _is_oracledb_integrity_error(e) and "ORA-00001" in str(e) and ".PK_MENTAL_MODELS)" in str(e)
+
+
+def _stored_text(value: str | None) -> str:
+    """A NOT NULL text column's value. Oracle stores an empty CLOB as NULL."""
+    return value or ""
+
+
+class _PageNameTakenError(Exception):
+    """A page of that name is already in the folder. Named like PostgreSQL's index, so both are handled alike."""
+
+    constraint_name = "uq_kp_folder_pagename"
+
+
 def _is_oracledb_integrity_error(e: Exception) -> bool:
     """Check if an exception is an Oracle integrity constraint error."""
     try:
@@ -2802,7 +2821,6 @@ class _MentalModelRefreshRun:
     usage: TokenUsage = field(default_factory=TokenUsage)
     duration_ms: int = 0
     warnings: list[str] = field(default_factory=list)
-    delta_ops_transient_failure: bool = False
 
     def to_trace(self, *, include_tool_outputs: bool = False) -> MentalModelRefreshTrace:
         """Render the run as a trace.
@@ -13494,11 +13512,13 @@ class MemoryEngine(MemoryEngineInterface):
                     bank_id,
                 )
 
-                # Reset consolidation timestamp (Postgres banks bookkeeping, for every store)
-                await conn.execute(
-                    f"UPDATE {fq_table('banks')} SET last_consolidated_at = NULL WHERE bank_id = $1",
-                    bank_id,
-                )
+                # Reset consolidation timestamp (Postgres banks bookkeeping, for every store).
+                # Oracle's banks table never had the column; stats read memory_units.consolidated_at.
+                if getattr(conn, "backend_type", None) != "oracle":
+                    await conn.execute(
+                        f"UPDATE {fq_table('banks')} SET last_consolidated_at = NULL WHERE bank_id = $1",
+                        bank_id,
+                    )
 
         # Drop any cached stats for this bank — clearing observations changed
         # the memory-unit/observation counts and the consolidation timestamps
@@ -19530,13 +19550,13 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             row = await self._write_in_bank(bank_id, request_context, _write)
-        except asyncpg.UniqueViolationError as exc:
+        except Exception as exc:
             # mental_models_pkey is the table's only unique constraint, so a violation naming
             # this table is the caller's id colliding with a model that already exists. Anything
             # else is a real failure and must not be reported as a duplicate model:
             # _ensure_bank_exists creates this bank's vector indexes in the same transaction,
             # and a cross-process CREATE INDEX race collides in pg_class, not here.
-            if getattr(exc, "table_name", None) != "mental_models":
+            if not _is_duplicate_mental_model(exc):
                 raise
             raise OperationValidationError(
                 f"Mental model '{mental_model_id}' already exists in bank '{bank_id}'",
@@ -20328,7 +20348,6 @@ class MemoryEngine(MemoryEngineInterface):
                 usage=reflect_result.usage or TokenUsage(),
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 warnings=warnings,
-                delta_ops_transient_failure=delta_ops_transient_failure,
             )
 
         # Delta-mode path: emit structured operations against the existing
@@ -20361,7 +20380,6 @@ class MemoryEngine(MemoryEngineInterface):
         # one flag let a failed new-facts delta write the unsay-only document and move
         # the watermark past the facts it never added (#6447).
         unsay_applied = False
-        delta_ops_transient_failure = False
         delta_operations: MentalModelDeltaOperations | None = None
         # Both op calls share one LLM handle, built on first use so a refresh that
         # neither retracts nor has new facts still pays no config resolution.
@@ -20621,7 +20639,6 @@ class MemoryEngine(MemoryEngineInterface):
                         f"({exc}); delta operations were not applied"
                     )
                     mode_fallback_reason = "delta_ops_failed"
-                    delta_ops_transient_failure = is_transient_remote_error(exc)
 
             # The unsay ops edited the same document, in the same refresh, before the
             # new-facts ops did — so they belong in the same log, in that order.
@@ -20972,7 +20989,6 @@ class MemoryEngine(MemoryEngineInterface):
                 outcome: RefreshOperationOutcome,
                 detail: str,
                 retryable: bool = True,
-                pause_automatic: bool = True,
             ) -> NoReturn:
                 """Fail the refresh without touching the document.
 
@@ -21017,7 +21033,6 @@ class MemoryEngine(MemoryEngineInterface):
                     outcome=outcome,
                     failure_reason=reason,
                     error_message=detail,
-                    pause_automatic=pause_automatic,
                 )
                 raise MentalModelRefreshError(
                     f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
@@ -21032,14 +21047,11 @@ class MemoryEngine(MemoryEngineInterface):
                     reason="empty_candidate",
                     outcome="refresh_failed_empty_candidate",
                     detail="the refresh produced empty content (likely an upstream LLM failure).",
-                    pause_automatic=not run.delta_ops_transient_failure,
                 )
 
             if run.outcome == "refresh_failed_delta_not_applied":
                 # #3112: the reflect candidate only covers the delta window, so it is
                 # not a document — see the guard in _execute_mental_model_refresh.
-                # #6674: a transient remote failure (429, 5xx, timeout) on the delta
-                # LLM call must not permanently pause automatic refresh.
                 await _preserve_and_fail(
                     reason=_delta_failure_reason(run.mode_fallback_reason),
                     outcome="refresh_failed_delta_not_applied",
@@ -21048,7 +21060,6 @@ class MemoryEngine(MemoryEngineInterface):
                         "memories newer than the last refresh, so writing it would drop the rest of the document. "
                         "If this keeps happening, set the model's refresh mode to full."
                     ),
-                    pause_automatic=not run.delta_ops_transient_failure,
                 )
 
             # Last check before readers get the document: the validator's verdict from
@@ -22084,6 +22095,60 @@ class MemoryEngine(MemoryEngineInterface):
             bank_id,
         )
 
+    async def _kp_lock_page_names(self, conn, bank_id: str) -> None:
+        """The lock ``_kp_refuse_taken_page_name`` needs. PostgreSQL's unique index needs none."""
+        if getattr(conn, "backend_type", None) == "oracle":
+            await self._kp_lock_bank(conn, bank_id)
+
+    async def _kp_refuse_cycle(self, conn, bank_id: str, node_id: str, new_parent: str | None) -> None:
+        """Raise ``ValueError`` if ``new_parent`` is ``node_id`` or below it. The caller holds ``_kp_lock_bank``.
+
+        Walks up in Python so the check stays dialect-agnostic (no recursive CTE).
+        """
+        if new_parent is None:
+            return
+        parents = {
+            r["id"]: r["parent_id"]
+            for r in await conn.fetch(
+                f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
+                bank_id,
+            )
+        }
+        # `seen` bounds the walk. The lock stops a new loop, but a tree corrupted
+        # before the lock existed (or restored from such an export) would otherwise
+        # spin here forever, holding a connection and an open transaction.
+        seen: set[str] = set()
+        cursor: str | None = new_parent
+        while cursor is not None:
+            if cursor == node_id:
+                raise ValueError("Cannot move a node into its own subtree")
+            if cursor in seen:
+                raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
+            seen.add(cursor)
+            cursor = parents.get(cursor)
+
+    async def _kp_refuse_taken_page_name(self, conn, bank_id: str, page_id: str) -> None:
+        """Raise ``_PageNameTakenError`` if another page of ``page_id``'s folder has its name, ignoring case.
+
+        PostgreSQL enforces this with uq_kp_folder_pagename. On Oracle ``name`` is a CLOB, which a
+        unique index cannot hold, so it is checked here, after the write and in its transaction. The
+        caller must hold ``_kp_lock_bank``, or two writers could both find the name free. A folder's
+        name may repeat.
+        """
+        if getattr(conn, "backend_type", None) != "oracle":
+            return
+        taken = await conn.fetchrow(
+            f"SELECT other.id FROM {fq_table('knowledge_pages')} page "
+            f"JOIN {fq_table('knowledge_pages')} other ON other.bank_id = page.bank_id AND other.id <> page.id "
+            "AND other.kind = page.kind AND COALESCE(other.parent_id, '-') = COALESCE(page.parent_id, '-') "
+            "AND DBMS_LOB.COMPARE(LOWER(other.name), LOWER(page.name)) = 0 "
+            "WHERE page.bank_id = $1 AND page.id = $2 AND page.kind = 'page'",
+            text_param(conn, bank_id),
+            text_param(conn, page_id),
+        )
+        if taken is not None:
+            raise _PageNameTakenError(page_id)
+
     async def create_page_folder(
         self,
         bank_id: str,
@@ -22165,7 +22230,6 @@ class MemoryEngine(MemoryEngineInterface):
         await self._require_page_nodes_in_tag_scope(bank_id, request_context, [parent_id])
         mental_model_id = mental_model_id or f"mm-{uuid.uuid4().hex}"
         embedding_vec = await self._mental_model_embedding_vector(bank_id, name, content)
-        embedding = str(embedding_vec) if embedding_vec else None
         effective_max_tokens = max_tokens if max_tokens is not None else self.PAGE_DEFAULT_MAX_TOKENS
         # Built-in default <- bank/tenant/global page_default_trigger <- request.
         bank_config = await self._config_resolver.get_bank_config(bank_id, request_context)
@@ -22193,7 +22257,7 @@ class MemoryEngine(MemoryEngineInterface):
                 name=name,
                 source_query=source_query,
                 content=content,
-                embedding=embedding,
+                embedding=str(embedding_vec) if embedding_vec else None,
                 tags=tags,
                 max_tokens=effective_max_tokens,
                 trigger=effective_trigger,
@@ -22212,10 +22276,11 @@ class MemoryEngine(MemoryEngineInterface):
                 mental_model_id,
                 managed,
             )
+            await self._kp_refuse_taken_page_name(conn, bank_id, page_id)
 
         try:
             await self._write_in_bank(bank_id, request_context, _write)
-        except asyncpg.UniqueViolationError as exc:
+        except (asyncpg.UniqueViolationError, _PageNameTakenError) as exc:
             if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
             # The transaction already rolled the MM back; preserve the existing
@@ -22926,6 +22991,8 @@ class MemoryEngine(MemoryEngineInterface):
                         # A patch that only renames or only edits page options changes no
                         # parent link and so takes no tree lock.
                         await self._kp_lock_bank(conn, bank_id)
+                    elif name is not None:
+                        await self._kp_lock_page_names(conn, bank_id)
                     row = await conn.fetchrow(
                         f"SELECT kind, name, mental_model_id FROM {fq_table('knowledge_pages')} "
                         "WHERE bank_id = $1 AND id = $2",
@@ -22944,31 +23011,7 @@ class MemoryEngine(MemoryEngineInterface):
 
                     if moving:
                         await self._kp_assert_folder_parent(conn, bank_id, new_parent)
-                        # Cycle guard: walk up from the new parent; if we reach node_id,
-                        # the move would create a loop. Done in Python so the check stays
-                        # dialect-agnostic (no recursive CTE).
-                        if new_parent is not None:
-                            parents = {
-                                r["id"]: r["parent_id"]
-                                for r in await conn.fetch(
-                                    f"SELECT id, parent_id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1",
-                                    bank_id,
-                                )
-                            }
-                            # `seen` bounds the walk. The lock above stops this process
-                            # from creating a loop, but a tree corrupted before the lock
-                            # existed (or restored from such an export) would otherwise
-                            # spin here forever, holding a connection and an open
-                            # transaction. Refuse the move instead of hanging.
-                            seen: set[str] = set()
-                            cursor: str | None = new_parent
-                            while cursor is not None:
-                                if cursor == node_id:
-                                    raise ValueError("Cannot move a node into its own subtree")
-                                if cursor in seen:
-                                    raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
-                                seen.add(cursor)
-                                cursor = parents.get(cursor)
+                        await self._kp_refuse_cycle(conn, bank_id, node_id, new_parent)
 
                     node_updates: list[str] = []
                     node_params: list[Any] = [bank_id, node_id]
@@ -22985,6 +23028,7 @@ class MemoryEngine(MemoryEngineInterface):
                             f"WHERE bank_id = $1 AND id = $2",
                             *node_params,
                         )
+                        await self._kp_refuse_taken_page_name(conn, bank_id, node_id)
 
                     if mental_model_id is not None and (name is not None or page_options):
                         # A page's searchable document is its backing mental model's name +
@@ -23018,7 +23062,7 @@ class MemoryEngine(MemoryEngineInterface):
                         bank_id,
                         node_id,
                     )
-        except asyncpg.UniqueViolationError as exc:
+        except (asyncpg.UniqueViolationError, _PageNameTakenError) as exc:
             if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
             # The transaction rolled the whole patch back. A taken name is the
@@ -23331,7 +23375,7 @@ class MemoryEngine(MemoryEngineInterface):
                     SELECT id FROM {fq_table("mental_models")}
                     WHERE bank_id = $1
                       AND (("trigger"->>'refresh_after_consolidation')::boolean = true
-                           OR COALESCE("trigger"->>'refresh_cron', '') <> '')
+                           OR LENGTH("trigger"->>'refresh_cron') > 0)
                     """,
                     bank_id,
                 )
@@ -23476,7 +23520,7 @@ class MemoryEngine(MemoryEngineInterface):
         if detail == "config":
             return result
 
-        result["content"] = row["content"]
+        result["content"] = _stored_text(row["content"])
 
         if detail == "full":
             reflect_response = row.get("reflect_response")
