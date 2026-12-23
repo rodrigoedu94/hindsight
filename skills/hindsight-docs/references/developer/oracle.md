@@ -703,6 +703,13 @@ Measured on the live OCI Always Free `HINDSIGHT26` instance (Oracle AI Database 
 - [Oracle: `DBMS_VECTOR.INMEMORY_ONNX_MODEL`](https://docs.oracle.com/en/database/oracle/oracle-database/26/vecse/inmemory_onnx_model-dbms_vector.html)
 - [Oracle: Always Free Autonomous AI Database](https://docs.oracle.com/en-us/iaas/autonomous-database-serverless/doc/autonomous-always-free.html)
 
+## Consolidation reconciliation
+
+In this fork, both Oracle and PostgreSQL check for near-duplicate observations
+on creation and update when `HINDSIGHT_API_CONSOLIDATION_DEDUP_THRESHOLD`
+is below `1.0`. Setting the threshold to `1.0` skips this check while
+consolidation continues.
+
 ## Limitations vs PostgreSQL
 
 Memory operations behave identically on Oracle, but a few operational and
@@ -715,10 +722,6 @@ internal details differ:
 - **No embedded database.** The `pg0` embedded PostgreSQL used for zero-config
   local development has no Oracle equivalent — Oracle always requires a running
   instance (use the [quick-start script](#quick-start-local-oracle) locally).
-- **Consolidation reconciliation is skipped.** The similarity-based
-  near-duplicate reconciliation pass in consolidation
-  (`HINDSIGHT_API_CONSOLIDATION_DEDUP_THRESHOLD`) is a PostgreSQL-only path;
-  consolidation still runs on Oracle, without that extra reconciliation step.
 - **Entity resolution uses Oracle fuzzy matching.** Fuzzy entity lookup during
   retain uses Oracle's text matching rather than PostgreSQL's `pg_trgm` trigram
   matching. Behaviour is equivalent; the underlying mechanism differs.
