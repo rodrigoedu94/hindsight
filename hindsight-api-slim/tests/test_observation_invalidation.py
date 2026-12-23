@@ -17,7 +17,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from hindsight_api import RequestContext
-from hindsight_api.engine.db_utils import acquire_with_retry
+from hindsight_api.engine.db_utils import acquire_with_retry, text_param
 from hindsight_api.engine.memories import FactRecord, get_memories
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.engine.schema import fq_table
@@ -93,6 +93,11 @@ async def _insert_observation(
             source_memory_ids,
             len(source_memory_ids),
         )
+        if memory._backend.ops.uses_observation_sources_table:
+            await conn.executemany(
+                "INSERT INTO observation_sources (observation_id, source_id) VALUES ($1, $2)",
+                [(obs_id, source_id) for source_id in source_memory_ids],
+            )
     else:
         now = datetime.now(timezone.utc)
         await store.upsert_observation(
@@ -315,7 +320,7 @@ class TestDeleteDocumentObservationCleanup:
                 INSERT INTO documents (id, bank_id, original_text, content_hash, created_at, updated_at)
                 VALUES ($1, $2, 'some doc', 'hash123', NOW(), NOW())
                 """,
-                doc_id,
+                text_param(conn, doc_id),
                 bank_id,
             )
             m1 = await _insert_memory(memory, conn, bank_id, "Alice loves hiking.", "experience", document_id=doc_id)
@@ -384,7 +389,7 @@ class TestDocumentUpsertObservationCleanup:
                 INSERT INTO documents (id, bank_id, original_text, content_hash, created_at, updated_at)
                 VALUES ($1, $2, 'old version', 'hash-old', NOW(), NOW())
                 """,
-                doc_id,
+                text_param(conn, doc_id),
                 bank_id,
             )
             doc_mem_a = await _insert_memory(memory, conn, bank_id, "Old fact A.", "experience", document_id=doc_id)
@@ -457,7 +462,7 @@ async def _seed_chunked_document(memory: MemoryEngine, conn, bank_id: str, chunk
         INSERT INTO documents (id, bank_id, original_text, content_hash, created_at, updated_at)
         VALUES ($1, $2, $3, 'hash-old', NOW(), NOW())
         """,
-        doc_id,
+        text_param(conn, doc_id),
         bank_id,
         "\n\n".join(chunk_texts),
     )
@@ -470,7 +475,7 @@ async def _seed_chunked_document(memory: MemoryEngine, conn, bank_id: str, chunk
             VALUES ($1, $2, $3, $4, $5, $6)
             """,
             chunk_id,
-            doc_id,
+            text_param(conn, doc_id),
             bank_id,
             idx,
             text,

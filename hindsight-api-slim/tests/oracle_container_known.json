@@ -239,5 +239,8 @@
   ],
   "Missing on Oracle: search does not add every passage of the best documents": [
     "tests/test_knowledge_banks.py::test_an_untitled_text_is_embedded_under_its_opening_and_its_best_documents_are_scored_whole"
+  ],
+  "Difference: the text index covers every row, on PostgreSQL only one that was given a search_vector": [
+    "tests/test_recall_min_score.py::TestRetrievalLevelFilters::test_semantic_floor_above_one_returns_empty"
   ]
 }

@@ -997,6 +997,20 @@ class TestOracleQueryRewriter:
         _add_merge_reset_binds("SELECT :1 FROM DUAL", plain)
         assert plain == {"1": "x"}
 
+    def test_json_boolean_of_a_quoted_column_is_compared_as_text(self):
+        # Compared with 1, the text 'true' raises ORA-01722.
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        for column in ("trigger", '"trigger"'):
+            query, _, _ = _rewrite_pg_to_oracle(f"SELECT id FROM t WHERE ({column}->>'on')::boolean = true")
+            assert """JSON_VALUE("trigger", '$.on') = 'true'""" in query
+
+    def test_a_tuple_binds_like_a_list(self):
+        from hindsight_api.engine.db.oracle import _convert_arg
+
+        ids = ["00000000-0000-0000-0000-0000000000a1", "00000000-0000-0000-0000-0000000000a2"]
+        assert _convert_arg(tuple(ids)) == _convert_arg(ids)
+
     def test_returning_values_match_what_asyncpg_gives(self):
         from hindsight_api.engine.db.oracle import OracleConnection, _returning_column_name
 

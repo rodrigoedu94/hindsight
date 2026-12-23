@@ -159,7 +159,7 @@ _MERGE_RESET_PREFIX = "merge_reset_"
 _MERGE_RESET_BIND_RE = re.compile(rf":{_MERGE_RESET_PREFIX}(\w+)")
 _COALESCE_INNER_CAST_RE = re.compile(r"'([^']*)'::(jsonb|json)", re.IGNORECASE)
 _JSON_BOOL_RE = re.compile(
-    r"""\((\w+(?:\.\w+)?)\s*->>\s*'(\w+)'\)::boolean\s*=\s*(true|false)""",
+    r"""\(("?\w+"?(?:\.\w+)?)\s*->>\s*'(\w+)'\)::boolean\s*=\s*(true|false)""",
     re.IGNORECASE,
 )
 _NOT_JSONB_IS_PARENT_RE = re.compile(
@@ -243,7 +243,7 @@ def _convert_arg(value: Any) -> Any:
     - uuid.UUID → bytes (RAW(16))
     - UUID-formatted strings (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) → bytes
     - dict → JSON string
-    - list → JSON string (preserving OracleLiteralStr elements on ANY() expansion)
+    - list or tuple → JSON string (preserving OracleLiteralStr elements on ANY() expansion)
     """
     if isinstance(value, bool):
         return int(value)
@@ -255,7 +255,7 @@ def _convert_arg(value: Any) -> Any:
         return _uuid_mod.UUID(value).bytes
     if isinstance(value, dict):
         return json.dumps(value, cls=_OracleJSONEncoder)
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return serialize_oracle_list_arg(value, literal_str_type=OracleLiteralStr, json_encoder=_OracleJSONEncoder)
     if isinstance(value, datetime.datetime):
         return value.astimezone(datetime.timezone.utc) if value.tzinfo is not None else value

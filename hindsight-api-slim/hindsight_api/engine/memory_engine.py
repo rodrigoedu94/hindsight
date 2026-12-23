@@ -23378,7 +23378,7 @@ class MemoryEngine(MemoryEngineInterface):
                     SELECT id FROM {fq_table("mental_models")}
                     WHERE bank_id = $1
                       AND (("trigger"->>'refresh_after_consolidation')::boolean = true
-                           OR COALESCE("trigger"->>'refresh_cron', '') <> '')
+                           OR LENGTH("trigger"->>'refresh_cron') > 0)
                     """,
                     bank_id,
                 )

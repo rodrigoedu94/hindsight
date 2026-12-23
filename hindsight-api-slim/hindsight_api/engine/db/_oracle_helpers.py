@@ -76,7 +76,7 @@ def rewrite_pg_params(query: str) -> str:
 
 
 def serialize_oracle_list_arg(
-    value: list[Any], *, literal_str_type: type[str], json_encoder: type[json.JSONEncoder]
+    value: list[Any] | tuple[Any, ...], *, literal_str_type: type[str], json_encoder: type[json.JSONEncoder]
 ) -> str:
     """Serialize a Python list bind to JSON, preserving ``OracleLiteralStr`` elements for ANY() expansion."""
     if value and any(isinstance(v, literal_str_type) for v in value):
