@@ -32,8 +32,7 @@ import { SESSION_HARNESSES } from "./session-events";
 import { sessionOptions, sessionsUnsupported, syncSession, type SyncResult } from "./session-sync";
 import { commandHeaders } from "./header-command";
 
-const windowsCodex = (harness: string): boolean =>
-  harness === "codex" && process.platform === "win32";
+const inlineHarness = process.platform === "win32" ? "codex" : undefined;
 
 const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
 
@@ -69,7 +68,7 @@ const RETRY_EVERY_MS = 15_000;
 export function startSync(harness: string, ev: LiveEvent): void {
   // UserPromptSubmit still delivers pending notes. The first tool call or Stop reads
   // the recorded prompt instead of launching a separate worker with a synthetic ID.
-  if (windowsCodex(harness)) return;
+  if (harness === inlineHarness) return;
   const entry = SESSION_HARNESSES[harness]?.entry;
   if (!entry || !ev.session_id) return;
   try {
@@ -114,7 +113,7 @@ export async function syncHarnessSession(
   if (!eventsOf || !sessionId) return null;
   const cwd = ev.cwd ?? process.cwd();
   const { cfg, bankId } = resolved;
-  const windowsDeadline = windowsCodex(harness) ? ev.deadline : undefined;
+  const windowsDeadline = harness === inlineHarness ? ev.deadline : undefined;
   const r = await syncSession({
     harness,
     sessionId,
@@ -210,7 +209,7 @@ async function pollTool(
   if (note) diag(harness, "live_delivered", { chars: note.length });
   // A server without sessions answered once: no sync per tool call for the rest of the session.
   if (sessionsUnsupported(sessionStateDir(poll.session_id))) return note;
-  if (!windowsCodex(harness)) {
+  if (harness !== inlineHarness) {
     startSync(harness, poll);
     return note;
   }

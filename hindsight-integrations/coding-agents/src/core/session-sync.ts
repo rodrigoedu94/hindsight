@@ -151,14 +151,8 @@ async function lock(path: string, waitMs: number): Promise<boolean> {
  * the cap, or one the harness's reader throws on, is skipped with a diag line and the offset moves
  * past it, so one bad record can not block the session either.
  */
-function readNew(
-  transcript: string | undefined,
-  state: SessionSyncState,
-  eventsOf: EventsOf,
-  sessionId: string,
-  harness: string,
-  maxLineBytes?: number
-): { messages: SessionMessage[]; offset: number } {
+function readNew(args: SyncArgs, state: SessionSyncState): { messages: SessionMessage[]; offset: number } {
+  const { transcriptPath: transcript, eventsOf, sessionId, harness, maxLineBytes } = args;
   if (!transcript) return { messages: [], offset: state.offset };
   let from: number;
   try {
@@ -247,12 +241,7 @@ export interface SyncResult {
   checking?: boolean;
 }
 
-/**
- * Send the session what happened since the last sync, and take the notes it has for the agent.
- * The prompt being submitted and the turn's end are what this hook knows and the transcript may
- * not have yet (the prompt is also recorded so its transcript copy is skipped).
- */
-export async function syncSession(args: {
+interface SyncArgs {
   /** Names the harness in diag lines. */
   harness: string;
   sessionId: string;
@@ -278,127 +267,200 @@ export async function syncSession(args: {
   maxLineBytes?: number;
   /** Absolute deadline shared by the Windows Codex hook across all batches and its retry. */
   windowsDeadline?: number;
-}): Promise<SyncResult> {
+}
+
+function changedFiles(
+  args: SyncArgs,
+  state: SessionSyncState,
+  messages: SessionMessage[],
+  git?: ReturnType<typeof boundedGit>
+) {
+  if (!messages.some((m) => m.tool_calls?.length)) return;
+  try {
+    const files = args.files ? args.files(args.cwd) : sourceFiles(args.cwd, git);
+    const h = hash(JSON.stringify(files));
+    if (h === state.filesHash) return;
+    state.filesHash = h;
+    return { files };
+  } catch (error) {
+    if (args.windowsDeadline === undefined) throw error;
+    // An incomplete diff is not a new snapshot. Retry on the next tool.
+    diag(args.harness, "session_files_unavailable");
+  }
+}
+
+function sendBatch(args: SyncArgs, body: SessionAppend) {
+  const { windowsDeadline } = args;
+  const timeout = windowsDeadline === undefined
+    ? APPEND_TIMEOUT_MS
+    : Math.min(args.turnEnd ? 18_000 : APPEND_TIMEOUT_MS, windowsDeadline - Date.now());
+  if (timeout <= 0) throw new Error("Session sync deadline reached");
+  return args.client.appendSession(args.sessionId, body, timeout);
+}
+
+function shouldRetry(args: SyncArgs, error: unknown) {
+  return args.turnEnd && isTransientError(error);
+}
+
+async function appendBatch(args: SyncArgs, body: SessionAppend, canFallback: boolean) {
+  if (args.windowsDeadline === undefined) return sendBatch(args, body);
+  const result = await sendBatch(args, body).catch((error: unknown) => {
+    if (!shouldRetry(args, error)) throw error;
+    canFallback = false;
+    return sendBatch(args, body);
+  });
+  if (!result.supported && !canFallback) {
+    throw new Error("Sessions unavailable after a possible append");
+  }
+  return result;
+}
+
+function prepareSync(args: SyncArgs, state: SessionSyncState, stateFile: string) {
+  // A lost first response must survive process exit without advancing the transcript or ack.
+  const canFallback = !state.opened && !state.uncertain && state.offset === 0;
+  if (args.windowsDeadline !== undefined && canFallback) {
+    writeFileAtomic(stateFile, JSON.stringify({ ...state, uncertain: true }));
+  }
+  if (args.bankId && state.bank !== args.bankId) {
+    // Only what happens from here on goes to the new bank: the offset stays, so the transcript
+    // already sent is not sent (and saved, and paid for) a second time.
+    if (state.bank) state.opened = false;
+    state.bank = args.bankId;
+  }
+  return canFallback;
+}
+
+function addHookMessages(args: SyncArgs, state: SessionSyncState, read: ReturnType<typeof readNew>) {
+  if (args.windowsDeadline !== undefined) return;
+  // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
+  // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
+  // Windows Codex records both sides as item_completed events. A synthetic ID would
+  // duplicate that same event if a reply was lost before its hash could be committed.
+  const { messages } = read;
+  const said = stripInjectedMemory(args.prompt?.text ?? "");
+  if (said.trim()) {
+    const h = textHash(said);
+    state.prompts = [...state.prompts, h].slice(-20);
+    messages.push({
+      id: `prompt:${h.slice(0, 16)}:${read.offset}`,
+      role: "user",
+      content: said,
+    });
+  }
+  if (args.turnEnd) addHookReply(args, state, messages);
+}
+
+function addHookReply(args: SyncArgs, state: SessionSyncState, messages: SessionMessage[]) {
+  const reply = args.reply?.trim();
+  if (reply) {
+    const h = textHash(reply);
+    const inTranscript = messages.some(
+      (m) => m.role === "assistant" && m.content !== undefined && textHash(m.content) === h
+    );
+    if (!inTranscript) {
+      state.replies = [...state.replies, h].slice(-20);
+      messages.push({ id: `reply:${h.slice(0, 16)}`, role: "assistant", content: reply });
+    }
+  }
+
+}
+
+function batchBody(
+  args: SyncArgs,
+  state: SessionSyncState,
+  batch: { messages: SessionMessage[]; last: boolean; filesState?: { files: FileChange[] } }
+): SessionAppend {
+  const { messages, last, filesState } = batch;
+  const body: SessionAppend = { messages, acked_thought: state.ack };
+  if (!state.opened) {
+    body.session = args.options();
+    body.state = { thought_query: THOUGHT_QUERY };
+  }
+  if (last && filesState) body.state = { ...body.state, ...filesState };
+  if (last && args.turnEnd) body.turn_end = true;
+  return body;
+}
+
+function collectThoughts(notes: SessionThought[], incoming: SessionThought[], ack: number) {
+  for (const note of incoming) {
+    if (note.seq > ack && !notes.some((n) => n.seq === note.seq)) notes.push(note);
+  }
+}
+
+function finishSync(
+  args: SyncArgs,
+  state: SessionSyncState,
+  progress: {
+    offset: number;
+    stateFile: string;
+    notes: SessionThought[];
+    checking: boolean;
+    git?: ReturnType<typeof boundedGit>;
+  }
+) {
+  const { notes, stateFile, checking, git } = progress;
+  // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
+  state.offset = progress.offset;
+  notes.sort((a, b) => a.seq - b.seq);
+  const rendered = notes.map((n) => renderNote(n, args.cwd, git));
+  if (notes.length) state.ack = notes[notes.length - 1].seq;
+  if (args.windowsDeadline !== undefined) {
+    delete state.uncertain;
+    writeFileAtomic(stateFile, JSON.stringify(state));
+  } else {
+    writeFileSync(stateFile, JSON.stringify(state));
+  }
+  return { notes: rendered, unsupported: false, checking };
+}
+
+async function acquireLock(args: SyncArgs, lockFile: string) {
+  // A tool poll may skip a busy lock. Stop must outwait an in-flight tool append.
+  const inline = args.windowsDeadline !== undefined;
+  const waitMs = inline && !args.turnEnd ? 0 : LOCK_WAIT_MS;
+  if (await lock(lockFile, waitMs)) return true;
+  if (inline && args.turnEnd) throw new Error("Stop could not acquire the session lock");
+  return false;
+}
+
+function outgoingMessages(args: SyncArgs, messages: SessionMessage[]) {
+  if (args.sendTools !== false) return messages;
+  return messages.filter((m) => m.role !== "tool" && !m.tool_calls?.length);
+}
+
+/**
+ * Send the session what happened since the last sync, and take the notes it has for the agent.
+ * The prompt being submitted and the turn's end are what this hook knows and the transcript may
+ * not have yet (the prompt is also recorded so its transcript copy is skipped).
+ */
+export async function syncSession(args: SyncArgs): Promise<SyncResult> {
   const none: SyncResult = { notes: [], unsupported: false };
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
   const stateFile = join(args.dir, "session.json");
   const { windowsDeadline } = args;
-  const inline = windowsDeadline !== undefined;
-  // A tool poll may skip a busy lock. Stop must outwait an in-flight tool append.
-  const waitMs = inline && !args.turnEnd ? 0 : LOCK_WAIT_MS;
-  if (!(await lock(lockFile, waitMs))) {
-    if (inline && args.turnEnd) throw new Error("Stop could not acquire the session lock");
-    return none;
-  }
+  if (!(await acquireLock(args, lockFile))) return none;
   try {
     const state = loadState(stateFile);
     if (state.unsupported) return { ...none, unsupported: true };
-    // A lost first response must survive process exit without advancing the transcript or ack.
-    let canFallback = !state.opened && !state.uncertain && state.offset === 0;
-    if (inline && canFallback) {
-      writeFileAtomic(stateFile, JSON.stringify({ ...state, uncertain: true }));
-    }
-    if (args.bankId && state.bank !== args.bankId) {
-      // Only what happens from here on goes to the new bank: the offset stays, so the transcript
-      // already sent is not sent (and saved, and paid for) a second time.
-      if (state.bank) state.opened = false;
-      state.bank = args.bankId;
-    }
-    const read = readNew(
-      args.transcriptPath,
-      state,
-      args.eventsOf,
-      args.sessionId,
-      args.harness,
-      args.maxLineBytes
-    );
+    let canFallback = prepareSync(args, state, stateFile);
+    const read = readNew(args, state);
+    addHookMessages(args, state, read);
     const messages = read.messages;
-    // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
-    // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
-    // Windows Codex records both sides as item_completed events. A synthetic ID would
-    // duplicate that same event if a reply was lost before its hash could be committed.
-    const said = inline ? "" : stripInjectedMemory(args.prompt?.text ?? "");
-    if (said.trim()) {
-      const h = textHash(said);
-      state.prompts = [...state.prompts, h].slice(-20);
-      messages.push({
-        id: `prompt:${h.slice(0, 16)}:${read.offset}`,
-        role: "user",
-        content: said,
-      });
-    }
     // The files changed so far ride along whenever any tool just ran and they moved: the server reads
     // them with the agent's work. Any tool, not the ones whose names say edit or shell (until
     // 2026-12-08): a harness names its tools as it likes, and the hash keeps an unchanged list unsent.
     const git = windowsDeadline === undefined ? undefined : boundedGit(windowsDeadline);
-    let filesState: { files: FileChange[] } | undefined;
-    if (messages.some((m) => m.tool_calls?.length)) {
-      try {
-        const files = args.files ? args.files(args.cwd) : sourceFiles(args.cwd, git);
-        const h = hash(JSON.stringify(files));
-        if (h !== state.filesHash) {
-          filesState = { files };
-          state.filesHash = h;
-        }
-      } catch (error) {
-        if (!inline) throw error;
-        // An incomplete diff is not a new snapshot. Keep the hash and retry on the next tool.
-        diag(args.harness, "session_files_unavailable");
-      }
-    }
-    const reply = args.turnEnd && !inline ? args.reply?.trim() : undefined;
-    if (reply) {
-      const h = textHash(reply);
-      const inTranscript = messages.some(
-        (m) => m.role === "assistant" && m.content !== undefined && textHash(m.content) === h
-      );
-      if (!inTranscript) {
-        state.replies = [...state.replies, h].slice(-20);
-        messages.push({ id: `reply:${h.slice(0, 16)}`, role: "assistant", content: reply });
-      }
-    }
-
-    const sent =
-      args.sendTools === false
-        ? messages.filter((m) => m.role !== "tool" && !m.tool_calls?.length)
-        : messages;
-
+    const filesState = changedFiles(args, state, messages, git);
+    const sent = outgoingMessages(args, messages);
     const notes: SessionThought[] = [];
     let checking = false;
     // At least one append, even with nothing new: it is also how notes written since are fetched.
     // The files and the turn end go with the last one, after every message they follow.
     for (let i = 0; i === 0 || i < sent.length; i += BATCH) {
       const last = i + BATCH >= sent.length;
-      const body: SessionAppend = {
-        messages: sent.slice(i, i + BATCH),
-        // The thought query goes with the session's first append; the server keeps it from then on.
-        ...((last && filesState) || !state.opened
-          ? {
-              state: {
-                ...(last ? filesState : {}),
-                ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
-              },
-            }
-          : {}),
-        ...(last && args.turnEnd ? { turn_end: true } : {}),
-        acked_thought: state.ack,
-        ...(state.opened ? {} : { session: args.options() }),
-      };
-      const send = () => {
-        const timeout = windowsDeadline === undefined
-          ? APPEND_TIMEOUT_MS
-          : Math.min(args.turnEnd ? 18_000 : APPEND_TIMEOUT_MS, windowsDeadline - Date.now());
-        if (timeout <= 0) throw new Error("Session sync deadline reached");
-        return args.client.appendSession(args.sessionId, body, timeout);
-      };
-      const r = await send().catch((error: unknown) => {
-        if (!inline || !args.turnEnd || !isTransientError(error)) throw error;
-        canFallback = false;
-        return send();
-      });
+      const body = batchBody(args, state, { messages: sent.slice(i, i + BATCH), last, filesState });
+      const r = await appendBatch(args, body, canFallback);
       if (!r.supported) {
-        if (inline && !canFallback) throw new Error("Sessions unavailable after a possible append");
         state.unsupported = true;
         writeFileSync(stateFile, JSON.stringify(state));
         return { ...none, unsupported: true };
@@ -406,21 +468,9 @@ export async function syncSession(args: {
       canFallback = false;
       state.opened = true;
       checking = r.checking === true;
-      for (const n of r.thoughts)
-        if (n.seq > state.ack && !notes.some((x) => x.seq === n.seq)) notes.push(n);
+      collectThoughts(notes, r.thoughts, state.ack);
     }
-    // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
-    state.offset = read.offset;
-    notes.sort((a, b) => a.seq - b.seq);
-    const rendered = notes.map((n) => renderNote(n, args.cwd, git));
-    if (notes.length) state.ack = notes[notes.length - 1].seq;
-    if (inline) {
-      delete state.uncertain;
-      writeFileAtomic(stateFile, JSON.stringify(state));
-    } else {
-      writeFileSync(stateFile, JSON.stringify(state));
-    }
-    return { notes: rendered, unsupported: false, checking };
+    return finishSync(args, state, { offset: read.offset, stateFile, notes, checking, git });
   } finally {
     rmSync(lockFile, { force: true });
   }
