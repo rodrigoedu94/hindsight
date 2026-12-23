@@ -704,6 +704,27 @@ function preparePrompt(
   return prompt;
 }
 
+function reconcilePrompt(
+  state: SessionSyncState,
+  args: { harness: string; prompt?: { text: string; eventId?: string } },
+  read: { turn: TranscriptTurn; tail?: SessionMessage; offset: number; replayedExplicitStop: boolean }
+) {
+  const { turn, offset } = read;
+  const mirror = args.harness === "codex" && !turn.lastPrompt ? read.tail : undefined;
+  const said = read.replayedExplicitStop ? "" : hookPrompt(state, args.prompt, mirror);
+  const prompt = preparePrompt(
+    state,
+    said,
+    { ...turn.scope, offset, eventId: args.prompt?.eventId },
+    turn.lastPrompt
+  );
+  if (prompt) {
+    state.turn = (state.turn ?? 0) + 1;
+    delete state.lastReply;
+  }
+  return { said, prompt };
+}
+
 function* pendingMessages(lines: TranscriptEvents[], through?: BatchPosition) {
   for (const { at, end, events } of lines) {
     if (through && at < through.at) continue;
@@ -868,18 +889,12 @@ export async function syncSession(
     const turn = reconcileTranscript(own, state, scope, replyHash);
     const messages = own.flatMap((line) => line.events);
     const replayedExplicitStop = Boolean(args.stopId && state.stops?.includes(args.stopId));
-    const tail = args.harness === "codex" && !turn.lastPrompt ? messages.at(-1) : undefined;
-    const said = replayedExplicitStop ? "" : hookPrompt(state, args.prompt, tail);
-    const prompt = preparePrompt(
-      state,
-      said,
-      { ...scope, offset: read.offset, eventId: args.prompt?.eventId },
-      turn.lastPrompt
-    );
-    if (prompt) {
-      state.turn = (state.turn ?? 0) + 1;
-      delete state.lastReply;
-    }
+    const { said, prompt } = reconcilePrompt(state, args, {
+      turn,
+      tail: messages.at(-1),
+      offset: read.offset,
+      replayedExplicitStop,
+    });
     const stopKey = args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
     const replayedStop =
       replayedExplicitStop ||
