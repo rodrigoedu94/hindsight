@@ -47,6 +47,7 @@ from ._oracle_helpers import (
     expand_tag_array_predicates,
     fetch_rows_within_deadline,
     finalize_session_conn,
+    finish_oracle_post_load_stats,
     is_conn_cancelled,
     mark_conn_cancelled,
     restore_call_timeout,
@@ -1959,6 +1960,7 @@ class OracleBackend(DatabaseBackend):
         logger.info(f"Oracle pool created (min={min_size}, max={max_size}, stmtcachesize={effective_stmt_cache})")
 
     async def shutdown(self) -> None:
+        await finish_oracle_post_load_stats()
         # Drop the reference before awaiting close() so is_ready flips False for
         # the whole teardown, not just after it completes (see PostgreSQLBackend).
         pool, self._pool = self._pool, None
