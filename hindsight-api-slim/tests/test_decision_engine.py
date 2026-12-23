@@ -441,6 +441,27 @@ class TestPageImpactBatch:
         assert len(session.posted) == 4 and peak == 1
 
     @pytest.mark.asyncio
+    async def test_the_second_half_is_not_sent_when_the_first_fails(self):
+        session = _PageImpactBatchSession({})
+        asked: list[list[str]] = []
+
+        @asynccontextmanager
+        async def refuse(url, headers=None, json: Any = None):
+            asked.append(list(json["questions"]))
+            if len(json["questions"]) > 1:
+                raise session.refusal
+            raise UpstreamHTTPError(429, "busy", {}, url)
+            yield
+
+        session._post = refuse  # type: ignore[method-assign]
+        with pytest.raises(Exception, match="429"):
+            await _engine(session, retry_policy=_fast_retries()).could_change_page_batch(
+                "topic", "page", ["a", "b"], 0.5
+            )
+        await asyncio.sleep(0.01)
+        assert ["m0"] in asked and ["m1"] not in asked
+
+    @pytest.mark.asyncio
     async def test_a_failed_part_keeps_its_memories_and_the_others_verdicts(self):
         no = {"choice": "no", "probabilities": {"no": 0.99}}
         session = _PageImpactBatchSession({"m0": no, "m1": no, "m2": no})

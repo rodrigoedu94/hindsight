@@ -388,6 +388,13 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
 }
 
 
+async def _both(first: Callable[[], Awaitable[_T]], second: Callable[[], Awaitable[_T]], *, in_turn: bool) -> list[_T]:
+    """Both results, the second call started only after the first succeeds when ``in_turn``."""
+    if in_turn:
+        return [await first(), await second()]
+    return await asyncio.gather(first(), second())
+
+
 def _batched_impact(answer: "DecisionAnswer | None", drop_above: float) -> bool:
     """Whether a batched page-impact answer keeps its memory: anything but a "no" surer than ``drop_above``."""
     if answer is None:
@@ -502,8 +509,8 @@ class DecisionModel:
         endpoint replica returns as soon as a few recalls overlap. A request the endpoint
         finds longer than its window is asked again in two halves, until one question
         alone is too long, which raises. ``halves_in_turn`` sends the second half only after the
-        first is answered, for a caller that limits its own requests in flight. Every attempt is traced under ``scope``, a
-        ``decision_*`` name for what the caller is deciding. Each request carries the bank
+        first is answered, for a caller that limits its own requests in flight. Every attempt is
+        traced under ``scope``, a ``decision_*`` name for what the caller is deciding. Each request carries the bank
         attribution header when it is on (see ``_ask_once``).
         """
         try:
@@ -528,14 +535,12 @@ class DecisionModel:
         half = len(items) // 2
         logger.warning(f"Decision model: {len(items)} questions overflowed the window, asking them in two halves")
 
-        def ask_part(part: list[tuple[str, DecisionQuestion]]) -> Awaitable[DecisionResponse]:
+        def ask_half(part: list[tuple[str, DecisionQuestion]]) -> Awaitable[DecisionResponse]:
             return self.ask(state, dict(part), scope=scope, assets=assets, halves_in_turn=halves_in_turn)
 
-        if halves_in_turn:
-            first = await ask_part(items[:half])
-            second = await ask_part(items[half:])
-        else:
-            first, second = await asyncio.gather(ask_part(items[:half]), ask_part(items[half:]))
+        first, second = await _both(
+            lambda: ask_half(items[:half]), lambda: ask_half(items[half:]), in_turn=halves_in_turn
+        )
         return DecisionResponse(
             answers={**first.answers, **second.answers},
             usage=DecisionUsage(

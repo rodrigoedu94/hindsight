@@ -316,7 +316,7 @@ class Run:
 
     def kept(self, memories: tuple[str, ...] | list[str], certainty: float) -> str:
         asked = [self.p_no[memory] for memory in memories if memory in self.p_no]
-        return f"{sum(p == 0 or p < certainty for p in asked)}/{len(asked)}"
+        return f"{sum(p <= certainty for p in asked)}/{len(asked)}"
 
 
 async def measure(model: DecisionModel, name: str, format_name: str, size: int, order: int) -> Run:
