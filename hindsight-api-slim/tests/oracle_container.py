@@ -7,10 +7,13 @@ container. Only a loopback database without an OCI identity is accepted, so a cl
 is refused even when its wallet is supplied. The signed acceptance stays in tests.oracle_atp.
 """
 
+import json
 import os
 import re
 import secrets
 import sys
+import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -22,6 +25,7 @@ import pytest_asyncio
 from tests.conftest import (  # noqa: F401  # fixtures re-exported to pytest
     _reset_config_cache,
     _teardown_memory_engine,
+    api_client,
     cross_encoder,
     embeddings,
     engine_query_analyzer,
@@ -35,6 +39,8 @@ OWNER_PRIVILEGES = (
     "CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, "
     "CREATE TRIGGER, CREATE TYPE, CREATE PROPERTY GRAPH, CTXAPP"
 )
+# Creates its own tables, with names the migrated schema already uses.
+UNMIGRATED = {"test_oracle_backend_integration.py"}
 IDENTITY = """SELECT JSON_VALUE(cloud_identity, '$.DATABASE_OCID') FROM sys.v_$pdbs
     WHERE con_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'CON_ID'))"""
 
@@ -79,26 +85,40 @@ class Container:
         return oracledb.connect(**_oracle_connect_params(self.url(user, password)))
 
 
-def create_owner(container):
+@contextmanager
+def disposable_owner(container):
+    """Each test file gets its own schema: they create clashing tables and fill their quota."""
+    import oracledb
+
     owner, password = f"HS_TEST_{secrets.token_hex(5).upper()}", "Hs9" + secrets.token_hex(11)
     with container.connect("ADMIN", container.secret("ADMIN")) as admin:
         cursor = admin.cursor()
         if cursor.execute(IDENTITY).fetchone() != (None,):
             raise ValueError("Refusing a database with an OCI identity")
-        cursor.execute(f'CREATE USER {owner} IDENTIFIED BY "{password}" DEFAULT TABLESPACE DATA QUOTA 4G ON DATA')
+        cursor.execute(f'CREATE USER {owner} IDENTIFIED BY "{password}" DEFAULT TABLESPACE DATA')
+        cursor.execute(f"ALTER USER {owner} QUOTA UNLIMITED ON DATA")
         cursor.execute(f"GRANT {OWNER_PRIVILEGES} TO {owner}")
-    return container.url(owner, password)
+        cursor.execute(f"GRANT SELECT ON SYS.V_$VECTOR_INDEX TO {owner}")
+    try:
+        yield container.url(owner, password)
+    finally:
+        with container.connect("ADMIN", container.secret("ADMIN")) as admin:
+            try:
+                admin.cursor().execute(f"DROP USER {owner} CASCADE")
+            except oracledb.DatabaseError as exc:
+                warnings.warn(f"{owner} was not dropped: {exc.args[0].full_code}", stacklevel=2)
 
 
-@pytest.fixture(scope="session")
-def oracle_db_url():
+@pytest.fixture(scope="module")
+def oracle_db_url(request):
     import oracledb
     from hindsight_api.migrations import run_migrations
 
     oracledb.defaults.fetch_lobs = False
-    url = create_owner(Container.from_env())
-    run_migrations(url)
-    return url
+    with disposable_owner(Container.from_env()) as url:
+        if request.path.name not in UNMIGRATED:
+            run_migrations(url)
+        yield url
 
 
 @pytest_asyncio.fixture
@@ -129,9 +149,23 @@ def memory(oracle_memory):
     return oracle_memory
 
 
+def signed_cases():
+    suites = json.loads(Path(__file__).with_name("atp_cases.json").read_text(encoding="utf-8"))
+    return {case for cases in suites.values() for case in cases}
+
+
+def pytest_collection_modifyitems(config, items):
+    """Keep the Oracle tests and every case of the signed acceptance, which has unmarked ones."""
+    signed = signed_cases()
+    selected = [i for i in items if i.get_closest_marker("oracle") or i.nodeid in signed]
+    config.hook.pytest_deselected(items=[i for i in items if i not in selected])
+    items[:] = selected
+
+
 def oracle_files():
     root = Path(__file__).parent
-    return sorted(str(p) for p in root.glob("test_*.py") if "mark.oracle" in p.read_text(encoding="utf-8"))
+    marked = {f"tests/{p.name}" for p in root.glob("test_*.py") if "mark.oracle" in p.read_text(encoding="utf-8")}
+    return sorted(marked | {case.split("::")[0] for case in signed_cases()})
 
 
 def main(arguments):
@@ -142,8 +176,10 @@ def main(arguments):
         PYTHON_DOTENV_DISABLED="1",
     )
     # --noconftest: the ordinary conftest rejects Oracle runs by design.
-    options = ["--noconftest", "-o", "addopts=", "-p", "tests.oracle_container", "-m", "oracle", "--timeout=300"]
-    return pytest.main([*options, *(arguments or oracle_files())])
+    options = ["--noconftest", "-o", "addopts=", "-p", "tests.oracle_container", "--timeout=300"]
+    # Options only: run every Oracle file. Naming a test narrows the run.
+    named = any("tests/" in argument for argument in arguments)
+    return pytest.main([*options, *arguments, *([] if named else oracle_files())])
 
 
 if __name__ == "__main__":

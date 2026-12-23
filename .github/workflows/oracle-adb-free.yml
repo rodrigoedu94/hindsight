@@ -55,7 +55,7 @@ jobs:
         working-directory: hindsight-api-slim
         env:
           ADB_FREE_STATE: ${{ env.STATE }}
-        run: '"$STATE-venv/bin/python" -m tests.oracle_container -q --tb=short --show-capture=no --durations=15 -rfEs $(grep -rl mark.oracle tests/test_*.py)'
+        run: '"$STATE-venv/bin/python" -m tests.oracle_container -q --tb=short --show-capture=no --durations=15 -rfEs'
 
       - name: Resources
         if: always()

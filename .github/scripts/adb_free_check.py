@@ -19,8 +19,7 @@ GRANTS = (
     "CREATE TRIGGER, CREATE TYPE, CREATE PROPERTY GRAPH, CTXAPP"
 )
 NEAREST = (
-    "SELECT id FROM probe ORDER BY VECTOR_DISTANCE(v, TO_VECTOR('[1,2,3]'), COSINE) "
-    "FETCH APPROX FIRST 1 ROWS ONLY"
+    "SELECT id FROM probe ORDER BY VECTOR_DISTANCE(v, TO_VECTOR('[1,2,3]'), COSINE) FETCH APPROX FIRST 1 ROWS ONLY"
 )
 FEATURES = {
     "ivf": (
@@ -122,9 +121,7 @@ def main():
     wait_ready()
     with connect("ADMIN", secret("ADMIN")) as admin:
         cur = admin.cursor()
-        cur.execute(
-            f'CREATE USER {OWNER} IDENTIFIED BY "{secret("OWNER")}" DEFAULT TABLESPACE DATA QUOTA 2G ON DATA'
-        )
+        cur.execute(f'CREATE USER {OWNER} IDENTIFIED BY "{secret("OWNER")}" DEFAULT TABLESPACE DATA QUOTA 2G ON DATA')
         cur.execute(f"GRANT {GRANTS} TO {OWNER}")
     with connect(OWNER, secret("OWNER")) as conn:
         cur = conn.cursor()
