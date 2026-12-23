@@ -169,18 +169,6 @@ const secretHash = (s: string): string => createHash("sha256").update(s).digest(
  *  transcript keeps its newline. */
 const textHash = (s: string): string => hash(s.trim());
 
-// Only the last message read in this sync can mirror the Codex prompt.
-// Keep its rollout ID and avoid suppressing the next intentional repetition.
-function hookPrompt(
-  args: { harness: string; prompt?: { text: string } },
-  messages: SessionMessage[]
-): string {
-  const text = stripInjectedMemory(args.prompt?.text ?? "");
-  if (args.harness !== "codex" || !text) return text;
-  const last = messages.at(-1);
-  return last?.role === "user" && last.content?.trim() === text.trim() ? "" : text;
-}
-
 const buildScope = (input: SessionScopeInput): SessionScope => ({
   session: secretHash(input.sessionId),
   bank: input.bankId,
@@ -681,6 +669,24 @@ function takePendingPrompt(
   return previous;
 }
 
+const promptId = (promptHash: string, key: string | number) =>
+  `prompt:${promptHash.slice(0, 16)}:${key}`;
+
+// Only an unclaimed Codex tail can mirror this hook. An offset alone
+// cannot distinguish a retry from another submission of the same text.
+function hookPrompt(
+  state: SessionSyncState,
+  prompt?: { text: string; eventId?: string },
+  tail?: SessionMessage
+): string {
+  if (!prompt) return "";
+  const text = stripInjectedMemory(prompt.text);
+  if (!text || tail?.role !== "user") return text;
+  if (tail.content?.trim() !== text.trim()) return text;
+  if (prompt.eventId !== undefined) rememberPromptId(state, promptId(textHash(text), prompt.eventId));
+  return "";
+}
+
 function preparePrompt(
   state: SessionSyncState,
   content: string,
@@ -690,7 +696,7 @@ function preparePrompt(
   if (!content.trim()) return;
   const promptHash = textHash(content);
   if (lastPrompt && matchesClaimedPrompt(lastPrompt, source, promptHash)) return;
-  const id = `prompt:${promptHash.slice(0, 16)}:${source.eventId ?? source.offset}`;
+  const id = promptId(promptHash, source.eventId ?? source.offset);
   if (state.promptIds?.includes(id)) return;
   state.prompts = [...state.prompts, promptHash].slice(-20);
   const prompt = takePendingPrompt(state, source, promptHash) ?? { ...source, id, promptHash };
@@ -862,7 +868,8 @@ export async function syncSession(
     const turn = reconcileTranscript(own, state, scope, replyHash);
     const messages = own.flatMap((line) => line.events);
     const replayedExplicitStop = Boolean(args.stopId && state.stops?.includes(args.stopId));
-    const said = replayedExplicitStop ? "" : hookPrompt(args, messages);
+    const tail = args.harness === "codex" && !turn.lastPrompt ? messages.at(-1) : undefined;
+    const said = replayedExplicitStop ? "" : hookPrompt(state, args.prompt, tail);
     const prompt = preparePrompt(
       state,
       said,

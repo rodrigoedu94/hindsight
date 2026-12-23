@@ -10,8 +10,13 @@ function fixture() {
   const dir = mkdtempSync(join(tmpdir(), "codex-prompt-"));
   const transcriptPath = join(dir, "rollout.jsonl");
   const sent: SessionAppend[] = [];
+  let fail = false;
   const client: SessionClient = {
     async appendSession(_id, body) {
+      if (fail) {
+        fail = false;
+        throw new Error("lost append");
+      }
       sent.push(body);
       return { supported: true, thoughts: [] };
     },
@@ -22,7 +27,7 @@ function fixture() {
     const payload = { type: "item_completed", item };
     appendFileSync(transcriptPath, JSON.stringify({ type: "event_msg", payload }) + "\n");
   }
-  const sync = (text?: string) =>
+  const sync = (text?: string, eventId?: string) =>
     syncSession({
       harness: "codex",
       sessionId: "s1",
@@ -32,10 +37,13 @@ function fixture() {
       client,
       eventsOf: codexEventsOf,
       options: () => ({ thoughts: true }),
-      prompt: text === undefined ? undefined : { text },
+      prompt: text === undefined ? undefined : { text, eventId },
     });
   const users = () => sent.flatMap((body) => body.messages.filter((m) => m.role === "user"));
-  return { record, sync, users };
+  function failNext() {
+    fail = true;
+  }
+  return { record, sync, users, failNext };
 }
 
 describe("Codex prompt delivery", () => {
@@ -92,5 +100,24 @@ describe("Codex prompt delivery", () => {
     f.record("olá");
     await f.sync();
     expect(f.users()).toHaveLength(2);
+  });
+
+  it("recognizes a retried explicit event after its transcript was confirmed", async () => {
+    const f = fixture();
+    f.record("again");
+    await f.sync("again", "evt-1");
+    await f.sync("again", "evt-1");
+    expect(f.users().map((m) => m.id)).toEqual(["item-1@0:0"]);
+    await f.sync("again", "evt-2");
+    expect(f.users()).toHaveLength(2);
+  });
+
+  it("keeps a new event when the transcript recovers a different pending ID", async () => {
+    const f = fixture();
+    f.failNext();
+    await expect(f.sync("again", "evt-1")).rejects.toThrow("lost append");
+    f.record("again");
+    await f.sync("again", "evt-2");
+    expect(f.users().map((m) => m.id.split(":").at(-1))).toEqual(["evt-1", "evt-2"]);
   });
 });
