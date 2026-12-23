@@ -244,30 +244,36 @@ def _is_general(item):
     return "oracle_memory" in fixtures and not any(item.get_closest_marker(name) for name in NOT_GENERAL)
 
 
-def pytest_collection_modifyitems(config, items):
-    """Keep the Oracle tests and every case of the signed acceptance, which has unmarked ones."""
+def _mark(item, known_reason):
+    if known_reason.startswith("PostgreSQL only"):
+        item.add_marker(pytest.mark.skip(reason=known_reason))
+    elif known_reason:
+        # Strict, so a test that starts passing has to leave the list.
+        item.add_marker(pytest.mark.xfail(reason=known_reason, strict=True))
+    if item.nodeid in NEEDS_REAL_LLM:
+        item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
+
+
+def _selected(items, *, general, part):
+    """The Oracle tests and every case of the signed acceptance, which has unmarked ones; or the general tests."""
     signed = signed_cases()
 
     def is_oracle(item):
         return item.get_closest_marker("oracle") or item.nodeid in signed
 
-    keep = _is_general if config.getoption("--general") else is_oracle
-    kept = [item for item in items if keep(item)]
-    files = _files_of_part(kept, config.getoption("--part"))
-    selected = [item for item in kept if item.path in files]
+    kept = list(filter(_is_general if general else is_oracle, items))
+    files = _files_of_part(kept, part)
+    return [item for item in kept if item.path in files]
+
+
+def pytest_collection_modifyitems(config, items):
+    selected = _selected(items, general=config.getoption("--general"), part=config.getoption("--part"))
     chosen = set(selected)
     config.hook.pytest_deselected(items=[item for item in items if item not in chosen])
     items[:] = selected
     known = _known_failures()
     for item in items:
-        reason = known.get(item.nodeid, "")
-        if reason.startswith("PostgreSQL only"):
-            item.add_marker(pytest.mark.skip(reason=reason))
-        elif reason:
-            # Strict, so a test that starts passing has to leave the list.
-            item.add_marker(pytest.mark.xfail(reason=reason, strict=True))
-        if item.nodeid in NEEDS_REAL_LLM:
-            item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
+        _mark(item, known.get(item.nodeid, ""))
 
 
 def oracle_files():

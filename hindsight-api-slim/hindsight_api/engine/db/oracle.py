@@ -1032,6 +1032,21 @@ def _import_oracledb():
 # ---------------------------------------------------------------------------
 
 
+async def _read_returned_lob(val: Any) -> Any:
+    """CLOB-bound columns return a LOB handle whose read() may be async."""
+    if val is None or isinstance(val, (str, bytes, int, float)) or not hasattr(val, "read"):
+        return val
+    data = val.read()
+    return await data if inspect.isawaitable(data) else data
+
+
+def _fetched_scalar(cursor: Any, row: Any, column: int) -> Any:
+    # A BLOB is a file's bytes, never an id: a 16-byte file must not come back as a UUID.
+    if isinstance(row[column], bytes) and is_blob_column(cursor, column):
+        return row[column]
+    return coerce_oracle_scalar(row[column])
+
+
 class OracleConnection(DatabaseConnection):
     """DatabaseConnection wrapper around an oracledb async connection.
 
@@ -1415,11 +1430,7 @@ class OracleConnection(DatabaseConnection):
 
     @staticmethod
     async def _convert_returning_value(column: str, val: Any) -> Any:
-        # CLOB-bound columns return a LOB handle whose read() may be async.
-        if val is not None and not isinstance(val, (str, bytes, int, float)) and hasattr(val, "read"):
-            data = val.read()
-            val = await data if inspect.isawaitable(data) else data
-
+        val = await _read_returned_lob(val)
         if val is not None and column in _BOOLEAN_COL_NAMES:
             return _decode_boolean(val)
 
@@ -1869,12 +1880,7 @@ class OracleConnection(DatabaseConnection):
                     return coerce_oracle_scalar(vals[column] if column < len(vals) else None)
 
                 row = await cursor.fetchone()
-                if row is None:
-                    return None
-                # A BLOB is a file's bytes, never an id: a 16-byte file must not come back as a UUID.
-                if isinstance(row[column], bytes) and is_blob_column(cursor, column):
-                    return row[column]
-                return coerce_oracle_scalar(row[column])
+                return None if row is None else _fetched_scalar(cursor, row, column)
         finally:
             close_cursor_safely(self, cursor)
 

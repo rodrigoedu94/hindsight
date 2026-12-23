@@ -138,21 +138,13 @@ async def test_retention_keeps_recent_and_unsaved_turns(oracle_bank, monkeypatch
         assert [r["seq"] for r in rows] == [3, 3]
 
 
-async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = False) -> dict[str, list[int]]:
-    """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved."""
-    from datetime import datetime, timedelta, timezone
+async def _save_two_turns_per_bank(backend, banks, now):
+    from datetime import timedelta
 
-    from hindsight_api.config import get_config
-    from hindsight_api.engine import maintenance
-
-    engine, backend, _ = oracle_bank
-    # Its own sweep starts at a random moment, and each sweep skips the rows the other has locked.
-    await engine._maintenance_loop.stop()
-    now = datetime.now(timezone.utc)
-    own = {"long": 60, "forever": 0, "short": 2, "server": None}
-    banks = {name: str(uuid.uuid4()) for name in own}
+    own = {"long": 60, "forever": 0, "short": 2}
     async with backend.acquire() as conn:
-        for name, days in own.items():
+        for name in banks:
+            days = own.get(name)
             config = "{}" if days is None else json.dumps({"session_retention_days": days})
             await conn.execute(
                 "INSERT INTO banks (bank_id, name, config) VALUES ($1,$2,$3)",
@@ -174,6 +166,21 @@ async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = 
                     now - timedelta(days=3 if name == "short" else 30),
                     f"m{seq}",
                 )
+
+
+async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = False) -> dict[str, list[int]]:
+    """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved."""
+    from datetime import datetime, timezone
+
+    from hindsight_api.config import get_config
+    from hindsight_api.engine import maintenance
+
+    engine, backend, _ = oracle_bank
+    # Its own sweep starts at a random moment, and each sweep skips the rows the other has locked.
+    await engine._maintenance_loop.stop()
+    now = datetime.now(timezone.utc)
+    banks = {name: str(uuid.uuid4()) for name in ("long", "forever", "short", "server")}
+    await _save_two_turns_per_bank(backend, banks, now)
     try:
         retention = maintenance.MaintenanceLoop(engine)._oracle_retention
         if windows_read_too_early:  # As if the banks had been created just after the sweep read them.

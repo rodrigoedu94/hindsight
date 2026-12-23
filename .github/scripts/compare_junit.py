@@ -22,16 +22,21 @@ def outcomes(directory, code, parts):
     return results
 
 
+def regressions(base, branch):
+    passed = [test for test, outcome in base.items() if outcome == "passed"]
+    lost = {test: branch.get(test, "missing") for test in passed if branch.get(test) != "passed"}
+    new = {test: outcome for test, outcome in branch.items() if test not in base and outcome == "failed"}
+    return {**lost, **new}
+
+
 def main(directory, parts):
     base, branch = (outcomes(Path(directory), code, int(parts)) for code in ("base", "branch"))
     print("base  ", dict(Counter(base.values())))
     print("branch", dict(Counter(branch.values())))
-    lost = {test: branch.get(test, "missing") for test, outcome in base.items() if outcome == "passed"}
-    lost = {test: outcome for test, outcome in lost.items() if outcome != "passed"}
-    new = {test: outcome for test, outcome in branch.items() if test not in base and outcome == "failed"}
-    for test, outcome in sorted({**lost, **new}.items()):
+    found = regressions(base, branch)
+    for test, outcome in sorted(found.items()):
         print(f"{outcome}: {test}")
-    return 1 if lost or new or "passed" not in base.values() else 0
+    return 1 if found or "passed" not in base.values() else 0
 
 
 if __name__ == "__main__":

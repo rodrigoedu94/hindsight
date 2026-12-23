@@ -22088,6 +22088,11 @@ class MemoryEngine(MemoryEngineInterface):
             bank_id,
         )
 
+    async def _kp_lock_page_names(self, conn, bank_id: str) -> None:
+        """The lock ``_kp_refuse_taken_page_name`` needs. PostgreSQL's unique index needs none."""
+        if getattr(conn, "backend_type", None) == "oracle":
+            await self._kp_lock_bank(conn, bank_id)
+
     async def _kp_refuse_taken_page_name(
         self, conn, bank_id: str, parent_id: str | None, name: str, *, node_id: str | None = None
     ) -> None:
@@ -22961,9 +22966,8 @@ class MemoryEngine(MemoryEngineInterface):
                         # A patch that only renames or only edits page options changes no
                         # parent link and so takes no tree lock.
                         await self._kp_lock_bank(conn, bank_id)
-                    elif name is not None and getattr(conn, "backend_type", None) == "oracle":
-                        # Oracle checks a page's name in Python: see _kp_refuse_taken_page_name.
-                        await self._kp_lock_bank(conn, bank_id)
+                    elif name is not None:
+                        await self._kp_lock_page_names(conn, bank_id)
                     row = await conn.fetchrow(
                         f"SELECT kind, name, parent_id, mental_model_id FROM {fq_table('knowledge_pages')} "
                         "WHERE bank_id = $1 AND id = $2",
