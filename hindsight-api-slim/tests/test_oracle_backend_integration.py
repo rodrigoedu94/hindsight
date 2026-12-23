@@ -51,7 +51,7 @@ def _connect_params(oracle_db_url: str) -> dict:
     return params
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def sync_pool(oracle_db_url):
     """Open a sync pool as the disposable schema owner for test table DDL."""
     import oracledb
@@ -62,7 +62,7 @@ def sync_pool(oracle_db_url):
     pool.close()
 
 
-@pytest.fixture(scope="session")
+@pytest.fixture(scope="module")
 def setup_tables(sync_pool):
     """Create the test-only tables inside the pre-provisioned disposable schema."""
     with sync_pool.acquire() as conn:

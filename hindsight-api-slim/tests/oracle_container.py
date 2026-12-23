@@ -23,10 +23,14 @@ import pytest_asyncio
 
 # The ordinary conftest refuses Oracle settings, so it is imported before any is set.
 from tests.conftest import (  # noqa: F401  # fixtures re-exported to pytest
+    _cleanup_leaked_span_recorders,
+    _close_aiohttp_sessions,
     _reset_config_cache,
+    _restore_global_metrics_collector,
     _teardown_memory_engine,
     api_client,
     cross_encoder,
+    default_json_mode,
     embeddings,
     engine_query_analyzer,
     query_analyzer,
@@ -41,6 +45,13 @@ OWNER_PRIVILEGES = (
 )
 # Creates its own tables, with names the migrated schema already uses.
 UNMIGRATED = {"test_oracle_backend_integration.py"}
+# They judge the wording of a real LLM; the container run uses the mock one.
+NEEDS_REAL_LLM = {
+    "tests/test_oracle_http_integration.py::TestOracleEndToEnd::test_full_lifecycle",
+    "tests/test_oracle_integration.py::TestSearchRetrieval::test_search_with_limit",
+}
+# Not about the database, or about how PostgreSQL lays the rows out.
+NOT_GENERAL = ("oracle", "hs_llm_mat", "hs_llm_core", "integration", "slow", "memory_backend_incompatible")
 IDENTITY = """SELECT JSON_VALUE(cloud_identity, '$.DATABASE_OCID') FROM sys.v_$pdbs
     WHERE con_id = TO_NUMBER(SYS_CONTEXT('USERENV', 'CON_ID'))"""
 
@@ -80,6 +91,7 @@ class Container:
 
     def connect(self, user, password):
         import oracledb
+
         from hindsight_api.engine.db.oracle import _oracle_connect_params
 
         return oracledb.connect(**_oracle_connect_params(self.url(user, password)))
@@ -109,14 +121,20 @@ def disposable_owner(container):
                 warnings.warn(f"{owner} was not dropped: {exc.args[0].full_code}", stacklevel=2)
 
 
-@pytest.fixture(scope="module")
+def _schema_scope(fixture_name, config):
+    """General tests isolate themselves by bank, so each worker keeps one schema."""
+    return "session" if config.getoption("--general") else "module"
+
+
+@pytest.fixture(scope=_schema_scope)
 def oracle_db_url(request):
     import oracledb
+
     from hindsight_api.migrations import run_migrations
 
     oracledb.defaults.fetch_lobs = False
     with disposable_owner(Container.from_env()) as url:
-        if request.path.name not in UNMIGRATED:
+        if request.scope == "session" or request.path.name not in UNMIGRATED:
             run_migrations(url)
         yield url
 
@@ -149,17 +167,46 @@ def memory(oracle_memory):
     return oracle_memory
 
 
+@pytest.fixture
+def memory_no_llm_verify(oracle_memory):
+    return oracle_memory
+
+
 def signed_cases():
     suites = json.loads(Path(__file__).with_name("atp_cases.json").read_text(encoding="utf-8"))
     return {case for cases in suites.values() for case in cases}
 
 
+def pytest_addoption(parser):
+    parser.addoption("--general", action="store_true", help="Run the PostgreSQL engine tests on Oracle instead.")
+
+
+def pytest_configure(config):
+    # An xdist controller only spawns workers. Their conftest import must not see these settings.
+    if getattr(config.option, "numprocesses", None) and not hasattr(config, "workerinput"):
+        return
+    os.environ.update(HINDSIGHT_API_DATABASE_BACKEND="oracle", HINDSIGHT_API_LLM_PROVIDER="mock")
+
+
+def _is_general(item):
+    fixtures = set(item.fixturenames)
+    return "oracle_memory" in fixtures and not any(item.get_closest_marker(name) for name in NOT_GENERAL)
+
+
 def pytest_collection_modifyitems(config, items):
     """Keep the Oracle tests and every case of the signed acceptance, which has unmarked ones."""
     signed = signed_cases()
-    selected = [i for i in items if i.get_closest_marker("oracle") or i.nodeid in signed]
-    config.hook.pytest_deselected(items=[i for i in items if i not in selected])
+
+    def is_oracle(item):
+        return item.get_closest_marker("oracle") or item.nodeid in signed
+
+    keep = _is_general if config.getoption("--general") else is_oracle
+    selected = [item for item in items if keep(item)]
+    config.hook.pytest_deselected(items=[item for item in items if not keep(item)])
     items[:] = selected
+    for item in items:
+        if item.nodeid in NEEDS_REAL_LLM:
+            item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
 
 
 def oracle_files():
@@ -169,17 +216,13 @@ def oracle_files():
 
 
 def main(arguments):
-    os.environ.update(
-        HINDSIGHT_API_DATABASE_BACKEND="oracle",
-        HINDSIGHT_API_LLM_PROVIDER="mock",
-        HINDSIGHT_API_WORKER_ENABLED="false",
-        PYTHON_DOTENV_DISABLED="1",
-    )
+    os.environ.update(HINDSIGHT_API_WORKER_ENABLED="false", PYTHON_DOTENV_DISABLED="1")
     # --noconftest: the ordinary conftest rejects Oracle runs by design.
     options = ["--noconftest", "-o", "addopts=", "-p", "tests.oracle_container", "--timeout=300"]
     # Options only: run every Oracle file. Naming a test narrows the run.
     named = any("tests/" in argument for argument in arguments)
-    return pytest.main([*options, *arguments, *([] if named else oracle_files())])
+    files = [] if named else ["tests"] if "--general" in arguments else oracle_files()
+    return pytest.main([*options, *arguments, *files])
 
 
 if __name__ == "__main__":

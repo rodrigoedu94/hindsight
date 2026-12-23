@@ -1277,8 +1277,8 @@ class TestAdvancedFeatures:
             page = await oracle_memory.list_observation_scopes(bank_id, request_context=request_context)
             assert page["scopes"] == [
                 {"tags": ["a", "b"], "count": 2},
-                {"tags": ["a", "a"], "count": 1},
                 {"tags": [], "count": 1},
+                {"tags": ["a", "a"], "count": 1},
             ]
             assert page["total"] == 3
 

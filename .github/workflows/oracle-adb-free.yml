@@ -20,9 +20,17 @@ env:
 
 jobs:
   adb-free:
-    name: Autonomous container
+    name: Autonomous container (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: oracle
+            arguments: ''
+          - suite: general
+            arguments: --general
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -51,11 +59,20 @@ jobs:
 
       - name: Oracle tests
         if: ${{ !cancelled() }}
-        timeout-minutes: 45
+        timeout-minutes: 85
         working-directory: hindsight-api-slim
         env:
           ADB_FREE_STATE: ${{ env.STATE }}
-        run: '"$STATE-venv/bin/python" -m tests.oracle_container -q --tb=short --show-capture=no --durations=15 -rfEs'
+        run: >-
+          "$STATE-venv/bin/python" -m tests.oracle_container ${{ matrix.arguments }} -n 4 --dist loadfile
+          -q --tb=short --show-capture=no --durations=15 -rfEs --junitxml="$STATE/junit.xml"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: junit-${{ matrix.suite }}
+          path: ${{ env.STATE }}/junit.xml
+          if-no-files-found: ignore
 
       - name: Resources
         if: always()
