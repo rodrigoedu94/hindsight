@@ -101,6 +101,18 @@ const hash = (s: string): string => createHash("sha1").update(s).digest("hex");
  *  transcript keeps its newline. */
 const textHash = (s: string): string => hash(s.trim());
 
+// Only the last message read in this sync can mirror the Codex prompt.
+// Keep its rollout ID and avoid suppressing the next intentional repetition.
+function hookPrompt(
+  args: { harness: string; prompt?: { text: string } },
+  messages: SessionMessage[]
+): string {
+  const text = stripInjectedMemory(args.prompt?.text ?? "");
+  if (args.harness !== "codex" || !text) return text;
+  const last = messages.at(-1);
+  return last?.role === "user" && last.content?.trim() === text.trim() ? "" : text;
+}
+
 function loadState(file: string): SessionSyncState {
   try {
     return {
@@ -298,7 +310,7 @@ export async function syncSession(args: {
     const messages = read.messages;
     // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
     // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
-    const said = stripInjectedMemory(args.prompt?.text ?? "");
+    const said = hookPrompt(args, messages);
     if (said.trim()) {
       const h = textHash(said);
       state.prompts = [...state.prompts, h].slice(-20);
