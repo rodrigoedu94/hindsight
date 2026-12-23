@@ -387,17 +387,14 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
     "no": "No, a different subject altogether: nothing this page covers or relies on",
 }
 
-# How much probability a batched "no" may leave to the other options and still drop the memory.
-_BATCH_DOUBT = 0.1
 
-
-def _batched_impact(answer: "DecisionAnswer | None") -> bool:
-    """Whether a batched page-impact answer keeps its memory: anything but a near-certain "no"."""
+def _batched_impact(answer: "DecisionAnswer | None", drop_above: float) -> bool:
+    """Whether a batched page-impact answer keeps its memory: anything but a "no" surer than ``drop_above``."""
     if answer is None:
         return True
     probabilities = answer.probabilities
     choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
-    return choice != "no" or 1 - probabilities.get("no", 0.0) > _BATCH_DOUBT
+    return choice != "no" or probabilities.get("no", 0.0) <= drop_above
 
 
 _OPTION_KEY_OVERHEAD = 7  # JSON envelope overhead per choice option: '"c249": "' + comma/newline
@@ -846,12 +843,14 @@ class DecisionModel:
         choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
         return choice != "no"
 
-    async def could_change_page_batch(self, topic: str, page: str, memories: Sequence[str]) -> list[bool]:
+    async def could_change_page_batch(
+        self, topic: str, page: str, memories: Sequence[str], drop_above: float
+    ) -> list[bool]:
         """:meth:`could_change_page` for several memories, one question each over a page sent once.
 
-        Asked together a model leans to "no" on borderline memories (#7261), so here a "no" counts
-        only when it is near certain: any doubt over ``_BATCH_DOUBT`` keeps the memory, and so does
-        a "no" with no probability or a question left unanswered.
+        Asked together a model leans to "no" on borderline memories (#7261), so here a "no" drops its
+        memory only when its probability is over ``drop_above``. A "no" with no probability and a
+        question left unanswered keep theirs.
         """
         prefix = f"Page topic: {topic}\n\nThe page as it reads now:\n"
         questions = {
@@ -887,7 +886,7 @@ class DecisionModel:
             return answers
 
         answers = await self._within_window(ask)
-        return [_batched_impact(answers.get(key)) for key in questions]
+        return [_batched_impact(answers.get(key), drop_above) for key in questions]
 
     async def _ask_one(
         self,

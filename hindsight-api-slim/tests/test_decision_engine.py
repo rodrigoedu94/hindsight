@@ -17,8 +17,8 @@ from unittest.mock import patch
 
 import pytest
 
-from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.config import HINDSIGHT_INFERENCE_URL
+from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.engine.decision_model import (
     PLUGIN_IDENTITY_HEADER,
     DecisionModel,
@@ -374,14 +374,16 @@ class _PageImpactBatchSession(_FakeSession):
 
 
 class TestPageImpactBatch:
-    """Several memories over one page: one request, and only a near-certain "no" drops."""
+    """Several memories over one page: one request, and only a "no" over the threshold drops."""
 
     @pytest.mark.asyncio
     async def test_the_page_is_sent_once_with_a_question_per_memory(self):
         session = _PageImpactBatchSession(
             {"m0": {"choice": "yes"}, "m1": {"choice": "no", "probabilities": {"no": 0.98}}}
         )
-        verdicts = await _engine(session).could_change_page_batch("Who is on call?", "PAGE", ["Dana left.", "Tea."])
+        verdicts = await _engine(session).could_change_page_batch(
+            "Who is on call?", "PAGE", ["Dana left.", "Tea."], 0.5
+        )
 
         assert verdicts == [True, False]
         [body] = session.posted
@@ -394,7 +396,8 @@ class TestPageImpactBatch:
         ("answer", "kept"),
         [
             ({"choice": "no", "probabilities": {"yes": 0.05, "no": 0.95}}, False),
-            ({"choice": "no", "probabilities": {"yes": 0.2, "maybe": 0.1, "no": 0.7}}, True),
+            ({"choice": "no", "probabilities": {"yes": 0.4, "no": 0.6}}, False),
+            ({"choice": "no", "probabilities": {"yes": 0.3, "maybe": 0.25, "no": 0.45}}, True),
             ({"choice": "no"}, True),
             ({"choice": "no", "probabilities": {"yes": 0.02}}, True),
             ({"probabilities": {"yes": 0.6, "no": 0.4}}, True),
@@ -404,12 +407,12 @@ class TestPageImpactBatch:
     )
     async def test_a_doubtful_no_keeps_the_memory(self, answer, kept):
         session = _PageImpactBatchSession({"m0": {"choice": "yes"}, "m1": answer})
-        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [True, kept]
+        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"], 0.5) == [True, kept]
 
     @pytest.mark.asyncio
     async def test_a_question_left_out_of_the_reply_keeps_its_memory(self):
         session = _PageImpactBatchSession({"m0": {"choice": "no", "probabilities": {"no": 0.95}}})
-        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [False, True]
+        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"], 0.5) == [False, True]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("split_by", ["our limit", "the endpoint's window"])
@@ -434,7 +437,7 @@ class TestPageImpactBatch:
 
         session._post = counted  # type: ignore[method-assign]
         engine = _engine(session, max_questions=1 if split_by == "our limit" else None)
-        assert await engine.could_change_page_batch("topic", "page", list("abcd")) == [True] * 4
+        assert await engine.could_change_page_batch("topic", "page", list("abcd"), 0.5) == [True] * 4
         assert len(session.posted) == 4 and peak == 1
 
     @pytest.mark.asyncio
@@ -452,13 +455,13 @@ class TestPageImpactBatch:
 
         session._post = refuse_m1  # type: ignore[method-assign]
         engine = _engine(session, max_questions=1, retry_policy=_fast_retries())
-        assert await engine.could_change_page_batch("topic", "page", ["a", "b", "c"]) == [False, True, False]
+        assert await engine.could_change_page_batch("topic", "page", ["a", "b", "c"], 0.5) == [False, True, False]
 
     @pytest.mark.asyncio
     async def test_an_oversized_page_keeps_its_head_and_every_question(self):
         page = "HEAD " + "filler " * 40_000 + "TAIL"
         session = _PageImpactBatchSession({f"m{i}": {"choice": "yes"} for i in range(3)})
-        assert await _engine(session).could_change_page_batch("topic", page, ["a", "b", "c"]) == [True] * 3
+        assert await _engine(session).could_change_page_batch("topic", page, ["a", "b", "c"], 0.5) == [True] * 3
         asked = [key for body in session.posted for key in body["questions"]]
         assert sorted(asked) == ["m0", "m1", "m2"]
         assert all("HEAD" in body["state"] and "TAIL" not in body["state"] for body in session.posted)

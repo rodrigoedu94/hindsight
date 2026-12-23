@@ -19702,7 +19702,9 @@ class MemoryEngine(MemoryEngineInterface):
                     if len(texts) == 1:
                         answers = [await decision_model.could_change_page(source_query, current_content, texts[0])]
                     else:
-                        answers = await decision_model.could_change_page_batch(source_query, current_content, texts)
+                        answers = await decision_model.could_change_page_batch(
+                            source_query, current_content, texts, get_config().mental_model_delta_gate_batch_drop_above
+                        )
                 except Exception:
                     # Nothing answered yet reads as the model being down: cancel the rest
                     # and search. Once it has answered, a question that ran out of retries

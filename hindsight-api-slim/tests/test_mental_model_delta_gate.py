@@ -207,7 +207,7 @@ def batched(gated, monkeypatch):
     """The gate with both memories in one request."""
     monkeypatch.setattr(get_config()._config, "mental_model_delta_gate_batch_size", 2)
     gated.model.could_change_page_batch = AsyncMock(
-        side_effect=lambda topic, page, texts: ["prefers" in text for text in texts]
+        side_effect=lambda topic, page, texts, drop_above: ["prefers" in text for text in texts]
     )
     return gated
 
@@ -238,7 +238,7 @@ async def test_a_batch_failing_after_another_request_answered_keeps_all_its_memo
             page.bank_id,
         )
 
-    async def fail_late(topic, page, texts):
+    async def fail_late(topic, page, texts, drop_above):
         await asyncio.sleep(0.05)
         raise RuntimeError("429 after retries")
 
@@ -412,4 +412,13 @@ def test_gate_limits_must_be_positive_integers(monkeypatch, setting, raw):
 
     monkeypatch.setenv(setting, raw)
     with pytest.raises(ValueError, match=setting):
+        HindsightConfig.from_env()
+
+
+@pytest.mark.parametrize("raw", ["-0.1", "1.5", "nan"])
+def test_batch_drop_above_must_be_a_probability(monkeypatch, raw):
+    from hindsight_api.config import HindsightConfig
+
+    monkeypatch.setenv("HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE", raw)
+    with pytest.raises(ValueError, match="mental_model_delta_gate_batch_drop_above"):
         HindsightConfig.from_env()

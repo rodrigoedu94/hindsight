@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from hindsight_api.config import DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE
 from hindsight_api.engine.decision_model import decision_engine
 from tests.llm_judge import assert_meets_criteria
 
@@ -54,7 +55,9 @@ async def test_a_batch_drops_only_memories_that_leave_the_page_as_it_is():
         memory for group in zip(_UNRELATED[:3], _RELEVANT, _UNRELATED[3:], _BORDERLINE, strict=True) for memory in group
     ]
 
-    verdicts = await model.could_change_page_batch(_TOPIC, _PAGE, memories)
+    verdicts = await model.could_change_page_batch(
+        _TOPIC, _PAGE, memories, DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE
+    )
 
     dropped = [memory for memory, could_change in zip(memories, verdicts, strict=True) if not could_change]
     assert dropped, "the batch dropped nothing, so it filters nothing"
