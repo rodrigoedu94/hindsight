@@ -2282,6 +2282,19 @@ class TestOracleSessionAndClobBinding:
         literal_sql = "SELECT 'embedding = TO_VECTOR(:9)', :9 FROM DUAL WHERE text = 'VECTOR_DISTANCE(embedding, :8)'"
         assert OracleConnection._vector_bind_keys(literal_sql) == set()
 
+    def test_a_bank_named_with_a_uuid_is_bound_as_text_and_ids_stay_raw(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr
+
+        value = "11111111-2222-3333-4444-555555555555"
+        for sql, text_keys in {
+            "SELECT 1 FROM banks b WHERE b.bank_id = :1 AND id = :2": {1},
+            "INSERT INTO documents (id, bank_id) VALUES (:1, :2)": {2},
+            "MERGE INTO t USING (SELECT :1 AS id, :2 AS bank_id FROM DUAL) s ON (t.id = s.id)": {2},
+            "UPDATE t SET internal_bank_id = :1, bank_id = :2": {2},
+        }.items():
+            bound = OracleConnection._keep_bank_ids_as_text(sql, (value, value))
+            assert {i for i, v in enumerate(bound, 1) if isinstance(v, OracleLiteralStr)} == text_keys, sql
+
     def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
         from hindsight_api.engine.db.oracle import OracleConnection
 

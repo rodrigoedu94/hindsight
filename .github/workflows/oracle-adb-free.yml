@@ -64,7 +64,6 @@ jobs:
         run: '"$STATE-venv/bin/python" .github/scripts/adb_free_check.py'
 
       - name: Oracle tests
-        if: ${{ !cancelled() }}
         timeout-minutes: 45
         working-directory: hindsight-api-slim
         env:
@@ -73,7 +72,7 @@ jobs:
           "$STATE-venv/bin/python" -m tests.oracle_container ${{ matrix.arguments }} -n 4 --dist loadfile
           -q --tb=short --show-capture=no --durations=15 -rfEs --junitxml=${{ runner.temp }}/junit.xml
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: junit-${{ matrix.suite }}
@@ -124,7 +123,7 @@ jobs:
           -m "not hs_llm_mat and not hs_llm_core and not oracle and not integration and not slow"
           --splits 4 --group ${{ matrix.part }} --junitxml=${{ runner.temp }}/junit.xml
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
           name: postgresql-${{ matrix.code }}-${{ matrix.part }}
@@ -140,7 +139,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: postgresql-*
           path: results

@@ -168,8 +168,11 @@ async def _save_two_turns_per_bank(backend, banks, now):
                 )
 
 
-async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = False) -> dict[str, list[int]]:
-    """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved."""
+async def _turns_kept_by_a_sweep(oracle_bank, *, bank_days: AsyncMock | None = None) -> dict[str, list[int]]:
+    """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved.
+
+    ``bank_days`` answers the sweep's first read of the banks' windows, taken before they got the ones they have.
+    """
     from datetime import datetime, timezone
 
     from hindsight_api.config import get_config
@@ -183,8 +186,9 @@ async def _turns_kept_by_a_sweep(oracle_bank, *, windows_read_too_early: bool = 
     await _save_two_turns_per_bank(backend, banks, now)
     try:
         retention = maintenance.MaintenanceLoop(engine)._oracle_retention
-        if windows_read_too_early:  # As if the banks had been created just after the sweep read them.
-            retention._bank_days = AsyncMock(return_value={})
+        if bank_days is not None:
+            bank_days.return_value = {banks[name]: days for name, days in bank_days.return_value.items()}
+            retention._bank_days = bank_days
         await retention._run_schema(get_config().database_schema, now, 7)
         kept = {}
         async with backend.acquire() as conn:
@@ -210,8 +214,40 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
 @pytest.mark.asyncio
 async def test_a_bank_created_while_the_sweep_runs_keeps_its_sessions(oracle_bank):
     # The short window waits for the next sweep. The longer ones are not cut to the server's.
-    kept = await _turns_kept_by_a_sweep(oracle_bank, windows_read_too_early=True)
+    kept = await _turns_kept_by_a_sweep(oracle_bank, bank_days=AsyncMock(return_value={}))
     assert kept == {"long": [1, 2], "forever": [1, 2], "short": [1, 2], "server": [2]}
+
+
+@pytest.mark.asyncio
+async def test_a_window_extended_while_the_sweep_runs_is_kept(oracle_bank):
+    read_first = AsyncMock(return_value=dict.fromkeys(("long", "forever", "short", "server"), 2))
+    kept = await _turns_kept_by_a_sweep(oracle_bank, bank_days=read_first)
+    assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [2]}
+
+
+@pytest.mark.asyncio
+async def test_pages_of_a_bank_named_with_a_uuid(oracle_bank, request_context):
+    from hindsight_api.extensions import OperationValidationError
+
+    engine, backend, _ = oracle_bank
+    bank = str(uuid.uuid4())
+    try:
+        folder = await engine.create_page_folder(bank, "Folder", request_context=request_context)
+        child = await engine.create_page_folder(bank, "Child", parent_id=folder["id"], request_context=request_context)
+        page = await engine.create_page(bank, "Orders", "Orders?", "text", request_context=request_context)
+        assert await engine.create_page(bank, "ORDERS", "Again?", "text", request_context=request_context) is None
+        other = await engine.create_page(bank, "Refunds", "Refunds?", "text", request_context=request_context)
+        with pytest.raises(OperationValidationError, match="already exists"):
+            await engine.update_page_node(bank, other["id"], name="orders", request_context=request_context)
+        with pytest.raises(ValueError, match="own subtree"):
+            await engine.update_page_node(bank, folder["id"], parent_id=child["id"], request_context=request_context)
+        nodes = await engine.list_page_nodes(bank, request_context=request_context)
+        assert {n["id"] for n in nodes} == {folder["id"], child["id"], page["id"], other["id"]}
+        async with backend.acquire() as conn, conn.transaction():
+            # The row every tree writer locks: no row would mean no lock.
+            assert await conn.fetchrow("SELECT bank_id FROM banks WHERE bank_id = $1 FOR NO KEY UPDATE", bank)
+    finally:
+        await engine.delete_bank(bank, request_context=request_context)
 
 
 @pytest.mark.asyncio

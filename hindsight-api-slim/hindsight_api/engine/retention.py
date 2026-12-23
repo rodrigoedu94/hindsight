@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
@@ -75,18 +76,42 @@ def bank_session_days(conn: Any, rows: Iterable[Any], default_days: int) -> dict
     return out
 
 
-def session_windows(own: dict[str, int], default_days: int) -> list[tuple[int, list[str] | None]]:
-    """The purge passes of one sweep: a window in days, and the banks it is for.
+async def read_bank_days(conn: Any, banks_table: str, default_days: int) -> dict[str, int]:
+    """The window of each bank that may set its own, straight off ``banks.config``."""
+    rows = await conn.fetch(f"SELECT bank_id, config FROM {banks_table} WHERE {MAY_SET_SESSION_DAYS}")
+    return bank_session_days(conn, rows, default_days)
 
-    ``None`` is every bank that sets no window of its own, checked by the delete itself: a bank
-    created, or given a longer window, after ``own`` was read must not fall under the server's.
+
+@dataclass(frozen=True)
+class SessionWindow:
+    """One purge pass: a window in days, and the banks it is for.
+
+    ``banks`` None is every bank that sets no window of its own, which the delete itself checks.
     """
-    windows: list[tuple[int, list[str] | None]] = [(default_days, None)] if default_days > 0 else []
+
+    days: int
+    default_days: int
+    banks_table: str
+    banks: list[str] | None = None
+
+    async def banks_now(self, conn: Any) -> list[str] | None:
+        """``banks`` without those whose window changed since the sweep read it; the next sweep takes them."""
+        if self.banks is None:
+            return None
+        own = await read_bank_days(conn, self.banks_table, self.default_days)
+        return [bank for bank in self.banks if own.get(bank) == self.days]
+
+
+def session_windows(own: dict[str, int], default_days: int, banks_table: str) -> list[SessionWindow]:
+    """The purge passes of one sweep: the server's window, then each one that banks set."""
+    windows = [SessionWindow(default_days, default_days, banks_table)] if default_days > 0 else []
     by_days: dict[int, list[str]] = {}
     for bank_id, days in own.items():
         if days > 0:
             by_days.setdefault(days, []).append(bank_id)
-    return windows + [(days, sorted(banks)) for days, banks in sorted(by_days.items())]
+    return windows + [
+        SessionWindow(days, default_days, banks_table, sorted(banks)) for days, banks in sorted(by_days.items())
+    ]
 
 
 def session_banks_sql(banks: list[str] | None, banks_table: str) -> str:
@@ -160,21 +185,20 @@ class OracleSessionRetention:
 
     async def _run_schema(self, schema: str, now: datetime, default_days: int) -> None:
         try:
-            windows = session_windows(await self._bank_days(default_days), default_days)
+            windows = session_windows(await self._bank_days(default_days), default_days, fq_table("banks"))
         except Exception:
             logger.exception("Session retention skipped for Oracle schema %s: bank windows not read", schema)
             return
-        for days, banks in windows:
+        for window in windows:
             for table, column in (("session_moments", "at"), ("session_turns", "created_at")):
                 try:
-                    await self.purge(table, column, now - timedelta(days=days), banks)
+                    await self.purge(table, column, now - timedelta(days=window.days), window)
                 except Exception:
                     logger.exception("Session retention failed for Oracle table %s.%s", schema, table)
 
     async def _bank_days(self, default_days: int) -> dict[str, int]:
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
-            rows = await conn.fetch(f"SELECT bank_id, config FROM {fq_table('banks')} WHERE {MAY_SET_SESSION_DAYS}")
-            return bank_session_days(conn, rows, default_days)
+            return await read_bank_days(conn, fq_table("banks"), default_days)
 
     @staticmethod
     def _expired_rows_sql(table: str, column: str, banks: list[str] | None) -> str:
@@ -191,25 +215,26 @@ class OracleSessionRetention:
             f" WHERE x.{column} < $1{guard}{session_banks_sql(banks, fq_table('banks'))} AND ROWNUM <= $2 FOR UPDATE SKIP LOCKED"
         )
 
-    async def purge(self, table: str, column: str, cutoff: datetime, banks: list[str] | None = None) -> None:
+    async def purge(self, table: str, column: str, cutoff: datetime, window: SessionWindow | None = None) -> None:
         if self._engine is None:
             return
-        select_expired = self._expired_rows_sql(table, column, banks)
         limit = min(1000, BATCH_SIZE)
-        args = [cutoff, limit]
-        if banks is not None:
-            args.append([OracleLiteralStr(b) for b in banks])
         for batch in range(MAX_BATCHES):
             if self._stop.is_set():
                 return
             if batch:
                 await asyncio.sleep(BATCH_PAUSE_SECONDS)
-            if await self._delete_batch(table, select_expired, args) < limit:
+            if await self._delete_batch(table, column, [cutoff, limit], window) < limit:
                 return
 
-    async def _delete_batch(self, table: str, select_expired: str, args: list[Any]) -> int:
+    async def _delete_batch(self, table: str, column: str, args: list[Any], window: SessionWindow | None) -> int:
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn, conn.transaction():
-            rows = await conn.fetch(select_expired, *args)
+            banks = await window.banks_now(conn) if window else None
+            if banks == []:
+                return 0
+            if banks is not None:
+                args = [*args, [OracleLiteralStr(b) for b in banks]]
+            rows = await conn.fetch(self._expired_rows_sql(table, column, banks), *args)
             if rows:
                 await conn.execute(
                     f"DELETE FROM {fq_table(table)} WHERE ROWID = ANY($1::text[])", [row["rid"] for row in rows]

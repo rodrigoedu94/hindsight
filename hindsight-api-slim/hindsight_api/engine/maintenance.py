@@ -450,9 +450,9 @@ class MaintenanceLoop:
             try:
                 own = await self._bank_session_retention(schema, default_days)
                 deleted = 0
-                for days, banks in retention.session_windows(own, default_days):
+                for window in retention.session_windows(own, default_days, f"{qschema}.banks"):
                     deleted += await self._purge_table_in_batches(
-                        f"{qschema}.{table}", ts_col, now - timedelta(days=days), banks=banks
+                        f"{qschema}.{table}", ts_col, now - timedelta(days=window.days), window
                     )
             except Exception as e:
                 logger.warning(f"Retention sweep failed for {schema}.{table}: {e}")
@@ -468,11 +468,7 @@ class MaintenanceLoop:
         Read straight off ``banks.config``, so the sweep needs no request context per bank.
         """
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
-            rows = await conn.fetch(
-                f"SELECT bank_id, config FROM {fq_table_explicit('banks', schema)} "
-                f"WHERE {retention.MAY_SET_SESSION_DAYS}"
-            )
-            return retention.bank_session_days(conn, rows, default_days)
+            return await retention.read_bank_days(conn, fq_table_explicit("banks", schema), default_days)
 
     async def _expire_store_turns(self, days: int) -> None:
         """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
@@ -515,13 +511,13 @@ class MaintenanceLoop:
                         bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
                         if bound > 0:
                             by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
-                own = await self._bank_session_retention(schema, days) if by_bank else {}
                 expired = 0
                 for bank_id, sessions in by_bank.items():
                     store = store_turn_store(bank_id)
                     if store is None:
                         continue
-                    bank_days = own.get(bank_id, days)
+                    # Read per bank: a window set while an earlier bank's turns expired counts.
+                    bank_days = (await self._bank_session_retention(schema, days)).get(bank_id, days)
                     if bank_days <= 0:  # this bank (or the server, for a bank on its value) keeps forever
                         continue
                     try:
@@ -536,8 +532,30 @@ class MaintenanceLoop:
             finally:
                 _current_schema.reset(token)
 
+    async def _purge_batch(
+        self, table: str, ts_col: str, cutoff: datetime, window: retention.SessionWindow | None
+    ) -> int:
+        async with acquire_with_retry(self._engine._backend, max_retries=1) as conn, conn.transaction():
+            banks = await window.banks_now(conn) if window else None
+            if banks == []:
+                return 0
+            expired_sql, delete_sql = retention.purge_table_sql(table, ts_col, banks)
+            return await conn.fetchval(
+                f"""
+                WITH expired AS ({expired_sql}), removed AS ({delete_sql})
+                SELECT count(*) FROM removed
+                """,
+                cutoff,
+                retention.BATCH_SIZE,
+                *([] if banks is None else [banks]),
+            )
+
     async def _purge_table_in_batches(
-        self, table: str, ts_col: str, cutoff: datetime, banks: list[str] | None = None
+        self,
+        table: str,
+        ts_col: str,
+        cutoff: datetime,
+        window: retention.SessionWindow | None = None,
     ) -> int:
         """Delete expired rows from one qualified table in bounded chunks.
 
@@ -548,25 +566,13 @@ class MaintenanceLoop:
         redoing each other's work. Each chunk commits on its own, so no transaction
         holds locks longer than one batch.
         """
-        backend = self._engine._backend
         deleted = 0
-        expired_sql, delete_sql = retention.purge_table_sql(table, ts_col, banks)
-        bank_args = [] if banks is None else [banks]
         for batch in range(retention.MAX_BATCHES):
             if self._stop.is_set():
                 break
             if batch:
                 await asyncio.sleep(retention.BATCH_PAUSE_SECONDS)
-            async with acquire_with_retry(backend, max_retries=1) as conn, conn.transaction():
-                removed = await conn.fetchval(
-                    f"""
-                    WITH expired AS ({expired_sql}), removed AS ({delete_sql})
-                    SELECT count(*) FROM removed
-                    """,
-                    cutoff,
-                    retention.BATCH_SIZE,
-                    *bank_args,
-                )
+            removed = await self._purge_batch(table, ts_col, cutoff, window)
             deleted += removed
             # A short chunk means the expired range is drained — or that another
             # sweeper holds the rest, which is equally a reason to stop.

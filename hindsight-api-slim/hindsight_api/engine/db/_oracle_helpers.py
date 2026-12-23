@@ -383,7 +383,8 @@ DEFAULT_POST_LOAD_STATS_CONFIG = PostLoadStatsConfig()
 
 _LAST_POST_LOAD_STATS_AT: weakref.WeakKeyDictionary[Any, dict[str, float]] = weakref.WeakKeyDictionary()
 _INFLIGHT_POST_LOAD_STATS: weakref.WeakKeyDictionary[Any, set[str]] = weakref.WeakKeyDictionary()
-_BACKGROUND_POST_LOAD_STATS_TASKS: set[asyncio.Task[bool]] = set()
+_BACKGROUND_POST_LOAD_STATS_TASKS: weakref.WeakKeyDictionary[Any, set[asyncio.Task[bool]]] = weakref.WeakKeyDictionary()
+_CANCELLED_STATS_GRACE_S = 5.0
 _NIL_UUID_STR = "00000000-0000-0000-0000-000000000000"
 
 
@@ -456,15 +457,20 @@ async def maybe_gather_oracle_post_load_stats(
         inflight.discard(schema)
 
 
-async def finish_oracle_post_load_stats(timeout: float = DEFAULT_POST_LOAD_STATS_CONFIG.timeout) -> None:
-    """Wait for this loop's background gathers before their pool closes.
+async def finish_oracle_post_load_stats(backend: Any, timeout: float = DEFAULT_POST_LOAD_STATS_CONFIG.timeout) -> None:
+    """Wait for the background gathers of ``backend`` before its pool closes; cancel those past ``timeout``.
 
     A gather still on its connection when the pool goes away crashes the interpreter.
     """
     loop = asyncio.get_running_loop()
-    tasks = [task for task in _BACKGROUND_POST_LOAD_STATS_TASKS if task.get_loop() is loop]
-    if tasks:
-        await asyncio.wait(tasks, timeout=timeout)
+    tasks = [task for task in _BACKGROUND_POST_LOAD_STATS_TASKS.get(backend, ()) if task.get_loop() is loop]
+    if not tasks:
+        return
+    _, late = await asyncio.wait(tasks, timeout=timeout)
+    for task in late:
+        task.cancel()
+    if late:
+        await asyncio.wait(late, timeout=_CANCELLED_STATS_GRACE_S)
 
 
 def schedule_oracle_post_load_stats(
@@ -482,8 +488,9 @@ def schedule_oracle_post_load_stats(
     except RuntimeError:
         return None
     task = loop.create_task(maybe_gather_oracle_post_load_stats(backend, row_count, config=config))
-    _BACKGROUND_POST_LOAD_STATS_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_POST_LOAD_STATS_TASKS.discard)
+    tasks = _BACKGROUND_POST_LOAD_STATS_TASKS.setdefault(backend, set())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
     return task
 
 
