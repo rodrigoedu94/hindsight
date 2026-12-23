@@ -53,49 +53,75 @@ SESSION_TABLES = ("session_moments", "session_turns")
 SESSION_MIN_DISCOVERY_DAYS = 1
 
 
-@dataclass(frozen=True)
-class BankFilter:
-    """Which banks' rows one session purge pass may delete: ``only`` these, or all but ``exclude``."""
-
-    only: list[str] | None = None
-    exclude: list[str] | None = None
-
-    def args(self) -> list[Any]:
-        banks = self.only if self.only is not None else self.exclude
-        return [banks] if banks or self.only is not None else []
-
-    def sql(self) -> str:
-        if self.only is not None:
-            return " AND x.bank_id = ANY($3::text[])"
-        return " AND NOT (x.bank_id = ANY($3::text[]))" if self.exclude else ""
+# Whether a ``banks`` row may set its own ``session_retention_days`` (either key form: the field name
+# or its env var name). The value itself is read by ``bank_session_days``.
+MAY_SET_SESSION_DAYS = "LOWER(config::text) LIKE '%session_retention_days%'"
 
 
-def bank_session_days(conn: Any, rows: Iterable[Any]) -> dict[str, int]:
+def bank_session_days(conn: Any, rows: Iterable[Any], default_days: int) -> dict[str, int]:
+    """The window of each bank in ``rows`` (those matching ``MAY_SET_SESSION_DAYS``).
+
+    A value that is not a non-negative integer is ignored: the bank follows the server, as config
+    resolution does.
+    """
     out: dict[str, int] = {}
     for r in rows:
         raw = conn.parse_json(r["config"]) if isinstance(r["config"], str) else r["config"]
         value = normalize_config_dict(raw or {}).get("session_retention_days")
-        if isinstance(value, bool) or value is None:
-            continue
         try:
-            days = int(value)
+            days = default_days if isinstance(value, bool) or value is None else int(value)
         except (TypeError, ValueError):
-            continue
-        if days >= 0:
-            out[r["bank_id"]] = days
+            days = default_days
+        out[r["bank_id"]] = days if days >= 0 else default_days
     return out
 
 
-def session_windows(own: dict[str, int], default_days: int) -> list[tuple[int, BankFilter]]:
-    windows = [(default_days, BankFilter(exclude=sorted(own)))] if default_days > 0 else []
+async def read_bank_days(conn: Any, banks_table: str, default_days: int) -> dict[str, int]:
+    """The window of each bank that may set its own, straight off ``banks.config``."""
+    rows = await conn.fetch(f"SELECT bank_id, config FROM {banks_table} WHERE {MAY_SET_SESSION_DAYS}")
+    return bank_session_days(conn, rows, default_days)
+
+
+@dataclass(frozen=True)
+class SessionWindow:
+    """One purge pass: a window in days, and the banks it is for.
+
+    ``banks`` None is every bank that sets no window of its own, which the delete itself checks.
+    """
+
+    days: int
+    default_days: int
+    banks_table: str
+    banks: list[str] | None = None
+
+    async def banks_now(self, conn: Any) -> list[str] | None:
+        """``banks`` without those whose window changed since the sweep read it; the next sweep takes them."""
+        if self.banks is None:
+            return None
+        own = await read_bank_days(conn, self.banks_table, self.default_days)
+        return [bank for bank in self.banks if own.get(bank) == self.days]
+
+
+def session_windows(own: dict[str, int], default_days: int, banks_table: str) -> list[SessionWindow]:
+    """The purge passes of one sweep: the server's window, then each one that banks set."""
+    windows = [SessionWindow(default_days, default_days, banks_table)] if default_days > 0 else []
     by_days: dict[int, list[str]] = {}
     for bank_id, days in own.items():
         if days > 0:
             by_days.setdefault(days, []).append(bank_id)
-    return windows + [(days, BankFilter(only=sorted(banks))) for days, banks in sorted(by_days.items())]
+    return windows + [
+        SessionWindow(days, default_days, banks_table, sorted(banks)) for days, banks in sorted(by_days.items())
+    ]
 
 
-def purge_table_sql(table: str, ts_col: str, banks: BankFilter | None = None) -> tuple[str, str]:
+def session_banks_sql(banks: list[str] | None, banks_table: str) -> str:
+    """The condition on ``x.bank_id`` for one of ``session_windows``'s passes; a list binds as $3."""
+    if banks is not None:
+        return " AND x.bank_id = ANY($3::text[])"
+    return f" AND NOT EXISTS (SELECT 1 FROM {banks_table} WHERE bank_id = x.bank_id AND {MAY_SET_SESSION_DAYS})"
+
+
+def purge_table_sql(table: str, ts_col: str, banks: list[str] | None = None) -> tuple[str, str]:
     """Return ``(expired_sql, delete_sql)`` for a PostgreSQL retention batch delete."""
     schema, sep, name = table.rpartition(".")
     if name not in SESSION_TABLES:
@@ -114,8 +140,7 @@ def purge_table_sql(table: str, ts_col: str, banks: BankFilter | None = None) ->
         if name == "session_turns"
         else ""
     )
-    if banks is not None:
-        unsaved += banks.sql()
+    unsaved += session_banks_sql(banks, f"{prefix}banks")
     expired_sql = (
         f"SELECT x.bank_id, x.session_id, x.seq FROM {table} x WHERE x.{ts_col} < $1{unsaved} "
         f"ORDER BY x.{ts_col} LIMIT $2 FOR UPDATE SKIP LOCKED"
@@ -160,24 +185,23 @@ class OracleSessionRetention:
 
     async def _run_schema(self, schema: str, now: datetime, default_days: int) -> None:
         try:
-            windows = session_windows(await self._bank_days(), default_days)
+            windows = session_windows(await self._bank_days(default_days), default_days, fq_table("banks"))
         except Exception:
             logger.exception("Session retention skipped for Oracle schema %s: bank windows not read", schema)
             return
-        for days, banks in windows:
+        for window in windows:
             for table, column in (("session_moments", "at"), ("session_turns", "created_at")):
                 try:
-                    await self.purge(table, column, now - timedelta(days=days), banks)
+                    await self.purge(table, column, now - timedelta(days=window.days), window)
                 except Exception:
                     logger.exception("Session retention failed for Oracle table %s.%s", schema, table)
 
-    async def _bank_days(self) -> dict[str, int]:
+    async def _bank_days(self, default_days: int) -> dict[str, int]:
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
-            rows = await conn.fetch(f"SELECT bank_id, config FROM {fq_table('banks')} WHERE config IS NOT NULL")
-            return bank_session_days(conn, rows)
+            return await read_bank_days(conn, fq_table("banks"), default_days)
 
     @staticmethod
-    def _expired_rows_sql(table: str, column: str, banks: BankFilter) -> str:
+    def _expired_rows_sql(table: str, column: str, banks: list[str] | None) -> str:
         # Lock only the rows claimed by this worker. The transaction keeps their ROWIDs stable.
         guard = ""
         if table == "session_turns":
@@ -188,26 +212,29 @@ class OracleSessionRetention:
             )
         return (
             f"SELECT ROWIDTOCHAR(x.ROWID) AS rid FROM {fq_table(table)} x"
-            f" WHERE x.{column} < $1{guard}{banks.sql()} AND ROWNUM <= $2 FOR UPDATE SKIP LOCKED"
+            f" WHERE x.{column} < $1{guard}{session_banks_sql(banks, fq_table('banks'))} AND ROWNUM <= $2 FOR UPDATE SKIP LOCKED"
         )
 
-    async def purge(self, table: str, column: str, cutoff: datetime, banks: BankFilter = BankFilter()) -> None:
+    async def purge(self, table: str, column: str, cutoff: datetime, window: SessionWindow | None = None) -> None:
         if self._engine is None:
             return
-        select_expired = self._expired_rows_sql(table, column, banks)
         limit = min(1000, BATCH_SIZE)
-        args = [cutoff, limit, *([OracleLiteralStr(b) for b in ids] for ids in banks.args())]
         for batch in range(MAX_BATCHES):
             if self._stop.is_set():
                 return
             if batch:
                 await asyncio.sleep(BATCH_PAUSE_SECONDS)
-            if await self._delete_batch(table, select_expired, args) < limit:
+            if await self._delete_batch(table, column, [cutoff, limit], window) < limit:
                 return
 
-    async def _delete_batch(self, table: str, select_expired: str, args: list[Any]) -> int:
+    async def _delete_batch(self, table: str, column: str, args: list[Any], window: SessionWindow | None) -> int:
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn, conn.transaction():
-            rows = await conn.fetch(select_expired, *args)
+            banks = await window.banks_now(conn) if window else None
+            if banks == []:
+                return 0
+            if banks is not None:
+                args = [*args, [OracleLiteralStr(b) for b in banks]]
+            rows = await conn.fetch(self._expired_rows_sql(table, column, banks), *args)
             if rows:
                 await conn.execute(
                     f"DELETE FROM {fq_table(table)} WHERE ROWID = ANY($1::text[])", [row["rid"] for row in rows]

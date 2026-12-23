@@ -27,4 +27,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Earlier code reads the same keys. Narrowing would reject existing rows."""
+    # Earlier code reads the same keys, and narrowing would reject existing rows.
+    run_for_dialect()

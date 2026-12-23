@@ -33,6 +33,7 @@ from .store import (
     _PASSAGE_COLUMNS,
     CANDIDATE_POOL_CAP,
     CANDIDATE_ROLES_SQL,
+    KEYWORD_IDF_FLOOR,
     KEYWORD_IDF_SHARE,
     RESCORE_ONLY_ROLES,
     RESCORE_POOL,
@@ -388,8 +389,9 @@ def _compute_kb_terms_idf(df_map: dict[str, float], total_n: float) -> dict[str,
     if not df_map:
         return {}
     raw_idf = {t: math.log(1.0 + max(total_n - df, 0.0) / (df + 0.5) + 0.5 / (df + 0.5)) for t, df in df_map.items()}
-    max_idf = max(raw_idf.values())
-    return {t: val for t, val in raw_idf.items() if val >= KEYWORD_IDF_SHARE * max_idf}
+    # The same cut as the PostgreSQL store's idf_term_ctes.
+    cut = min(KEYWORD_IDF_SHARE * max(raw_idf.values()), KEYWORD_IDF_FLOOR)
+    return {t: val for t, val in raw_idf.items() if val >= cut}
 
 
 async def _fetch_kb_keyword_rows(

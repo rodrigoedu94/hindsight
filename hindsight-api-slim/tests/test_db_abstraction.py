@@ -5,6 +5,7 @@ without requiring a live database connection.
 """
 
 import asyncio
+import json
 import re
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -973,12 +974,52 @@ class TestOracleQueryRewriter:
         from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
 
         query, _, _ = _rewrite_pg_to_oracle("UPDATE banks SET config = config || $1::jsonb WHERE bank_id = $2")
-        assert "JSON_MERGEPATCH(config, :1 RETURNING CLOB)" in query
+        assert "JSON_MERGEPATCH(JSON_MERGEPATCH(config, :merge_reset_1 RETURNING CLOB), :1 RETURNING CLOB)" in query
 
         query, _, _ = _rewrite_pg_to_oracle(
             "UPDATE banks SET config = COALESCE(config, '{}'::jsonb) || $1::jsonb WHERE bank_id = $2"
         )
-        assert "JSON_MERGEPATCH(COALESCE(config, TO_CLOB('{}')), :1 RETURNING CLOB)" in query
+        assert (
+            "JSON_MERGEPATCH(JSON_MERGEPATCH(COALESCE(config, TO_CLOB('{}')), :merge_reset_1 RETURNING CLOB), "
+            ":1 RETURNING CLOB)"
+        ) in query
+
+    def test_jsonb_merge_first_removes_the_keys_it_replaces_with_an_object(self):
+        # JSON_MERGEPATCH merges into a nested object; PG's || replaces it whole.
+        from hindsight_api.engine.db.oracle import _add_merge_reset_binds, _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle("UPDATE banks SET config = config || $1::jsonb WHERE bank_id = $2")
+        params = {"1": '{"strategies": {"s": {"b": 2}}, "size": 3, "tags": ["x"]}', "2": "bank"}
+        _add_merge_reset_binds(query, params)
+        assert json.loads(params["merge_reset_1"]) == {"strategies": None}
+
+        plain = {"1": "x"}
+        _add_merge_reset_binds("SELECT :1 FROM DUAL", plain)
+        assert plain == {"1": "x"}
+
+    def test_json_boolean_of_a_quoted_column_is_compared_as_text(self):
+        # Compared with 1, the text 'true' raises ORA-01722.
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        for column in ("trigger", '"trigger"'):
+            query, _, _ = _rewrite_pg_to_oracle(f"SELECT id FROM t WHERE ({column}->>'on')::boolean = true")
+            assert """JSON_VALUE("trigger", '$.on') = 'true'""" in query
+
+    def test_a_tuple_binds_like_a_list(self):
+        from hindsight_api.engine.db.oracle import _convert_arg
+
+        ids = ["00000000-0000-0000-0000-0000000000a1", "00000000-0000-0000-0000-0000000000a2"]
+        assert _convert_arg(tuple(ids)) == _convert_arg(ids)
+
+    def test_returning_values_match_what_asyncpg_gives(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, _returning_column_name
+
+        assert _returning_column_name('"trigger"') == "trigger"
+        assert _returning_column_name("LOWER(canonical_name) AS name_lower") == "name_lower"
+        convert = OracleConnection._convert_returning_value
+        assert asyncio.run(convert("enabled", "0")) is False
+        assert asyncio.run(convert("is_active", "1")) is True
+        assert asyncio.run(convert("managed", None)) is None
 
     def test_jsonb_bind_in_a_case_branch_is_a_clob(self):
         # #7718: a CASE takes its type from the first branch; a bare text bind there refuses the
@@ -2240,6 +2281,19 @@ class TestOracleSessionAndClobBinding:
 
         literal_sql = "SELECT 'embedding = TO_VECTOR(:9)', :9 FROM DUAL WHERE text = 'VECTOR_DISTANCE(embedding, :8)'"
         assert OracleConnection._vector_bind_keys(literal_sql) == set()
+
+    def test_a_bank_named_with_a_uuid_is_bound_as_text_and_ids_stay_raw(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr
+
+        value = "11111111-2222-3333-4444-555555555555"
+        for sql, text_keys in {
+            "SELECT 1 FROM banks b WHERE b.bank_id = :1 AND id = :2": {1},
+            "INSERT INTO documents (id, bank_id) VALUES (:1, :2)": {2},
+            "MERGE INTO t USING (SELECT :1 AS id, :2 AS bank_id FROM DUAL) s ON (t.id = s.id)": {2},
+            "UPDATE t SET internal_bank_id = :1, bank_id = :2": {2},
+        }.items():
+            bound = OracleConnection._keep_bank_ids_as_text(sql, (value, value))
+            assert {i for i, v in enumerate(bound, 1) if isinstance(v, OracleLiteralStr)} == text_keys, sql
 
     def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
         from hindsight_api.engine.db.oracle import OracleConnection

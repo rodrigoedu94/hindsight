@@ -59,7 +59,7 @@ class _SimulatedOracleCursor:
 
     def __init__(self, state: dict[str, Any]) -> None:
         self._state = state
-        self.description: list[tuple[str]] | None = None
+        self.description: list[tuple[str, ...]] | None = None
         self._rows: list[tuple[Any, ...]] = []
         self.arraysize = 100
         self.prefetchrows = 100
@@ -183,7 +183,7 @@ class _ImportWithoutConfigHandler:
         if "SELECT INTERNAL_ID FROM BANKS WHERE BANK_ID = :1" in upper:
             _assert_uuid_str_param(params, "1")
             assert self.stored_internal_id is not None
-            return [("INTERNAL_ID",)], [(self.stored_internal_id,)], 1
+            return [("INTERNAL_ID", "DB_TYPE_RAW")], [(self.stored_internal_id,)], 1
         return [], [], 0
 
     def _handle_bank_insert(self, params: dict[str, Any] | None) -> tuple[list[tuple[str]], list[tuple[Any, ...]], int]:

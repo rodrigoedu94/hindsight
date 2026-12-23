@@ -83,7 +83,7 @@ async def bank_page_rows(*, conn, fq_table: Callable[[str], str], bank_ids: list
                 WHERE bank_id = ANY($1::text[])
                 GROUP BY bank_id
             ) d ON d.bank_id = b.bank_id
-            WHERE b.bank_id = ANY($1::text[])
+            WHERE b.bank_id = ANY($1::text[]) AND b.kind = 'memory'
             """,
         *params,
     )

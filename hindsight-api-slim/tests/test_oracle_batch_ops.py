@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 import time
 import types
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -329,6 +330,56 @@ async def test_maybe_gather_oracle_post_load_stats_guards_backend_and_threshold(
     assert await task is True
     assert len(oracle_conn.executed) == 2
     assert schedule_oracle_post_load_stats(bg_backend, 120) is None
+
+
+@pytest.mark.asyncio
+async def test_shutdown_waits_for_the_background_stats_before_closing_the_pool() -> None:
+    from hindsight_api.engine.db.oracle import OracleBackend
+
+    events: list[str] = []
+
+    class _Backend(OracleBackend):
+        @asynccontextmanager
+        async def acquire(self):
+            yield _RecordingConn(backend_type="oracle")
+            await asyncio.sleep(0.05)
+            events.append("stats released the connection")
+
+    class _Pool:
+        async def close(self, force: bool = False) -> None:
+            events.append("pool closed")
+
+    backend = _Backend()
+    backend._pool = _Pool()
+    assert schedule_oracle_post_load_stats(backend, 120) is not None
+    await backend.shutdown()
+    assert events == ["stats released the connection", "pool closed"]
+
+
+@pytest.mark.asyncio
+async def test_shutdown_cancels_stats_that_outlast_the_wait_and_ignores_other_backends() -> None:
+    from hindsight_api.engine.db._oracle_helpers import finish_oracle_post_load_stats
+
+    class _SlowBackend:
+        backend_type = "oracle"
+        released = False
+
+        @asynccontextmanager
+        async def acquire(self):
+            try:
+                await asyncio.sleep(60)
+                yield
+            finally:
+                self.released = True
+
+    closing, other = _SlowBackend(), _SlowBackend()
+    late = schedule_oracle_post_load_stats(closing, 120)
+    unrelated = schedule_oracle_post_load_stats(other, 120)
+    assert late is not None and unrelated is not None
+    await finish_oracle_post_load_stats(closing, timeout=0.01)
+    assert late.cancelled() and closing.released
+    assert not unrelated.done()
+    unrelated.cancel()
 
 
 @pytest.mark.asyncio

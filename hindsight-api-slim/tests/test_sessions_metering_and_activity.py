@@ -319,6 +319,36 @@ async def test_a_bank_keeps_its_sessions_for_its_own_retention(memory, request_c
     assert kept == {"long": True, "forever": True, "short": False, "server": False}
 
 
+async def test_a_window_set_while_the_sweep_runs_is_kept(memory, request_context, monkeypatch):
+    """The sweep reads the banks' windows once. A bank that sets or extends one after that read must
+    not lose its turns to the old window; one that sets none still follows the server."""
+    from hindsight_api.engine.maintenance import MaintenanceLoop
+
+    s = memory.sessions
+    forever, extended, reset, server = _bank(), _bank(), _bank(), _bank()
+    for bank in (forever, extended, reset, server):
+        await s.append(
+            bank, "s1", _req({"id": "1", "role": "user", "text": "hi"}, document=False), request_context=request_context
+        )
+        await _age_session_rows(memory, bank, 30)
+    await memory.update_bank_config(extended, {"session_retention_days": 2}, request_context=request_context)
+    await memory.update_bank_config(reset, {"session_retention_days": None}, request_context=request_context)
+    loop = MaintenanceLoop(memory)
+    read = loop._bank_session_retention
+
+    async def read_then_set(*args):
+        own = await read(*args)
+        for bank in (forever, extended, reset):
+            await memory.update_bank_config(bank, {"session_retention_days": 0}, request_context=request_context)
+        return own
+
+    monkeypatch.setattr(loop, "_bank_session_retention", read_then_set)
+    await loop._purge_expired_sessions("session_turns", "created_at", 7)
+
+    kept = [bool(await _turn_seqs(memory, bank, "s1")) for bank in (forever, extended, reset, server)]
+    assert kept == [True, True, True, False]
+
+
 async def test_bank_retention_applies_when_the_server_keeps_sessions_forever(memory, request_context):
     """With the server at 0 (forever) a bank's own value still expires its turns, and the rest stay."""
     from hindsight_api.engine.maintenance import MaintenanceLoop

@@ -490,12 +490,12 @@ def _build_entity_neighborhood_sql(spec: _NeighborhoodSqlSpec) -> str:
                         GROUP BY unit_id, neighbor_entity_id
                     ) g
                     {spec.temporal_where}
-                    ORDER BY g.hop_distance ASC, g.event_date DESC
+                    ORDER BY g.hop_distance ASC, g.event_date DESC NULLS LAST
                     LIMIT {spec.limit_param}
                 ) n
                 JOIN {spec.mu_table} mu ON mu.id = n.unit_id
                 WHERE mu.bank_id = $2
-                ORDER BY n.hop_distance ASC, mu.event_date DESC
+                ORDER BY n.hop_distance ASC, mu.event_date DESC NULLS LAST
                 """
 
 

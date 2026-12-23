@@ -47,6 +47,8 @@ from ._oracle_helpers import (
     expand_tag_array_predicates,
     fetch_rows_within_deadline,
     finalize_session_conn,
+    finish_oracle_post_load_stats,
+    is_blob_column,
     is_conn_cancelled,
     mark_conn_cancelled,
     restore_call_timeout,
@@ -132,10 +134,12 @@ _VECTOR_DISTANCE_PARAM_RE = re.compile(
 _VECTOR_DISTANCE_CALL_RE = re.compile(r"\bVECTOR_DISTANCE\s*\(", re.IGNORECASE)
 _EMBEDDING_ASSIGN_PARAM_RE = re.compile(r'\b"?embedding"?\s*=\s*(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?', re.IGNORECASE)
 _MERGE_SOURCE_EMBEDDING_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?\s+AS\s+\"?embedding\"?", re.IGNORECASE)
+_BANK_ID_PARAM_RE = re.compile(r'\bbank_id"?\s*(?:=|<>|!=)\s*:(\d+)\b', re.IGNORECASE)
+_MERGE_SOURCE_BANK_ID_RE = re.compile(r':(\d+)\s+AS\s+"?bank_id\b', re.IGNORECASE)
 _INSERT_COLUMNS_VALUES_RE = re.compile(
     r"INSERT\s+INTO\s+[\w.\"]+\s*\(([^()]*)\)\s*VALUES\s*(\(.*)", re.IGNORECASE | re.DOTALL
 )
-_INSERT_EMBEDDING_VALUE_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*,[^)]*)?(?:\s*\))?", re.IGNORECASE)
+_INSERT_VALUE_PARAM_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*,[^)]*)?(?:\s*\))?", re.IGNORECASE)
 # Text the vector-bind scan must not read as SQL: Oracle alternative-quoted literals
 # (q'[...]', q'{...}', q'(...)', q'<...>', q'!...!', optionally N-prefixed), ordinary '...'
 # literals ('' escapes a quote), -- line comments and /* */ block comments. A single
@@ -153,9 +157,11 @@ _SQL_TEXT_OR_COMMENT_RE = re.compile(
 _LEFT_RE = re.compile(r"\bLEFT\s*\(\s*([\w.]+)\s*,\s*(\d+|:\w+)\s*\)", re.IGNORECASE)
 _JSONB_MERGE_RE = re.compile(r"(\w+(?:\.\w+)?)\s*\|\|\s*(:\w+)::jsonb", re.IGNORECASE)
 _COALESCE_MERGE_RE = re.compile(r"(COALESCE\([^)]+\))\s*\|\|\s*(:\w+)::jsonb", re.IGNORECASE)
+_MERGE_RESET_PREFIX = "merge_reset_"
+_MERGE_RESET_BIND_RE = re.compile(rf":{_MERGE_RESET_PREFIX}(\w+)")
 _COALESCE_INNER_CAST_RE = re.compile(r"'([^']*)'::(jsonb|json)", re.IGNORECASE)
 _JSON_BOOL_RE = re.compile(
-    r"""\((\w+(?:\.\w+)?)\s*->>\s*'(\w+)'\)::boolean\s*=\s*(true|false)""",
+    r"""\(("?\w+"?(?:\.\w+)?)\s*->>\s*'(\w+)'\)::boolean\s*=\s*(true|false)""",
     re.IGNORECASE,
 )
 _NOT_JSONB_IS_PARENT_RE = re.compile(
@@ -239,7 +245,7 @@ def _convert_arg(value: Any) -> Any:
     - uuid.UUID → bytes (RAW(16))
     - UUID-formatted strings (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx) → bytes
     - dict → JSON string
-    - list → JSON string (preserving OracleLiteralStr elements on ANY() expansion)
+    - list or tuple → JSON string (preserving OracleLiteralStr elements on ANY() expansion)
     """
     if isinstance(value, bool):
         return int(value)
@@ -251,7 +257,7 @@ def _convert_arg(value: Any) -> Any:
         return _uuid_mod.UUID(value).bytes
     if isinstance(value, dict):
         return json.dumps(value, cls=_OracleJSONEncoder)
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return serialize_oracle_list_arg(value, literal_str_type=OracleLiteralStr, json_encoder=_OracleJSONEncoder)
     if isinstance(value, datetime.datetime):
         return value.astimezone(datetime.timezone.utc) if value.tzinfo is not None else value
@@ -304,11 +310,11 @@ def _needs_clob_lob(val: Any) -> bool:
 
 
 def _needs_blob_bind(val: Any) -> bool:
-    """Bytes past RAW's 2000-byte SQL limit (a file in ``file_storage``): bind as BLOB.
+    """Bytes past RAW's 2000-byte SQL limit (a file in ``file_storage``), or none at all: bind as BLOB.
 
-    UUIDs (16 bytes, RAW(16)) stay RAW.
+    An empty RAW is NULL to Oracle, an empty BLOB is not. UUIDs (16 bytes, RAW(16)) stay RAW.
     """
-    return isinstance(val, (bytes, bytearray)) and len(val) > 2000
+    return isinstance(val, (bytes, bytearray)) and (not val or len(val) > 2000)
 
 
 def _convert_args_list(args_list: list[tuple[Any, ...]]) -> list[tuple[Any, ...]]:
@@ -365,6 +371,20 @@ _CLOB_RETURNING_COLS = _JSON_COL_NAMES | {
 }
 
 
+# NUMBER(1) columns that asyncpg returns as bool.
+_BOOLEAN_COL_NAMES = {"enabled", "is_active", "is_primary", "managed"}
+
+
+def _returning_column_name(expr: str) -> str:
+    """The result key of one RETURNING item: its alias, else the column, without the rewriter's quotes."""
+    return expr.lower().split(" as ")[-1].strip().strip('"')
+
+
+def _decode_boolean(val: Any) -> bool:
+    """A NUMBER(1): 0 or 1 from a SELECT, the text "0" or "1" from a RETURNING bind."""
+    return bool(int(val))
+
+
 def _is_uuid_column(col: str) -> bool:
     """Heuristic: does this column name likely hold a UUID?"""
     return col in _UUID_COL_EXACT or any(col.endswith(s) for s in _UUID_COL_SUFFIXES)
@@ -380,6 +400,8 @@ def _decode_oracle_value(col: str, val: Any) -> Any:
     """The thin driver reads an empty, non-null chunk CLOB as None."""
     if val is None:
         return "" if col == "chunk_text" else None
+    if col in _BOOLEAN_COL_NAMES:
+        return _decode_boolean(val)
     if isinstance(val, bytes):
         return _decode_oracle_raw(col, val)
     if isinstance(val, str) and col in _JSON_COL_NAMES:
@@ -550,9 +572,30 @@ def _rewrite_upsert_to_merge(query: str) -> str | None:
     return merge_query
 
 
+def _json_merge_sql(target: str, bind: str) -> str:
+    """PG's top-level ``target || bind`` with JSON_MERGEPATCH, which merges *into* a nested object.
+
+    PG replaces the value of a key whole, so ``{"s": {"a": 1}} || {"s": {"b": 2}}`` drops ``a``. The
+    first patch removes the keys whose new value is an object (see ``_add_merge_reset_binds``), and
+    the second then has nothing left to merge into. RETURNING CLOB: the default, VARCHAR2(4000) with
+    NULL ON ERROR, turns a merged document over 4000 bytes into NULL (e.g. ORA-01407 on banks.config).
+    """
+    reset = f":{_MERGE_RESET_PREFIX}{bind[1:]}"
+    return f"JSON_MERGEPATCH(JSON_MERGEPATCH({target}, {reset} RETURNING CLOB), {bind} RETURNING CLOB)"
+
+
+def _add_merge_reset_binds(query: str, params: dict[str, Any]) -> None:
+    """Bind, for each JSON merge in ``query``, a patch that removes the keys it replaces with an object."""
+    for key in set(_MERGE_RESET_BIND_RE.findall(query)):
+        value = params.get(key)
+        patch = json.loads(value) if isinstance(value, str) else value
+        nested = [k for k, v in patch.items() if isinstance(v, dict)] if isinstance(patch, dict) else []
+        params[f"{_MERGE_RESET_PREFIX}{key}"] = json.dumps(dict.fromkeys(nested))
+
+
 def _rewrite_coalesce_merge(m: re.Match) -> str:
     coalesce_expr = _COALESCE_INNER_CAST_RE.sub(r"TO_CLOB('\1')", m.group(1))
-    return f"JSON_MERGEPATCH({coalesce_expr}, {m.group(2)} RETURNING CLOB)"
+    return _json_merge_sql(coalesce_expr, m.group(2))
 
 
 def _rewrite_json_bool(m: re.Match) -> str:
@@ -681,16 +724,12 @@ def _rewrite_pg_to_oracle_cached(query: str, supports_for_update_row_limit: bool
     # VARCHAR2 and CLOB alike and returns VARCHAR2, so snippets stay plain strings.
     query = _LEFT_RE.sub(r"DBMS_LOB.SUBSTR(\1, \2, 1)", query)
 
-    # JSONB merge operator: col || :N::jsonb → JSON_MERGEPATCH(col, :N RETURNING CLOB)
+    # JSONB merge operator: col || :N::jsonb (see _json_merge_sql)
     # Must happen BEFORE cast strip so we can detect ::jsonb
-    # RETURNING CLOB is required: without it JSON_MERGEPATCH returns VARCHAR2(4000)
-    # with NULL ON ERROR, so a merged document over 4000 bytes silently becomes NULL
-    # (e.g. ORA-01407 when updating the NOT NULL banks.config column).
-    query = _JSONB_MERGE_RE.sub(r"JSON_MERGEPATCH(\1, \2 RETURNING CLOB)", query)
+    query = _JSONB_MERGE_RE.sub(lambda m: _json_merge_sql(m.group(1), m.group(2)), query)
 
     # JSONB merge with complex left-hand expression (e.g. COALESCE(...)):
-    #   COALESCE(col, '[]'::jsonb) || :N::jsonb
-    #   → JSON_MERGEPATCH(COALESCE(col, TO_CLOB('[]')), :N RETURNING CLOB)
+    #   COALESCE(col, '[]'::jsonb) || :N::jsonb, with TO_CLOB('[]') as the fallback
     query = _COALESCE_MERGE_RE.sub(_rewrite_coalesce_merge, query)
 
     # A JSON bind as a CASE branch: CASE WHEN ... THEN :N::jsonb ELSE col END → THEN TO_CLOB(:N).
@@ -995,6 +1034,21 @@ def _import_oracledb():
 # ---------------------------------------------------------------------------
 
 
+async def _read_returned_lob(val: Any) -> Any:
+    """CLOB-bound columns return a LOB handle whose read() may be async."""
+    if not hasattr(val, "read"):
+        return val
+    data = val.read()
+    return await data if inspect.isawaitable(data) else data
+
+
+def _fetched_scalar(cursor: Any, row: Any, column: int) -> Any:
+    # A BLOB is a file's bytes, never an id: a 16-byte file must not come back as a UUID.
+    if isinstance(row[column], bytes) and is_blob_column(cursor, column):
+        return row[column]
+    return coerce_oracle_scalar(row[column])
+
+
 class OracleConnection(DatabaseConnection):
     """DatabaseConnection wrapper around an oracledb async connection.
 
@@ -1066,9 +1120,7 @@ class OracleConnection(DatabaseConnection):
                 "active",
             }
             for i, col in enumerate(returning_cols):
-                clean = col.strip().lower()
-                if " as " in clean:
-                    clean = clean.split(" as ")[-1].strip()
+                clean = _returning_column_name(col)
                 # Use appropriate type for timestamp columns
                 if clean.endswith("_at") or clean in ("started_at", "ended_at", "last_updated", "last_refreshed_at"):
                     params[f"ret_{i}"] = cursor.var(oracledb.DB_TYPE_TIMESTAMP_TZ, arraysize=1)
@@ -1098,7 +1150,8 @@ class OracleConnection(DatabaseConnection):
         for key, val in params.items():
             if _needs_blob_bind(val):
                 lob = await self._conn.createlob(oracledb.DB_TYPE_BLOB)
-                await lob.write(bytes(val))
+                if val:
+                    await lob.write(bytes(val))
                 params[key] = lob
             elif _needs_clob_lob(val):
                 lob = await self._conn.createlob(oracledb.DB_TYPE_CLOB)
@@ -1125,19 +1178,42 @@ class OracleConnection(DatabaseConnection):
             | set(_EMBEDDING_ASSIGN_PARAM_RE.findall(sql))
             | set(_MERGE_SOURCE_EMBEDDING_RE.findall(sql))
         )
-        # INSERT INTO t (..., embedding, ...) VALUES (..., :N, ...) [, (...)]: pair each
-        # row group's column/value lists by position (one list per row on multi-row inserts).
+        return keys | OracleConnection._insert_bind_keys(sql, "embedding")
+
+    @staticmethod
+    def _insert_bind_keys(sql: str, target: str) -> set[str]:
+        """Names of the bind parameters an INSERT in masked ``sql`` writes to column ``target``.
+
+        INSERT INTO t (..., target, ...) VALUES (..., :N, ...) [, (...)]: pair each
+        row group's column/value lists by position (one list per row on multi-row inserts).
+        """
         insert = _INSERT_COLUMNS_VALUES_RE.search(sql)
-        if insert:
-            columns = [c.strip().strip('"').lower() for c in insert.group(1).split(",")]
-            for group in _top_level_paren_contents(insert.group(2)):
-                values = _split_respecting_parens(group)
-                for column, value in zip(columns, values, strict=False):
-                    if column == "embedding":
-                        m_val = _INSERT_EMBEDDING_VALUE_RE.fullmatch(value.strip())
-                        if m_val:
-                            keys.add(m_val.group(1))
-        return keys
+        if not insert:
+            return set()
+        columns = [c.strip().strip('"').lower() for c in insert.group(1).split(",")]
+        rows = [_split_respecting_parens(group) for group in _top_level_paren_contents(insert.group(2))]
+        written = [v.strip() for row in rows for c, v in zip(columns, row, strict=False) if c == target]
+        return {m.group(1) for m in map(_INSERT_VALUE_PARAM_RE.fullmatch, written) if m}
+
+    @staticmethod
+    @functools.lru_cache(maxsize=2048)
+    def _bank_id_bind_keys(query: str) -> frozenset[str]:
+        """Names of the bind parameters compared with, or written to, a ``bank_id`` column in ``query``."""
+        sql = OracleConnection._mask_sql_text_and_comments(query)
+        return frozenset(
+            {*_BANK_ID_PARAM_RE.findall(sql), *_MERGE_SOURCE_BANK_ID_RE.findall(sql)}
+            | OracleConnection._insert_bind_keys(sql, "bank_id")
+        )
+
+    @staticmethod
+    def _keep_bank_ids_as_text(query: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        """A bank may be named with a UUID, but ``bank_id`` is text everywhere: never bind it as RAW(16)."""
+        if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in args):
+            return args
+        keys = OracleConnection._bank_id_bind_keys(query)
+        return tuple(
+            OracleLiteralStr(a) if isinstance(a, str) and str(i) in keys else a for i, a in enumerate(args, start=1)
+        )
 
     @staticmethod
     def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
@@ -1372,18 +1448,16 @@ class OracleConnection(DatabaseConnection):
             if i == 0:
                 rows = [{} for _ in values]
 
-            # Clean alias: "LOWER(canonical_name) AS name_lower" → "name_lower"
-            clean_col = col.lower().split(" as ", 1)[-1].strip()
+            clean_col = _returning_column_name(col)
             for row, val in zip(rows, values, strict=True):
                 row[clean_col] = await self._convert_returning_value(clean_col, val)
         return rows
 
     @staticmethod
     async def _convert_returning_value(column: str, val: Any) -> Any:
-        # CLOB-bound columns return a LOB handle whose read() may be async.
-        if val is not None and not isinstance(val, (str, bytes, int, float)) and hasattr(val, "read"):
-            data = val.read()
-            val = await data if inspect.isawaitable(data) else data
+        val = await _read_returned_lob(val)
+        if val is not None and column in _BOOLEAN_COL_NAMES:
+            return _decode_boolean(val)
 
         # Convert hex strings back to UUID for RAW(16) columns.
         if isinstance(val, str) and len(val) == 32 and _is_uuid_column(column):
@@ -1439,7 +1513,10 @@ class OracleConnection(DatabaseConnection):
         ret_cols: tuple[str, ...] | list[str] | None,
     ) -> tuple[str, dict[str, Any]]:
         """Bind positional parameters, expand ANY lists, convert vectors, and stage temporary LOBs."""
+        args = self._keep_bank_ids_as_text(query, args)
         params = self._make_bind_params(cursor, args, ret_cols)
+        if params:
+            _add_merge_reset_binds(query, params)
         literal_list_keys = frozenset(
             str(i + 1)
             for i, arg in enumerate(args)
@@ -1522,12 +1599,13 @@ class OracleConnection(DatabaseConnection):
 
     def _prepare_batch_dicts(self, query: str, args: list[tuple[Any, ...]]) -> list[dict[str, Any]]:
         """Convert batch row tuples into named bind dicts with native VECTOR conversion."""
-        converted = _convert_args_list(args)
+        converted = _convert_args_list([self._keep_bank_ids_as_text(query, row) for row in args])
         vector_keys = self._vector_bind_keys(query)
         converted_dicts: list[dict[str, Any]] = []
         for row in converted:
             params = {str(i + 1): v for i, v in enumerate(row)}
             self._convert_vector_params(vector_keys, params)
+            _add_merge_reset_binds(query, params)
             converted_dicts.append(params)
         return converted_dicts
 
@@ -1828,7 +1906,7 @@ class OracleConnection(DatabaseConnection):
                     return coerce_oracle_scalar(vals[column] if column < len(vals) else None)
 
                 row = await cursor.fetchone()
-                return None if row is None else coerce_oracle_scalar(row[column])
+                return None if row is None else _fetched_scalar(cursor, row, column)
         finally:
             close_cursor_safely(self, cursor)
 
@@ -1959,6 +2037,7 @@ class OracleBackend(DatabaseBackend):
         logger.info(f"Oracle pool created (min={min_size}, max={max_size}, stmtcachesize={effective_stmt_cache})")
 
     async def shutdown(self) -> None:
+        await finish_oracle_post_load_stats(self)
         # Drop the reference before awaiting close() so is_ready flips False for
         # the whole teardown, not just after it completes (see PostgreSQLBackend).
         pool, self._pool = self._pool, None

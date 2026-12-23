@@ -106,7 +106,7 @@ class _SimulatedOracleCursor:
 
     def __init__(self, state: dict[str, Any]) -> None:
         self._state = state
-        self.description: list[tuple[str]] | None = None
+        self.description: list[tuple[str, ...]] | None = None
         self._rows: list[tuple[Any, ...]] = []
         self.arraysize = self.prefetchrows = 100
         self.rowcount = 0
@@ -323,7 +323,7 @@ class _OracleBankRestoreHandler:
         if "SELECT INTERNAL_ID FROM BANKS" in upper:
             _assert_varchar_uuid(params, "1", _UUID_BANK)
             assert self.stored_internal_id is not None
-            return [("INTERNAL_ID",)], [(self.stored_internal_id,)], 1
+            return [("INTERNAL_ID", "DB_TYPE_RAW")], [(self.stored_internal_id,)], 1
         if any(tok in upper for tok in ("WHERE BANK_ID = :1", "WHERE ALIAS = :1")):
             _assert_varchar_uuid(params, "1", _UUID_BANK)
             return [("1",)], [], 0
