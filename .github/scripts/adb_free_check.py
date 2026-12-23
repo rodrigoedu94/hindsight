@@ -80,6 +80,8 @@ def wait_ready():
 
 
 def check_features(cur):
+    # The database's own background tasks can hold a table for a moment (ORA-00054).
+    cur.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30")
     cur.execute("CREATE TABLE probe (id NUMBER PRIMARY KEY, body CLOB, v VECTOR(3, FLOAT32))")
     cur.execute(
         "CREATE TABLE probe_l (src NUMBER REFERENCES probe(id), dst NUMBER REFERENCES probe(id), PRIMARY KEY (src, dst))"

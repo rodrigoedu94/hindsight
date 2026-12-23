@@ -145,6 +145,8 @@ async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
     from hindsight_api.engine import maintenance
 
     engine, backend, _ = oracle_bank
+    # Its own sweep starts at a random moment, and each sweep skips the rows the other has locked.
+    await engine._maintenance_loop.stop()
     now = datetime.now(timezone.utc)
     own = {"long": 60, "forever": 0, "short": 2, "server": None}
     banks = {name: str(uuid.uuid4()) for name in own}
