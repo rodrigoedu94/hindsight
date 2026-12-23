@@ -1,0 +1,59 @@
+# Codex 2026-12-23 18:54 UTC. Synthetic diagnostic only, based on LIN-837 at a6f2f1a10.
+name: session-first-write
+on:
+  push:
+    branches: ['chore/LIN-837-session-first-write-01a29e4b']
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
+  STATE: ${{ github.workspace }}/../adb-free
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [cold, prime]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      - name: Pull image
+        run: |
+          (cd hindsight-api-slim && uv venv -q --python 3.12 "$STATE-venv" && uv pip install -q --torch-backend cpu --python "$STATE-venv" -e '.[oracle,local-ml,test]') &
+          docker pull -q "$IMAGE"
+          wait $!
+
+      - name: Start database
+        run: |
+          umask 077; mkdir -p "$STATE"
+          for name in ADMIN WALLET OWNER; do
+            value="Hs9$(openssl rand -hex 11)"; echo "::add-mask::$value"; echo "$value" > "$STATE/$name"
+          done
+          printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
+          docker run -d --name adb-free --cpus 4 --memory 8g --cap-add SYS_ADMIN --device /dev/fuse \
+            -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$IMAGE"
+
+      - name: Wait, check SQL features and migrate
+        run: '"$STATE-venv/bin/python" .github/scripts/adb_free_check.py'
+
+      - name: Measure first, subsequent and repeated appends
+        env:
+          TRIAL: ${{ matrix.trial }}
+          PYTHONPATH: ${{ github.workspace }}/hindsight-api-slim
+        run: |
+          uptime
+          nproc
+          "$STATE-venv/bin/python" .github/scripts/first_write.py
+
+      - name: Remove the disposable database
+        if: always()
+        run: docker rm -f adb-free
