@@ -1201,6 +1201,18 @@ def _is_oracledb_connection_error(e: Exception) -> bool:
     return isinstance(e, (oracledb.InterfaceError, oracledb.OperationalError))
 
 
+def _is_duplicate_mental_model(e: Exception) -> bool:
+    """Whether ``e`` is a unique violation on ``mental_models``, on either database."""
+    if isinstance(e, asyncpg.UniqueViolationError):
+        return getattr(e, "table_name", None) == "mental_models"
+    # Oracle names the constraint only in the message: ORA-00001: ... (SCHEMA.PK_MENTAL_MODELS) violated
+    return _is_oracledb_integrity_error(e) and "ORA-00001" in str(e) and ".PK_MENTAL_MODELS)" in str(e)
+
+
+class _PageNameTakenError(Exception):
+    """A page of that name is already in the folder."""
+
+
 def _is_oracledb_integrity_error(e: Exception) -> bool:
     """Check if an exception is an Oracle integrity constraint error."""
     try:
@@ -13493,11 +13505,13 @@ class MemoryEngine(MemoryEngineInterface):
                     bank_id,
                 )
 
-                # Reset consolidation timestamp (Postgres banks bookkeeping, for every store)
-                await conn.execute(
-                    f"UPDATE {fq_table('banks')} SET last_consolidated_at = NULL WHERE bank_id = $1",
-                    bank_id,
-                )
+                # Reset consolidation timestamp (Postgres banks bookkeeping, for every store).
+                # Oracle's banks table never had the column; stats read memory_units.consolidated_at.
+                if getattr(conn, "backend_type", None) != "oracle":
+                    await conn.execute(
+                        f"UPDATE {fq_table('banks')} SET last_consolidated_at = NULL WHERE bank_id = $1",
+                        bank_id,
+                    )
 
         # Drop any cached stats for this bank — clearing observations changed
         # the memory-unit/observation counts and the consolidation timestamps
@@ -19529,13 +19543,13 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             row = await self._write_in_bank(bank_id, request_context, _write)
-        except asyncpg.UniqueViolationError as exc:
+        except Exception as exc:
             # mental_models_pkey is the table's only unique constraint, so a violation naming
             # this table is the caller's id colliding with a model that already exists. Anything
             # else is a real failure and must not be reported as a duplicate model:
             # _ensure_bank_exists creates this bank's vector indexes in the same transaction,
             # and a cross-process CREATE INDEX race collides in pg_class, not here.
-            if getattr(exc, "table_name", None) != "mental_models":
+            if not _is_duplicate_mental_model(exc):
                 raise
             raise OperationValidationError(
                 f"Mental model '{mental_model_id}' already exists in bank '{bank_id}'",
@@ -22074,6 +22088,34 @@ class MemoryEngine(MemoryEngineInterface):
             bank_id,
         )
 
+    async def _kp_refuse_taken_page_name(
+        self, conn, bank_id: str, parent_id: str | None, name: str, *, node_id: str | None = None
+    ) -> None:
+        """Raise ``_PageNameTakenError`` if another page of the folder has ``name``, ignoring case.
+
+        PostgreSQL enforces this with uq_kp_folder_pagename. On Oracle ``name`` is a CLOB, which a
+        unique index cannot hold, so it is checked here; the caller must hold ``_kp_lock_bank``, or
+        two writers could both find the name free.
+        """
+        if getattr(conn, "backend_type", None) != "oracle":
+            return
+        params: list[Any] = [text_param(conn, bank_id), text_param(conn, name)]
+        in_folder = "parent_id IS NULL"
+        if parent_id is not None:
+            params.append(text_param(conn, parent_id))
+            in_folder = f"parent_id = ${len(params)}"
+        others = ""
+        if node_id is not None:
+            params.append(text_param(conn, node_id))
+            others = f" AND id <> ${len(params)}"
+        taken = await conn.fetchrow(
+            f"SELECT id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1 AND kind = 'page' "
+            f"AND {in_folder}{others} AND DBMS_LOB.COMPARE(LOWER(name), LOWER(TO_CLOB($2))) = 0",
+            *params,
+        )
+        if taken is not None:
+            raise _PageNameTakenError(name)
+
     async def create_page_folder(
         self,
         bank_id: str,
@@ -22176,6 +22218,7 @@ class MemoryEngine(MemoryEngineInterface):
             nonlocal mm_row, row
             await self._kp_lock_bank(conn, bank_id)
             await self._kp_assert_folder_parent(conn, bank_id, parent_id)
+            await self._kp_refuse_taken_page_name(conn, bank_id, parent_id, name)
             mm_row = await self._insert_pinned_mental_model(
                 conn,
                 mental_model_id=mental_model_id,
@@ -22205,6 +22248,8 @@ class MemoryEngine(MemoryEngineInterface):
 
         try:
             await self._write_in_bank(bank_id, request_context, _write)
+        except _PageNameTakenError:
+            return None
         except asyncpg.UniqueViolationError as exc:
             if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
                 raise
@@ -22916,8 +22961,11 @@ class MemoryEngine(MemoryEngineInterface):
                         # A patch that only renames or only edits page options changes no
                         # parent link and so takes no tree lock.
                         await self._kp_lock_bank(conn, bank_id)
+                    elif name is not None and getattr(conn, "backend_type", None) == "oracle":
+                        # Oracle checks a page's name in Python: see _kp_refuse_taken_page_name.
+                        await self._kp_lock_bank(conn, bank_id)
                     row = await conn.fetchrow(
-                        f"SELECT kind, name, mental_model_id FROM {fq_table('knowledge_pages')} "
+                        f"SELECT kind, name, parent_id, mental_model_id FROM {fq_table('knowledge_pages')} "
                         "WHERE bank_id = $1 AND id = $2",
                         bank_id,
                         node_id,
@@ -22959,6 +23007,12 @@ class MemoryEngine(MemoryEngineInterface):
                                     raise ValueError(f"Page tree for bank '{bank_id}' contains a parent cycle")
                                 seen.add(cursor)
                                 cursor = parents.get(cursor)
+
+                    if row["kind"] == "page" and (moving or name is not None):
+                        target_parent = new_parent if moving else row["parent_id"]
+                        await self._kp_refuse_taken_page_name(
+                            conn, bank_id, target_parent, target_name, node_id=node_id
+                        )
 
                     node_updates: list[str] = []
                     node_params: list[Any] = [bank_id, node_id]
@@ -23008,8 +23062,11 @@ class MemoryEngine(MemoryEngineInterface):
                         bank_id,
                         node_id,
                     )
-        except asyncpg.UniqueViolationError as exc:
-            if getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename":
+        except (asyncpg.UniqueViolationError, _PageNameTakenError) as exc:
+            if (
+                not isinstance(exc, _PageNameTakenError)
+                and getattr(exc, "constraint_name", None) != "uq_kp_folder_pagename"
+            ):
                 raise
             # The transaction rolled the whole patch back. A taken name is the
             # caller's conflict, answered with the same 409 a create into that
@@ -23466,7 +23523,7 @@ class MemoryEngine(MemoryEngineInterface):
         if detail == "config":
             return result
 
-        result["content"] = row["content"]
+        result["content"] = row["content"] or ""  # Oracle stores an empty CLOB as NULL
 
         if detail == "full":
             reflect_response = row.get("reflect_response")

@@ -226,6 +226,12 @@ def coerce_oracle_scalar(val: Any) -> Any:
     return ensure_utc_datetime(coerce_uuid_value(val))
 
 
+def is_blob_column(cursor: Any, column: int) -> bool:
+    """Whether a result column is a BLOB; the driver may describe one it fetches inline as LONG RAW."""
+    db_type = cursor.description[column][1]
+    return getattr(db_type, "name", None) in ("DB_TYPE_BLOB", "DB_TYPE_LONG_RAW")
+
+
 def coerce_uuid_value(val: Any) -> Any:
     """Convert 32-char hex strings or 16-byte RAW values to ``UUID`` when valid."""
     if isinstance(val, str) and len(val) == 32:

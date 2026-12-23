@@ -43,6 +43,11 @@ def _chunk_key(key: str, index: int) -> str:
     return f"{key}#chunk={index:06d}"
 
 
+def _row_bytes(row: Any) -> bytes:
+    """A row's file. ``data`` is NOT NULL, so None is Oracle's driver reading an empty BLOB."""
+    return bytes(row["data"] or b"")
+
+
 class PostgreSQLFileStorage(FileStorage):
     """
     PostgreSQL BYTEA-based file storage.
@@ -246,7 +251,7 @@ class PostgreSQLFileStorage(FileStorage):
         if not row:
             raise FileNotFoundError(f"File not found: {key}")
 
-        data = bytes(row["data"])
+        data = _row_bytes(row)
         if data.startswith(_CHUNKED_MANIFEST_SIGNATURE):
             return b"".join([chunk async for chunk in self.retrieve_stream(key)])
         return data
@@ -262,7 +267,7 @@ class PostgreSQLFileStorage(FileStorage):
                 f"SELECT storage_key, data FROM {fq_table('file_storage', self._schema)} WHERE storage_key = ANY($1)",
                 unique,
             )
-        found = {r["storage_key"]: bytes(r["data"]) for r in rows}
+        found = {r["storage_key"]: _row_bytes(r) for r in rows}
         missing = [k for k in unique if k not in found]
         if missing:
             raise FileNotFoundError(f"File not found: {missing[0]}")
@@ -297,7 +302,7 @@ class PostgreSQLFileStorage(FileStorage):
                 if data is None:
                     raise FileNotFoundError(f"Missing chunk {i} for {key}")
                 yield bytes(data)
-        elif stored.oracle:
+        elif stored.oracle and stored.length:
             async with acquire_with_retry(pool) as conn:
                 data = await conn.fetchval(f"SELECT data FROM {table} WHERE storage_key = $1", key)
             if data is None:

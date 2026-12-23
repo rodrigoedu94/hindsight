@@ -1,145 +1,6 @@
 {
-  "Defect: Oracle requires event_date, optional on PostgreSQL": [
-    "tests/test_async_batch_retain.py::test_degenerate_fact_preserves_later_chunk_provenance",
-    "tests/test_bank_stats_cache_invalidation.py::TestBankStatsCacheInvalidation::test_clear_observations_invalidates_stats_cache",
-    "tests/test_bank_stats_cache_invalidation.py::TestBankStatsCacheInvalidation::test_delete_memory_unit_invalidates_stats_cache",
-    "tests/test_mental_model_delta.py::TestDeltaRefreshPlumbing::test_delta_partial_skip_applies_the_rest_and_records_it",
-    "tests/test_mental_model_delta.py::TestDeltaRefreshPlumbing::test_delta_prompt_sends_only_new_facts_not_accumulated_history",
-    "tests/test_mental_model_delta.py::TestDeltaRefreshPlumbing::test_stored_content_is_the_render_of_the_stored_structure",
-    "tests/test_mental_model_delta_gate.py::test_the_store_lists_new_memories_in_the_page_scope",
-    "tests/test_mental_model_retractions.py::test_a_failed_rebuild_with_sources_in_scope_keeps_the_page",
-    "tests/test_mental_model_retractions.py::test_a_kept_page_keeps_what_it_cites",
-    "tests/test_mental_model_retractions.py::test_deleting_a_cited_fact_makes_the_page_stale",
-    "tests/test_mental_model_retractions.py::test_delta_refresh_removes_content_resting_on_a_retracted_fact",
-    "tests/test_mental_model_retractions.py::test_failed_new_facts_delta_fails_the_refresh_even_after_an_unsay_edit[all_ops_skipped]",
-    "tests/test_mental_model_retractions.py::test_failed_new_facts_delta_fails_the_refresh_even_after_an_unsay_edit[call_raises]",
-    "tests/test_mental_model_retractions.py::test_failed_unsay_keeps_the_citation_so_the_next_refresh_retries",
-    "tests/test_mental_model_retractions.py::test_full_mode_needs_no_unsay_pass",
-    "tests/test_mental_model_retractions.py::test_invalidating_a_cited_fact_makes_the_page_stale",
-    "tests/test_mental_model_retractions.py::test_live_memory_ids_does_not_cross_banks",
-    "tests/test_mental_model_retractions.py::test_live_memory_ids_reports_only_rows_that_exist",
-    "tests/test_mental_model_retractions.py::test_page_is_not_stale_while_its_grounding_is_intact",
-    "tests/test_mental_model_retractions.py::test_page_whose_source_was_reingested_is_rebuilt_without_stale_ids",
-    "tests/test_mental_model_retractions.py::test_page_whose_whole_source_is_gone_waits_for_pending_consolidation",
-    "tests/test_mental_model_retractions.py::test_sweep_defers_to_consolidation_when_facts_are_pending",
-    "tests/test_mental_model_retractions.py::test_sweep_leaves_manually_refreshed_pages_alone",
-    "tests/test_mental_model_retractions.py::test_sweep_schedules_on_a_bank_without_observations_despite_pending_facts",
-    "tests/test_mental_model_retractions.py::test_unsay_and_new_facts_both_land_in_one_refresh",
-    "tests/test_mental_model_retractions.py::test_unsay_call_uses_the_mental_model_refresh_temperature",
-    "tests/test_mental_model_retractions.py::test_unsay_drops_the_retracted_inline_citations_from_kept_text",
-    "tests/test_mental_model_retractions.py::test_unsay_runs_even_when_no_new_facts_arrived",
-    "tests/test_mental_model_retractions.py::test_unsay_runs_on_a_bank_without_observations_despite_pending_facts",
-    "tests/test_observation_invalidation.py::TestClearObservationsForMemory::test_clears_observations_and_resets_all_source_memories",
-    "tests/test_observation_invalidation.py::TestClearObservationsForMemory::test_http_clear_with_no_observations_resets_memory",
-    "tests/test_observation_invalidation.py::TestClearObservationsForMemory::test_multiple_observations_for_same_memory_all_cleared",
-    "tests/test_observation_invalidation.py::TestClearObservationsForMemory::test_no_observations_still_resets_memory",
-    "tests/test_observation_invalidation.py::TestClearObservationsForMemory::test_only_clears_observations_referencing_target_memory",
-    "tests/test_observation_invalidation.py::TestConsolidationSourceMemoryFiltering::test_create_observation_counts_each_live_source_once",
-    "tests/test_observation_invalidation.py::TestConsolidationSourceMemoryFiltering::test_create_observation_filters_deleted_source_memories",
-    "tests/test_observation_invalidation.py::TestConsolidationSourceMemoryFiltering::test_update_observation_skipped_when_all_new_sources_deleted",
-    "tests/test_observation_invalidation.py::TestDeleteBankByTypeObservationCleanup::test_clearing_experience_memories_removes_affected_observations",
-    "tests/test_observation_invalidation.py::TestDeleteBankByTypeObservationCleanup::test_clearing_unrelated_type_leaves_observations_intact",
-    "tests/test_observation_invalidation.py::TestDeleteDocumentObservationCleanup::test_deleting_document_removes_observations",
-    "tests/test_observation_invalidation.py::TestDeleteMemoryUnitObservationCleanup::test_deleting_non_source_memory_leaves_observations_intact",
-    "tests/test_observation_invalidation.py::TestDeleteMemoryUnitObservationCleanup::test_deleting_observation_type_memory_does_not_trigger_invalidation",
-    "tests/test_observation_invalidation.py::TestDeleteMemoryUnitObservationCleanup::test_deleting_sole_source_memory_removes_observation_no_remaining_reset",
-    "tests/test_observation_invalidation.py::TestDeleteMemoryUnitObservationCleanup::test_deleting_source_memory_removes_observation",
-    "tests/test_observation_invalidation.py::TestDeleteMemoryUnitObservationCleanup::test_deleting_source_memory_resets_remaining_source_consolidated_at",
-    "tests/test_observation_invalidation.py::TestDeltaChunkDeleteObservationCleanup::test_chunk_delete_keeps_observations_of_unchanged_chunks",
-    "tests/test_observation_invalidation.py::TestDeltaChunkDeleteObservationCleanup::test_chunk_delete_removes_observations_from_outgoing_memories",
-    "tests/test_observation_invalidation.py::TestDeltaChunkDeleteObservationCleanup::test_chunk_delete_sweeps_every_deleted_chunk",
-    "tests/test_observation_invalidation.py::TestDocumentUpsertObservationCleanup::test_upsert_document_removes_observations_from_outgoing_memories",
-    "tests/test_observation_invalidation.py::TestRetagDuringConsolidation::test_retag_while_llm_runs_discards_stale_write",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_empty_tags_clears_them",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_partial_tag_overlap_still_invalidates",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_patch_endpoint_accepts_empty_tags",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_reordered_tags_are_not_a_change",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_repatching_identical_tags_invalidates_nothing",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_tag_change_stamps_memory_units_updated_at",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_does_not_affect_unrelated_observations",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_invalidates_observations",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_propagates_to_memory_units",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_requeues_moved_memories_without_observations",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_resets_co_source_memories_from_other_documents",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_resets_consolidated_at_on_affected_units",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_returns_updated_document",
-    "tests/test_observation_invalidation.py::TestUpdateDocumentTagsObservationCleanup::test_update_tags_triggers_consolidation_when_observations_invalidated",
-    "tests/test_recall_min_score.py::TestDecisionReranker::test_boosts_apply_to_a_cross_encoder_but_not_a_decision_model",
-    "tests/test_recall_min_score.py::TestPostQueryFilters::test_none_is_no_op",
-    "tests/test_recall_min_score.py::TestPostQueryFilters::test_reranker_floor_filters",
-    "tests/test_recall_min_score.py::TestRankScoreReranker::test_no_reranker_score_is_published",
-    "tests/test_recall_min_score.py::TestRankScoreReranker::test_reranker_floor_is_rejected",
-    "tests/test_recall_min_score.py::TestRecallScores::test_results_ordered_by_descending_final",
-    "tests/test_recall_min_score.py::TestRetrievalLevelFilters::test_semantic_floor_above_one_returns_empty",
-    "tests/test_retain.py::test_retain_no_timestamp",
-    "tests/test_temporal_window_proximity.py::test_recall_for_a_day_does_not_penalise_spans_covering_it"
-  ],
-  "Defect: a 16-byte file is read back as a UUID": [
-    "tests/test_knowledge_banks.py::test_a_long_page_is_shown_capped_to_the_context_it_gets",
-    "tests/test_knowledge_banks.py::test_a_rate_limited_embedder_spends_retries_then_fails_the_batch",
-    "tests/test_knowledge_banks.py::test_a_reranker_without_images_judges_pages_by_their_text",
-    "tests/test_knowledge_banks.py::test_an_ingest_of_many_documents_costs_a_fixed_number_of_calls",
-    "tests/test_knowledge_banks.py::test_bad_writes_are_refused_or_reported_never_silently_dropped",
-    "tests/test_knowledge_banks.py::test_the_search_budget_sets_how_deep_it_ranks"
-  ],
-  "Defect: a flag read from RETURNING is the text 0 or 1": [
-    "tests/test_mental_models.py::TestDirectives::test_create_directive",
-    "tests/test_webhooks.py::TestWebhookHttpApi::test_http_update_webhook_enabled"
-  ],
-  "Defect: a scoped bank list includes knowledge banks": [
-    "tests/test_list_banks_ordered_page.py::test_a_scoped_list_leaves_out_a_knowledge_bank"
-  ],
-  "Defect: an empty file cannot be stored": [
-    "tests/test_streaming_file_storage.py::test_postgres_empty_file"
-  ],
-  "Defect: clear_observations uses a column Oracle lacks": [
-    "tests/test_memories_extension.py::test_engine_clear_observations_routes_through_store",
-    "tests/test_observation_history.py::TestObservationHistory::test_history_is_reclaimed_when_observations_are_cleared"
-  ],
-  "Defect: page names are not unique per folder on Oracle": [
-    "tests/test_pages.py::TestCreate::test_duplicate_page_rolls_back_mental_model",
-    "tests/test_pages.py::TestMoveRenameDelete::test_move_onto_a_taken_page_name_is_a_conflict",
-    "tests/test_pages.py::TestMoveRenameDelete::test_rename_onto_a_taken_page_name_is_a_conflict"
-  ],
-  "Not examined yet": [
-    "tests/test_async_batch_retain.py::test_submit_async_operation_leaves_claimable_row_when_submit_task_fails",
-    "tests/test_attachment_read_surfaces.py::test_every_surface_returns_the_filename_the_caller_gave",
-    "tests/test_attachment_read_surfaces.py::test_get_memory_returns_the_attachments_behind_the_fact",
-    "tests/test_attachment_read_surfaces.py::test_listing_memories_returns_the_attachments_behind_each_fact",
-    "tests/test_attachment_read_surfaces.py::test_recall_returns_them_on_chunks_and_on_memories",
-    "tests/test_consolidation.py::TestMentalModelRefreshAfterConsolidation::test_mental_model_with_trigger_is_refreshed_after_consolidation",
-    "tests/test_document_transfer.py::test_a_big_mental_model_history_moves_without_being_held_whole",
-    "tests/test_document_transfer.py::test_export_bank_contents",
-    "tests/test_graph_maintenance_deadlock.py::test_unordered_concurrent_enqueue_deadlocks",
-    "tests/test_graph_maintenance_deadlock.py::test_unordered_concurrent_sweep_and_upsert_deadlocks",
-    "tests/test_knowledge_banks.py::test_a_question_word_rare_enough_on_its_own_stays_next_to_a_much_rarer_name",
-    "tests/test_knowledge_banks.py::test_a_search_takes_one_connection_and_reads_its_pictures_at_once",
-    "tests/test_knowledge_banks.py::test_an_untitled_text_is_embedded_under_its_opening_and_its_best_documents_are_scored_whole",
-    "tests/test_knowledge_banks_mcp.py::test_an_mcp_search_can_ask_for_the_rerank",
-    "tests/test_malformed_input_4xx.py::test_nul_byte_in_query_and_path_is_400",
-    "tests/test_malformed_input_4xx.py::test_unstorable_text_is_400[a\\x00b]",
-    "tests/test_mental_model_delta.py::TestDeltaRefreshPlumbing::test_full_refresh_of_a_delta_model_regenerates_and_keeps_delta",
-    "tests/test_mental_model_duplicate_id_409.py::test_duplicate_mental_model_id_raises_conflict",
-    "tests/test_mental_model_refresh_after_clear.py::test_change_during_refresh_survives[# Team\\n\\nAlice leads platform. Bob joined.-clear]",
-    "tests/test_mental_model_refresh_after_clear.py::test_change_during_refresh_survives[-clear]",
-    "tests/test_mental_model_retractions.py::test_full_refresh_empties_a_page_whose_whole_source_is_gone",
-    "tests/test_mental_model_retractions.py::test_page_whose_whole_source_was_deleted_is_emptied",
-    "tests/test_mental_model_retractions.py::test_page_with_a_response_schema_whose_whole_source_was_deleted_is_emptied",
-    "tests/test_mental_models.py::TestClearMentalModel::test_clear_resets_content",
-    "tests/test_operation_progress.py::test_write_operation_progress_merges_without_clobbering",
-    "tests/test_pages.py::TestCreate::test_duplicate_mental_model_id_is_not_reported_as_duplicate_page",
-    "tests/test_reflections.py::TestMentalModelReflectOptions::test_update_trigger_reflect_options",
-    "tests/test_refresh_outcome_metadata.py::test_a_retry_that_succeeds_clears_the_earlier_failure_reason",
-    "tests/test_refresh_outcome_metadata.py::test_preserved_and_rewritten_differ_only_by_outcome",
-    "tests/test_sessions_search_and_index.py::test_a_long_turn_is_indexed_by_its_first_and_last_4kb",
-    "tests/test_sessions_search_and_index.py::test_a_rare_word_ranks_above_a_common_one",
-    "tests/test_sessions_search_and_index.py::test_native_search_ranks_the_newest_matches_only",
-    "tests/test_streaming_file_storage.py::test_postgres_plain_row_is_streamed_in_bounded_ranges",
-    "tests/test_transfer_import_connection_scope.py::test_bank_import_decodes_history_with_no_connection_held",
-    "tests/test_webhooks.py::TestFireEvent::test_fire_event_creates_delivery",
-    "tests/test_webhooks.py::TestFireEventWithConn::test_fire_event_with_conn_queues_delivery"
-  ],
   "PostgreSQL only: LLM request history": [
+    "tests/test_document_transfer.py::test_export_bank_contents",
     "tests/test_llm_trace.py::test_deleting_bank_deletes_its_request_history",
     "tests/test_llm_trace.py::test_deleting_document_deletes_its_request_history_when_enabled[False]",
     "tests/test_llm_trace.py::test_deleting_document_deletes_its_request_history_when_enabled[True]",
@@ -159,6 +20,7 @@
     "tests/test_llm_trace.py::test_stats_split_by_model_and_operation"
   ],
   "PostgreSQL only: SQL written in the test": [
+    "tests/test_async_batch_retain.py::test_submit_async_operation_leaves_claimable_row_when_submit_task_fails",
     "tests/test_bank_restore_race.py::test_a_second_restore_into_the_same_fresh_bank_is_refused[with-config]",
     "tests/test_bank_restore_race.py::test_a_second_restore_into_the_same_fresh_bank_is_refused[without-config]",
     "tests/test_bank_stats.py::test_default_reflect_freshness_is_the_exact_freshness",
@@ -277,7 +139,9 @@
     "tests/test_temporal_infinite_dates.py::test_infinite_bound_does_not_break_temporal_recall[open-end]",
     "tests/test_temporal_infinite_dates.py::test_infinite_bound_does_not_break_temporal_recall[open-start]",
     "tests/test_temporal_infinite_dates.py::test_migration_clears_placeholder_event_dates_only",
-    "tests/test_temporal_infinite_dates.py::test_reprocess_replays_a_stored_placeholder_date_as_undated"
+    "tests/test_temporal_infinite_dates.py::test_reprocess_replays_a_stored_placeholder_date_as_undated",
+    "tests/test_webhooks.py::TestFireEvent::test_fire_event_creates_delivery",
+    "tests/test_webhooks.py::TestFireEventWithConn::test_fire_event_with_conn_queues_delivery"
   ],
   "PostgreSQL only: drives an asyncpg connection": [
     "tests/test_batch_api.py::test_batch_api_crash_recovery",
@@ -286,6 +150,7 @@
     "tests/test_graph_maintenance_queue_race.py::test_requeue_does_not_wait_for_a_running_relink",
     "tests/test_hnsw_indexes_store_owned.py::test_the_bank_search_keeps_a_sql_banks_watermark_under_a_non_postgres_store",
     "tests/test_job_after_bank_delete.py::test_bound_job_cannot_create_its_bank_after_a_delete",
+    "tests/test_knowledge_banks.py::test_a_search_takes_one_connection_and_reads_its_pictures_at_once",
     "tests/test_observation_history_fk_race.py::test_append_history_for_missing_observation_is_skipped",
     "tests/test_webhooks.py::TestFireEventWithConn::test_fire_event_with_conn_rolls_back_on_transaction_abort"
   ],
@@ -318,9 +183,6 @@
     "tests/test_webhooks.py::TestWebhookSchemaIsolation::test_list_webhooks_reads_from_resolved_schema",
     "tests/test_webhooks.py::TestWebhookSchemaIsolation::test_update_webhook_targets_resolved_schema"
   ],
-  "PostgreSQL only: replaces a whole JSON value": [
-    "tests/test_bank_config_atomicity.py::test_concurrent_updates_cannot_persist_invalid_retain_chunking"
-  ],
   "PostgreSQL only: retention and maintenance routines": [
     "tests/test_failed_retain_attachments.py::test_the_daily_job_finds_the_bank_through_the_routine",
     "tests/test_maintenance_loop.py::TestRetentionSweepPacing::test_chunked_delete_drains_every_expired_row",
@@ -347,5 +209,35 @@
     "tests/test_sessions_metering_and_activity.py::test_retention_asks_a_store_that_keeps_turns_for_what_the_sql_would_delete",
     "tests/test_sessions_saving_and_retention.py::test_retention_removes_old_moments_and_saved_turns_never_an_unsaved_one",
     "tests/test_sessions_saving_and_retention.py::test_retention_removes_old_turns_of_a_session_that_does_not_save"
+  ],
+  "PostgreSQL only: expects an asyncpg error class": [
+    "tests/test_graph_maintenance_deadlock.py::test_unordered_concurrent_enqueue_deadlocks",
+    "tests/test_graph_maintenance_deadlock.py::test_unordered_concurrent_sweep_and_upsert_deadlocks",
+    "tests/test_pages.py::TestCreate::test_duplicate_mental_model_id_is_not_reported_as_duplicate_page"
+  ],
+  "PostgreSQL only: native text search ranking of sessions": [
+    "tests/test_sessions_search_and_index.py::test_a_long_turn_is_indexed_by_its_first_and_last_4kb",
+    "tests/test_sessions_search_and_index.py::test_a_rare_word_ranks_above_a_common_one",
+    "tests/test_sessions_search_and_index.py::test_native_search_ranks_the_newest_matches_only"
+  ],
+  "PostgreSQL only: cannot store a NUL character, Oracle can": [
+    "tests/test_malformed_input_4xx.py::test_nul_byte_in_query_and_path_is_400",
+    "tests/test_malformed_input_4xx.py::test_unstorable_text_is_400[a\\x00b]"
+  ],
+  "PostgreSQL only: reads a file in SQL ranges, Oracle returns a BLOB whole": [
+    "tests/test_streaming_file_storage.py::test_postgres_plain_row_is_streamed_in_bounded_ranges"
+  ],
+  "PostgreSQL only: a bank import commits in parts, on Oracle it is one transaction": [
+    "tests/test_transfer_import_connection_scope.py::test_bank_import_decodes_history_with_no_connection_held"
+  ],
+  "Difference: a null inside merged JSON becomes an absent key": [
+    "tests/test_refresh_outcome_metadata.py::test_a_retry_that_succeeds_clears_the_earlier_failure_reason",
+    "tests/test_refresh_outcome_metadata.py::test_preserved_and_rewritten_differ_only_by_outcome"
+  ],
+  "Difference: importing a 100 MB history peaks at 55 MB, over the 50 MB limit": [
+    "tests/test_document_transfer.py::test_a_big_mental_model_history_moves_without_being_held_whole"
+  ],
+  "Missing on Oracle: search does not add every passage of the best documents": [
+    "tests/test_knowledge_banks.py::test_an_untitled_text_is_embedded_under_its_opening_and_its_best_documents_are_scored_whole"
   ]
 }

@@ -5,6 +5,7 @@ without requiring a live database connection.
 """
 
 import asyncio
+import json
 import re
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -973,12 +974,38 @@ class TestOracleQueryRewriter:
         from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
 
         query, _, _ = _rewrite_pg_to_oracle("UPDATE banks SET config = config || $1::jsonb WHERE bank_id = $2")
-        assert "JSON_MERGEPATCH(config, :1 RETURNING CLOB)" in query
+        assert "JSON_MERGEPATCH(JSON_MERGEPATCH(config, :merge_reset_1 RETURNING CLOB), :1 RETURNING CLOB)" in query
 
         query, _, _ = _rewrite_pg_to_oracle(
             "UPDATE banks SET config = COALESCE(config, '{}'::jsonb) || $1::jsonb WHERE bank_id = $2"
         )
-        assert "JSON_MERGEPATCH(COALESCE(config, TO_CLOB('{}')), :1 RETURNING CLOB)" in query
+        assert (
+            "JSON_MERGEPATCH(JSON_MERGEPATCH(COALESCE(config, TO_CLOB('{}')), :merge_reset_1 RETURNING CLOB), "
+            ":1 RETURNING CLOB)"
+        ) in query
+
+    def test_jsonb_merge_first_removes_the_keys_it_replaces_with_an_object(self):
+        # JSON_MERGEPATCH merges into a nested object; PG's || replaces it whole.
+        from hindsight_api.engine.db.oracle import _add_merge_reset_binds, _rewrite_pg_to_oracle
+
+        query, _, _ = _rewrite_pg_to_oracle("UPDATE banks SET config = config || $1::jsonb WHERE bank_id = $2")
+        params = {"1": '{"strategies": {"s": {"b": 2}}, "size": 3, "tags": ["x"]}', "2": "bank"}
+        _add_merge_reset_binds(query, params)
+        assert json.loads(params["merge_reset_1"]) == {"strategies": None}
+
+        plain = {"1": "x"}
+        _add_merge_reset_binds("SELECT :1 FROM DUAL", plain)
+        assert plain == {"1": "x"}
+
+    def test_returning_values_match_what_asyncpg_gives(self):
+        from hindsight_api.engine.db.oracle import OracleConnection, _returning_column_name
+
+        assert _returning_column_name('"trigger"') == "trigger"
+        assert _returning_column_name("LOWER(canonical_name) AS name_lower") == "name_lower"
+        convert = OracleConnection._convert_returning_value
+        assert asyncio.run(convert("enabled", "0")) is False
+        assert asyncio.run(convert("is_active", "1")) is True
+        assert asyncio.run(convert("managed", None)) is None
 
     def test_jsonb_bind_in_a_case_branch_is_a_clob(self):
         # #7718: a CASE takes its type from the first branch; a bare text bind there refuses the
