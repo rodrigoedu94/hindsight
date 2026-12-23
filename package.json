@@ -1,0 +1,16 @@
+{
+  "name": "hindsight-agy-adapter",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "description": "Pluggable Hindsight Sessions and Thoughts adapter for Antigravity CLI (agy)",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install:hooks": "node src/cli.mjs install",
+    "uninstall:hooks": "node src/cli.mjs uninstall",
+    "status": "node src/cli.mjs status"
+  }
+}
