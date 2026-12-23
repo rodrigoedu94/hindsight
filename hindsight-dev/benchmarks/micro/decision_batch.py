@@ -4,7 +4,7 @@ Each theme is a page with memories that bear on it, near misses that share its w
 about other subjects. The same memories are asked in batches of growing size and in several
 question formats, so a verdict that changes is the batch's or the format's doing.
 
-It calls ``DecisionModel.ask`` directly: one batch is one request, whatever the engine would split.
+One batch is one request, never split: a batch the endpoint finds too long is reported as an error.
 Set ``HINDSIGHT_API_DECISION_MODEL_*`` and run::
 
     decision-batch-bench --sizes 8 16 32 --themes atlas --formats repeat compact --out run.json
@@ -26,8 +26,10 @@ from hindsight_api.engine.decision_model import (
     DecisionAnswer,
     DecisionModel,
     DecisionQuestion,
+    DecisionResponse,
     decision_engine,
 )
+from hindsight_api.engine.remote_retry import acall_with_retry
 from rich.console import Console
 from rich.table import Table
 
@@ -319,19 +321,28 @@ class Run:
         return f"{sum(p <= certainty for p in asked)}/{len(asked)}"
 
 
-async def measure(model: DecisionModel, name: str, format_name: str, size: int, order: int) -> Run:
-    theme = THEMES[name]
+async def _ask(model: DecisionModel, batch: Batch) -> DecisionResponse:
+    """One request with the client's retries. Not ``model.ask``, which halves a batch over the window."""
+    return await acall_with_retry(
+        lambda: model._ask_once(batch.state, batch.questions, None),
+        policy=model.retry_policy,
+        budget=model.retry_policy.new_budget(),
+        provider=f"decision_model:{model.provider}",
+    )
+
+
+async def measure(model: DecisionModel, run: Run) -> Run:
+    theme, size, order = THEMES[run.theme], run.size, run.order
     core = [*theme.relevant, *theme.near_misses]
     total = -(-len(core) // size) * size
     memories = core + random.Random(order).sample(FILLER, total - len(core))
     random.Random(order).shuffle(memories)
-    run = Run(name, format_name, size, order)
     for start in range(0, total, size):
         part = memories[start : start + size]
-        batch = FORMATS[format_name](theme, part)
+        batch = FORMATS[run.format](theme, part)
         started = time.perf_counter()
         try:
-            reply = await model.ask(batch.state, batch.questions, scope="decision_page_impact")
+            reply = await _ask(model, batch)
         except Exception as e:
             run.errors.append(str(e)[:200])
             continue
@@ -342,26 +353,23 @@ async def measure(model: DecisionModel, name: str, format_name: str, size: int, 
     return run
 
 
+def _row(run: Run) -> list[str]:
+    theme = THEMES[run.theme]
+    filler = [memory for memory in run.p_no if memory not in {*theme.relevant, *theme.near_misses}]
+    kept = [run.kept(*cell) for cell in product((theme.relevant, theme.near_misses, filler), CERTAINTIES)]
+    return [
+        run.theme, run.format, str(run.size), str(run.order), str(run.requests), str(run.input_tokens),
+        f"{run.input_tokens / max(1, len(run.p_no)):.0f}", f"{run.seconds / max(1, run.requests):.1f}",
+        str(len(run.errors)), *kept,
+    ]  # fmt: skip
+
+
 def report(runs: list[Run]) -> None:
-    table = Table(title="memories kept, by how sure a 'no' must be to drop one")
-    for column in ("theme", "format", "size", "order", "req", "tokens", "tok/q", "s/req", "err"):
-        table.add_column(column)
-    for group, certainty in product(("relevant", "near", "filler"), CERTAINTIES):
-        table.add_column(f"{group} {certainty:g}")
+    columns = ["theme", "format", "size", "order", "req", "tokens", "tok/q", "s/req", "err"]
+    columns += [f"{group} {certainty:g}" for group, certainty in product(("relevant", "near", "filler"), CERTAINTIES)]
+    table = Table(*columns, title="memories kept, by how sure a 'no' must be to drop one")
     for run in runs:
-        theme = THEMES[run.theme]
-        core = {*theme.relevant, *theme.near_misses}
-        table.add_row(
-            run.theme, run.format, str(run.size), str(run.order), str(run.requests), str(run.input_tokens),
-            f"{run.input_tokens / max(1, len(run.p_no)):.0f}", f"{run.seconds / max(1, run.requests):.1f}",
-            str(len(run.errors)),
-            *(
-                run.kept(group, certainty)
-                for group, certainty in product(
-                    (theme.relevant, theme.near_misses, [m for m in run.p_no if m not in core]), CERTAINTIES
-                )
-            ),
-        )  # fmt: skip
+        table.add_row(*_row(run))
     console.print(table)
     for error in sorted({error for run in runs for error in run.errors}):
         console.print(f"error: {error}", style="red")
@@ -372,7 +380,9 @@ async def _main(args: argparse.Namespace) -> None:
     if model is None:
         raise SystemExit("no decision model: set HINDSIGHT_API_DECISION_MODEL_PROVIDER, _MODEL, _BASE_URL and _API_KEY")
     try:
-        runs = [await measure(model, *cell) for cell in product(args.themes, args.formats, args.sizes, args.orders)]
+        runs = [
+            await measure(model, Run(*cell)) for cell in product(args.themes, args.formats, args.sizes, args.orders)
+        ]
     finally:
         await model._session.get().close()
     report(runs)
