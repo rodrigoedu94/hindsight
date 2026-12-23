@@ -22,15 +22,21 @@ jobs:
   adb-free:
     name: Autonomous container (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
           - suite: oracle
             arguments: ''
-          - suite: general
-            arguments: --general
+          - suite: general-1
+            arguments: --general --part 1/4
+          - suite: general-2
+            arguments: --general --part 2/4
+          - suite: general-3
+            arguments: --general --part 3/4
+          - suite: general-4
+            arguments: --general --part 4/4
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -59,7 +65,7 @@ jobs:
 
       - name: Oracle tests
         if: ${{ !cancelled() }}
-        timeout-minutes: 85
+        timeout-minutes: 45
         working-directory: hindsight-api-slim
         env:
           ADB_FREE_STATE: ${{ env.STATE }}

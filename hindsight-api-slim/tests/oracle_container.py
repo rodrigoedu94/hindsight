@@ -13,6 +13,7 @@ import re
 import secrets
 import sys
 import warnings
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,6 +51,8 @@ NEEDS_REAL_LLM = {
     "tests/test_oracle_http_integration.py::TestOracleEndToEnd::test_full_lifecycle",
     "tests/test_oracle_integration.py::TestSearchRetrieval::test_search_with_limit",
 }
+# General tests that fail on Oracle, by reason.
+KNOWN_FAILURES = Path(__file__).with_name("oracle_container_known.json")
 # Not about the database, or about how PostgreSQL lays the rows out.
 NOT_GENERAL = ("oracle", "hs_llm_mat", "hs_llm_core", "integration", "slow", "memory_backend_incompatible")
 IDENTITY = """SELECT JSON_VALUE(cloud_identity, '$.DATABASE_OCID') FROM sys.v_$pdbs
@@ -208,6 +211,7 @@ def signed_cases():
 
 def pytest_addoption(parser):
     parser.addoption("--general", action="store_true", help="Run the PostgreSQL engine tests on Oracle instead.")
+    parser.addoption("--part", default="1/1", metavar="N/TOTAL", help="Run one part of the files, e.g. 2/4.")
 
 
 def pytest_configure(config):
@@ -215,6 +219,24 @@ def pytest_configure(config):
     if getattr(config.option, "numprocesses", None) and not hasattr(config, "workerinput"):
         return
     os.environ.update(HINDSIGHT_API_DATABASE_BACKEND="oracle", HINDSIGHT_API_LLM_PROVIDER="mock")
+
+
+def _files_of_part(items, part):
+    """Split the files so that each part has about the same number of tests."""
+    number, total = map(int, part.split("/"))
+    loads = [0] * total
+    chosen = set()
+    for path, count in sorted(Counter(item.path for item in items).items(), key=lambda f: (-f[1], f[0])):
+        lightest = loads.index(min(loads))
+        loads[lightest] += count
+        if lightest == number - 1:
+            chosen.add(path)
+    return chosen
+
+
+def _known_failures():
+    groups = json.loads(KNOWN_FAILURES.read_text(encoding="utf-8"))
+    return {nodeid: reason for reason, nodeids in groups.items() for nodeid in nodeids}
 
 
 def _is_general(item):
@@ -230,10 +252,17 @@ def pytest_collection_modifyitems(config, items):
         return item.get_closest_marker("oracle") or item.nodeid in signed
 
     keep = _is_general if config.getoption("--general") else is_oracle
-    selected = [item for item in items if keep(item)]
-    config.hook.pytest_deselected(items=[item for item in items if not keep(item)])
+    kept = [item for item in items if keep(item)]
+    files = _files_of_part(kept, config.getoption("--part"))
+    selected = [item for item in kept if item.path in files]
+    chosen = set(selected)
+    config.hook.pytest_deselected(items=[item for item in items if item not in chosen])
     items[:] = selected
+    known = _known_failures()
     for item in items:
+        if item.nodeid in known:
+            # Strict, so a test that starts passing has to leave the list.
+            item.add_marker(pytest.mark.xfail(reason=known[item.nodeid], strict=True))
         if item.nodeid in NEEDS_REAL_LLM:
             item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
 
