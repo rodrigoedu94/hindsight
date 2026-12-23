@@ -397,7 +397,7 @@ def _batched_impact(answer: "DecisionAnswer | None") -> bool:
         return True
     probabilities = answer.probabilities
     choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
-    return choice != "no" or 1 - probabilities.get("no", 1.0) > _BATCH_DOUBT
+    return choice != "no" or 1 - probabilities.get("no", 0.0) > _BATCH_DOUBT
 
 
 _OPTION_KEY_OVERHEAD = 7  # JSON envelope overhead per choice option: '"c249": "' + comma/newline
@@ -843,8 +843,8 @@ class DecisionModel:
         """:meth:`could_change_page` for several memories, one question each over a page sent once.
 
         Asked together a model leans to "no" on borderline memories (#7261), so here a "no" counts
-        only when it is near certain: any doubt over ``_BATCH_DOUBT`` keeps the memory. A question
-        the reply leaves out keeps its memory too.
+        only when it is near certain: any doubt over ``_BATCH_DOUBT`` keeps the memory, and so does
+        a "no" with no probability or a question left unanswered.
         """
         prefix = f"Page topic: {topic}\n\nThe page as it reads now:\n"
         questions = {
@@ -860,10 +860,23 @@ class DecisionModel:
         )
 
         async def ask(question_budget: int) -> dict[str, DecisionAnswer]:
-            # The page keeps at least half the budget; ask_all splits questions that then do not fit.
+            # The page keeps at least half the budget; questions that then do not fit are split.
             budget = max(question_budget // 2, question_budget - overhead - 50)
             fitted = self._truncate(page, budget) if self._count(page) > budget else page
-            return await self.ask_all(f"{prefix}{fitted}", questions, scope="decision_page_impact")
+            state = f"{prefix}{fitted}"
+            answers: dict[str, DecisionAnswer] = {}
+            # Not ask_all: it sends the parts together, and the caller counts this as one request in
+            # flight, and it raises when one part fails, losing the answers the others gave.
+            for part in self._split(state, questions):
+                try:
+                    answers.update((await self.ask(state, part, scope="decision_page_impact")).answers)
+                except Exception as e:
+                    if not answers:
+                        raise
+                    logger.warning(
+                        f"Decision model: {len(part)} page-impact questions failed ({e!r}); kept their memories"
+                    )
+            return answers
 
         answers = await self._within_window(ask)
         return [_batched_impact(answers.get(key)) for key in questions]

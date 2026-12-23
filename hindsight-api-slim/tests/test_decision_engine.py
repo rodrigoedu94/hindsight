@@ -395,7 +395,8 @@ class TestPageImpactBatch:
         [
             ({"choice": "no", "probabilities": {"yes": 0.05, "no": 0.95}}, False),
             ({"choice": "no", "probabilities": {"yes": 0.2, "maybe": 0.1, "no": 0.7}}, True),
-            ({"choice": "no"}, False),
+            ({"choice": "no"}, True),
+            ({"choice": "no", "probabilities": {"yes": 0.02}}, True),
             ({"probabilities": {"yes": 0.6, "no": 0.4}}, True),
             ({"choice": "depends"}, True),
             ({}, True),
@@ -404,6 +405,49 @@ class TestPageImpactBatch:
     async def test_a_doubtful_no_keeps_the_memory(self, answer, kept):
         session = _PageImpactBatchSession({"m0": {"choice": "yes"}, "m1": answer})
         assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [True, kept]
+
+    @pytest.mark.asyncio
+    async def test_a_question_left_out_of_the_reply_keeps_its_memory(self):
+        session = _PageImpactBatchSession({"m0": {"choice": "no", "probabilities": {"no": 0.95}}})
+        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [False, True]
+
+    @pytest.mark.asyncio
+    async def test_a_split_batch_goes_out_one_request_at_a_time(self):
+        session = _PageImpactBatchSession({f"m{i}": {"choice": "yes"} for i in range(4)})
+        in_flight = peak = 0
+        answer = session._post
+
+        @asynccontextmanager
+        async def counted(url, headers=None, json: Any = None):
+            nonlocal in_flight, peak
+            in_flight += 1
+            peak = max(peak, in_flight)
+            await asyncio.sleep(0.01)
+            async with answer(url, headers=headers, json=json) as response:
+                yield response
+            in_flight -= 1
+
+        session._post = counted  # type: ignore[method-assign]
+        engine = _engine(session, max_questions=1)
+        assert await engine.could_change_page_batch("topic", "page", list("abcd")) == [True] * 4
+        assert len(session.posted) == 4 and peak == 1
+
+    @pytest.mark.asyncio
+    async def test_a_failed_part_keeps_its_memories_and_the_others_verdicts(self):
+        no = {"choice": "no", "probabilities": {"no": 0.99}}
+        session = _PageImpactBatchSession({"m0": no, "m1": no, "m2": no})
+        answer = session._post
+
+        @asynccontextmanager
+        async def refuse_m1(url, headers=None, json: Any = None):
+            if "m1" in json["questions"]:
+                raise UpstreamHTTPError(429, "busy", {}, url)
+            async with answer(url, headers=headers, json=json) as response:
+                yield response
+
+        session._post = refuse_m1  # type: ignore[method-assign]
+        engine = _engine(session, max_questions=1, retry_policy=_fast_retries())
+        assert await engine.could_change_page_batch("topic", "page", ["a", "b", "c"]) == [False, True, False]
 
     @pytest.mark.asyncio
     async def test_an_oversized_page_keeps_its_head_and_every_question(self):
