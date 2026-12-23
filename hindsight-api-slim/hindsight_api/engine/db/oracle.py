@@ -1034,7 +1034,7 @@ def _import_oracledb():
 
 async def _read_returned_lob(val: Any) -> Any:
     """CLOB-bound columns return a LOB handle whose read() may be async."""
-    if val is None or isinstance(val, (str, bytes, int, float)) or not hasattr(val, "read"):
+    if not hasattr(val, "read"):
         return val
     data = val.read()
     return await data if inspect.isawaitable(data) else data

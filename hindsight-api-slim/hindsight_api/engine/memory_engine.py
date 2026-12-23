@@ -1209,6 +1209,11 @@ def _is_duplicate_mental_model(e: Exception) -> bool:
     return _is_oracledb_integrity_error(e) and "ORA-00001" in str(e) and ".PK_MENTAL_MODELS)" in str(e)
 
 
+def _stored_text(value: str | None) -> str:
+    """A NOT NULL text column's value. Oracle stores an empty CLOB as NULL."""
+    return value or ""
+
+
 class _PageNameTakenError(Exception):
     """A page of that name is already in the folder. Named like PostgreSQL's index, so both are handled alike."""
 
@@ -22122,33 +22127,27 @@ class MemoryEngine(MemoryEngineInterface):
             seen.add(cursor)
             cursor = parents.get(cursor)
 
-    async def _kp_refuse_taken_page_name(
-        self, conn, bank_id: str, parent_id: str | None, name: str, *, node_id: str | None = None
-    ) -> None:
-        """Raise ``_PageNameTakenError`` if another page of the folder has ``name``, ignoring case.
+    async def _kp_refuse_taken_page_name(self, conn, bank_id: str, page_id: str) -> None:
+        """Raise ``_PageNameTakenError`` if another page of ``page_id``'s folder has its name, ignoring case.
 
         PostgreSQL enforces this with uq_kp_folder_pagename. On Oracle ``name`` is a CLOB, which a
-        unique index cannot hold, so it is checked here; the caller must hold ``_kp_lock_bank``, or
-        two writers could both find the name free.
+        unique index cannot hold, so it is checked here, after the write and in its transaction. The
+        caller must hold ``_kp_lock_bank``, or two writers could both find the name free. A folder's
+        name may repeat.
         """
         if getattr(conn, "backend_type", None) != "oracle":
             return
-        params: list[Any] = [text_param(conn, bank_id), text_param(conn, name)]
-        in_folder = "parent_id IS NULL"
-        if parent_id is not None:
-            params.append(text_param(conn, parent_id))
-            in_folder = f"parent_id = ${len(params)}"
-        others = ""
-        if node_id is not None:
-            params.append(text_param(conn, node_id))
-            others = f" AND id <> ${len(params)}"
         taken = await conn.fetchrow(
-            f"SELECT id FROM {fq_table('knowledge_pages')} WHERE bank_id = $1 AND kind = 'page' "
-            f"AND {in_folder}{others} AND DBMS_LOB.COMPARE(LOWER(name), LOWER(TO_CLOB($2))) = 0",
-            *params,
+            f"SELECT other.id FROM {fq_table('knowledge_pages')} page "
+            f"JOIN {fq_table('knowledge_pages')} other ON other.bank_id = page.bank_id AND other.id <> page.id "
+            "AND other.kind = page.kind AND COALESCE(other.parent_id, '-') = COALESCE(page.parent_id, '-') "
+            "AND DBMS_LOB.COMPARE(LOWER(other.name), LOWER(page.name)) = 0 "
+            "WHERE page.bank_id = $1 AND page.id = $2 AND page.kind = 'page'",
+            text_param(conn, bank_id),
+            text_param(conn, page_id),
         )
         if taken is not None:
-            raise _PageNameTakenError(name)
+            raise _PageNameTakenError(page_id)
 
     async def create_page_folder(
         self,
@@ -22231,7 +22230,6 @@ class MemoryEngine(MemoryEngineInterface):
         await self._require_page_nodes_in_tag_scope(bank_id, request_context, [parent_id])
         mental_model_id = mental_model_id or f"mm-{uuid.uuid4().hex}"
         embedding_vec = await self._mental_model_embedding_vector(bank_id, name, content)
-        embedding = str(embedding_vec) if embedding_vec else None
         effective_max_tokens = max_tokens if max_tokens is not None else self.PAGE_DEFAULT_MAX_TOKENS
         # Built-in default <- bank/tenant/global page_default_trigger <- request.
         bank_config = await self._config_resolver.get_bank_config(bank_id, request_context)
@@ -22252,7 +22250,6 @@ class MemoryEngine(MemoryEngineInterface):
             nonlocal mm_row, row
             await self._kp_lock_bank(conn, bank_id)
             await self._kp_assert_folder_parent(conn, bank_id, parent_id)
-            await self._kp_refuse_taken_page_name(conn, bank_id, parent_id, name)
             mm_row = await self._insert_pinned_mental_model(
                 conn,
                 mental_model_id=mental_model_id,
@@ -22260,7 +22257,7 @@ class MemoryEngine(MemoryEngineInterface):
                 name=name,
                 source_query=source_query,
                 content=content,
-                embedding=embedding,
+                embedding=str(embedding_vec) if embedding_vec else None,
                 tags=tags,
                 max_tokens=effective_max_tokens,
                 trigger=effective_trigger,
@@ -22279,6 +22276,7 @@ class MemoryEngine(MemoryEngineInterface):
                 mental_model_id,
                 managed,
             )
+            await self._kp_refuse_taken_page_name(conn, bank_id, page_id)
 
         try:
             await self._write_in_bank(bank_id, request_context, _write)
@@ -22984,7 +22982,6 @@ class MemoryEngine(MemoryEngineInterface):
         backend = await self._get_backend()
         # The name the node ends up with, for the conflict message below.
         target_name = name
-        renaming_or_moving = moving or name is not None
         try:
             async with acquire_with_retry(backend) as conn:
                 async with conn.transaction():
@@ -22997,7 +22994,7 @@ class MemoryEngine(MemoryEngineInterface):
                     elif name is not None:
                         await self._kp_lock_page_names(conn, bank_id)
                     row = await conn.fetchrow(
-                        f"SELECT kind, name, parent_id, mental_model_id FROM {fq_table('knowledge_pages')} "
+                        f"SELECT kind, name, mental_model_id FROM {fq_table('knowledge_pages')} "
                         "WHERE bank_id = $1 AND id = $2",
                         bank_id,
                         node_id,
@@ -23016,13 +23013,6 @@ class MemoryEngine(MemoryEngineInterface):
                         await self._kp_assert_folder_parent(conn, bank_id, new_parent)
                         await self._kp_refuse_cycle(conn, bank_id, node_id, new_parent)
 
-                    if renaming_or_moving:
-                        target_parent = new_parent if moving else row["parent_id"]
-                        if row["kind"] == "page":  # A folder's name may repeat.
-                            await self._kp_refuse_taken_page_name(
-                                conn, bank_id, target_parent, target_name, node_id=node_id
-                            )
-
                     node_updates: list[str] = []
                     node_params: list[Any] = [bank_id, node_id]
                     if name is not None:
@@ -23038,6 +23028,7 @@ class MemoryEngine(MemoryEngineInterface):
                             f"WHERE bank_id = $1 AND id = $2",
                             *node_params,
                         )
+                        await self._kp_refuse_taken_page_name(conn, bank_id, node_id)
 
                     if mental_model_id is not None and (name is not None or page_options):
                         # A page's searchable document is its backing mental model's name +
@@ -23529,7 +23520,7 @@ class MemoryEngine(MemoryEngineInterface):
         if detail == "config":
             return result
 
-        result["content"] = row["content"] or ""  # Oracle stores an empty CLOB as NULL
+        result["content"] = _stored_text(row["content"])
 
         if detail == "full":
             reflect_response = row.get("reflect_response")
