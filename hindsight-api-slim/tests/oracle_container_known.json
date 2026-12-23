@@ -107,10 +107,7 @@
     "tests/test_attachment_read_surfaces.py::test_get_memory_returns_the_attachments_behind_the_fact",
     "tests/test_attachment_read_surfaces.py::test_listing_memories_returns_the_attachments_behind_each_fact",
     "tests/test_attachment_read_surfaces.py::test_recall_returns_them_on_chunks_and_on_memories",
-    "tests/test_bank_restore_race.py::test_a_second_restore_into_the_same_fresh_bank_is_refused[without-config]",
     "tests/test_consolidation.py::TestMentalModelRefreshAfterConsolidation::test_mental_model_with_trigger_is_refreshed_after_consolidation",
-    "tests/test_delta_oversized_replacement.py::test_append_to_partially_written_document_saves_batch_by_batch",
-    "tests/test_delta_removed_chunks.py::test_unchanged_re_retain_still_takes_the_metadata_only_path",
     "tests/test_document_transfer.py::test_a_big_mental_model_history_moves_without_being_held_whole",
     "tests/test_document_transfer.py::test_export_bank_contents",
     "tests/test_graph_maintenance_deadlock.py::test_unordered_concurrent_enqueue_deadlocks",
@@ -134,7 +131,6 @@
     "tests/test_reflections.py::TestMentalModelReflectOptions::test_update_trigger_reflect_options",
     "tests/test_refresh_outcome_metadata.py::test_a_retry_that_succeeds_clears_the_earlier_failure_reason",
     "tests/test_refresh_outcome_metadata.py::test_preserved_and_rewritten_differ_only_by_outcome",
-    "tests/test_reprocess_resume_subbatches.py::test_resumed_reprocess_skips_committed_subbatches",
     "tests/test_sessions_search_and_index.py::test_a_long_turn_is_indexed_by_its_first_and_last_4kb",
     "tests/test_sessions_search_and_index.py::test_a_rare_word_ranks_above_a_common_one",
     "tests/test_sessions_search_and_index.py::test_native_search_ranks_the_newest_matches_only",
@@ -164,6 +160,7 @@
   ],
   "PostgreSQL only: SQL written in the test": [
     "tests/test_bank_restore_race.py::test_a_second_restore_into_the_same_fresh_bank_is_refused[with-config]",
+    "tests/test_bank_restore_race.py::test_a_second_restore_into_the_same_fresh_bank_is_refused[without-config]",
     "tests/test_bank_stats.py::test_default_reflect_freshness_is_the_exact_freshness",
     "tests/test_bank_stats.py::test_reflect_reads_the_stores_reflect_freshness",
     "tests/test_bank_stats.py::test_reflect_uses_freshness_not_bank_stats",
@@ -320,6 +317,9 @@
     "tests/test_webhooks.py::TestWebhookSchemaIsolation::test_list_deliveries_targets_resolved_schema",
     "tests/test_webhooks.py::TestWebhookSchemaIsolation::test_list_webhooks_reads_from_resolved_schema",
     "tests/test_webhooks.py::TestWebhookSchemaIsolation::test_update_webhook_targets_resolved_schema"
+  ],
+  "PostgreSQL only: replaces a whole JSON value": [
+    "tests/test_bank_config_atomicity.py::test_concurrent_updates_cannot_persist_invalid_retain_chunking"
   ],
   "PostgreSQL only: retention and maintenance routines": [
     "tests/test_failed_retain_attachments.py::test_the_daily_job_finds_the_bank_through_the_routine",

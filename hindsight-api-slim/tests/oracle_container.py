@@ -260,9 +260,12 @@ def pytest_collection_modifyitems(config, items):
     items[:] = selected
     known = _known_failures()
     for item in items:
-        if item.nodeid in known:
+        reason = known.get(item.nodeid, "")
+        if reason.startswith("PostgreSQL only"):
+            item.add_marker(pytest.mark.skip(reason=reason))
+        elif reason:
             # Strict, so a test that starts passing has to leave the list.
-            item.add_marker(pytest.mark.xfail(reason=known[item.nodeid], strict=True))
+            item.add_marker(pytest.mark.xfail(reason=reason, strict=True))
         if item.nodeid in NEEDS_REAL_LLM:
             item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
 
