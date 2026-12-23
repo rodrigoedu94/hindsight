@@ -86,3 +86,62 @@ jobs:
           df -h /; docker stats --no-stream; docker ps -a -s
           docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' adb-free
           docker logs --tail 40 adb-free
+
+  # The same code serves both databases: a test that passes on the base branch
+  # with PostgreSQL has to pass here too.
+  postgresql:
+    name: PostgreSQL (${{ matrix.code }}-${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [branch, base]
+        part: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.code == 'base' && github.event.repository.default_branch || '' }}
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      - name: Install
+        run: |
+          uv venv -q --python 3.12 "$STATE-venv"
+          uv pip install -q --torch-backend cpu --python "$STATE-venv" -e './hindsight-api-slim[oracle,local-ml,embedded-db,test]' pytest-split pytest-rerunfailures
+
+      # Tests that judge a real LLM fail in both, so a red test only counts when the base passes it.
+      - name: Tests
+        continue-on-error: true
+        timeout-minutes: 38
+        working-directory: hindsight-api-slim
+        env:
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          "$STATE-venv/bin/python" -m pytest tests -o log_cli=false -n 4 -q --tb=short --show-capture=no
+          -m "not hs_llm_mat and not hs_llm_core and not oracle and not integration and not slow"
+          --splits 4 --group ${{ matrix.part }} --junitxml=${{ runner.temp }}/junit.xml
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: postgresql-${{ matrix.code }}-${{ matrix.part }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: error
+
+  postgresql-unchanged:
+    name: PostgreSQL unchanged
+    needs: postgresql
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: postgresql-*
+          path: results
+      - run: python3 .github/scripts/compare_junit.py results 4
