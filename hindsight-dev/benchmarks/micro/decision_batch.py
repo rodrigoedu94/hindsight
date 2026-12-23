@@ -296,11 +296,13 @@ FORMATS: dict[str, Callable[[Theme, list[str]], Batch]] = {
 
 def _p_no(answer: DecisionAnswer | None) -> float:
     """How sure the answer is that the memory can be dropped; no answer is no reason to drop."""
-    if answer is not None and answer.noul is not None:
-        return 1 - answer.noul if answer.noul < 0.5 else 0.0
-    if answer is None or answer.choice != "no":
+    if answer is None:
         return 0.0
-    return answer.probabilities.get("no", 0.0)
+    if answer.noul is not None:
+        return 1 - answer.noul if answer.noul < 0.5 else 0.0
+    probabilities = answer.probabilities
+    choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
+    return probabilities.get("no", 0.0) if choice == "no" else 0.0
 
 
 @dataclass
