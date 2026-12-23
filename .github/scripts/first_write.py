@@ -1,4 +1,4 @@
-"""Time synthetic session writes on a disposable schema. Codex 2026-12-23 18:51 UTC. Updated 18:57 UTC."""
+"""Time synthetic session writes on a disposable schema. Codex 2026-12-23 18:51 UTC. Updated 19:02 UTC."""
 
 import asyncio
 import logging
@@ -35,18 +35,19 @@ def sql_tag(statement):
 
 class Timings:
     def __init__(self):
-        self.active = False
+        self.active = None
         self.ms = Counter()
         self.calls = Counter()
 
     @contextmanager
     def stage(self, name):
         start = CLOCK()
+        ms, calls = self.ms, self.calls
         try:
             yield
         finally:
-            self.ms[name] += (CLOCK() - start) * 1000
-            self.calls[name] += 1
+            ms[name] += (CLOCK() - start) * 1000
+            calls[name] += 1
 
     def wrap(self, patch, target, name, label=None):
         method = getattr(target, name)
@@ -58,6 +59,8 @@ class Timings:
             key = label or name
             if key == "sql":
                 key = sql_tag(args[1] if len(args) > 1 else kwargs.get("statement"))
+            if self.active is not asyncio.current_task():
+                key = "concurrent_" + key
             with self.stage(key):
                 return await method(*args, **kwargs)
 
@@ -66,8 +69,8 @@ class Timings:
     def report(self, case):
         for label, value in self.ms.items():
             emit(case, label, self.calls[label], round(value, 3))
-        self.ms.clear()
-        self.calls.clear()
+        self.ms = Counter()
+        self.calls = Counter()
 
 
 def instrument(patch, meter, engine):
@@ -163,18 +166,19 @@ async def exercise(engine, rc, cur, mode):
 
     async def append(label, sid, request):
         cpu = time.process_time()
-        meter.active = True
+        meter.active = asyncio.current_task()
         try:
             with meter.stage("wall"):
                 await engine.sessions.append(BANK, sid, request, request_context=rc)
         finally:
-            meter.active = False
+            meter.active = None
         emit(label, "cpu", 1, round((time.process_time() - cpu) * 1000, 3))
         meter.report(label)
 
     segments(cur, "before")
     if mode != "cold":
-        reserve(cur, mode)
+        # The observer connection is dedicated. Do not block the engine's event loop.
+        await asyncio.to_thread(reserve, cur, mode)
         segments(cur, "reserved")
     first, second = batch(1), batch(2)
     first_ids = {m.id for m in first.messages}
