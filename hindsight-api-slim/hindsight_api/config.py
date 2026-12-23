@@ -1320,6 +1320,7 @@ ENV_REFLECT_USE_DECISION_MODEL = "HINDSIGHT_API_REFLECT_USE_DECISION_MODEL"
 ENV_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL = "HINDSIGHT_API_MENTAL_MODEL_REFRESH_USE_DECISION_MODEL"
 ENV_MENTAL_MODEL_DELTA_USE_DECISION_MODEL = "HINDSIGHT_API_MENTAL_MODEL_DELTA_USE_DECISION_MODEL"
 ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES = "HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES"
+ENV_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE = "HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE"
 ENV_REFLECT_MAX_CONTEXT_TOKENS = "HINDSIGHT_API_REFLECT_MAX_CONTEXT_TOKENS"
 ENV_REFLECT_WALL_TIMEOUT = "HINDSIGHT_API_REFLECT_WALL_TIMEOUT"
 ENV_REFLECT_MISSION = "HINDSIGHT_API_REFLECT_MISSION"
@@ -2582,6 +2583,8 @@ DEFAULT_MENTAL_MODEL_DELTA_USE_DECISION_MODEL = True
 # Above this many new memories a delta refresh searches instead of asking about each: every
 # question is one decision-model request carrying the whole page.
 DEFAULT_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES = 200
+# How many of those memories one request asks about. 1 sends the page once per memory.
+DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE = 1
 DEFAULT_REFLECT_MAX_CONTEXT_TOKENS = 100_000  # Max accumulated context tokens before forcing final prompt
 DEFAULT_REFLECT_WALL_TIMEOUT = 300  # Wall-clock timeout in seconds for the entire reflect operation (5 minutes)
 DEFAULT_REFLECT_SOURCE_FACTS_MAX_TOKENS = -1  # Token budget for source facts in search_observations (-1 = disabled)
@@ -4598,6 +4601,7 @@ class HindsightConfig:
     mental_model_refresh_use_decision_model: bool
     mental_model_delta_use_decision_model: bool
     mental_model_delta_gate_max_memories: int
+    mental_model_delta_gate_batch_size: int
     reflect_max_context_tokens: int
     reflect_wall_timeout: int
     reflect_max_completion_tokens: int | None
@@ -6756,6 +6760,11 @@ class HindsightConfig:
                 ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES,
                 os.getenv(ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES),
                 DEFAULT_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES,
+            ),
+            mental_model_delta_gate_batch_size=_parse_positive_int(
+                ENV_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE,
+                os.getenv(ENV_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE),
+                DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE,
             ),
             reflect_max_context_tokens=int(
                 os.getenv(ENV_REFLECT_MAX_CONTEXT_TOKENS) or DEFAULT_REFLECT_MAX_CONTEXT_TOKENS

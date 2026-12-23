@@ -202,6 +202,69 @@ async def test_a_refresh_bounds_its_questions_in_flight(memory, request_context,
     assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 1}
 
 
+@pytest.fixture
+def batched(gated, monkeypatch):
+    """The gate with both memories in one request."""
+    monkeypatch.setattr(get_config()._config, "mental_model_delta_gate_batch_size", 2)
+    gated.model.could_change_page_batch = AsyncMock(
+        side_effect=lambda topic, page, texts: ["prefers" in text for text in texts]
+    )
+    return gated
+
+
+async def test_a_batch_asks_about_its_memories_in_one_request(memory, request_context, batched):
+    page = await _page_with_new_memories(memory, request_context)
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+
+    assert batched.model.could_change_page_batch.await_count == 1
+    batched.model.could_change_page.assert_not_awaited()
+    prompt = str(batched.llm[0])
+    assert RELEVANT in prompt and UNRELATED not in prompt
+    assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 1}
+
+
+async def test_a_batch_failing_after_another_request_answered_keeps_all_its_memories(memory, request_context, batched):
+    page = await _page_with_new_memories(memory, request_context)
+    async with memory._pool.acquire() as conn:
+        # Newest, so it is the odd one out of a batch of two: asked alone, it answers first.
+        await conn.execute(
+            "INSERT INTO memory_units (id, bank_id, text, fact_type, tags, created_at, updated_at) "
+            "VALUES ($1, $2, 'A third fact.', 'world', ARRAY[]::varchar[], NOW() - INTERVAL '1 minute', "
+            "NOW() - INTERVAL '1 minute')",
+            uuid.uuid4(),
+            page.bank_id,
+        )
+
+    async def fail_late(topic, page, texts):
+        await asyncio.sleep(0.05)
+        raise RuntimeError("429 after retries")
+
+    batched.model.could_change_page_batch.side_effect = fail_late
+    refreshed = await memory.refresh_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+
+    assert batched.reflect == []
+    prompt = str(batched.llm[0])
+    assert RELEVANT in prompt and UNRELATED in prompt and "A third fact." not in prompt
+    assert refreshed["reflect_response"]["delta_gate"] == {"memories": 3, "kept": 2}
+
+
+async def test_the_only_batch_failing_falls_back_to_reflect(memory, request_context, batched):
+    batched.model.could_change_page_batch.side_effect = RuntimeError("down")
+    page = await _page_with_new_memories(memory, request_context)
+
+    refreshed = await memory.refresh_mental_model(
+        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
+    )
+
+    assert len(batched.reflect) == 1
+    assert "delta_gate" not in refreshed["reflect_response"]
+
+
 @pytest.mark.parametrize("switch", ["mental_model_refresh_use_decision_model", "reflect_use_decision_model"])
 async def test_other_decision_switches_leave_the_gate_on(memory, request_context, gated, switch):
     """Each decision-model path has its own opt-out: turning off reflect's leaves the gate on."""
@@ -337,9 +400,16 @@ async def test_the_store_lists_new_memories_in_the_page_scope(memory: MemoryEngi
 
 
 @pytest.mark.parametrize("raw", ["0", "-1", "lots"])
-def test_gate_cap_must_be_a_positive_integer(monkeypatch, raw):
-    from hindsight_api.config import ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES, HindsightConfig
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES",
+        "HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE",
+    ],
+)
+def test_gate_limits_must_be_positive_integers(monkeypatch, setting, raw):
+    from hindsight_api.config import HindsightConfig
 
-    monkeypatch.setenv(ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES, raw)
-    with pytest.raises(ValueError, match=ENV_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES):
+    monkeypatch.setenv(setting, raw)
+    with pytest.raises(ValueError, match=setting):
         HindsightConfig.from_env()

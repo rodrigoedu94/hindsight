@@ -360,6 +360,61 @@ class TestPageImpact:
         assert count_tokens(body["state"]) <= DecisionModel.MAX_QUESTION_TOKENS
 
 
+class _PageImpactBatchSession(_FakeSession):
+    """Answers each batched question by its key; one with no answer is left out of the reply."""
+
+    def __init__(self, answers: dict[str, dict]):
+        super().__init__({})
+        self.answers = answers
+
+    @asynccontextmanager
+    async def _post(self, url, headers=None, json: Any = None):
+        self.posted.append(json)
+        yield _FakeResponse({"answers": {key: self.answers[key] for key in json["questions"] if key in self.answers}})
+
+
+class TestPageImpactBatch:
+    """Several memories over one page: one request, and only a near-certain "no" drops."""
+
+    @pytest.mark.asyncio
+    async def test_the_page_is_sent_once_with_a_question_per_memory(self):
+        session = _PageImpactBatchSession(
+            {"m0": {"choice": "yes"}, "m1": {"choice": "no", "probabilities": {"no": 0.98}}}
+        )
+        verdicts = await _engine(session).could_change_page_batch("Who is on call?", "PAGE", ["Dana left.", "Tea."])
+
+        assert verdicts == [True, False]
+        [body] = session.posted
+        assert body["state"].count("PAGE") == 1 and "Dana left." not in body["state"]
+        assert "Dana left." in body["questions"]["m0"]["instructions"]
+        assert "Tea." in body["questions"]["m1"]["instructions"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "kept"),
+        [
+            ({"choice": "no", "probabilities": {"yes": 0.05, "no": 0.95}}, False),
+            ({"choice": "no", "probabilities": {"yes": 0.2, "maybe": 0.1, "no": 0.7}}, True),
+            ({"choice": "no"}, False),
+            ({"probabilities": {"yes": 0.6, "no": 0.4}}, True),
+            ({"choice": "depends"}, True),
+            ({}, True),
+        ],
+    )
+    async def test_a_doubtful_no_keeps_the_memory(self, answer, kept):
+        session = _PageImpactBatchSession({"m0": {"choice": "yes"}, "m1": answer})
+        assert await _engine(session).could_change_page_batch("topic", "page", ["a", "b"]) == [True, kept]
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_page_keeps_its_head_and_every_question(self):
+        page = "HEAD " + "filler " * 40_000 + "TAIL"
+        session = _PageImpactBatchSession({f"m{i}": {"choice": "yes"} for i in range(3)})
+        assert await _engine(session).could_change_page_batch("topic", page, ["a", "b", "c"]) == [True] * 3
+        asked = [key for body in session.posted for key in body["questions"]]
+        assert sorted(asked) == ["m0", "m1", "m2"]
+        assert all("HEAD" in body["state"] and "TAIL" not in body["state"] for body in session.posted)
+
+
 class _OpenAISession(_FakeSession):
     """Answers in the Decisions API's shape: a list of named answers."""
 

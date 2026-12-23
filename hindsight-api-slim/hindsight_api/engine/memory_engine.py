@@ -2323,8 +2323,9 @@ class PageTagFilter:
 #: (HINDSIGHT_API_DECISION_MODEL_MAX_CONCURRENT) is per process and shared with recall and
 #: consolidation; without this a 200-memory refresh fills it alone, and on a rate-limited
 #: endpoint half its requests came back 429 (#6103).
-# ponytail: one question per memory, not batched: asked in one request the model blurs the
-# memories together and drops on-topic ones (1-13 of 20 kept, against 20 of 20 alone).
+# One question per request by default: asked in one request some models blur the memories
+# together and drop on-topic ones (Jev kept 1-13 of 20, against 20 of 20 alone). Others do not
+# (gemini-decision-2), so HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE raises it.
 _DELTA_GATE_MAX_CONCURRENT = 8
 
 
@@ -19655,11 +19656,12 @@ class MemoryEngine(MemoryEngineInterface):
         one read away: the scope and window are the ones the watermark is taken over. The
         decision model is asked, per memory, whether it could change the page, and only
         those reach the delta LLM call. None of them means no LLM call at all.
+        HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE memories share a request.
 
         None when the gate does not apply (the bank opted out, no decision model, a store
         that cannot list, more memories than HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES)
         or a question failed before any answered: the refresh then runs reflect as it always
-        has. A question failing after that keeps its memory.
+        has. A request failing after that keeps its memories.
 
         Sibling pages are not offered, as reflect would: a sibling changes only when its
         own memories do, and the memories in this page's scope are already here.
@@ -19693,11 +19695,14 @@ class MemoryEngine(MemoryEngineInterface):
         answered = False
         failed = 0
 
-        async def ask(text: str) -> bool:
+        async def ask(texts: list[str]) -> list[bool]:
             nonlocal answered, failed
             async with slots:
                 try:
-                    verdict = await decision_model.could_change_page(source_query, current_content, text)
+                    if len(texts) == 1:
+                        answers = [await decision_model.could_change_page(source_query, current_content, texts[0])]
+                    else:
+                        answers = await decision_model.could_change_page_batch(source_query, current_content, texts)
                 except Exception:
                     # Nothing answered yet reads as the model being down: cancel the rest
                     # and search. Once it has answered, a question that ran out of retries
@@ -19705,17 +19710,22 @@ class MemoryEngine(MemoryEngineInterface):
                     # verdicts are kept.
                     if not answered:
                         raise
-                    failed += 1
-                    return True
+                    failed += len(texts)
+                    return [True] * len(texts)
             answered = True
-            return verdict
+            return answers
 
+        texts = [m.text for m in memories]
+        batch_size = get_config().mental_model_delta_gate_batch_size
         try:
             # ponytail: these calls are not added to the refresh's usage or llm_calls, like
             # every other decision-model call; count them there if their cost needs watching.
             async with asyncio.TaskGroup() as group:
-                questions = [group.create_task(ask(m.text)) for m in memories]
-            verdicts = [q.result() for q in questions]
+                requests = [
+                    group.create_task(ask(texts[start : start + batch_size]))
+                    for start in range(0, len(texts), batch_size)
+                ]
+            verdicts = [verdict for request in requests for verdict in request.result()]
         except Exception as exc:
             cause = exc.exceptions[0] if isinstance(exc, ExceptionGroup) else exc
             logger.warning(f"[MENTAL_MODELS] Delta gate failed ({cause!r}); searching instead")

@@ -387,6 +387,19 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
     "no": "No, a different subject altogether: nothing this page covers or relies on",
 }
 
+# How much probability a batched "no" may leave to the other options and still drop the memory.
+_BATCH_DOUBT = 0.1
+
+
+def _batched_impact(answer: "DecisionAnswer | None") -> bool:
+    """Whether a batched page-impact answer keeps its memory: anything but a near-certain "no"."""
+    if answer is None:
+        return True
+    probabilities = answer.probabilities
+    choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
+    return choice != "no" or 1 - probabilities.get("no", 1.0) > _BATCH_DOUBT
+
+
 _OPTION_KEY_OVERHEAD = 7  # JSON envelope overhead per choice option: '"c249": "' + comma/newline
 _LISTING_ITEM_OVERHEAD = 10  # Formatting overhead per item in cut listing: "[1] ...\n\n"
 _T = TypeVar("_T")
@@ -825,6 +838,35 @@ class DecisionModel:
         probabilities = answer.probabilities
         choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
         return choice != "no"
+
+    async def could_change_page_batch(self, topic: str, page: str, memories: Sequence[str]) -> list[bool]:
+        """:meth:`could_change_page` for several memories, one question each over a page sent once.
+
+        Asked together a model leans to "no" on borderline memories (#7261), so here a "no" counts
+        only when it is near certain: any doubt over ``_BATCH_DOUBT`` keeps the memory. A question
+        the reply leaves out keeps its memory too.
+        """
+        prefix = f"Page topic: {topic}\n\nThe page as it reads now:\n"
+        questions = {
+            f"m{position}": DecisionQuestion(
+                type="choice",
+                instructions=f"New memory: {memory}\n\n{_PAGE_IMPACT_INSTRUCTIONS}",
+                criteria=_PAGE_IMPACT_OPTIONS,
+            )
+            for position, memory in enumerate(memories)
+        }
+        overhead = self._count(prefix) + sum(
+            self._count(json.dumps(question.system_one(), ensure_ascii=False)) for question in questions.values()
+        )
+
+        async def ask(question_budget: int) -> dict[str, DecisionAnswer]:
+            # The page keeps at least half the budget; ask_all splits questions that then do not fit.
+            budget = max(question_budget // 2, question_budget - overhead - 50)
+            fitted = self._truncate(page, budget) if self._count(page) > budget else page
+            return await self.ask_all(f"{prefix}{fitted}", questions, scope="decision_page_impact")
+
+        answers = await self._within_window(ask)
+        return [_batched_impact(answers.get(key)) for key in questions]
 
     async def _ask_one(
         self,
