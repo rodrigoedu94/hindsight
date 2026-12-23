@@ -5,7 +5,8 @@
  * transcript). A hook in two halves, so the agent never waits on memory:
  *
  *  - the hook itself (milliseconds): hand over a note an earlier sync left, as `additionalContext`
- *    next to this tool result, then start this step's sync in a detached background process;
+ *    next to this tool result, then start this step's sync. Codex on Windows polls inline with a
+ *    short deadline to avoid one detached process per tool call;
  *  - the background process (`--work`): send the transcript's new lines to the session and stash
  *    the notes it returns (the live session itself runs in Hindsight); the next tool call (or prompt, or
  *    Stop) hands them over. A server without sessions has no live session: the hook stays silent.
@@ -31,6 +32,9 @@ import { SESSION_HARNESSES } from "./session-events";
 import { sessionOptions, sessionsUnsupported, syncSession, type SyncResult } from "./session-sync";
 import { commandHeaders } from "./header-command";
 
+const windowsCodex = (harness: string): boolean =>
+  harness === "codex" && process.platform === "win32";
+
 const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
 
 /** Where a session's sync state lives (the Stop hook reads it too). */
@@ -52,6 +56,8 @@ interface LiveEvent {
   turn_end?: boolean;
   /** Retry a failed sync until this time (ms since epoch): a Stop whose sync failed hands it over. */
   retry_until?: number;
+  /** Absolute budget for the inline Windows hook, including prior batches. */
+  deadline?: number;
 }
 
 /** How long a failed sync waits before it tries again, while it may retry. */
@@ -61,6 +67,9 @@ const RETRY_EVERY_MS = 15_000;
  *  too, so the heads-up check starts while the agent reads its first files, not at its first tool
  *  call. */
 export function startSync(harness: string, ev: LiveEvent): void {
+  // UserPromptSubmit still delivers pending notes. The first tool call or Stop reads
+  // the recorded prompt instead of launching a separate worker with a synthetic ID.
+  if (windowsCodex(harness)) return;
   const entry = SESSION_HARNESSES[harness]?.entry;
   if (!entry || !ev.session_id) return;
   try {
@@ -105,6 +114,7 @@ export async function syncHarnessSession(
   if (!eventsOf || !sessionId) return null;
   const cwd = ev.cwd ?? process.cwd();
   const { cfg, bankId } = resolved;
+  const windowsDeadline = windowsCodex(harness) ? ev.deadline : undefined;
   const r = await syncSession({
     harness,
     sessionId,
@@ -116,7 +126,7 @@ export async function syncHarnessSession(
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
       headers: cfg.apiHeaders,
-      headersProvider: commandHeaders(cfg.apiHeadersCommand),
+      headersProvider: commandHeaders(cfg.apiHeadersCommand, windowsDeadline),
       bank: bankId,
     }),
     eventsOf,
@@ -131,7 +141,8 @@ export async function syncHarnessSession(
       }),
     ...(ev.prompt ? { prompt: { text: ev.prompt } } : {}),
     turnEnd,
-    ...(ev.reply ? { reply: ev.reply } : {}),
+    windowsDeadline,
+    reply: ev.reply,
     // The live session follows the tool calls, so "thoughts" keeps sending them.
     sendTools: cfg.retainActions || isLive(cfg, harness),
   });
@@ -180,18 +191,38 @@ async function main(harness: string): Promise<string | null> {
     await backgroundSync(harness, JSON.parse(process.env[EVENT_ENV] ?? "{}") as LiveEvent);
     return null;
   }
+  const deadline = Date.now() + 1_500;
   const ev = readHookEvent(harness) as LiveEvent | null;
-  if (!ev?.session_id || !liveConfig(harness, ev.cwd ?? process.cwd())) return null;
-  const note = takePendingContext(notesKey(harness), ev.session_id);
+  if (!ev?.session_id) return null;
+  const resolved = liveConfig(harness, ev.cwd ?? process.cwd());
+  if (!resolved) return null;
+  return pollTool(
+    { harness, resolved },
+    { session_id: ev.session_id, transcript_path: ev.transcript_path, cwd: ev.cwd, deadline }
+  );
+}
+
+async function pollTool(
+  { harness, resolved }: { harness: string; resolved: { cfg: Config; bankId: string } },
+  poll: LiveEvent & { session_id: string }
+): Promise<string | null> {
+  const note = takePendingContext(notesKey(harness), poll.session_id) ?? null;
   if (note) diag(harness, "live_delivered", { chars: note.length });
   // A server without sessions answered once: no sync per tool call for the rest of the session.
-  if (!sessionsUnsupported(sessionStateDir(ev.session_id)))
-    startSync(harness, {
-      session_id: ev.session_id,
-      transcript_path: ev.transcript_path,
-      cwd: ev.cwd,
-    });
-  return note ?? null;
+  if (sessionsUnsupported(sessionStateDir(poll.session_id))) return note;
+  if (!windowsCodex(harness)) {
+    startSync(harness, poll);
+    return note;
+  }
+  // A tool burst must not leave a detached worker per event. A busy session skips this poll;
+  // the next hook reads all uncommitted lines. A claimed note survives a failed poll.
+  try {
+    const synced = await syncHarnessSession(harness, poll, resolved);
+    return [note, ...(synced?.notes ?? [])].filter(Boolean).join("\n\n") || null;
+  } catch (error) {
+    diag(harness, "live_error", { error: describeError(error) });
+    return note;
+  }
 }
 
 export function runLiveHook(harness: string): void {

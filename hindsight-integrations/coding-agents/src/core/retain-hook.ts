@@ -341,6 +341,7 @@ export async function runRetainHook(
   // The host started counting when it spawned us, which is near enough to now: everything above
   // is synchronous. A margin keeps the kill from landing between our last wait and its response.
   const hostDeadline = Date.now() + spec.hostTimeoutSec * 1000 - HOST_DEADLINE_MARGIN_MS;
+  const windowsDeadline = Math.min(hostDeadline, Date.now() + 42_000);
 
   const ev = readHookEvent(spec.harness);
   if (!ev) return;
@@ -405,28 +406,26 @@ export async function runRetainHook(
     await ensureDaemon(cfg, spec.harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
     let synced: SyncResult | null = null;
     let failed = false;
+    const ending = {
+      session_id: sessionId,
+      transcript_path: transcriptPath,
+      cwd,
+      ...(reply ? { reply: spec.readReply?.(reply) ?? reply } : {}),
+    };
     try {
       synced = await syncHarnessSession(
         spec.harness,
-        {
-          session_id: sessionId,
-          transcript_path: transcriptPath,
-          cwd,
-          ...(reply ? { reply: spec.readReply?.(reply) ?? reply } : {}),
-        },
+        { ...ending, deadline: windowsDeadline },
         { cfg, bankId },
         true
       );
     } catch (e) {
       failed = true;
       diag(spec.harness, "session_sync_failed", { error: describeError(e) });
-      // Nothing after a Stop sends this turn again: hand it to a background sync that retries while
-      // the server comes back. The messages are safe to resend (they carry their ids).
+      // The Windows Codex retry ran inline under the cursor lock. startSync only launches
+      // a background retry on other platforms, where the IDs remain safe to resend.
       startSync(spec.harness, {
-        session_id: sessionId,
-        transcript_path: transcriptPath,
-        cwd,
-        ...(reply ? { reply: spec.readReply?.(reply) ?? reply } : {}),
+        ...ending,
         turn_end: true,
         retry_until: Date.now() + STOP_RETRY_MS,
       });

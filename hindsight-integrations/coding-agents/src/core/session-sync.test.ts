@@ -1,4 +1,4 @@
-import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +18,7 @@ import {
 } from "./session-sync";
 import { NOTE_CREDIT, NOTE_DISMISS, NOTE_LEAD, noteCredit, noteDismiss } from "./live";
 import type { Config } from "./config";
+import * as git from "./git";
 
 afterEach(() => {
   vi.unstubAllEnvs();
@@ -548,5 +549,161 @@ describe("sessionOptions", () => {
     appendFileSync(s.transcript, reply("a1", credit) + prompt("u2", "Thanks."));
     await syncSession(base(s, client));
     expect(appends[1].messages.map((m) => m.content)).toEqual(["Thanks."]);
+  });
+});
+
+describe("bounded Windows Codex sync", () => {
+  function setup() {
+    const s = session();
+    const { client } = server();
+    appendFileSync(s.transcript, prompt("u1", "Fix it."));
+    const args = { ...base(s, client), harness: "codex", turnEnd: true, windowsDeadline: Date.now() + 42_000 };
+    return { s, args, append: vi.mocked(client.appendSession) };
+  }
+
+  it("retries a timed-out Stop once with the identical batch and moves the cursor once", async () => {
+    const { args, append } = setup();
+    append.mockRejectedValueOnce(new DOMException("late", "TimeoutError"));
+    await syncSession(args);
+    expect(append).toHaveBeenCalledTimes(2);
+    expect(append.mock.calls[0][2]).toBe(18_000);
+    expect(append.mock.calls[1][1]).toBe(append.mock.calls[0][1]);
+    await syncSession(args);
+    expect(append.mock.calls[2][1].messages).toEqual([]);
+  });
+
+  it("keeps an uncertain write out of legacy retention, even across processes", async () => {
+    const { args, append } = setup();
+    append.mockRejectedValue(new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }));
+    await expect(syncSession(args)).rejects.toThrow("fetch failed");
+    expect(append).toHaveBeenCalledTimes(2);
+    append.mockResolvedValue({ supported: false });
+    await expect(syncSession(args)).rejects.toThrow();
+    expect(sessionsUnsupported(args.dir)).toBe(false);
+    append.mockResolvedValue({ supported: true, thoughts: [] });
+    await syncSession(args);
+    expect(append.mock.calls.at(-1)?.[1].messages).toHaveLength(1);
+  });
+
+  it("allows a first unsupported response but never after a successful append", async () => {
+    const { args, append } = setup();
+    await syncSession(args);
+    append.mockResolvedValue({ supported: false });
+    await expect(syncSession(args)).rejects.toThrow();
+    expect(sessionsUnsupported(args.dir)).toBe(false);
+    const fresh = setup();
+    fresh.append.mockResolvedValue({ supported: false });
+    expect((await syncSession(fresh.args)).unsupported).toBe(true);
+  });
+
+  it("shares one deadline between batches and never retries a 401", async () => {
+    const { s, args, append } = setup();
+    appendFileSync(s.transcript, prompt("u2", "next").repeat(200));
+    const clock = vi.spyOn(Date, "now").mockReturnValue(args.windowsDeadline - 5_000);
+    try {
+      append.mockImplementationOnce(async () => {
+        clock.mockReturnValue(args.windowsDeadline);
+        return { supported: true, thoughts: [] };
+      });
+      await expect(syncSession(args)).rejects.toThrow();
+      expect(append).toHaveBeenCalledTimes(1);
+      expect(append.mock.calls[0][2]).toBe(5_000);
+    } finally {
+      clock.mockRestore();
+    }
+    append.mockRejectedValue(new Error("POST / -> 401 denied"));
+    await expect(syncSession(args)).rejects.toThrow("401");
+    expect(append).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not fall back if the retry returns unsupported after a lost response", async () => {
+    const { args, append } = setup();
+    append.mockRejectedValueOnce(new DOMException("late", "TimeoutError"));
+    append.mockResolvedValueOnce({ supported: false });
+    await expect(syncSession(args)).rejects.toThrow();
+    expect(sessionsUnsupported(args.dir)).toBe(false);
+  });
+
+  it("delivers a thought once and acknowledges it without resending transcript lines", async () => {
+    const { args, append } = setup();
+    const poll = { ...args, turnEnd: false, windowsDeadline: Date.now() + 1_500 };
+    append.mockResolvedValue({ supported: true, thoughts: [{ seq: 1, text: "Decision" }] });
+    expect((await syncSession(poll)).notes).toHaveLength(1);
+    expect((await syncSession(poll)).notes).toEqual([]);
+    expect(append.mock.calls[0][2]).toBeLessThanOrEqual(1_500);
+    expect(append.mock.calls[1][1]).toMatchObject({ messages: [], acked_thought: 1 });
+  });
+
+  it("uses only transcript IDs across a lost response and a late Codex reply", async () => {
+    const { s, args, append } = setup();
+    const event = (type: string, id: string, content: string) =>
+      line({ type: "event_msg", payload: { type: "item_completed", item: { type, id, content } } });
+    writeFileSync(s.transcript, event("UserMessage", "u1", "Fix it."));
+    const stop = { ...args, eventsOf: codexEventsOf, prompt: { text: "Fix it." }, reply: "Done" };
+    append.mockRejectedValue(new DOMException("lost response", "TimeoutError"));
+    await expect(syncSession(stop)).rejects.toThrow();
+    appendFileSync(s.transcript, event("AgentMessage", "a1", "Done"));
+    append.mockResolvedValue({ supported: true, thoughts: [] });
+    await syncSession(stop);
+    const ids = append.mock.calls.flatMap(([, body]) => body.messages.map((m) => m.id));
+    expect(new Set(ids).size).toBe(2);
+    expect(ids.every((id) => /^(u1|a1)@\d+:0$/.test(id))).toBe(true);
+  });
+
+  it("propagates an atomic cursor write failure and leaves the last confirmed cursor intact", async () => {
+    const { s, args, append } = setup();
+    await syncSession(args);
+    const cursor = join(s.dir, "session.json");
+    const saved = readFileSync(cursor, "utf8");
+    appendFileSync(s.transcript, prompt("u2", "Something else."));
+    mkdirSync(cursor + "." + process.pid + ".tmp");
+    await expect(syncSession(args)).rejects.toThrow();
+    expect(append).toHaveBeenCalledTimes(2);
+    expect(readFileSync(cursor, "utf8")).toBe(saved);
+  });
+
+  it("bounds git across file probes and notes without saving a partial diff or losing the note", async () => {
+    const { s, args, append } = setup();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(10_000);
+    const probe = vi.spyOn(git, "gitWithTimeout").mockImplementationOnce(() => {
+      clock.mockReturnValue(10_400);
+      return "1\t1\tfile.ts\0";
+    }).mockImplementationOnce(() => {
+      clock.mockReturnValue(10_500);
+      throw new Error("Git timed out");
+    });
+    try {
+      appendFileSync(s.transcript, edit("u2", "t1"));
+      const notices = [1, 2].map((seq) => ({ seq, text: "Choice", source: { document_id: "git:abcd" } }));
+      append.mockResolvedValue({ supported: true, thoughts: notices });
+      const poll = { ...args, files: undefined, turnEnd: false, windowsDeadline: 11_500 };
+      const result = await syncSession(poll);
+      expect(probe.mock.calls.map((call) => call[1])).toEqual([500, 100]);
+      expect(append.mock.calls[0][1].state?.files).toBeUndefined();
+      expect(append.mock.calls[0][2]).toBe(1_000);
+      expect(result.notes).toHaveLength(2);
+      expect(result.notes[0]).toContain("not verified locally");
+      expect(JSON.parse(readFileSync(join(s.dir, "session.json"), "utf8"))).toMatchObject({
+        ack: 2, filesHash: "",
+      });
+      appendFileSync(s.transcript, edit("u3", "t2"));
+      probe.mockReturnValueOnce("1\t1\tfile.ts\0").mockReturnValueOnce("");
+      expect((await syncSession(poll)).notes).toEqual([]);
+      expect(append.mock.calls[1][1].state?.files).toEqual([{ path: "file.ts", added: 1, removed: 1 }]);
+    } finally {
+      clock.mockRestore();
+      probe.mockRestore();
+    }
+  });
+
+  it("does not queue tool calls behind an occupied lock", async () => {
+    const { args, append } = setup();
+    await syncSession(args);
+    const lockFile = join(args.dir, "session.lock");
+    writeFileSync(lockFile, "");
+    const start = Date.now();
+    await syncSession({ ...args, turnEnd: false, windowsDeadline: start + 1_500 });
+    expect(Date.now() - start).toBeLessThan(1_000);
+    expect(append).toHaveBeenCalledTimes(1);
   });
 });

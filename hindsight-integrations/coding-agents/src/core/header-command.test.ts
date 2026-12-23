@@ -7,6 +7,8 @@ import { commandHeaders } from "./header-command";
 
 describe("commandHeaders", () => {
   const dir = mkdtempSync(join(tmpdir(), "hdrcmd-"));
+  const readToken = (file: string) =>
+    process.platform === "win32" ? `type "${file}"` : `cat '${file}'`;
   afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
   it("is off when no command is configured", () => {
@@ -17,7 +19,7 @@ describe("commandHeaders", () => {
   it("runs each command once, then again only on refresh", async () => {
     const file = join(dir, "token-a");
     writeFileSync(file, "first\n");
-    const provider = commandHeaders({ "cf-access-token": `cat '${file}'` })!;
+    const provider = commandHeaders({ "cf-access-token": readToken(file) })!;
     expect(await provider(false)).toEqual({ "cf-access-token": "first" });
     writeFileSync(file, "second\n");
     expect(await provider(false)).toEqual({ "cf-access-token": "first" }); // cached
@@ -27,13 +29,19 @@ describe("commandHeaders", () => {
   it("keeps the last good value when the command starts failing", async () => {
     const file = join(dir, "token-b");
     writeFileSync(file, "good\n");
-    const provider = commandHeaders({ "cf-access-token": `cat '${file}' && rm '${file}'` })!;
+    const provider = commandHeaders({ "cf-access-token": readToken(file) })!;
     expect(await provider(false)).toEqual({ "cf-access-token": "good" });
-    expect(await provider(true)).toEqual({ "cf-access-token": "good" }); // file gone: cat fails
+    rmSync(file);
+    expect(await provider(true)).toEqual({ "cf-access-token": "good" });
+  });
+
+  it("skips the command when the Windows hook budget is exhausted", async () => {
+    const provider = commandHeaders({ "x-test": "echo stale" }, Date.now() - 1)!;
+    expect(await provider(false)).toEqual({});
   });
 
   it("leaves the header out when the command never worked", async () => {
-    const provider = commandHeaders({ "cf-access-token": "exit 1", "x-other": "printf ''" })!;
+    const provider = commandHeaders({ "cf-access-token": "exit 1", "x-other": "node -e \"process.exit(0)\"" })!;
     expect(await provider(false)).toEqual({});
   });
 });
@@ -52,9 +60,8 @@ describe("every client builder", () => {
     expect(builders.length).toBeGreaterThan(5);
     for (const f of builders) {
       const text = readFileSync(join(src, f), "utf8");
-      expect(text.split("headersProvider: commandHeaders(cfg.apiHeadersCommand)").length, f).toBe(
-        text.split("headers: cfg.apiHeaders,").length
-      );
+      const provider = /headersProvider: commandHeaders\(cfg\.apiHeadersCommand(?:, windowsDeadline)?\)/;
+      expect(text.split(provider).length, f).toBe(text.split("headers: cfg.apiHeaders,").length);
     }
   });
 });

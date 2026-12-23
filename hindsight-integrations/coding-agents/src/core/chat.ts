@@ -186,7 +186,7 @@ const TRANSIENT_RETRY_MS = 2000;
 
 /** A "not now" failure worth retrying: the server was down (refused, reset), too slow (our 15s
  *  abort) or broken for the moment (5xx). A 4xx is the request's own fault and will not change. */
-function isTransientError(e: unknown): boolean {
+export function isTransientError(e: unknown): boolean {
   if (!(e instanceof Error)) return false;
   if (e.name === "TimeoutError" || e.name === "AbortError") return true;
   // fetch() reports a network failure as `TypeError: fetch failed`, the reason in `cause.code`.

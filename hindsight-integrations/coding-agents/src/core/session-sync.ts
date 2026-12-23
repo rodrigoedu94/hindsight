@@ -23,13 +23,15 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
-import { conversationDocument } from "./chat";
+import { conversationDocument, isTransientError } from "./chat";
+import { writeFileAtomic } from "./session-cache";
 import { isLive, type Config } from "./config";
 import { resolveRetainScopes, type HindsightClient } from "./hindsight";
 import { buildRetainStamp } from "./retain-stamp";
 import type {
   EventsOf,
   FileChange,
+  SessionAppend,
   SessionMessage,
   SessionThought,
   SessionOptions,
@@ -39,7 +41,7 @@ import { diag } from "./diag";
 import { jsonlLines } from "./jsonl";
 import { describeError } from "./log";
 import { sleep } from "./util";
-import { renderNote, sourceFiles } from "./live";
+import { boundedGit, renderNote, sourceFiles } from "./live";
 
 /** A crashed or killed holder leaves its lock behind; past this age anyone may take it. */
 const STALE_LOCK_MS = 60_000;
@@ -80,6 +82,8 @@ export interface SessionSyncState {
   bank?: string;
   /** The server has no sessions: no live session, and the plugin writes the conversation back itself. */
   unsupported: boolean;
+  /** The server may have accepted a first append without a response. Never replay it as a document. */
+  uncertain?: boolean;
   /** Prompts the prompt hook already sent, by hash, so the transcript's copy is not sent again. */
   prompts: string[];
   /** Final replies the Stop hook already sent, by hash, likewise. */
@@ -272,15 +276,29 @@ export async function syncSession(args: {
   sendTools?: boolean;
   /** Tests only: a smaller line cap than jsonl's 64MB. */
   maxLineBytes?: number;
+  /** Absolute deadline shared by the Windows Codex hook across all batches and its retry. */
+  windowsDeadline?: number;
 }): Promise<SyncResult> {
   const none: SyncResult = { notes: [], unsupported: false };
   mkdirSync(args.dir, { recursive: true });
   const lockFile = join(args.dir, "session.lock");
   const stateFile = join(args.dir, "session.json");
-  if (!(await lock(lockFile, LOCK_WAIT_MS))) return none;
+  const { windowsDeadline } = args;
+  const inline = windowsDeadline !== undefined;
+  // A tool poll may skip a busy lock. Stop must outwait an in-flight tool append.
+  const waitMs = inline && !args.turnEnd ? 0 : LOCK_WAIT_MS;
+  if (!(await lock(lockFile, waitMs))) {
+    if (inline && args.turnEnd) throw new Error("Stop could not acquire the session lock");
+    return none;
+  }
   try {
     const state = loadState(stateFile);
     if (state.unsupported) return { ...none, unsupported: true };
+    // A lost first response must survive process exit without advancing the transcript or ack.
+    let canFallback = !state.opened && !state.uncertain && state.offset === 0;
+    if (inline && canFallback) {
+      writeFileAtomic(stateFile, JSON.stringify({ ...state, uncertain: true }));
+    }
     if (args.bankId && state.bank !== args.bankId) {
       // Only what happens from here on goes to the new bank: the offset stays, so the transcript
       // already sent is not sent (and saved, and paid for) a second time.
@@ -298,7 +316,9 @@ export async function syncSession(args: {
     const messages = read.messages;
     // Stripped like the transcript's copy (claudeEventsOf): the host's own wrappers in a prompt
     // are not the user's words (#7262), and the hash must match that copy for it to be skipped.
-    const said = stripInjectedMemory(args.prompt?.text ?? "");
+    // Windows Codex records both sides as item_completed events. A synthetic ID would
+    // duplicate that same event if a reply was lost before its hash could be committed.
+    const said = inline ? "" : stripInjectedMemory(args.prompt?.text ?? "");
     if (said.trim()) {
       const h = textHash(said);
       state.prompts = [...state.prompts, h].slice(-20);
@@ -311,16 +331,23 @@ export async function syncSession(args: {
     // The files changed so far ride along whenever any tool just ran and they moved: the server reads
     // them with the agent's work. Any tool, not the ones whose names say edit or shell (until
     // 2026-12-08): a harness names its tools as it likes, and the hash keeps an unchanged list unsent.
+    const git = windowsDeadline === undefined ? undefined : boundedGit(windowsDeadline);
     let filesState: { files: FileChange[] } | undefined;
     if (messages.some((m) => m.tool_calls?.length)) {
-      const files = (args.files ?? sourceFiles)(args.cwd);
-      const h = hash(JSON.stringify(files));
-      if (h !== state.filesHash) {
-        filesState = { files };
-        state.filesHash = h;
+      try {
+        const files = args.files ? args.files(args.cwd) : sourceFiles(args.cwd, git);
+        const h = hash(JSON.stringify(files));
+        if (h !== state.filesHash) {
+          filesState = { files };
+          state.filesHash = h;
+        }
+      } catch (error) {
+        if (!inline) throw error;
+        // An incomplete diff is not a new snapshot. Keep the hash and retry on the next tool.
+        diag(args.harness, "session_files_unavailable");
       }
     }
-    const reply = args.turnEnd ? args.reply?.trim() : undefined;
+    const reply = args.turnEnd && !inline ? args.reply?.trim() : undefined;
     if (reply) {
       const h = textHash(reply);
       const inTranscript = messages.some(
@@ -343,30 +370,40 @@ export async function syncSession(args: {
     // The files and the turn end go with the last one, after every message they follow.
     for (let i = 0; i === 0 || i < sent.length; i += BATCH) {
       const last = i + BATCH >= sent.length;
-      const r = await args.client.appendSession(
-        args.sessionId,
-        {
-          messages: sent.slice(i, i + BATCH),
-          // The thought query goes with the session's first append; the server keeps it from then on.
-          ...((last && filesState) || !state.opened
-            ? {
-                state: {
-                  ...(last ? filesState : {}),
-                  ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
-                },
-              }
-            : {}),
-          ...(last && args.turnEnd ? { turn_end: true } : {}),
-          acked_thought: state.ack,
-          ...(state.opened ? {} : { session: args.options() }),
-        },
-        APPEND_TIMEOUT_MS
-      );
+      const body: SessionAppend = {
+        messages: sent.slice(i, i + BATCH),
+        // The thought query goes with the session's first append; the server keeps it from then on.
+        ...((last && filesState) || !state.opened
+          ? {
+              state: {
+                ...(last ? filesState : {}),
+                ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
+              },
+            }
+          : {}),
+        ...(last && args.turnEnd ? { turn_end: true } : {}),
+        acked_thought: state.ack,
+        ...(state.opened ? {} : { session: args.options() }),
+      };
+      const send = () => {
+        const timeout = windowsDeadline === undefined
+          ? APPEND_TIMEOUT_MS
+          : Math.min(args.turnEnd ? 18_000 : APPEND_TIMEOUT_MS, windowsDeadline - Date.now());
+        if (timeout <= 0) throw new Error("Session sync deadline reached");
+        return args.client.appendSession(args.sessionId, body, timeout);
+      };
+      const r = await send().catch((error: unknown) => {
+        if (!inline || !args.turnEnd || !isTransientError(error)) throw error;
+        canFallback = false;
+        return send();
+      });
       if (!r.supported) {
+        if (inline && !canFallback) throw new Error("Sessions unavailable after a possible append");
         state.unsupported = true;
         writeFileSync(stateFile, JSON.stringify(state));
         return { ...none, unsupported: true };
       }
+      canFallback = false;
       state.opened = true;
       checking = r.checking === true;
       for (const n of r.thoughts)
@@ -375,9 +412,15 @@ export async function syncSession(args: {
     // Sent: the transcript is read up to here. Handed over: the notes are this hook's to deliver.
     state.offset = read.offset;
     notes.sort((a, b) => a.seq - b.seq);
+    const rendered = notes.map((n) => renderNote(n, args.cwd, git));
     if (notes.length) state.ack = notes[notes.length - 1].seq;
-    writeFileSync(stateFile, JSON.stringify(state));
-    return { notes: notes.map((n) => renderNote(n, args.cwd)), unsupported: false, checking };
+    if (inline) {
+      delete state.uncertain;
+      writeFileAtomic(stateFile, JSON.stringify(state));
+    } else {
+      writeFileSync(stateFile, JSON.stringify(state));
+    }
+    return { notes: rendered, unsupported: false, checking };
   } finally {
     rmSync(lockFile, { force: true });
   }

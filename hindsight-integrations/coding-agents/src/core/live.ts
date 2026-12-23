@@ -107,17 +107,36 @@ const git = (cwd: string, ...args: string[]): string => {
   }
 };
 
+/** Bound all diff, listing and commit probes together. Never use partial stdout on timeout. */
+export function boundedGit(deadline: number): typeof git {
+  let remaining = 500;
+  return (cwd, ...args) => {
+    const start = Date.now();
+    const timeout = Math.min(remaining, deadline - start);
+    if (timeout <= 0) throw new Error("Git budget exhausted");
+    try {
+      return gitWithTimeout(cwd, timeout, ...args);
+    } finally {
+      remaining -= Math.max(1, Date.now() - start);
+    }
+  };
+}
+
 /**
  * Where the agent can read a note's source. A commit id is shown with `git show` only when this
  * checkout has it: after a squash or a rebase it is gone, and on sdebench (2026-11-24, the repo is
  * rebuilt each attempt) agents ran `git cat-file` on it, called the note "a fabricated citation" and
  * set aside correct rules with it (2 nudges in 5 tasks).
  */
-function whereFor(source: SessionThought["source"], cwd?: string): string {
+function whereFor(source: SessionThought["source"], cwd: string | undefined, run: typeof git): string {
   const id = source?.document_id ?? "";
   if (id.startsWith("git:")) {
     const sha = id.slice(4, 16);
-    if (!cwd || git(cwd, "cat-file", "-t", sha).trim() === "commit") return `git show ${sha}`;
+    try {
+      if (!cwd || run(cwd, "cat-file", "-t", sha).trim() === "commit") return `git show ${sha}`;
+    } catch {
+      return `commit ${sha} (not verified locally)`;
+    }
     return "a past commit no longer in this checkout (squashed or rebased away: its quoted words are its source)";
   }
   if (id.startsWith("gitlog:")) return "git log";
@@ -130,12 +149,12 @@ function whereFor(source: SessionThought["source"], cwd?: string): string {
  * What the agent reads for a note: the note, where its source is and the source's own words, then
  * a reminder to credit it (a note can land long after the session-start declaration).
  */
-export function renderNote(n: SessionThought, cwd?: string): string {
+export function renderNote(n: SessionThought, cwd?: string, run = git): string {
   const quote = n.source?.quote ?? "";
   // The bank-wide number: the server reads the agent's line by it, and the user can search it.
   const num = n.number ?? n.seq;
   return (
-    `${NOTE_LEAD.replace("thought:", `thought #${num}:`)} ${n.text.trim()} Source: ${whereFor(n.source, cwd)}${quote ? ` — "${quote}"` : ""}` +
+    `${NOTE_LEAD.replace("thought:", `thought #${num}:`)} ${n.text.trim()} Source: ${whereFor(n.source, cwd, run)}${quote ? ` — "${quote}"` : ""}` +
     `. Share it with the user in your next message: "${noteCredit(num)} …" if you did or will do something differently because of it, ` +
     `else "${noteDismiss(num)} …; all clear: …" (or "…; already had it: …", or "…; outdated: …" if it is ` +
     `wrong). Thoughts that changed nothing may share one line: "> Hindsight thoughts #${num}, #… — …; all clear: …"`
@@ -149,16 +168,16 @@ const COUNT_CAP = 1_000_000;
  * The agent's change to the source, as `git diff --numstat` counts it: tracked edits plus new
  * files (`git diff` alone skips those). A binary file counts 0.
  */
-export function sourceFiles(cwd: string): FileChange[] {
+export function sourceFiles(cwd: string, run = git): FileChange[] {
   const spec = ["--", ".", ":(exclude)tests/**", ":(exclude)test/**", ":(exclude)**/*.test.*"];
   const files: FileChange[] = [];
-  for (const rec of git(cwd, "diff", "--numstat", "--no-renames", "-z", "HEAD", ...spec).split(
+  for (const rec of run(cwd, "diff", "--numstat", "--no-renames", "-z", "HEAD", ...spec).split(
     "\0"
   )) {
     const [a, r, path] = rec.split("\t");
     if (path) files.push({ path, added: Number(a) || 0, removed: Number(r) || 0 });
   }
-  for (const path of git(cwd, "ls-files", "--others", "--exclude-standard", "-z", ...spec)
+  for (const path of run(cwd, "ls-files", "--others", "--exclude-standard", "-z", ...spec)
     .split("\0")
     .filter(Boolean)
     .slice(0, 20)) {

@@ -22,7 +22,8 @@ const COMMAND_TIMEOUT_MS = 10_000;
 /** The client's `headersProvider` for a map of header name -> shell command, or undefined when
  *  the map is empty (the default: no command ever runs). */
 export function commandHeaders(
-  commands: Record<string, string> | undefined
+  commands: Record<string, string> | undefined,
+  windowsDeadline?: number
 ): ((refresh: boolean) => Promise<Record<string, string>>) | undefined {
   const entries = Object.entries(commands ?? {});
   if (!entries.length) return undefined;
@@ -33,8 +34,12 @@ export function commandHeaders(
     const out = { ...last };
     await Promise.all(
       entries.map(async ([name, command]) => {
+        const timeout = windowsDeadline === undefined
+          ? COMMAND_TIMEOUT_MS
+          : Math.min(COMMAND_TIMEOUT_MS, windowsDeadline - Date.now());
+        if (timeout <= 0) return;
         try {
-          const { stdout } = await run(command, { timeout: COMMAND_TIMEOUT_MS });
+          const { stdout } = await run(command, { timeout, windowsHide: windowsDeadline !== undefined });
           const value = stdout.trim();
           if (value) out[name] = value;
           else log.warn("config", `apiHeadersCommand.${name}: the command printed nothing`);
@@ -43,7 +48,7 @@ export function commandHeaders(
           // ("run cloudflared access login").
           const err = e as { stderr?: string; killed?: boolean; code?: unknown };
           const why = err.killed
-            ? `timed out after ${COMMAND_TIMEOUT_MS / 1000}s`
+            ? `timed out after ${timeout / 1000}s`
             : `failed (exit ${String(err.code)}): ${(err.stderr ?? "").trim().slice(0, 300)}`;
           log.warn("config", `apiHeadersCommand.${name}: the command ${why}`);
         }
