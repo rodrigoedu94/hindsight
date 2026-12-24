@@ -41,6 +41,13 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.compare(both_fail, both_fail, official, ["t::b"]), 0)
         self.assertEqual(self.compare(official, official, official, ["t::b"]), 1)
 
+    def test_a_test_moved_to_a_part_of_its_split_module_is_followed(self):
+        moved = {result: result.replace('"t"', '"t_part"') for result in (OTHER_PASSED, OTHER_FAILED)}
+        official = PASSED + OTHER_PASSED
+        self.assertEqual(self.compare(PASSED, PASSED + moved[OTHER_PASSED], official), 0)
+        both_fail = PASSED + moved[OTHER_FAILED]
+        self.assertEqual(self.compare(both_fail, both_fail, official), 1)
+
     def test_a_file_that_was_not_collected_is_refused_on_every_side(self):
         for side in ("base", "branch", "official"):
             cases = {"base": PASSED, "branch": PASSED, "official": PASSED, side: PASSED + NOT_COLLECTED}

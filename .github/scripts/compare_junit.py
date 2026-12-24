@@ -32,9 +32,18 @@ def outcomes(directory, code, parts):
     return results
 
 
+def outcome_on(branch, test):
+    """The outcome of a test, also when the fork split its module (test_x into test_x_*)."""
+    if test in branch:
+        return branch[test]
+    module, name = test.split("::", 1)
+    moved = {branch[other] for other in branch if other.startswith(f"{module}_") and other.endswith(f"::{name}")}
+    return "missing" if not moved else "passed" if moved == {"passed"} else "failed"
+
+
 def lost(reference, branch):
-    passed = [test for test, outcome in reference.items() if outcome == "passed"]
-    return {test: branch.get(test, "missing") for test in passed if branch.get(test) != "passed"}
+    outcomes = {test: outcome_on(branch, test) for test, outcome in reference.items() if outcome == "passed"}
+    return {test: outcome for test, outcome in outcomes.items() if outcome != "passed"}
 
 
 def main(directory, parts, differences=DIFFERENCES):
