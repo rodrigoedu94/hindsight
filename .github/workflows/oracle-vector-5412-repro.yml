@@ -26,7 +26,7 @@ jobs:
           - name: official
             ref: fc7ea87f3
           - name: fix
-            ref: 6472518201a83f49ea4f218598fefa8c5f01d799
+            ref: 649041f1196dc1fea1073d1886cea86e6d9fe783
     env:
       STATE: ${{ github.workspace }}/../oracle-state
       FREE_IMAGE: container-registry.oracle.com/database/free:latest

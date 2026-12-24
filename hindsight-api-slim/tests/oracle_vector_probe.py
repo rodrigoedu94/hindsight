@@ -136,8 +136,30 @@ async def dedup():
         try:
             vectors = await engine._candidate_embeddings("bank-0", [unit])
             print("PROBE dedup embeddings:", None if vectors is None else {k: v.shape for k, v in vectors.items()})
+            print("PROBE dedup finds the pair by its text id:", unit in (vectors or {}))
         finally:
             await engine.close()
+
+
+async def links():
+    """Retain's last step: two identical facts must end up linked."""
+    from hindsight_api.engine.retain.orchestrator import _run_final_semantic_ann
+
+    with repro._disposable_schema() as url:
+        ids = [uuid.uuid4() for _ in range(2)]
+        with repro._connect(url) as db:
+            db.cursor().executemany(
+                "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
+                "VALUES (:1, 'b', 't', :2, SYSTIMESTAMP, 'world')",
+                [(i.bytes, array.array("f", [0.5] * 384)) for i in ids],
+            )
+            db.commit()
+            log = []
+            async with repro._backend(url) as backend:
+                await _run_final_semantic_ann(backend, "b", [str(i) for i in ids], threshold=0.9, log_buffer=log)
+            cur = db.cursor()
+            cur.execute("SELECT COUNT(*) FROM memory_links WHERE link_type = 'semantic'")
+            print("PROBE links:", cur.fetchone()[0], log, flush=True)
 
 
 def passages():
@@ -239,7 +261,7 @@ def cli():
 if __name__ == "__main__":
     # The configuration is cached on import: set after it, the ORA-00903 of the first run.
     assert os.environ["HINDSIGHT_API_DATABASE_BACKEND"] == "oracle"
-    for step in (retain, dedup, cli) if "quick" in sys.argv else (ddl, retain, dedup, cli, exactness):
+    for step in (retain, dedup, links, cli) if "quick" in sys.argv else (ddl, retain, dedup, links, cli, exactness):
         try:
             result = step()
             if asyncio.iscoroutine(result):
