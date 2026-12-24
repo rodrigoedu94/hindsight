@@ -269,8 +269,7 @@ async def test_statistics_are_left_to_the_database_when_the_user_is_not_the_owne
         await gather_oracle_table_stats(conn, ["session_turns"], timeout=30.0)
 
 
-async def _insert_mental_model(backend, bank) -> str:
-    mid = str(uuid.uuid4())
+async def _insert_mental_model(backend, bank, mid) -> None:
     async with backend.acquire() as conn:
         await conn.execute(
             "INSERT INTO mental_models (id,bank_id,subtype,name,description,source_query,content) "
@@ -278,13 +277,13 @@ async def _insert_mental_model(backend, bank) -> str:
             OracleLiteralStr(mid),
             bank,
         )
-    return mid
 
 
 @pytest.mark.asyncio
 async def test_uuid_model_pause_records_failure(oracle_bank):
     engine, backend, bank = oracle_bank
-    mid = await _insert_mental_model(backend, bank)
+    mid = str(uuid.uuid4())
+    await _insert_mental_model(backend, bank, mid)
     await engine._pause_automatic_refresh(bank, mid)
     async with backend.acquire() as conn:
         assert (
@@ -301,7 +300,8 @@ async def test_uuid_model_pause_records_failure(oracle_bank):
 @pytest.mark.parametrize(("status", "paused"), [(400, True), (503, False)])
 async def test_the_last_failed_refresh_pauses_only_when_permanent(oracle_bank, monkeypatch, status, paused):
     engine, backend, bank = oracle_bank
-    mid = await _insert_mental_model(backend, bank)
+    mid = f"mm-{uuid.uuid4().hex}"
+    await _insert_mental_model(backend, bank, mid)
 
     async def fail(*args, **kwargs):
         raise refresh._reflect_tool_failure(refresh._ProviderStatusError(status))
