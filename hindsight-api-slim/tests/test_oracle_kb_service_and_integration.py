@@ -432,6 +432,11 @@ def _make_live_kb_components(forbidden_id: str) -> tuple[Any, Any, Any, Any]:
             return (await self._emb.encode([text or ""]))[0]
 
     class _HideForbiddenKB(OperationValidatorExtension):
+        async def _accept(self, _ctx: Any) -> ValidationResult:
+            return ValidationResult.accept()
+
+        validate_retain = validate_recall = validate_reflect = _accept
+
         async def validate_knowledge_bank_read(self, ctx: KnowledgeBankReadContext) -> ValidationResult:
             return (
                 ValidationResult.reject("forbidden kb", status_code=403)
