@@ -5,12 +5,16 @@ for Oracle-specific syntax requirements (no unnest, no DISTINCT ON, CLOB
 columns can't appear in GROUP BY).
 """
 
+import asyncio
 import json
+import logging
 import re
 import uuid as uuid_mod
 from datetime import UTC, datetime
 from typing import cast
 
+from ...config import get_config
+from ...schema_context import get_current_schema
 from .base import DatabaseConnection
 from .ops import (
     ClaimedOperations,
@@ -22,16 +26,69 @@ from .ops import (
     key_serialization_sql,
     memory_unit_columns,
 )
-from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection
+from .oracle import ORACLE_IN_LIST_LIMIT, OracleConnection, OracleLiteralStr
 from .result import DictResultRow as ResultRow
 from .result import ResultRow as DatabaseResultRow
 
 # ORA-02291 on a memory_links -> memory_units FK: the link's endpoint was deleted.
 _VANISHED_UNIT_FK = re.compile(r"ORA-02291\b.*\.FK_ML_(?:FROM|TO)\)", re.IGNORECASE)
+_ORACLE_TIMEOUT_CODES = ("DPY-4024", "ORA-03156")
+_TEXT_UNAVAILABLE_CODES = ("ORA-00942", "ORA-01031")
+_LOGGER = logging.getLogger(__name__)
 
 
 class OracleOps(DataAccessOps):
     """Oracle-specific data access operations."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._text_sdata_schemas: dict[tuple[str | None, str, str], bool] = {}
+
+    async def has_text_sdata_index(
+        self,
+        conn: DatabaseConnection,
+        index_name: str,
+        section_group_marker: str,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        """Return whether an Oracle Text index exposes the expected ``SDATA`` section group."""
+        schema = get_current_schema()
+        idx_upper = index_name.upper()
+        marker_upper = section_group_marker.upper()
+        cache_key = (schema, idx_upper, marker_upper)
+        cached = self._text_sdata_schemas.get(cache_key)
+        if cached is not None:
+            return cached
+        effective_timeout = get_config().link_expansion_timeout if timeout is None else timeout
+        try:
+            row = await conn.fetchval(
+                """
+                SELECT 1
+                FROM all_indexes
+                WHERE index_name = $1
+                  AND owner = COALESCE(SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), USER)
+                  AND status = 'VALID'
+                  AND domidx_status = 'VALID'
+                  AND domidx_opstatus = 'VALID'
+                  AND UPPER(parameters) LIKE $2
+                FETCH FIRST 1 ROW ONLY
+                """,
+                OracleLiteralStr(idx_upper),
+                OracleLiteralStr(f"%{marker_upper}%"),
+                timeout=effective_timeout,
+            )
+            available = bool(row)
+            self._text_sdata_schemas[cache_key] = available
+            return available
+        except Exception as exc:
+            msg = str(exc)
+            if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) or any(
+                code in msg for code in (*_ORACLE_TIMEOUT_CODES, *_TEXT_UNAVAILABLE_CODES)
+            ):
+                _LOGGER.debug("Oracle Text SDATA check skipped/failed for %s: %s", idx_upper, exc)
+                return False
+            raise
 
     async def fetch_reconcilable_batch_parents(self, conn: DatabaseConnection, table: str) -> list[DatabaseResultRow]:
         # Same anti-join as PostgreSQL (see PostgreSQLOps for why it is an
@@ -53,7 +110,7 @@ class OracleOps(DataAccessOps):
             WITH pending_parents AS (
                 SELECT operation_id, bank_id, LOWER(RAWTOHEX(operation_id)) AS uuid_hex
                 FROM {table}
-                WHERE operation_type = 'batch_retain'
+                WHERE operation_type IN ('batch_retain', 'knowledge_ingest')
                   AND status = 'pending'
                   AND task_payload IS NULL
             )

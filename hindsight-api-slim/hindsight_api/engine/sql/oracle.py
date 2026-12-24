@@ -7,6 +7,27 @@ other non-portable patterns.
 
 from .base import SQLDialect, bm25_score_gate
 
+# Oracle Text SDATA sections cap string values at 249 bytes (DRG-12258).
+# The index builds ``SUBSTRB(bank_id, 1, 200) bank_key``; queries only push
+# SDATA when the UTF-8 byte length is <= 200 so multi-byte or >200B bank IDs
+# never risk truncation mismatch and fall back cleanly to SQL ``WHERE bank_id``.
+ORACLE_SDATA_BANK_KEY_MAX_BYTES = 200
+ORACLE_KB_SDATA_MARKER = "HS_KB_BANK_SG"
+
+
+def append_sdata_bank_filter(query_expr: str, bank_id: str) -> str:
+    """Wrap an Oracle Text query with an ``SDATA(bank_key = '...')`` pushdown when safe."""
+    if not query_expr or not bank_id:
+        return query_expr
+    if bank_id != bank_id.strip():
+        return query_expr
+    if len(bank_id.encode("utf-8")) > ORACLE_SDATA_BANK_KEY_MAX_BYTES:
+        return query_expr
+    if any(ord(ch) < 32 for ch in bank_id):
+        return query_expr
+    escaped_bank = bank_id.replace("'", "''")
+    return f"({query_expr}) AND SDATA(bank_key = '{escaped_bank}')"
+
 
 class OracleDialect(SQLDialect):
     """SQL dialect for Oracle 23ai (python-oracledb)."""
