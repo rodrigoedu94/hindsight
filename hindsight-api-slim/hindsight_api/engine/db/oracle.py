@@ -1204,13 +1204,14 @@ class OracleConnection(DatabaseConnection):
         if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in named):
             return args
         keys = OracleConnection._bank_id_bind_keys(query)
-
-        def as_text(value: Any) -> Any:
-            if isinstance(value, (list, tuple)):
-                return [as_text(item) for item in value]
-            return OracleLiteralStr(value) if isinstance(value, str) else value
-
-        return tuple(as_text(a) if str(i) in keys else a for i, a in enumerate(args, start=1))
+        bound: list[Any] = []
+        for i, arg in enumerate(args, start=1):
+            if str(i) in keys:
+                is_list = isinstance(arg, (list, tuple))
+                texts = [OracleLiteralStr(v) if isinstance(v, str) else v for v in (arg if is_list else (arg,))]
+                arg = texts if is_list else texts[0]
+            bound.append(arg)
+        return tuple(bound)
 
     @staticmethod
     def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
