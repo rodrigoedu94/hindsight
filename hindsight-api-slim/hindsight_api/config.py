@@ -6772,8 +6772,10 @@ class HindsightConfig:
                 os.getenv(ENV_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE),
                 DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE,
             ),
-            mental_model_delta_gate_batch_drop_above=_parse_float_env(
-                ENV_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE, DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE
+            mental_model_delta_gate_batch_drop_above=_parse_non_negative_float(
+                ENV_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE,
+                os.getenv(ENV_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE),
+                DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE,
             ),
             reflect_max_context_tokens=int(
                 os.getenv(ENV_REFLECT_MAX_CONTEXT_TOKENS) or DEFAULT_REFLECT_MAX_CONTEXT_TOKENS

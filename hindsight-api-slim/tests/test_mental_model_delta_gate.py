@@ -415,10 +415,10 @@ def test_gate_limits_must_be_positive_integers(monkeypatch, setting, raw):
         HindsightConfig.from_env()
 
 
-@pytest.mark.parametrize("raw", ["-0.1", "1.5", "nan"])
+@pytest.mark.parametrize("raw", ["-0.1", "1.5", "nan", "0,9", "high"])
 def test_batch_drop_above_must_be_a_probability(monkeypatch, raw):
     from hindsight_api.config import HindsightConfig
 
     monkeypatch.setenv("HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE", raw)
-    with pytest.raises(ValueError, match="mental_model_delta_gate_batch_drop_above"):
+    with pytest.raises(ValueError, match="(?i)mental_model_delta_gate_batch_drop_above"):
         HindsightConfig.from_env()
