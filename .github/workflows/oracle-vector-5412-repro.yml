@@ -48,7 +48,7 @@ jobs:
         run: |
           git checkout -q ${{ matrix.code.ref }}
           git log -1 --format='%H %ci %s'
-          cp ../repro/hindsight-api-slim/tests/test_oracle_vector_5412_repro.py hindsight-api-slim/tests/
+          cp ../repro/hindsight-api-slim/tests/{test_oracle_vector_5412_repro,oracle_vector_probe}.py hindsight-api-slim/tests/
 
       - name: Install and start the database
         run: |
@@ -79,6 +79,15 @@ jobs:
         run: >-
           "$STATE/venv/bin/python" -m pytest tests/test_oracle_vector_5412_repro.py -n0 -o log_cli=false
           --tb=short --show-capture=stdout -rA
+
+      - name: Probe
+        if: always() && matrix.code.name == 'official'
+        working-directory: code/hindsight-api-slim
+        env:
+          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHONPATH: tests
+        run: '"$STATE/venv/bin/python" tests/oracle_vector_probe.py'
 
       - name: Database log
         if: failure()
