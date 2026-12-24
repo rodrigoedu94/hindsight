@@ -252,7 +252,8 @@ def _mark(item, known_reason):
         item.add_marker(pytest.mark.skip(reason=known_reason))
     elif known_reason:
         # Strict, so a test that starts passing has to leave the list. Any other error is a new failure.
-        item.add_marker(pytest.mark.xfail(reason=known_reason, raises=AssertionError, strict=True))
+        expected = KeyError if known_reason.startswith("Missing on Oracle") else AssertionError
+        item.add_marker(pytest.mark.xfail(reason=known_reason, raises=expected, strict=True))
     if item.nodeid in NEEDS_REAL_LLM:
         item.add_marker(pytest.mark.skip(reason="needs a real LLM"))
 

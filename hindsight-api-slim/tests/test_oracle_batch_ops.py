@@ -384,6 +384,38 @@ async def test_shutdown_cancels_stats_that_outlast_the_wait_and_ignores_other_ba
 
 
 @pytest.mark.asyncio
+async def test_stats_scheduled_during_shutdown_never_reach_the_pool(monkeypatch) -> None:
+    from hindsight_api.engine.db import _oracle_helpers
+    from hindsight_api.engine.db.oracle import OracleBackend
+
+    schema = "first"
+    monkeypatch.setattr(_oracle_helpers, "_current_stats_schema", lambda: schema)
+    holding, release, reached = asyncio.Event(), asyncio.Event(), []
+
+    class _Backend(OracleBackend):
+        @asynccontextmanager
+        async def acquire(self):
+            reached.append(self.get_pool())
+            holding.set()
+            await release.wait()
+            yield _RecordingConn(backend_type="oracle")
+
+    backend, pool = _Backend(), AsyncMock()
+    backend._pool = pool
+    schedule_oracle_post_load_stats(backend, 120)
+    await holding.wait()
+    closing = asyncio.create_task(backend.shutdown())
+    await asyncio.sleep(0)
+    schema = "second"
+    late = schedule_oracle_post_load_stats(backend, 120)
+    assert late is not None and await asyncio.wait_for(late, 5) is False
+    release.set()
+    await closing
+    assert reached == [pool]
+    pool.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_shutdown_leaves_the_pool_open_while_cancelled_stats_hold_a_connection(monkeypatch) -> None:
     from hindsight_api.engine.db import _oracle_helpers, oracle
     from hindsight_api.engine.db.oracle import OracleBackend

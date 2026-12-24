@@ -80,7 +80,7 @@ def serialize_oracle_list_arg(
 ) -> str:
     """Serialize a Python list bind to JSON, preserving ``OracleLiteralStr`` elements for ANY() expansion."""
     if value and any(isinstance(v, literal_str_type) for v in value):
-        return OracleLiteralList(json.dumps([str(v) for v in value]))
+        return OracleLiteralList(json.dumps([None if v is None else str(v) for v in value]))
     if value and (isinstance(value[0], _uuid_mod.UUID) or (isinstance(value[0], str) and _UUID_STR_RE.match(value[0]))):
         return json.dumps([str(v) for v in value])
     return json.dumps(value, cls=json_encoder)

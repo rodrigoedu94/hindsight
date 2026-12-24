@@ -2297,7 +2297,12 @@ class TestOracleSessionAndClobBinding:
             assert {i for i, v in enumerate(bound, 1) if isinstance(v, OracleLiteralStr)} == text_keys, sql
 
     def test_a_list_of_banks_named_with_uuids_is_bound_as_text_and_ids_stay_raw(self):
-        from hindsight_api.engine.db.oracle import OracleConnection, OracleLiteralStr, _rewrite_pg_to_oracle
+        from hindsight_api.engine.db.oracle import (
+            OracleConnection,
+            OracleLiteralStr,
+            _convert_arg,
+            _rewrite_pg_to_oracle,
+        )
 
         value = "11111111-2222-3333-4444-555555555555"
         query = _rewrite_pg_to_oracle(
@@ -2309,6 +2314,8 @@ class TestOracleSessionAndClobBinding:
             [str],
             [OracleLiteralStr],
         ]
+        banks = OracleConnection._keep_bank_ids_as_text(query, ([None, value],))[0]
+        assert json.loads(_convert_arg(banks)) == [None, value]
 
     def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
         from hindsight_api.engine.db.oracle import OracleConnection

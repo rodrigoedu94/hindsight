@@ -46,8 +46,11 @@ def test_an_owner_that_could_not_be_set_up_is_dropped(refused):
     assert container.users == set()
 
 
-def test_a_known_difference_only_excuses_a_failed_assertion():
+@pytest.mark.parametrize(
+    ("reason", "expected"), [("Difference: x", AssertionError), ("Missing on Oracle: x", KeyError)]
+)
+def test_a_known_difference_only_excuses_the_error_it_causes(reason, expected):
     marks = []
-    oracle_container._mark(SimpleNamespace(nodeid="tests/t.py::t", add_marker=marks.append), "Difference: x")
+    oracle_container._mark(SimpleNamespace(nodeid="tests/t.py::t", add_marker=marks.append), reason)
     [mark] = marks
-    assert mark.name == "xfail" and mark.kwargs["strict"] and mark.kwargs["raises"] is AssertionError
+    assert mark.name == "xfail" and mark.kwargs["strict"] and mark.kwargs["raises"] is expected

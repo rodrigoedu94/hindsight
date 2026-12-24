@@ -268,13 +268,6 @@ def _convert_arg(value: Any) -> Any:
     return value
 
 
-def _as_text(value: Any) -> Any:
-    """``value`` with its strings, or those of a list, bound verbatim even when UUID-shaped."""
-    if isinstance(value, (list, tuple)):
-        return [_as_text(item) for item in value]
-    return OracleLiteralStr(value) if isinstance(value, str) else value
-
-
 def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...] | None:
     """Return the items of a ``/*EXPAND:N*/`` bind, or None when it is not a list.
 
@@ -1211,7 +1204,13 @@ class OracleConnection(DatabaseConnection):
         if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in named):
             return args
         keys = OracleConnection._bank_id_bind_keys(query)
-        return tuple(_as_text(a) if str(i) in keys else a for i, a in enumerate(args, start=1))
+
+        def as_text(value: Any) -> Any:
+            if isinstance(value, (list, tuple)):
+                return [as_text(item) for item in value]
+            return OracleLiteralStr(value) if isinstance(value, str) else value
+
+        return tuple(as_text(a) if str(i) in keys else a for i, a in enumerate(args, start=1))
 
     @staticmethod
     def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
@@ -2035,10 +2034,10 @@ class OracleBackend(DatabaseBackend):
         logger.info(f"Oracle pool created (min={min_size}, max={max_size}, stmtcachesize={effective_stmt_cache})")
 
     async def shutdown(self) -> None:
-        released = await finish_oracle_post_load_stats(self)
-        # Drop the reference before awaiting close() so is_ready flips False for
-        # the whole teardown, not just after it completes (see PostgreSQLBackend).
+        # Drop the reference before awaiting so is_ready flips False for the whole teardown
+        # (see PostgreSQLBackend) and no gather starts on the pool while it closes.
         pool, self._pool = self._pool, None
+        released = await finish_oracle_post_load_stats(self)
         if pool is None:
             return
         if not released:
