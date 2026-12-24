@@ -8,7 +8,7 @@
   "The fork escapes special characters in Oracle Text queries instead of dropping the word (test_prepare_bm25_text_escapes_reserved_words_and_operators).": [
     "tests.test_db_abstraction.TestOracleDialect::test_prepare_bm25_text_special_chars_filtered"
   ],
-  "A cancelled child counts as finished, so its batch closes instead of staying open. This applies to PostgreSQL too.": [
+  "The recovery of orphaned batches also closes one with a cancelled child, as the normal flow already does. This applies to PostgreSQL too.": [
     "tests.test_worker.TestBatchParentRecoveryCandidates::test_unfinished_children_do_not_open_parent_transactions[cancelled]"
   ],
   "Same test under the same name without parameters, because the fork's Oracle query has another shape.": [

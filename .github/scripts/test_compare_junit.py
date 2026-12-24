@@ -47,6 +47,8 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(self.compare(PASSED, PASSED + moved[OTHER_PASSED], official), 0)
         both_fail = PASSED + moved[OTHER_FAILED]
         self.assertEqual(self.compare(both_fail, both_fail, official), 1)
+        already_there = PASSED + moved[OTHER_PASSED]
+        self.assertEqual(self.compare(already_there + OTHER_PASSED, already_there), 1)
 
     def test_a_file_that_was_not_collected_is_refused_on_every_side(self):
         for side in ("base", "branch", "official"):

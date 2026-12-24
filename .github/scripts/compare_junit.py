@@ -32,18 +32,35 @@ def outcomes(directory, code, parts):
     return results
 
 
-def outcome_on(branch, test):
-    """The outcome of a test, also when the fork split its module (test_x into test_x_*)."""
+def outcome_on(branch, test, reference):
+    """The outcome of a test, also when the fork split its module (test_x into test_x_*).
+
+    A test the reference already has elsewhere is not the moved one.
+    """
     if test in branch:
         return branch[test]
     module, name = test.split("::", 1)
-    moved = {branch[other] for other in branch if other.startswith(f"{module}_") and other.endswith(f"::{name}")}
+    added = branch.keys() - reference.keys()
+    moved = {branch[other] for other in added if other.startswith(f"{module}_") and other.endswith(f"::{name}")}
     return "missing" if not moved else "passed" if moved == {"passed"} else "failed"
 
 
 def lost(reference, branch):
-    outcomes = {test: outcome_on(branch, test) for test, outcome in reference.items() if outcome == "passed"}
+    outcomes = {test: outcome_on(branch, test, reference) for test, outcome in reference.items() if outcome == "passed"}
     return {test: outcome for test, outcome in outcomes.items() if outcome != "passed"}
+
+
+def official_problems(official, branch, accepted):
+    different = lost(official, branch)
+    unexplained = [f"{different[test]}, passes on official: {test}" for test in different.keys() - accepted]
+    stale = [f"no longer a difference, remove it from the list: {test}" for test in accepted - different.keys()]
+    return unexplained + stale
+
+
+def base_problems(base, branch):
+    failed = {test for test, outcome in branch.items() if outcome == "failed"}
+    new = [f"failed, new: {test}" for test in failed - base.keys()]
+    return new + [f"{outcome}, passes on base: {test}" for test, outcome in lost(base, branch).items()]
 
 
 def main(directory, parts, differences=DIFFERENCES):
@@ -51,14 +68,7 @@ def main(directory, parts, differences=DIFFERENCES):
     for code, results in (("base", base), ("official", official), ("branch", branch)):
         print(f"{code:8}", dict(Counter(results.values())))
     accepted = {test for tests in json.loads(Path(differences).read_text()).values() for test in tests}
-    from_official = lost(official, branch)
-    new = {test: outcome for test, outcome in branch.items() if test not in base and outcome == "failed"}
-    problems = [f"{outcome}, passes on base: {test}" for test, outcome in lost(base, branch).items()]
-    problems += [f"{outcome}, new: {test}" for test, outcome in new.items()]
-    problems += [
-        f"{outcome}, passes on official: {test}" for test, outcome in from_official.items() if test not in accepted
-    ]
-    problems += [f"no longer a difference, remove it from the list: {test}" for test in accepted - from_official.keys()]
+    problems = base_problems(base, branch) + official_problems(official, branch, accepted)
     print(*sorted(problems), sep="\n")
     return 1 if problems or not all("passed" in results.values() for results in (base, official)) else 0
 
