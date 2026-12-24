@@ -777,6 +777,89 @@ def _create_embedding_vector_index(
     conn.commit()
 
 
+def _drop_empty_oracle_embedding_column(cursor: Any, table_name: str) -> None:
+    """Drop the embedding column (and its index) unless a row holds an embedding."""
+    # A replica still on the old model can write up to the DROP. This
+    # constraint fails if one did (ORA-02293) and refuses the rest; it goes with the column.
+    guard = f"{table_name}_embedding_resize"
+    try:
+        cursor.execute(f"ALTER TABLE {table_name} ADD CONSTRAINT {guard} CHECK (embedding IS NULL)")
+    except Exception as e:
+        if "ORA-02264" not in str(e):  # left by a resize that was killed here
+            raise
+    try:
+        cursor.execute(f"ALTER TABLE {table_name} DROP COLUMN embedding")
+    except Exception:
+        cursor.execute(f"ALTER TABLE {table_name} DROP CONSTRAINT {guard}")
+        raise
+
+
+def _migrate_oracle_embedding_dimension(cursor: Any, table_name: str, required_dimension: int) -> None:
+    """Oracle counterpart of ``_migrate_table_embedding_dimension``.
+
+    Oracle cannot MODIFY a VECTOR column (ORA-51859), so an empty one is replaced.
+    """
+    cursor.execute(
+        "SELECT column_name, vector_info FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER(:1)",
+        [table_name],
+    )
+    columns = dict(cursor.fetchall())
+    if not columns:
+        logger.debug(f"{table_name} does not exist, skipping dimension check")
+        return
+
+    # Absent when an earlier resize stopped between DROP and ADD: carry on from there.
+    if "EMBEDDING" in columns:
+        declared = re.match(r"VECTOR\(\s*(\*|\d+)", columns["EMBEDDING"] or "")
+        if declared and declared[1] == str(required_dimension):
+            return
+        cursor.execute(
+            f"SELECT VECTOR_DIMENSION_COUNT(embedding) FROM {table_name} WHERE embedding IS NOT NULL "
+            "AND VECTOR_DIMENSION_COUNT(embedding) <> :1 FETCH FIRST 1 ROWS ONLY",
+            [required_dimension],
+        )
+        stored = cursor.fetchone()
+        if stored:
+            raise RuntimeError(
+                f"Cannot change embedding dimension from {stored[0]} to {required_dimension}: "
+                f"{table_name} table contains rows with embeddings. "
+                f"To change dimensions, you must either:\n"
+                f"  1. Re-embed all data: DELETE FROM {table_name}; then restart\n"
+                f"  2. Use a model with {stored[0]}-dimensional embeddings"
+            )
+        if declared and declared[1] == "*":
+            return
+
+        _drop_empty_oracle_embedding_column(cursor, table_name)
+
+    cursor.execute(f"ALTER TABLE {table_name} ADD (embedding VECTOR({required_dimension}, FLOAT32))")
+    if table_name == "memory_units":
+        from .alembic.versions.o1a2b3c4d5e6_oracle_baseline import _VECTOR_INDEX
+
+        cursor.execute(_VECTOR_INDEX)
+    logger.info(f"Changed {table_name}.embedding dimension to {required_dimension}")
+
+
+def _ensure_oracle_embedding_dimension(
+    database_url: str, required_dimension: int, schema: str | None, tables: tuple[str, ...]
+) -> None:
+    from .engine.db.oracle import _import_oracledb, _oracle_connect_params
+
+    oracledb, params = _import_oracledb(), _oracle_connect_params(database_url)
+    with oracledb.connect(**params) as lock_conn, oracledb.connect(**params) as conn:
+        lock_cursor, cursor = lock_conn.cursor(), conn.cursor()
+        cursor.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30")
+        if schema:
+            for session in (lock_cursor, cursor):
+                session.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{schema}"')
+        # One process at a time: another one could DROP the column this one just added. Held on
+        # its own connection because DDL commits.
+        lock_cursor.execute("SELECT version_num FROM alembic_version FOR UPDATE")
+        for table_name in tables:
+            _migrate_oracle_embedding_dimension(cursor, table_name, required_dimension)
+
+
 def ensure_embedding_dimension(
     database_url: str,
     required_dimension: int,
@@ -805,6 +888,11 @@ def ensure_embedding_dimension(
     Raises:
         RuntimeError: If dimension mismatch with existing data
     """
+    if is_oracle_url(database_url):
+        tables = ("mental_models",) if store_owned_memories else ("memory_units", "mental_models")
+        _ensure_oracle_embedding_dimension(database_url, required_dimension, schema, tables)
+        return
+
     schema_name = schema or "public"
 
     engine = create_engine(to_libpq_url(database_url), poolclass=NullPool)

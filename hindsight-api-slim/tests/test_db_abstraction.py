@@ -6,6 +6,7 @@ without requiring a live database connection.
 
 import asyncio
 import re
+from array import array
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
 
@@ -524,8 +525,26 @@ class TestOracleDialect:
         assert "VECTOR_DISTANCE" in arm
         assert ">= 0.58" in arm
         assert "fact_type = 'world'" in arm
-        assert "FETCH FIRST 100 ROWS ONLY" in arm
+        assert "FETCH EXACT FIRST 100 ROWS ONLY" in arm
         assert "'semantic' AS source" in arm
+
+    @pytest.mark.parametrize(
+        ("order_and_limit", "expected"),
+        [
+            ("ORDER BY embedding <=> $1::vector LIMIT $2", "FETCH EXACT FIRST :2 ROWS ONLY"),
+            ("ORDER BY embedding <=> $1::vector LIMIT 60", "FETCH EXACT FIRST 60 ROWS ONLY"),
+            (
+                "ORDER BY embedding <=> $1::vector LIMIT 60 OFFSET 20",
+                "OFFSET 20 ROWS FETCH FIRST 60 ROWS ONLY",
+            ),
+            ("ORDER BY created_at LIMIT $2", "FETCH FIRST :2 ROWS ONLY"),
+        ],
+    )
+    def test_nearest_neighbor_limit_is_exact(self, order_and_limit, expected):
+        from hindsight_api.engine.db.oracle import _rewrite_pg_to_oracle
+
+        query = _rewrite_pg_to_oracle(f"SELECT id FROM memory_units {order_and_limit}")[0]
+        assert query.endswith(expected)
 
     def test_build_bm25_arm(self, d):
         arm = d.build_bm25_arm(
@@ -1266,7 +1285,7 @@ class TestOracleOpsInsertFactsBatch:
         assert row[0] == result[0], "row[0] should be the generated UUID"
         assert row[1] == "bank-42", "row[1] should be bank_id"
         assert row[2] == "The sky is blue", "row[2] should be text"
-        assert row[3] == "[0.1, 0.2, 0.3]", "row[3] should be embedding"
+        assert row[3] == array("f", [0.1, 0.2, 0.3]), "row[3] should be embedding"
         assert row[4] == dt, "row[4] should be event_date"
         assert row[5] == dt, "row[5] should be occurred_start"
         assert row[6] == dt, "row[6] should be occurred_end"

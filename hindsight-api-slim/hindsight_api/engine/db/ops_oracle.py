@@ -8,6 +8,7 @@ columns can't appear in GROUP BY).
 import json
 import re
 import uuid as uuid_mod
+from array import array
 from datetime import UTC, datetime
 from typing import cast
 
@@ -167,7 +168,9 @@ class OracleOps(DataAccessOps):
                     unit_ids[i],
                     bank_id,
                     fact_texts[i],
-                    embeddings[i],
+                    # Native VECTOR bind: a text literal past 32767 bytes (models above ~2300
+                    # dimensions) fails in an executemany with ORA-01461.
+                    array("f", json.loads(embeddings[i])),
                     event_dates[i],
                     occurred_starts[i],
                     occurred_ends[i],

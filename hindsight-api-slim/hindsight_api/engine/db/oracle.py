@@ -577,6 +577,13 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
             )
     else:
         # No FOR UPDATE: use standard FETCH FIRST / OFFSET ROWS syntax
+        # Nearest-neighbor order: EXACT, for the reason given in OracleDialect.build_semantic_arm.
+        query = re.sub(
+            r"(\bORDER\s+BY\s+VECTOR_DISTANCE\([^()]*\)\s+)LIMIT\s+(\d+|:\w+)\b(?!\s+OFFSET)",
+            r"\1FETCH EXACT FIRST \2 ROWS ONLY",
+            query,
+            flags=re.IGNORECASE,
+        )
         # First handle "LIMIT N OFFSET M" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
         query = re.sub(
             r"\bLIMIT\s+(\d+|:\w+)\s+OFFSET\s+(\d+|:\w+)\b",
