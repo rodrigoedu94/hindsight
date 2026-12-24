@@ -124,7 +124,7 @@ def test_run_db_migration_command_resizes_the_columns(schema_url, explicit_schem
     "interrupted_after",
     [
         "ALTER TABLE memory_units ADD CONSTRAINT memory_units_embedding_resize CHECK (embedding IS NULL)",
-        "ALTER TABLE memory_units ADD CONSTRAINT hs_resize_deadbeef CHECK (embedding IS NULL)",
+        "ALTER TABLE memory_units ADD CONSTRAINT hs_resize_0123456789abcdefabcd CHECK (embedding IS NULL)",
         "ALTER TABLE memory_units DROP COLUMN embedding",
     ],
 )
@@ -142,7 +142,8 @@ def test_reverting_the_model_after_a_guarded_resize_allows_writes(schema_url, gu
 
 
 @pytest.mark.parametrize("index_created", [False, True])
-def test_interrupted_resize_after_add_rebuilds_the_index_once(schema_url, index_created):
+@pytest.mark.parametrize("dimension", [768, 1536])
+def test_interrupted_resize_after_add_uses_the_requested_model(schema_url, index_created, dimension):
     _run(
         schema_url,
         "ALTER TABLE memory_units DROP COLUMN embedding",
@@ -153,7 +154,23 @@ def test_interrupted_resize_after_add_rebuilds_the_index_once(schema_url, index_
         from hindsight_api.alembic.versions.o1a2b3c4d5e6_oracle_baseline import _VECTOR_INDEX
 
         _run(schema_url, _VECTOR_INDEX)
-    ensure_embedding_dimension(schema_url, 768)
+    ensure_embedding_dimension(schema_url, dimension)
+    ensure_embedding_dimension(schema_url, dimension)
+    _assert_resized(schema_url, dimension)
+
+
+def test_index_name_conflict_preserves_the_interrupted_state(schema_url):
+    _run(
+        schema_url,
+        "ALTER TABLE memory_units DROP COLUMN embedding",
+        "CREATE TABLE other_table (n NUMBER)",
+        "CREATE INDEX idx_mu_embedding_hnsw ON other_table (n)",
+    )
+    before = _state(schema_url)
+    with pytest.raises(RuntimeError, match="IDX_MU_EMBEDDING_HNSW.*OTHER_TABLE"):
+        ensure_embedding_dimension(schema_url, 768)
+    assert _state(schema_url) == before
+    _run(schema_url, "DROP INDEX idx_mu_embedding_hnsw")
     ensure_embedding_dimension(schema_url, 768)
     _assert_resized(schema_url, 768)
 

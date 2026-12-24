@@ -22,8 +22,7 @@ def is_resize_guard(table_name: str, name: str, condition: str | None) -> bool:
     return _GUARD_NAMES[table_name].fullmatch(name) is not None
 
 
-def _release_resize_guards(cursor: Any, table_name: str) -> None:
-    # A rollback to the old model can find a matching column that still rejects all writes.
+def _resize_guards(cursor: Any, table_name: str) -> list[str]:
     cursor.execute(
         "SELECT constraint_name, search_condition FROM all_constraints "
         "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = UPPER(:1) "
@@ -31,15 +30,25 @@ def _release_resize_guards(cursor: Any, table_name: str) -> None:
         "OR constraint_name LIKE 'HS_REIDX_%')",
         [table_name, f"{table_name.upper()}_EMBEDDING_RESIZE"],
     )
-    for name, condition in cursor.fetchall():
-        if is_resize_guard(table_name, name, condition):
-            _finish_guard(cursor, table_name, name)
+    return [name for name, condition in cursor.fetchall() if is_resize_guard(table_name, name, condition)]
+
+
+def _require_free_index_name(cursor: Any) -> None:
+    name = _BASELINE_INDEX[1]
+    cursor.execute(
+        "SELECT table_name FROM all_indexes WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND index_name = :1",
+        [name],
+    )
+    conflict = cursor.fetchone()
+    if conflict:
+        raise RuntimeError(f"Index name {name} is in use on {conflict[0]}. Resolve the conflict before resizing.")
 
 
 def _finish_guard(cursor: Any, table_name: str, name: str) -> None:
     if name.startswith("HS_REIDX_") and not _has_baseline_index(cursor, table_name):
         from ...alembic.versions.o1a2b3c4d5e6_oracle_baseline import _VECTOR_INDEX
 
+        _require_free_index_name(cursor)
         cursor.execute(_VECTOR_INDEX)
     cursor.execute(f"ALTER TABLE {table_name} DROP CONSTRAINT {name}")
 
@@ -121,19 +130,33 @@ def _migrate_oracle_embedding_dimension(cursor: Any, table_name: str, required_d
         logger.debug(f"{table_name} does not exist, skipping dimension check")
         return
 
-    # Absent when an earlier resize stopped between DROP and ADD: carry on from there.
-    rebuild_index = table_name == "memory_units"
-    if "EMBEDDING" in columns:
-        matches = _matches_model(cursor, table_name, columns["EMBEDDING"], required_dimension)
-        _release_resize_guards(cursor, table_name)
-        if matches:
-            return
+    present = "EMBEDDING" in columns
+    if present and _matches_model(cursor, table_name, columns["EMBEDDING"], required_dimension):
+        for name in _resize_guards(cursor, table_name):
+            _finish_guard(cursor, table_name, name)
+        return
 
-        rebuild_index = _has_baseline_index(cursor, table_name)
-        _drop_empty_oracle_embedding_column(cursor, table_name)
-
+    rebuild_index = _prepare_replacement(cursor, table_name, column_present=present)
     _add_embedding_column(cursor, table_name, required_dimension, rebuild_index=rebuild_index)
     logger.info(f"Changed {table_name}.embedding dimension to {required_dimension}")
+
+
+def _prepare_replacement(cursor: Any, table_name: str, *, column_present: bool) -> bool:
+    """Leave the column absent and report whether the replacement needs the baseline index."""
+    if not column_present:
+        # The previous process stopped between DROP and ADD.
+        if table_name == "memory_units":
+            _require_free_index_name(cursor)
+        return table_name == "memory_units"
+
+    # A new model supersedes the interrupted ADD. Carry the index obligation forward
+    # without unlocking or rebuilding the column that is about to be dropped.
+    indexed = _has_baseline_index(cursor, table_name)
+    pending = any(name.startswith("HS_REIDX_") for name in _resize_guards(cursor, table_name))
+    if pending and not indexed:
+        _require_free_index_name(cursor)
+    _drop_empty_oracle_embedding_column(cursor, table_name)
+    return indexed or pending
 
 
 def _add_embedding_column(cursor: Any, table_name: str, dimension: int, *, rebuild_index: bool) -> None:

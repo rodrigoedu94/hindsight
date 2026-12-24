@@ -1,9 +1,9 @@
-name: oracle-vector-5412-recovery
+name: oracle-vector-5412-links
 
 # Development comparison in disposable containers. No fork release or ATP acceptance.
 on:
   push:
-    branches: [chore/LIN-864-repro-vector-recovery]
+    branches: [chore/LIN-870-repro-semantic-links]
 
 permissions:
   contents: read
@@ -107,11 +107,11 @@ jobs:
           from pathlib import Path
           from xml.etree import ElementTree
 
-          suites = {"contracts": 37}
+          suites = {"contracts": 38}
           if os.environ["REVISION"] != "official":
-              suites["migrations"] = 18
+              suites["migrations"] = 21
           if os.environ["REVISION"] == "draft":
-              suites["adapter"] = 166
+              suites["adapter"] = 168
           incomplete = []
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
               print("| Suite | Expected | Unique | Failed | Errors | Skipped |", file=summary)

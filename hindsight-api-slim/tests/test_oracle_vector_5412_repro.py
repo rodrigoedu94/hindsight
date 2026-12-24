@@ -26,6 +26,7 @@ from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params, _rewrite_pg_to_oracle
 from hindsight_api.engine.embeddings import Embeddings
+from hindsight_api.engine.retain.orchestrator import _run_final_semantic_ann
 from hindsight_api.engine.retain.types import embedding_to_pgvector, pack_embedding
 from hindsight_api.engine.sql.oracle import OracleDialect
 from hindsight_api.engine.task_backend import SyncTaskBackend
@@ -364,6 +365,34 @@ async def test_http_lifecycle_with_evidence(api_client):
 
 async def test_budgeted_search_returns_unique_facts(oracle_memory, request_context):
     await engine_tests.TestSearchRetrieval().test_search_with_limit(oracle_memory, request_context)
+
+
+async def test_final_pass_links_only_distinct_neighbors(oracle_memory, request_context):
+    backend = await oracle_memory._get_backend()
+    bank = f"links-{uuid.uuid4().hex}"
+    keys = [str(uuid.uuid4()) for _ in range(3)]
+    vectors = ([1.0, 0.0], [0.0, 1.0], [0.99, 0.01])
+    await oracle_memory.ensure_bank_profile(bank_id=bank, request_context=request_context)
+    async with backend.transaction() as conn:
+        for key, vector in zip(keys, vectors, strict=True):
+            await conn.execute(
+                "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
+                "VALUES ($1, $2, $3, $4::vector, CURRENT_TIMESTAMP, 'world')",
+                uuid.UUID(key),
+                bank,
+                "synthetic neighbor",
+                embedding_to_pgvector(vector + [0.0] * (SCHEMA_DIMENSION - 2)),
+            )
+
+    logs = []
+    await _run_final_semantic_ann(backend, bank, keys, threshold=0.9, log_buffer=logs)
+    async with backend.acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT from_unit_id, to_unit_id FROM memory_links WHERE bank_id = $1 AND link_type = 'semantic'", bank
+        )
+    pairs = {(str(row["from_unit_id"]), str(row["to_unit_id"])) for row in rows}
+    assert {(keys[0], keys[2]), (keys[2], keys[0])} <= pairs, logs
+    assert len(pairs) == 2, "A committed seed counted itself or an unrelated unit as a neighbor"
 
 
 async def test_model_vectors_without_automatic_migrations(schema_url):
