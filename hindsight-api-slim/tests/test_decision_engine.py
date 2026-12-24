@@ -16,9 +16,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from aiohttp import web
 
-from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.config import HINDSIGHT_INFERENCE_URL
+from hindsight_api.engine.aiohttp_session import UpstreamHTTPError, close_loop_sessions
 from hindsight_api.engine.decision_model import (
     PLUGIN_IDENTITY_HEADER,
     DecisionModel,
@@ -28,6 +29,7 @@ from hindsight_api.engine.decision_model import (
 )
 from hindsight_api.engine.remote_retry import RetryPolicy, is_transient_remote_error
 from hindsight_api.engine.token_encoding import count_tokens
+from tests.aiohttp_stub import stub_server
 
 
 class _FakeResponse:
@@ -114,7 +116,9 @@ class _FakeSession:
         return [body for body in self.posted if next(iter(body["questions"].values()))["type"] == "score"]
 
 
-def _engine(session: _FakeSession, *, provider: str = "typesafe", vision: bool = False, **kwargs) -> DecisionModel:
+def _engine(
+    session: _FakeSession | None, *, provider: str = "typesafe", vision: bool = False, **kwargs
+) -> DecisionModel:
     engine = DecisionModel(
         provider=provider,
         api_key="k",
@@ -126,7 +130,8 @@ def _engine(session: _FakeSession, *, provider: str = "typesafe", vision: bool =
         vision=vision,
         **kwargs,
     )
-    engine._session = session  # type: ignore[assignment]
+    if session is not None:
+        engine._session = session  # type: ignore[assignment]
     return engine
 
 
@@ -358,6 +363,108 @@ class TestPageImpact:
         body = (await self._ask({"choice": "yes"}, page=page)).request
         assert "HEAD" in body["state"] and "TAIL" not in body["state"]
         assert count_tokens(body["state"]) <= DecisionModel.MAX_QUESTION_TOKENS
+
+
+class _BatchUpstream:
+    """An HTTP upstream answering each batched question by its key; one with no answer is left out."""
+
+    def __init__(self, answers: dict[str, dict], *, window: int | None = None, busy: str | None = None):
+        self.answers = answers
+        self.window = window  # more questions than this are refused as over the model's window
+        self.busy = busy  # a request asking this question gets a 429
+        self.received: list[list[str]] = []
+        self.answered: list[dict] = []
+        self.in_flight = self.peak = 0
+
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        body = await request.json()
+        self.received.append(list(body["questions"]))
+        self.in_flight += 1
+        self.peak = max(self.peak, self.in_flight)
+        try:
+            await asyncio.sleep(0.01)
+            if self.window is not None and len(body["questions"]) > self.window:
+                return web.json_response({"detail": {"error_type": "max_tokens_exceeded"}}, status=400)
+            if self.busy in body["questions"]:
+                return web.Response(status=429, text="busy")
+            self.answered.append(body)
+            return web.json_response({"answers": {k: self.answers[k] for k in body["questions"] if k in self.answers}})
+        finally:
+            self.in_flight -= 1
+
+    async def ask(self, texts: list[str], *, query: str = "topic", page: str = "page", **kwargs) -> list[bool]:
+        async with stub_server(self.handle) as base_url:
+            try:
+                engine = _engine(None, base_url=base_url, **kwargs)
+                return await engine.could_change_page_batch(query, page, texts, 0.5)
+            finally:
+                await close_loop_sessions()
+
+
+class TestPageImpactBatch:
+    """Several memories over one page: one request, and only a "no" over the threshold drops."""
+
+    @pytest.mark.asyncio
+    async def test_the_page_is_sent_once_with_a_question_per_memory(self):
+        upstream = _BatchUpstream({"m0": {"choice": "yes"}, "m1": {"choice": "no", "probabilities": {"no": 0.98}}})
+        assert await upstream.ask(["Dana left.", "Tea."], query="Who is on call?", page="PAGE") == [True, False]
+
+        [body] = upstream.answered
+        assert body["state"].count("PAGE") == 1 and "Dana left." not in body["state"]
+        assert "Dana left." in body["questions"]["m0"]["instructions"]
+        assert "Tea." in body["questions"]["m1"]["instructions"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("answer", "kept"),
+        [
+            ({"choice": "no", "probabilities": {"yes": 0.05, "no": 0.95}}, False),
+            ({"choice": "no", "probabilities": {"yes": 0.4, "no": 0.6}}, False),
+            ({"choice": "no", "probabilities": {"yes": 0.3, "maybe": 0.25, "no": 0.45}}, True),
+            ({"choice": "no"}, True),
+            ({"choice": "no", "probabilities": {"yes": 0.02}}, True),
+            ({"probabilities": {"yes": 0.6, "no": 0.4}}, True),
+            ({"choice": "depends"}, True),
+            ({}, True),
+        ],
+    )
+    async def test_a_doubtful_no_keeps_the_memory(self, answer, kept):
+        assert await _BatchUpstream({"m0": {"choice": "yes"}, "m1": answer}).ask(["a", "b"]) == [True, kept]
+
+    @pytest.mark.asyncio
+    async def test_a_question_left_out_of_the_reply_keeps_its_memory(self):
+        upstream = _BatchUpstream({"m0": {"choice": "no", "probabilities": {"no": 0.95}}})
+        assert await upstream.ask(["a", "b"]) == [False, True]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("split_by", ["our limit", "the endpoint's window"])
+    async def test_a_split_batch_goes_out_one_request_at_a_time(self, split_by):
+        ours = split_by == "our limit"
+        upstream = _BatchUpstream({f"m{i}": {"choice": "yes"} for i in range(4)}, window=None if ours else 1)
+        assert await upstream.ask(list("abcd"), max_questions=1 if ours else None) == [True] * 4
+        assert len(upstream.answered) == 4 and upstream.peak == 1
+
+    @pytest.mark.asyncio
+    async def test_the_second_half_is_not_sent_when_the_first_fails(self):
+        upstream = _BatchUpstream({}, window=1, busy="m0")
+        with pytest.raises(UpstreamHTTPError, match="429"):
+            await upstream.ask(["a", "b"], retry_policy=_fast_retries())
+        assert ["m0"] in upstream.received and ["m1"] not in upstream.received
+
+    @pytest.mark.asyncio
+    async def test_a_failed_part_keeps_its_memories_and_the_others_verdicts(self):
+        no = {"choice": "no", "probabilities": {"no": 0.99}}
+        upstream = _BatchUpstream({"m0": no, "m1": no, "m2": no}, busy="m1")
+        verdicts = await upstream.ask(["a", "b", "c"], max_questions=1, retry_policy=_fast_retries())
+        assert verdicts == [False, True, False]
+
+    @pytest.mark.asyncio
+    async def test_an_oversized_page_keeps_its_head_and_every_question(self):
+        page = "HEAD " + "filler " * 40_000 + "TAIL"
+        upstream = _BatchUpstream({f"m{i}": {"choice": "yes"} for i in range(3)})
+        assert await upstream.ask(["a", "b", "c"], page=page) == [True] * 3
+        assert sorted(key for asked in upstream.received for key in asked) == ["m0", "m1", "m2"]
+        assert all("HEAD" in body["state"] and "TAIL" not in body["state"] for body in upstream.answered)
 
 
 class _OpenAISession(_FakeSession):

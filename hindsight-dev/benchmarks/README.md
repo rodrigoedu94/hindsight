@@ -92,6 +92,23 @@ uv run python -m benchmarks.multimodal_retain report benchmarks/results/multimod
 - `--out PATH` - Where to write the artifact
 - `--keep-banks` - Leave the benchmark banks behind for inspection
 
+### Decision Batches (micro)
+
+Asks the decision model whether new memories bear on a page, in batches of growing
+size, for several themes and question formats. It shows whether a batch changes the
+answers, what each threshold keeps, and what a question costs in tokens. It needs a
+decision model (`HINDSIGHT_API_DECISION_MODEL_*`) and sends real requests.
+
+```bash
+cd hindsight-dev
+uv run decision-batch-bench --sizes 8 32 128 512 --themes conventions atlas --formats repeat
+```
+
+Use it to pick `HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE` and
+`HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE` for a model. Read the
+`conventions` theme first: its unrelated memories belong to the same project, so it is
+the one that tells thresholds apart. Then check the choice on your own pages.
+
 ### Token Counting (micro)
 
 Measures the token counting recall does per candidate fact, chunk and

@@ -387,6 +387,38 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
     "no": "No, a different subject altogether: nothing this page covers or relies on",
 }
 
+# Asked in a batch. The question above keeps whatever is near the subject, so on a bank about one
+# project most memories pass. On 420 labelled pairs from 11 real pages (gemini-decision-2) both kept
+# the 30 that belonged; this one let through 90 of the 345 that did not, that one 246.
+_PAGE_IMPACT_BATCH_INSTRUCTIONS = (
+    "Does this page need the new memory to do its job, as its topic defines it? Yes when the memory "
+    "adds to, changes, dates or contradicts something this page covers, or could threaten, block, "
+    "delay or change it, even when it never names the topic. Sharing a project, person, tool or word "
+    "with the page is not enough. Keep to any limits the topic itself sets on what to include or leave out."
+)
+_PAGE_IMPACT_BATCH_OPTIONS: dict[str, str | None] = {
+    "yes": "Yes, it adds to, changes or contradicts what this page covers",
+    "unsure": "Unclear whether this page needs it",
+    "no": "No, a different subject altogether",
+}
+
+
+async def _both(first: Callable[[], Awaitable[_T]], second: Callable[[], Awaitable[_T]], *, in_turn: bool) -> list[_T]:
+    """Both results, the second call started only after the first succeeds when ``in_turn``."""
+    if in_turn:
+        return [await first(), await second()]
+    return await asyncio.gather(first(), second())
+
+
+def _batched_impact(answer: "DecisionAnswer | None", drop_above: float) -> bool:
+    """Whether a batched page-impact answer keeps its memory: anything but a "no" surer than ``drop_above``."""
+    if answer is None:
+        return True
+    probabilities = answer.probabilities
+    choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
+    return choice != "no" or probabilities.get("no", 0.0) <= drop_above
+
+
 _OPTION_KEY_OVERHEAD = 7  # JSON envelope overhead per choice option: '"c249": "' + comma/newline
 _LISTING_ITEM_OVERHEAD = 10  # Formatting overhead per item in cut listing: "[1] ...\n\n"
 _T = TypeVar("_T")
@@ -484,14 +516,16 @@ class DecisionModel:
         *,
         scope: str,
         assets: dict[str, DecisionAsset] | None = None,
+        halves_in_turn: bool = False,
     ) -> DecisionResponse:
         """Ask ``questions`` (keyed by caller-chosen ids) about ``state`` in one request.
 
         Retried on its own when it fails transiently — a 429 above all, which a single
         endpoint replica returns as soon as a few recalls overlap. A request the endpoint
         finds longer than its window is asked again in two halves, until one question
-        alone is too long, which raises. Every attempt is traced under ``scope``, a
-        ``decision_*`` name for what the caller is deciding. Each request carries the bank
+        alone is too long, which raises. ``halves_in_turn`` sends the second half only after the
+        first is answered, for a caller that limits its own requests in flight. Every attempt is
+        traced under ``scope``, a ``decision_*`` name for what the caller is deciding. Each request carries the bank
         attribution header when it is on (see ``_ask_once``).
         """
         try:
@@ -515,9 +549,12 @@ class DecisionModel:
         items = list(questions.items())
         half = len(items) // 2
         logger.warning(f"Decision model: {len(items)} questions overflowed the window, asking them in two halves")
-        first, second = await asyncio.gather(
-            self.ask(state, dict(items[:half]), scope=scope, assets=assets),
-            self.ask(state, dict(items[half:]), scope=scope, assets=assets),
+
+        def ask_half(part: list[tuple[str, DecisionQuestion]]) -> Awaitable[DecisionResponse]:
+            return self.ask(state, dict(part), scope=scope, assets=assets, halves_in_turn=halves_in_turn)
+
+        first, second = await _both(
+            lambda: ask_half(items[:half]), lambda: ask_half(items[half:]), in_turn=halves_in_turn
         )
         return DecisionResponse(
             answers={**first.answers, **second.answers},
@@ -825,6 +862,51 @@ class DecisionModel:
         probabilities = answer.probabilities
         choice = answer.choice or max(probabilities, key=lambda key: probabilities[key], default="yes")
         return choice != "no"
+
+    async def could_change_page_batch(
+        self, topic: str, page: str, memories: Sequence[str], drop_above: float
+    ) -> list[bool]:
+        """:meth:`could_change_page` for several memories, one question each over a page sent once.
+
+        Asked together a model leans to "no" on borderline memories (#7261), so here a "no" drops its
+        memory only when its probability is over ``drop_above``. A "no" with no probability and a
+        question left unanswered keep theirs.
+        """
+        prefix = f"Page topic: {topic}\n\nThe page as it reads now:\n"
+        questions = {
+            f"m{position}": DecisionQuestion(
+                type="choice",
+                instructions=f"New memory: {memory}\n\n{_PAGE_IMPACT_BATCH_INSTRUCTIONS}",
+                criteria=_PAGE_IMPACT_BATCH_OPTIONS,
+            )
+            for position, memory in enumerate(memories)
+        }
+        overhead = self._count(prefix) + sum(
+            self._count(json.dumps(question.system_one(), ensure_ascii=False)) for question in questions.values()
+        )
+
+        async def ask(question_budget: int) -> dict[str, DecisionAnswer]:
+            # The page keeps at least half the budget; questions that then do not fit are split.
+            budget = max(question_budget // 2, question_budget - overhead - 50)
+            fitted = self._truncate(page, budget) if self._count(page) > budget else page
+            state = f"{prefix}{fitted}"
+            answers: dict[str, DecisionAnswer] = {}
+            # Not ask_all: it sends the parts together, and the caller counts this as one request in
+            # flight, and it raises when one part fails, losing the answers the others gave.
+            for part in self._split(state, questions):
+                try:
+                    reply = await self.ask(state, part, scope="decision_page_impact", halves_in_turn=True)
+                    answers.update(reply.answers)
+                except Exception as e:
+                    if not answers:
+                        raise
+                    logger.warning(
+                        f"Decision model: {len(part)} page-impact questions failed ({e!r}); kept their memories"
+                    )
+            return answers
+
+        answers = await self._within_window(ask)
+        return [_batched_impact(answers.get(key), drop_above) for key in questions]
 
     async def _ask_one(
         self,
