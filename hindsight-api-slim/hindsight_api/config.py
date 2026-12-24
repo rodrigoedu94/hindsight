@@ -2588,7 +2588,7 @@ DEFAULT_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES = 200
 DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_SIZE = 1
 # How probable a batched "no" must be to drop its memory. It depends on the model (#7348):
 # hindsight-dev's decision-batch-bench shows what a threshold keeps.
-DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE = 0.5
+DEFAULT_MENTAL_MODEL_DELTA_GATE_BATCH_DROP_ABOVE = 0.7
 DEFAULT_REFLECT_MAX_CONTEXT_TOKENS = 100_000  # Max accumulated context tokens before forcing final prompt
 DEFAULT_REFLECT_WALL_TIMEOUT = 300  # Wall-clock timeout in seconds for the entire reflect operation (5 minutes)
 DEFAULT_REFLECT_SOURCE_FACTS_MAX_TOKENS = -1  # Token budget for source facts in search_observations (-1 = disabled)

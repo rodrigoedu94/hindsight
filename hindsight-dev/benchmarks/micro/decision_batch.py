@@ -21,8 +21,8 @@ from itertools import product
 from pathlib import Path
 
 from hindsight_api.engine.decision_model import (
-    _PAGE_IMPACT_INSTRUCTIONS,
-    _PAGE_IMPACT_OPTIONS,
+    _PAGE_IMPACT_BATCH_INSTRUCTIONS,
+    _PAGE_IMPACT_BATCH_OPTIONS,
     DecisionAnswer,
     DecisionModel,
     DecisionQuestion,
@@ -35,8 +35,8 @@ from rich.table import Table
 
 console = Console(width=170)
 
-#: How sure a "no" must be to drop its memory, as reported: any "no", a majority, near certainty.
-CERTAINTIES = (0.0, 0.5, 0.9)
+#: How sure a "no" must be to drop its memory, as reported: any "no", the default, near certainty.
+CERTAINTIES = (0.0, 0.7, 0.9)
 
 
 @dataclass(frozen=True)
@@ -250,7 +250,7 @@ def _repeat(theme: Theme, memories: list[str]) -> Batch:
     return Batch(
         state=f"Page topic: {theme.topic}\n\nThe page as it reads now:\n{theme.page}",
         questions={
-            f"m{i}": _question(memory, _PAGE_IMPACT_INSTRUCTIONS, _PAGE_IMPACT_OPTIONS)
+            f"m{i}": _question(memory, _PAGE_IMPACT_BATCH_INSTRUCTIONS, _PAGE_IMPACT_BATCH_OPTIONS)
             for i, memory in enumerate(memories)
         },
     )
@@ -258,14 +258,16 @@ def _repeat(theme: Theme, memories: list[str]) -> Batch:
 
 def _compact(theme: Theme, memories: list[str]) -> Batch:
     """The instructions once, in the state; every memory brings only itself and the option names."""
-    options = "\n".join(f"- {key}: {text}" for key, text in _PAGE_IMPACT_OPTIONS.items())
+    options = "\n".join(f"- {key}: {text}" for key, text in _PAGE_IMPACT_BATCH_OPTIONS.items())
     return Batch(
         state=(
-            f"Page topic: {theme.topic}\n\nEach question gives one new memory. {_PAGE_IMPACT_INSTRUCTIONS}\n"
+            f"Page topic: {theme.topic}\n\nEach question gives one new memory. {_PAGE_IMPACT_BATCH_INSTRUCTIONS}\n"
             f"Options:\n{options}\n\nThe page as it reads now:\n{theme.page}"
         ),
         questions={
-            f"m{i}": _question(memory, "Does it concern the page's topic?", dict.fromkeys(_PAGE_IMPACT_OPTIONS, ""))
+            f"m{i}": _question(
+                memory, "Does it concern the page's topic?", dict.fromkeys(_PAGE_IMPACT_BATCH_OPTIONS, "")
+            )
             for i, memory in enumerate(memories)
         },
     )
@@ -275,7 +277,7 @@ def _yes_no(theme: Theme, memories: list[str]) -> Batch:
     """As ``_compact``, as a yes/no question: one probability and no options to list."""
     return Batch(
         state=(
-            f"Page topic: {theme.topic}\n\nEach question gives one new memory. {_PAGE_IMPACT_INSTRUCTIONS}\n\n"
+            f"Page topic: {theme.topic}\n\nEach question gives one new memory. {_PAGE_IMPACT_BATCH_INSTRUCTIONS}\n\n"
             f"The page as it reads now:\n{theme.page}"
         ),
         questions={

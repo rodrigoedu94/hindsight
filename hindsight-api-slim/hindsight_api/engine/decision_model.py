@@ -387,6 +387,21 @@ _PAGE_IMPACT_OPTIONS: dict[str, str | None] = {
     "no": "No, a different subject altogether: nothing this page covers or relies on",
 }
 
+# Asked in a batch. The question above keeps whatever is near the subject, so on a bank about one
+# project most memories pass. On 420 labelled pairs from 11 real pages (gemini-decision-2) both kept
+# the 30 that belonged; this one let through 90 of the 345 that did not, that one 246.
+_PAGE_IMPACT_BATCH_INSTRUCTIONS = (
+    "Does this page need the new memory to do its job, as its topic defines it? Yes when the memory "
+    "adds to, changes, dates or contradicts something this page covers, or could threaten, block, "
+    "delay or change it, even when it never names the topic. Sharing a project, person, tool or word "
+    "with the page is not enough. Keep to any limits the topic itself sets on what to include or leave out."
+)
+_PAGE_IMPACT_BATCH_OPTIONS: dict[str, str | None] = {
+    "yes": "Yes, it adds to, changes or contradicts what this page covers",
+    "unsure": "Unclear whether this page needs it",
+    "no": "No, a different subject altogether",
+}
+
 
 async def _both(first: Callable[[], Awaitable[_T]], second: Callable[[], Awaitable[_T]], *, in_turn: bool) -> list[_T]:
     """Both results, the second call started only after the first succeeds when ``in_turn``."""
@@ -861,8 +876,8 @@ class DecisionModel:
         questions = {
             f"m{position}": DecisionQuestion(
                 type="choice",
-                instructions=f"New memory: {memory}\n\n{_PAGE_IMPACT_INSTRUCTIONS}",
-                criteria=_PAGE_IMPACT_OPTIONS,
+                instructions=f"New memory: {memory}\n\n{_PAGE_IMPACT_BATCH_INSTRUCTIONS}",
+                criteria=_PAGE_IMPACT_BATCH_OPTIONS,
             )
             for position, memory in enumerate(memories)
         }
