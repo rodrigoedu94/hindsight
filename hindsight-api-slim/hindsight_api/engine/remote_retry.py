@@ -41,6 +41,11 @@ _TRANSIENT_STATUS_CODES = frozenset({408, 409, 425, 429})
 # llm_interface sits above this module in the import graph.
 _PERMANENT_EXCEPTION_NAMES = frozenset({"ProviderAuthError", "ProviderContentPolicyError"})
 
+# Our own provider errors whose ``retryable`` flag is a verdict on the reply itself.
+# Other exceptions use the same attribute for something else: on MentalModelRefreshError
+# it means "run the job again", and says nothing about the provider error it wraps.
+_PROVIDER_VERDICT_EXCEPTION_NAMES = frozenset({"ProviderResponseError", "_UpstreamStatusError"})
+
 # Exception class names treated as transient when the exception carries no HTTP
 # status code. Matching by name keeps this module free of a hard litellm/openai
 # import (litellm is imported lazily, and only by the providers that need it).
@@ -155,14 +160,14 @@ def is_transient_remote_error(exc: BaseException) -> bool:
     link: BaseException | None = exc
     while link is not None and id(link) not in seen:
         seen.add(id(link))
-        if any(cls.__name__ in _PERMANENT_EXCEPTION_NAMES for cls in type(link).__mro__):
+        class_names = {cls.__name__ for cls in type(link).__mro__}
+        if class_names & _PERMANENT_EXCEPTION_NAMES:
             return False
         status = status_code_of(link)
         if status is not None:
             return status >= 500 or status in _TRANSIENT_STATUS_CODES
-        retryable_attr = getattr(link, "retryable", None)
-        if isinstance(retryable_attr, bool):
-            return retryable_attr
+        if class_names & _PROVIDER_VERDICT_EXCEPTION_NAMES:
+            return bool(getattr(link, "retryable", False))
         if _is_transient_transport_error(link):
             return True
         link = link.__cause__
