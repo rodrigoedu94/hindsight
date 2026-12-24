@@ -352,7 +352,6 @@ async def test_hydration_keeps_empty_dict_when_all_source_facts_are_dangling(mon
     )
     deps = RecallHydrationDeps(
         backend=_DummyBackend(),
-        ops=SimpleNamespace(uses_observation_sources_table=True),
         store_read_conn=_read_conn,
         count_tokens=lambda s: len(s.split()),
         truncate_to_tokens=lambda s, _n: SimpleNamespace(text=s),

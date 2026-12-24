@@ -181,10 +181,10 @@ async def bank_file_keys(
     """
     if getattr(conn, "backend_type", None) == "oracle":
         return await conn.fetch(
-            "SELECT 'attachments' AS table_name, storage_key AS key FROM attachments "
+            f"SELECT 'attachments' AS table_name, storage_key AS key FROM {_oracle_table_ref('attachments')} "
             "WHERE bank_id = $1 AND storage_key LIKE $2 ESCAPE '\\' "
             "UNION ALL "
-            "SELECT 'documents', file_storage_key FROM documents "
+            f"SELECT 'documents', file_storage_key FROM {_oracle_table_ref('documents')} "
             "WHERE bank_id = $1 AND file_storage_key IS NOT NULL AND file_storage_key LIKE $2 ESCAPE '\\'",
             OracleLiteralStr(bank_id),
             OracleLiteralStr(_oracle_escape_like_prefix(prefix)),

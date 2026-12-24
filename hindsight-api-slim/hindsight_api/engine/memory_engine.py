@@ -3294,6 +3294,9 @@ class MemoryEngine(MemoryEngineInterface):
     - bank profile and disposition management
     """
 
+    # On the class: an engine built without __init__ has no worker to signal.
+    _active_bank_operations_canceller: _BankOperationsCanceller | None = None
+
     def __init__(
         self,
         db_url: str | None = None,
@@ -3910,7 +3913,6 @@ class MemoryEngine(MemoryEngineInterface):
 
         self._maintenance_loop: MaintenanceLoop | None = None
         self._active_operation_canceller: _OperationCanceller | None = None
-        self._active_bank_operations_canceller: _BankOperationsCanceller | None = None
         self._finish_bank_delete: _BankDeleteFinisher | None = None
         self._is_operation_active: _OperationActiveChecker | None = None
 
@@ -11682,7 +11684,6 @@ class MemoryEngine(MemoryEngineInterface):
             hydration = await hydrate_recall_enrichments(
                 RecallHydrationDeps(
                     backend=backend,
-                    ops=self._backend.ops,
                     store_read_conn=self._store_read_conn,
                     count_tokens=count_tokens,
                     truncate_to_tokens=truncate_to_tokens,
