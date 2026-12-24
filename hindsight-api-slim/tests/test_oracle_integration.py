@@ -19,6 +19,7 @@ import pytest
 
 from hindsight_api import MemoryEngine, RequestContext
 from hindsight_api.engine.db import DatabaseConnection
+from hindsight_api.engine.memory_engine import count_tokens
 from hindsight_api.engine.response_models import Budget
 from hindsight_api.engine.retain.types import embedding_to_pgvector
 from tests import consolidation_actions
@@ -923,16 +924,19 @@ class TestSearchRetrieval:
                     event_date=datetime(2024, 1, i + 1, tzinfo=timezone.utc),
                     request_context=request_context,
                 )
+            max_tokens = 200
             result = await oracle_memory.recall_async(
                 bank_id=bank_id,
                 query="programming languages and databases",
                 budget=Budget.LOW,
-                max_tokens=200,
+                max_tokens=max_tokens,
                 request_context=request_context,
             )
-            # With LOW budget + low tokens, results should be bounded but non-empty.
-            assert len(result.results) > 0, "Recall should return results for 5 retained topics"
-            assert len(result.results) <= 10
+            assert result.results, "Recall should return results for 5 retained topics"
+            assert len({fact.id for fact in result.results}) == len(result.results)
+            # If no fact fits, recall returns the top fact whole (#3688).
+            total_tokens = sum(count_tokens(fact.text) for fact in result.results)
+            assert total_tokens <= max_tokens or len(result.results) == 1
         finally:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
 
@@ -1056,12 +1060,12 @@ class TestAdvancedFeatures:
             assert models.total > 0
             assert len(models.items) > 0
 
-            # Get
-            fetched = await oracle_memory.get_mental_model(
-                bank_id=bank_id,
-                mental_model_id=model["id"],
-                request_context=request_context,
-            )
+            async def get_model():
+                return await oracle_memory.get_mental_model(
+                    bank_id=bank_id, mental_model_id=model["id"], request_context=request_context
+                )
+
+            fetched = await get_model()
             assert fetched is not None
             assert fetched["name"] == "Oracle Test Model"
 
@@ -1072,11 +1076,8 @@ class TestAdvancedFeatures:
                 name="Updated Oracle Model",
                 request_context=request_context,
             )
-            updated = await oracle_memory.get_mental_model(
-                bank_id=bank_id,
-                mental_model_id=model["id"],
-                request_context=request_context,
-            )
+            updated = await get_model()
+            assert updated is not None, "Updated mental model was not found"
             assert updated["name"] == "Updated Oracle Model"
 
             # Delete
@@ -1085,12 +1086,7 @@ class TestAdvancedFeatures:
                 mental_model_id=model["id"],
                 request_context=request_context,
             )
-            deleted = await oracle_memory.get_mental_model(
-                bank_id=bank_id,
-                mental_model_id=model["id"],
-                request_context=request_context,
-            )
-            assert deleted is None
+            assert await get_model() is None
         finally:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
 
@@ -1604,24 +1600,19 @@ class TestOracleSpecific:
         only this test can catch the dialect difference.
         """
         from hindsight_api.config import _get_raw_config
-        from hindsight_api.engine.consolidation.consolidator import (
-            _TemporalBounds,
-        )
+        from hindsight_api.engine.consolidation.consolidator import _TemporalBounds
         from hindsight_api.engine.response_models import MemoryFact
 
         early = datetime(2020, 3, 1, tzinfo=timezone.utc)
         late = datetime(2021, 7, 4, 12, 30, tzinfo=timezone.utc)
         bank_id = _bank_id("obsbounds")
+        fact = "Dana learned to sail."
         config = _get_raw_config()
         previous_observations = config.enable_observations
         config.enable_observations = False  # the test drives consolidation itself
         try:
             await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
-            await oracle_memory.retain_async(
-                bank_id=bank_id,
-                content="Dana learned to sail.",
-                request_context=request_context,
-            )
+            await oracle_memory.retain_async(bank_id=bank_id, content=fact, request_context=request_context)
 
             backend = await oracle_memory._get_backend()
             async with backend.acquire() as conn:
@@ -1638,7 +1629,7 @@ class TestOracleSpecific:
                 memory_engine=oracle_memory,
                 bank_id=bank_id,
                 source_memory_ids=[source_id],
-                text="Dana learned to sail.",
+                text=fact,
             )
             assert action == "created"
             async with backend.acquire() as conn:
@@ -1647,6 +1638,7 @@ class TestOracleSpecific:
                     "WHERE bank_id = $1 AND fact_type = 'observation'",
                     bank_id,
                 )
+            assert seeded is not None, "Create action did not persist the observation"
             assert seeded["occurred_start"] is None and seeded["occurred_end"] is None
 
             await consolidation_actions.execute_update_action(
@@ -1659,7 +1651,7 @@ class TestOracleSpecific:
                 observations=[
                     MemoryFact(
                         id=str(seeded["id"]),
-                        text="Dana learned to sail.",
+                        text=fact,
                         fact_type="observation",
                         source_fact_ids=[str(source_id)],
                         tags=[],
@@ -1673,6 +1665,7 @@ class TestOracleSpecific:
                     "SELECT occurred_start, occurred_end FROM memory_units WHERE id = $1",
                     seeded["id"],
                 )
+            assert updated is not None, "Updated observation was not found"
             assert _as_utc(updated["occurred_start"]) == early, "a NULL occurred_start must take the source's date"
             assert _as_utc(updated["occurred_end"]) == late, "a NULL occurred_end must take the source's date"
         finally:

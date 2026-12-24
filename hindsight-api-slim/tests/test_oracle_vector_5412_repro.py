@@ -3,7 +3,6 @@
 Every test states the behaviour a deployment needs, so a failure on the official code is the
 reproduction and a pass means the claim does not hold for that database.
 
-    ORACLE_ADMIN_DSN=oracle://system:oracle@localhost:1521/FREEPDB1 \
     uv run pytest tests/test_oracle_vector_5412_repro.py -n0
 
 The admin user only creates and drops disposable schemas.
@@ -13,11 +12,10 @@ import array
 import importlib
 import os
 import random
-import secrets
 import uuid
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
-from urllib.parse import urlparse
+from urllib.parse import urlparse as urlparse
 
 import numpy as np
 import pytest
@@ -31,11 +29,14 @@ from hindsight_api.engine.embeddings import Embeddings
 from hindsight_api.engine.retain.types import embedding_to_pgvector, pack_embedding
 from hindsight_api.engine.sql.oracle import OracleDialect
 from hindsight_api.engine.task_backend import SyncTaskBackend
+from tests import test_oracle_http_integration as http_tests
+from tests import test_oracle_integration as engine_tests
+from tests.test_oracle_embedding_dimension import _check_model_vectors, _migrated_schema
+from tests.test_oracle_http_integration import api_client as api_client
 
 oracledb = pytest.importorskip("oracledb")
 
-ADMIN_DSN = os.getenv("ORACLE_ADMIN_DSN")
-TABLESPACE = os.getenv("ORACLE_TEST_TABLESPACE", "USERS")
+ADMIN_DSN = os.getenv("ORACLE_ADMIN_DSN", "")
 SCHEMA_DIMENSION = 384
 OTHER_DIMENSION = 768
 TOP_K = 20
@@ -56,33 +57,8 @@ def _connect(url: str):
         conn.close()
 
 
-@contextmanager
 def _disposable_schema():
-    """A migrated schema of its own, exactly as the code under test creates it."""
-    from hindsight_api.migrations import run_migrations
-
-    owner, password = f"HS_{secrets.token_hex(5).upper()}", "Hs9" + secrets.token_hex(11)
-    with _connect(ADMIN_DSN) as admin:
-        cursor = admin.cursor()
-        cursor.execute(
-            f'CREATE USER {owner} IDENTIFIED BY "{password}" '
-            f"DEFAULT TABLESPACE {TABLESPACE} QUOTA UNLIMITED ON {TABLESPACE}"
-        )
-        cursor.execute(
-            "GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, "
-            f"CREATE TRIGGER, CREATE TYPE, CTXAPP TO {owner}"
-        )
-    parsed = urlparse(ADMIN_DSN)
-    url = parsed._replace(netloc=f"{owner}:{password}@{parsed.netloc.rpartition('@')[2]}").geturl()
-    try:
-        run_migrations(url)
-        yield url
-    finally:
-        with _connect(ADMIN_DSN) as admin:
-            try:
-                admin.cursor().execute(f"DROP USER {owner} CASCADE")
-            except oracledb.DatabaseError as exc:
-                print(f"{owner} was not dropped: {exc}")
+    return _migrated_schema(ADMIN_DSN)
 
 
 @pytest.fixture(autouse=True)
@@ -371,6 +347,34 @@ async def _boot(url: str, dimension: int, *, run_migrations: bool) -> MemoryEngi
     )
     await engine.initialize()
     return engine
+
+
+@pytest.fixture
+async def oracle_memory(schema_url):
+    engine = await _boot(schema_url, SCHEMA_DIMENSION, run_migrations=False)
+    try:
+        yield engine
+    finally:
+        await engine.close()
+
+
+async def test_http_lifecycle_with_evidence(api_client):
+    await http_tests.TestOracleEndToEnd().test_full_lifecycle(api_client)
+
+
+async def test_budgeted_search_returns_unique_facts(oracle_memory, request_context):
+    await engine_tests.TestSearchRetrieval().test_search_with_limit(oracle_memory, request_context)
+
+
+async def test_model_vectors_without_automatic_migrations(schema_url):
+    # Isolate driver binds from the official release's lack of dimension reconciliation.
+    with _connect(schema_url) as db:
+        cursor = db.cursor()
+        cursor.execute("DROP INDEX idx_mu_embedding_hnsw")
+        for table in ("memory_units", "mental_models"):
+            cursor.execute(f"ALTER TABLE {table} DROP COLUMN embedding")
+            cursor.execute(f"ALTER TABLE {table} ADD (embedding VECTOR(3072, FLOAT32))")
+    await _check_model_vectors(schema_url, 3072)
 
 
 def _column(url: str) -> str:

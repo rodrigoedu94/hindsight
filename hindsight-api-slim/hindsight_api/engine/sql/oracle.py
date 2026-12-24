@@ -235,7 +235,9 @@ class OracleDialect(SQLDialect):
         groups_clause: str = "",
         extra_where: str = "",
     ) -> str:
-        # Oracle 23ai: VECTOR_DISTANCE for cosine, FETCH FIRST for limiting.
+        # Oracle 23ai: VECTOR_DISTANCE for cosine. EXACT, because a plain FETCH FIRST may be
+        # answered from the IVF index, which spans every bank: once the index is built over
+        # data, this bank's nearest rows can sit in partitions it never probes.
         # Wrapped in a derived table to work within UNION ALL.
         return (
             f"SELECT * FROM (SELECT {cols},"
@@ -251,7 +253,7 @@ class OracleDialect(SQLDialect):
             f"   {groups_clause}"
             f"   {extra_where}"
             f" ORDER BY VECTOR_DISTANCE(embedding, {embedding_param}, COSINE)"
-            f" FETCH FIRST {fetch_limit} ROWS ONLY) t"
+            f" FETCH EXACT FIRST {fetch_limit} ROWS ONLY) t"
         )
 
     def build_semantic_arms(

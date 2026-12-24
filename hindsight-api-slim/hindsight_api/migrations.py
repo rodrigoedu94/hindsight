@@ -805,6 +805,13 @@ def ensure_embedding_dimension(
     Raises:
         RuntimeError: If dimension mismatch with existing data
     """
+    if is_oracle_url(database_url):
+        from .engine.db.oracle_vector_resize import ensure_oracle_embedding_dimension
+
+        tables = ("mental_models",) if store_owned_memories else ("memory_units", "mental_models")
+        ensure_oracle_embedding_dimension(database_url, required_dimension, schema, tables)
+        return
+
     schema_name = schema or "public"
 
     engine = create_engine(to_libpq_url(database_url), poolclass=NullPool)
@@ -1931,7 +1938,9 @@ def _migrate_one_schema_pg(
     ensure_extensions: bool,
     store_owned_memories: bool = False,
 ) -> str:
-    """Run migrations + post-migration extension setup for a SINGLE PG schema.
+    """Run migrations + post-migration extension setup for a SINGLE schema.
+
+    Oracle has no extensions to reconcile, so there it is migrations and dimension only.
 
     Module-level (not a closure) so it is picklable and can run inside a
     ``ProcessPoolExecutor`` worker. The steps run strictly in order — this is
@@ -1939,6 +1948,19 @@ def _migrate_one_schema_pg(
     Returns the schema name on success; raises on the first failing step so the
     caller can attribute the failure back to this schema.
     """
+    if is_oracle_url(database_url):
+        # "public" is the PostgreSQL default; on Oracle it is the connecting user's own schema.
+        oracle_schema = None if schema == "public" else schema
+        run_migrations(database_url, schema=oracle_schema, migration_database_url=migration_database_url)
+        if embedding_dimension is not None:
+            ensure_embedding_dimension(
+                database_url,
+                embedding_dimension,
+                schema=oracle_schema,
+                store_owned_memories=store_owned_memories,
+            )
+        return schema
+
     run_migrations(database_url, schema=schema, migration_database_url=migration_database_url)
     if embedding_dimension is not None:
         ensure_embedding_dimension(

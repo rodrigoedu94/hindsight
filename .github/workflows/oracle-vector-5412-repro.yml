@@ -1,119 +1,130 @@
-name: oracle-vector-5412-repro
+name: oracle-vector-5412-recovery
 
-# The same tests over the official code and over the proposed fix, on both Oracle databases.
-# A red "official" job is the reproduction of #5412.
+# Development comparison in disposable containers. No fork release or ATP acceptance.
 on:
   push:
-    branches: [chore/LIN-864-repro-oracle-vector]
+    branches: [chore/LIN-864-repro-vector-recovery]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   repro:
-    name: ${{ matrix.code.name }} on ${{ matrix.database }}
+    name: ${{ matrix.code.name }} on ADB
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        database: [free, adb]
         code:
           - name: official
-            ref: fc7ea87f3
-          - name: fix
+            ref: fc7ea87f381ddba852e4038da6d8fb1539415ec7
+          - name: public
             ref: 649041f1196dc1fea1073d1886cea86e6d9fe783
+          - name: draft
+            ref: ${{ github.sha }}
     env:
       STATE: ${{ github.workspace }}/../oracle-state
-      FREE_IMAGE: container-registry.oracle.com/database/free:latest
       ADB_IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
+      ORACLE_TEST_TABLESPACE: DATA
+      HINDSIGHT_API_LLM_PROVIDER: mock
+      PYTHON_DOTENV_DISABLED: '1'
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: repro
           persist-credentials: false
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: code
-          fetch-depth: 0
+          ref: ${{ matrix.code.ref }}
           persist-credentials: false
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
 
-      - name: Code under test
+      - name: Install identical probes on the selected code
         working-directory: code
+        env:
+          EXPECTED: ${{ matrix.code.ref }}
         run: |
-          git checkout -q ${{ matrix.code.ref }}
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
           git log -1 --format='%H %ci %s'
-          cp ../repro/hindsight-api-slim/tests/{test_oracle_vector_5412_repro,oracle_vector_probe}.py hindsight-api-slim/tests/
+          cp ../repro/hindsight-api-slim/tests/{test_oracle_vector_5412_repro,test_oracle_embedding_dimension,test_oracle_http_integration,test_oracle_integration}.py hindsight-api-slim/tests/
+          git diff --exit-code -- hindsight-api-slim/hindsight_api
 
-      - name: Install and start the database
+      - name: Start disposable ADB and install dependencies
         run: |
-          umask 077; mkdir -p "$STATE"
+          umask 077
+          mkdir "$STATE"
           for name in ADMIN WALLET; do
-            value="Hs9$(openssl rand -hex 11)"; echo "::add-mask::$value"; echo "$value" > "$STATE/$name"
+            value="Hs9$(openssl rand -hex 11)"
+            echo "::add-mask::$value"
+            echo "$value" > "$STATE/$name"
           done
-          (cd code/hindsight-api-slim && uv venv -q --python 3.12 "$STATE/venv" && uv pip install -q --torch-backend cpu --python "$STATE/venv" -e '.[oracle,local-ml,embedded-db,test]' pytest-rerunfailures) &
-          install=$!
-          if [ "${{ matrix.database }}" = adb ]; then
-            printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
-            docker run -q -d --name adb-free --cap-add SYS_ADMIN --device /dev/fuse \
-              -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$ADB_IMAGE"
-          else
-            docker run -q -d --name oracle-free -p 127.0.0.1:1521:1521 -e ORACLE_PWD=oracle "$FREE_IMAGE"
-          fi
-          wait $install
+          printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
+          docker run -q -d --name adb-free --cap-add SYS_ADMIN --device /dev/fuse \
+            -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$ADB_IMAGE"
+          cd code/hindsight-api-slim
+          uv venv -q --python 3.12 "$STATE/venv"
+          uv pip install -q --torch-backend cpu --python "$STATE/venv" -e '.[oracle,local-ml,embedded-db,test]' pytest-rerunfailures
 
       - name: Wait for the database
-        run: '"$STATE/venv/bin/python" repro/.github/scripts/oracle_vector_repro_setup.py ${{ matrix.database }}'
+        id: database
+        run: '"$STATE/venv/bin/python" repro/.github/scripts/oracle_vector_repro_setup.py'
 
-      - name: Tests
+      - name: Compare the same vector and API contracts
         working-directory: code/hindsight-api-slim
-        env:
-          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
-          HINDSIGHT_API_LLM_PROVIDER: mock
-          PYTHON_DOTENV_DISABLED: '1'
-        run: >-
-          "$STATE/venv/bin/python" -m pytest tests/test_oracle_vector_5412_repro.py -n0 -o log_cli=false
-          --tb=short --show-capture=stdout -rA
+        run: |
+          test -n "$ORACLE_ADMIN_DSN"
+          "$STATE/venv/bin/python" -m pytest tests/test_oracle_vector_5412_repro.py -n0 -o log_cli=false \
+            --tb=short --capture=sys --show-capture=no -rA --junitxml="$STATE/contracts.xml"
 
-      - name: Probe
-        if: always()
+      - name: Check interrupted migrations on both implementations
+        if: "!cancelled() && steps.database.outcome == 'success' && matrix.code.name != 'official'"
         working-directory: code/hindsight-api-slim
-        env:
-          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
-          HINDSIGHT_API_LLM_PROVIDER: mock
-          HINDSIGHT_API_DATABASE_BACKEND: oracle
-          PYTHONPATH: tests
-        run: '"$STATE/venv/bin/python" tests/oracle_vector_probe.py quick'
+        run: |
+          ORACLE_TEST_DSN="$ORACLE_ADMIN_DSN" "$STATE/venv/bin/python" -m pytest \
+            tests/test_oracle_embedding_dimension.py -n0 -o log_cli=false --tb=short --show-capture=no \
+            --capture=sys -rA --junitxml="$STATE/migrations.xml"
 
-      - name: Tests of the fix
-        if: always() && matrix.code.name == 'fix'
+      - name: Check database adapter and resize guards
+        if: "!cancelled() && steps.database.outcome == 'success' && matrix.code.name == 'draft'"
         working-directory: code/hindsight-api-slim
-        env:
-          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
-          PYTHON_DOTENV_DISABLED: '1'
-        run: >-
-          ORACLE_TEST_DSN="$ORACLE_ADMIN_DSN" "$STATE/venv/bin/python" -m pytest
-          tests/test_oracle_embedding_dimension.py tests/test_db_abstraction.py -n0 -o log_cli=false --tb=short -rA
+        run: |
+          "$STATE/venv/bin/python" -m pytest tests/test_oracle_resize_guard.py tests/test_db_abstraction.py \
+            -n0 -o log_cli=false --tb=short --show-capture=no -q --junitxml="$STATE/adapter.xml"
 
-      # The project's own Oracle tests, on both codes: a failure only in "fix" is a regression.
-      - name: Existing Oracle tests
-        if: always() && matrix.database == 'free'
-        timeout-minutes: 25
-        working-directory: code/hindsight-api-slim
+      - name: Report results and reject incomplete suites
+        if: "!cancelled() && steps.database.outcome == 'success'"
         env:
-          HINDSIGHT_API_DATABASE_BACKEND: oracle
-          HINDSIGHT_API_LLM_PROVIDER: mock
-          PYTHON_DOTENV_DISABLED: '1'
-        run: >-
-          ORACLE_TEST_DSN="$ORACLE_ADMIN_DSN" "$STATE/venv/bin/python" -m pytest tests -m oracle -n0
-          -o log_cli=false --tb=line -q -rfE --timeout 300
-          --ignore tests/test_oracle_vector_5412_repro.py --ignore tests/test_oracle_embedding_dimension.py
+          REVISION: ${{ matrix.code.name }}
+        run: |
+          "$STATE/venv/bin/python" - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
 
-      - name: Database log
-        if: failure()
-        run: docker ps -a; docker logs --tail 30 "$(docker ps -aq | head -1)"
+          suites = {"contracts": 37}
+          if os.environ["REVISION"] != "official":
+              suites["migrations"] = 18
+          if os.environ["REVISION"] == "draft":
+              suites["adapter"] = 166
+          incomplete = []
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print("| Suite | Expected | Unique | Failed | Errors | Skipped |", file=summary)
+              print("| --- | ---: | ---: | ---: | ---: | ---: |", file=summary)
+              for name, expected in suites.items():
+                  report = Path(os.environ["STATE"]) / f"{name}.xml"
+                  cases = ElementTree.parse(report).findall(".//testcase") if report.is_file() else []
+                  unique = len({(case.get("classname"), case.get("name")) for case in cases})
+                  failed, errors, skipped = [sum(case.find(tag) is not None for case in cases)
+                                             for tag in ("failure", "error", "skipped")]
+                  print(f"| {name} | {expected} | {unique} | {failed} | {errors} | {skipped} |", file=summary)
+                  if not (len(cases) == unique == expected) or failed or errors or skipped:
+                      incomplete.append(name)
+          if incomplete:
+              raise SystemExit("Missing, duplicate or unsuccessful cases in " + ", ".join(incomplete))
+          PY

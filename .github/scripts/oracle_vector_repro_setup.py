@@ -1,10 +1,9 @@
-"""Wait for the disposable Oracle container and print ORACLE_ADMIN_DSN for the reproduction."""
+"""Wait for disposable ADB and pass its connection URL to the next workflow steps."""
 
 import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from pathlib import Path
 from urllib.parse import quote
@@ -13,11 +12,6 @@ import oracledb
 
 STATE = Path(os.environ["STATE"])
 READY_SECONDS = 900
-
-
-def free():
-    params = {"user": "system", "password": "oracle", "dsn": "localhost:1521/FREEPDB1"}
-    return params, "oracle://system:oracle@localhost:1521/FREEPDB1"
 
 
 def adb():
@@ -29,9 +23,11 @@ def adb():
         ["docker", "cp", "adb-free:/u01/app/oracle/wallets/tls_wallet", str(wallet)], check=True, capture_output=True
     )
     pem = wallet / "ewallet.pem"
-    password = (STATE / "WALLET").read_text().strip()
     key = subprocess.run(
-        ["openssl", "pkey", "-in", str(pem), "-passin", f"pass:{password}"], check=True, capture_output=True, text=True
+        ["openssl", "pkey", "-in", str(pem), "-passin", f"file:{STATE / 'WALLET'}"],
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
     certificates = re.findall(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", pem.read_text(), re.S)
     pem.write_text(key + "\n".join(certificates) + "\n")
@@ -44,11 +40,10 @@ def adb():
 
 
 def main():
-    target = {"free": free, "adb": adb}[sys.argv[1]]
     start = time.monotonic()
     while True:
         try:
-            params, url = target()
+            params, url = adb()
             with oracledb.connect(**params) as conn:
                 print(f"ready after {time.monotonic() - start:.0f}s, version {conn.version}", flush=True)
             break

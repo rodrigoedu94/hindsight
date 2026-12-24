@@ -6977,10 +6977,18 @@ class MemoryEngine(MemoryEngineInterface):
                     # unnecessary; run sequentially via the backend's own runner.
                     # normalize_schema() maps PG's "public" default to None (the
                     # connecting user's schema) on Oracle.
+                    from ..migrations import ensure_embedding_dimension
+                    from .memories import get_memories
+
                     for tenant in tenants:
                         if tenant.schema:
-                            self._backend.run_migrations(
-                                self.db_url, schema=self._backend.normalize_schema(tenant.schema)
+                            schema = self._backend.normalize_schema(tenant.schema)
+                            self._backend.run_migrations(self.db_url, schema=schema)
+                            ensure_embedding_dimension(
+                                self.db_url,
+                                self.embeddings.dimension,
+                                schema=schema,
+                                store_owned_memories=get_memories().store_owned,
                             )
                 logger.info("Schema migrations completed")
             # PG only: the maintenance routines it installs are PG functions, and the

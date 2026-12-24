@@ -349,6 +349,45 @@ def _rewrite_upsert_to_merge(query: str) -> str | None:
     return merge_query
 
 
+def _rewrite_read_pagination(query: str) -> str:
+    """Translate LIMIT and OFFSET for reads without row locks."""
+    # Nearest-neighbor order: EXACT, for the reason given in OracleDialect.build_semantic_arm.
+    query = re.sub(
+        r"(\bORDER\s+BY\s+VECTOR_DISTANCE\([^()]*\)\s+)LIMIT\s+(\d+|:\w+)\b(?!\s+OFFSET)",
+        r"\1FETCH EXACT FIRST \2 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    # First handle "LIMIT N OFFSET M" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
+    query = re.sub(
+        r"\bLIMIT\s+(\d+|:\w+)\s+OFFSET\s+(\d+|:\w+)\b",
+        r"OFFSET \2 ROWS FETCH FIRST \1 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    # Handle "OFFSET M LIMIT N" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
+    query = re.sub(
+        r"\bOFFSET\s+(\d+|:\w+)\s+LIMIT\s+(\d+|:\w+)\b",
+        r"OFFSET \1 ROWS FETCH FIRST \2 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    # Handle standalone "LIMIT N" (no OFFSET)
+    query = re.sub(
+        r"\bLIMIT\s+(\d+|:\w+)\b",
+        r"FETCH FIRST \1 ROWS ONLY",
+        query,
+        flags=re.IGNORECASE,
+    )
+    # Handle standalone "OFFSET N" (no LIMIT, less common)
+    return re.sub(
+        r"\bOFFSET\s+(\d+|:\w+)\b(?!\s+ROWS)",
+        r"OFFSET \1 ROWS",
+        query,
+        flags=re.IGNORECASE,
+    )
+
+
 # The rewrite is a pure function of the query text and the same few hundred query
 # shapes repeat, so caching it skips re-running ~60 regexes on every statement.
 # Table names carry the tenant schema, so each tenant adds its own copy of every
@@ -576,35 +615,7 @@ def _rewrite_pg_to_oracle(query: str) -> RewriteResult:
                 flags=re.IGNORECASE,
             )
     else:
-        # No FOR UPDATE: use standard FETCH FIRST / OFFSET ROWS syntax
-        # First handle "LIMIT N OFFSET M" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
-        query = re.sub(
-            r"\bLIMIT\s+(\d+|:\w+)\s+OFFSET\s+(\d+|:\w+)\b",
-            r"OFFSET \2 ROWS FETCH FIRST \1 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle "OFFSET M LIMIT N" → "OFFSET M ROWS FETCH FIRST N ROWS ONLY"
-        query = re.sub(
-            r"\bOFFSET\s+(\d+|:\w+)\s+LIMIT\s+(\d+|:\w+)\b",
-            r"OFFSET \1 ROWS FETCH FIRST \2 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle standalone "LIMIT N" (no OFFSET)
-        query = re.sub(
-            r"\bLIMIT\s+(\d+|:\w+)\b",
-            r"FETCH FIRST \1 ROWS ONLY",
-            query,
-            flags=re.IGNORECASE,
-        )
-        # Handle standalone "OFFSET N" (no LIMIT, less common)
-        query = re.sub(
-            r"\bOFFSET\s+(\d+|:\w+)\b(?!\s+ROWS)",
-            r"OFFSET \1 ROWS",
-            query,
-            flags=re.IGNORECASE,
-        )
+        query = _rewrite_read_pagination(query)
 
     # PG non-empty array check: tags != '{}' → Oracle: NOT (DBMS_LOB empty check)
     query = re.sub(

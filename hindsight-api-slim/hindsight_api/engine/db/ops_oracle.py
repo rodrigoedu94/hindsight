@@ -8,6 +8,8 @@ columns can't appear in GROUP BY).
 import json
 import re
 import uuid as uuid_mod
+from array import array
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import cast
 
@@ -139,7 +141,7 @@ class OracleOps(DataAccessOps):
         conn: DatabaseConnection,
         bank_id: str,
         fact_texts: list[str],
-        embeddings: list[str],
+        embeddings: Sequence[str | array],
         event_dates: list,
         occurred_starts: list,
         occurred_ends: list,
@@ -162,12 +164,14 @@ class OracleOps(DataAccessOps):
         rows_data = []
         for i in range(len(fact_texts)):
             tags_value = json.loads(tags_list[i]) if tags_list[i] else []
+            embedding = embeddings[i]
             rows_data.append(
                 (
                     unit_ids[i],
                     bank_id,
                     fact_texts[i],
-                    embeddings[i],
+                    # A text bind over 32767 bytes fails with ORA-01461.
+                    array("f", json.loads(embedding)) if isinstance(embedding, str) else embedding,
                     event_dates[i],
                     occurred_starts[i],
                     occurred_ends[i],

@@ -9,7 +9,6 @@ All tests are marked @pytest.mark.oracle and require ORACLE_TEST_DSN.
 
 import logging
 import uuid
-from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -412,12 +411,13 @@ class TestOracleEndToEnd:
                 json={
                     "query": "Summarize the team's technical expertise.",
                     "budget": "low",
+                    "include": {"facts": {}},
                 },
             )
             assert resp.status_code == 200, f"Reflect failed: {resp.text}"
             reflect_body = resp.json()
-            assert "text" in reflect_body, f"Reflect missing 'text': {reflect_body}"
-            assert len(reflect_body["text"]) > 20, "Reflect response too short"
+            assert reflect_body["text"].strip(), "Reflect returned an empty answer"
+            assert reflect_body["based_on"]["memories"], "Reflect retrieved no evidence from the team bank"
 
             # --- 4. Create mental model (triggers inline refresh via SyncTaskBackend) ---
             resp = await api_client.post(
@@ -431,26 +431,20 @@ class TestOracleEndToEnd:
             assert resp.status_code == 200, f"Mental model creation failed: {resp.text}"
             mm_body = resp.json()
             mental_model_id = mm_body.get("mental_model_id") or mm_body.get("id")
-            operation_id = mm_body.get("operation_id")
+            operation_id = mm_body["operation_id"]
             assert mental_model_id is not None, f"No mental_model_id in response: {mm_body}"
 
             # --- 5. Verify the operation completed (not stuck as 'pending') ---
-            if operation_id:
-                resp = await api_client.get(f"/v1/default/banks/{bank_id}/operations/{operation_id}")
-                if resp.status_code == 200:
-                    op = resp.json()
-                    # SyncTaskBackend should have completed the refresh inline
-                    assert op.get("status") in ("completed", "processing"), (
-                        f"Operation should be completed, got: {op.get('status')}"
-                    )
+            resp = await api_client.get(f"/v1/default/banks/{bank_id}/operations/{operation_id}")
+            assert resp.status_code == 200, f"Get refresh operation failed: {resp.text}"
+            assert resp.json()["status"] == "completed"
 
             # --- 6. Verify the mental model has real content (not the empty body it was created with) ---
             resp = await api_client.get(f"/v1/default/banks/{bank_id}/mental-models/{mental_model_id}")
             assert resp.status_code == 200, f"Get mental model failed: {resp.text}"
             mm = resp.json()
-            content = mm.get("content", "")
-            assert content, "Mental model body is still empty — refresh didn't execute"
-            assert len(content) > 20, f"Mental model content too short: {content[:100]}"
+            assert mm["last_refreshed_at"], "The mental model was never refreshed"
+            assert mm["content"] and mm["content"].strip(), "Refresh left the mental model empty"
 
             # --- 7. List operations — verify tracking works ---
             resp = await api_client.get(f"/v1/default/banks/{bank_id}/operations")

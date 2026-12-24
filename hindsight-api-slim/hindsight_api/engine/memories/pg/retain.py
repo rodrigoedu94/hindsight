@@ -18,6 +18,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
+from ...retain.types import embedding_to_pgvector
 from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult
 from . import writes
 
@@ -552,7 +553,7 @@ async def upsert_chunks(
 
 async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str, unit_ids: list[str]) -> list:
     """``(id, embedding, fact_type)`` rows for the given memories, embedding as pgvector text."""
-    return await conn.fetch(
+    rows = await conn.fetch(
         f"""
         SELECT id::text, embedding::text, fact_type
         FROM {fq_table("memory_units")}
@@ -562,3 +563,14 @@ async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str,
         bank_id,
         unit_ids,
     )
+    if getattr(conn, "backend_type", None) != "oracle":
+        return rows
+    # Oracle has no ::text: the driver returns a UUID and an array, which match no caller's keys.
+    return [
+        {
+            "id": str(row["id"]),
+            "embedding": None if row["embedding"] is None else embedding_to_pgvector(row["embedding"]),
+            "fact_type": row["fact_type"],
+        }
+        for row in rows
+    ]
