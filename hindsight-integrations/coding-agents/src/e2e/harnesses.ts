@@ -272,7 +272,17 @@ export const clineDockerSetup: HarnessDockerSetup = {
   credentialPath: () => authPath("CLINE_E2E_AUTH_PATH", ".cline"),
   credentialTarget: "/root/.cline",
   installCommand: "hindsight-coding-agents install cline-cli",
-  command: (prompt) => ["cline", "--auto-approve", "true", "--cwd", "/workspace", prompt],
+  // Cline now refuses an untrusted folder in a headless run; the fresh container's /workspace is one.
+  command: (prompt) => [
+    "env",
+    "CLINE_TRUST_WORKSPACE=1",
+    "cline",
+    "--auto-approve",
+    "true",
+    "--cwd",
+    "/workspace",
+    prompt,
+  ],
 };
 
 /**
@@ -287,6 +297,19 @@ export const piDockerSetup: HarnessDockerSetup = {
   credentialTarget: "/root/.pi/agent/auth.json",
   installCommand: "hindsight-coding-agents install pi",
   command: (prompt) => ["pi", "-p", prompt],
+};
+
+/**
+ * oh-my-openagent 5.x (`omo`, npm `omo-ai`) — senpi, a pi fork, so the same extension and the same
+ * `-p` one-shot. Its config dir is `~/.omo/agent`, where `auth.json` carries the credentials.
+ */
+export const omoDockerSetup: HarnessDockerSetup = {
+  name: "omo",
+  hindsightHarness: "omo",
+  credentialPath: () => authPath("OMO_E2E_AUTH_PATH", ".omo", "agent", "auth.json"),
+  credentialTarget: "/root/.omo/agent/auth.json",
+  installCommand: "hindsight-coding-agents install omo",
+  command: (prompt) => ["omo", "-p", prompt],
 };
 
 /**
@@ -348,6 +371,7 @@ export const ALL_HARNESS_SETUPS: HarnessDockerSetup[] = [
   devinDockerSetup,
   clineDockerSetup,
   piDockerSetup,
+  omoDockerSetup,
   primeAgentDockerSetup,
   dshDockerSetup,
   factoryDroidDockerSetup,

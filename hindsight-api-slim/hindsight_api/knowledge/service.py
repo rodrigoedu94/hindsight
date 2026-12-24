@@ -14,11 +14,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import io
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import tempfile
@@ -228,7 +230,7 @@ RERANK_DOCUMENT_WEIGHT = 2.0
 def reranked_order(head: list[int], scores: dict[int, float], documents: list[str]) -> list[int]:
     """``head`` (candidates in search order) reordered by the reranker's ``scores`` fused with the search's
     order of their documents (``documents[n]``: candidate n's document). Only scored candidates move, among
-    their own positions: one the reranker was not shown (a video) stays where it was.
+    their own positions: one the reranker was not shown (a video, a recording) stays where it was.
 
     Search and reranker are right about different things. The search finds which document a question is
     about (it embeds each passage under its document's title); a reranker judges each passage alone and
@@ -358,6 +360,9 @@ SearchBudget = Literal["low", "mid", "high"]
 #: names its effort: low is fastest, mid the old ``top_k`` ceiling, high reaches deepest (past the HNSW
 #: ``ef_search`` of 200, so its candidate scan iterates and is slower).
 SEARCH_CANDIDATES: dict[SearchBudget, int] = {"low": 50, "mid": 200, "high": 500}
+#: Most views of one thing a search reaches past when its depth comes back short of things (``_search``): the
+#: high budget then asks the store for 8000 hits, once.
+MAX_VIEWS_PER_THING = 16
 #: What a hit with no text of its own (an image, a page's picture, a clip) costs the budget, on top of
 #: any text it carries: its media is a URL and a few fields to whoever reads the results.
 MEDIA_HIT_TOKENS = 64
@@ -397,7 +402,8 @@ class TracedHit:
     """A ranked candidate and what the token budget did with it."""
 
     hit: SearchHit
-    #: "returned": a result of its own; "merged": inside a better hit's passages (``merged_into``);
+    #: "returned": a result of its own; "merged": inside a better hit's passages, or another view of the
+    #: thing a better hit shows (``KnowledgePassage.view_of``), which is not returned (``merged_into``);
     #: "over_budget": nothing of it fit in what was left of ``max_tokens``.
     outcome: Literal["returned", "merged", "over_budget"]
     merged_into: SearchHit | None = None
@@ -411,7 +417,8 @@ class BudgetStep:
     """One step of filling ``max_tokens``, in the order the budget took it."""
 
     #: window: a text hit with its free neighbours (a passage each side no result holds yet); alone: a text hit with no room for neighbours;
-    #: media: an image, page or clip; merged: a hit already inside a better hit's result (nothing grows);
+    #: media: an image, page or clip; merged: a hit already inside a better hit's result, or another view of
+    #: the thing a better hit shows, left out (nothing grows, nothing is spent);
     #: widened: leftover budget, one passage added to a result's side (up to MAX_CONTEXT_PASSAGES);
     #: skipped: nothing of the hit fit.
     action: BudgetAction
@@ -663,6 +670,8 @@ class _InFlight:
     #: whether the store skipped it as replaced meanwhile.
     staged: int = 0
     replaced: bool = False
+    #: Its extension asked not to keep the upload once the passages are in (``IngestOutput.keep_original``).
+    drop_original: bool = False
 
 
 @dataclass
@@ -1291,6 +1300,28 @@ class KnowledgeService:
         await self._delete_keys([k for d in rows if (k := previous.get(d.document_id)) and k != d.storage_key])
         return saved
 
+    async def _count_passages(self, bank_id: str, expected: dict[str, int]) -> dict[str, int]:
+        """How many of each document's first ``expected`` passages can be read back. Read, not taken from
+        ``passage_count``: a store may record there what the commit announced. A window at a time, as a
+        document staged in pieces is too big to hold whole."""
+        window = 256
+        found = dict.fromkeys(expected, 0)
+        batch: list[tuple[str, int, int]] = []
+        size = 0
+        for document_id, count in expected.items():
+            for first in range(0, count, window):
+                last = min(first + window, count) - 1
+                if batch and size + last - first + 1 > window:
+                    for key, passages in (await self.store.passage_ranges(bank_id, batch)).items():
+                        found[key[0]] += len(passages)
+                    batch, size = [], 0
+                batch.append((document_id, first, last))
+                size += last - first + 1
+        if batch:
+            for key, passages in (await self.store.passage_ranges(bank_id, batch)).items():
+                found[key[0]] += len(passages)
+        return found
+
     async def _delete_keys(self, keys: list[str]) -> None:
         if not keys:
             return
@@ -1398,7 +1429,7 @@ class KnowledgeService:
                     data=draft.data,
                     mime=draft.mime,
                     title=title,
-                    tags=tuple(document.tags) if draft.modality != "text" else (),
+                    tags=_embedded_tags(document.tags) if draft.modality != "text" else (),
                     image_tokens=image_tokens if draft.modality == "image" else None,
                 ),
             )
@@ -1570,6 +1601,43 @@ class KnowledgeService:
             if was_split:
                 derived = await self.store.derived_documents(bank_id, was_split)
                 await self._delete_trees(bank_id, [c for children in derived.values() for c in children])
+            await drop_originals([d for d in kept if d.drop_original])
+
+        async def drop_originals(docs_: list[_InFlight]) -> None:
+            """The extension asked not to keep the upload (``IngestOutput.keep_original``): now that its
+            passages are in, the document forgets its file and the file goes. Only while the document still
+            holds this version's file, as every status update, and only when every passage is there: two
+            copies of one task running at once can leave a short document (see ``set_statuses``), and its
+            original is then the only whole copy. A failure here is logged, and at worst leaves a file
+            stored: the passages are committed and the document is ready either way."""
+            if not docs_:
+                return
+            try:
+                present = await self._count_passages(
+                    bank_id, {d.work.document_id: d.staged + len(d.passages) for d in docs_}
+                )
+                whole = []
+                for d in docs_:
+                    if present[d.work.document_id] == d.staged + len(d.passages):
+                        whole.append(d)
+                    else:
+                        logger.warning(
+                            f"Knowledge ingest {bank_id}/{d.work.document_id}: original kept, passages are missing"
+                        )
+                if not whole:
+                    return
+                dropped = set(
+                    await self.store.set_statuses(
+                        bank_id,
+                        [
+                            StatusUpdate(d.work.document_id, "ready", None, d.work.storage_key, drop_file=True)
+                            for d in whole
+                        ],
+                    )
+                )
+                await self._delete_keys([d.work.storage_key for d in whole if d.work.document_id in dropped])
+            except Exception:
+                logger.warning(f"Knowledge ingest {bank_id}: could not drop originals", exc_info=True)
 
         async def commit_when_embedded(group: list[_InFlight]) -> None:
             await asyncio.gather(*{id(t): t for d in group for t in d.rounds}.values())
@@ -1803,6 +1871,7 @@ class KnowledgeService:
             await self._write_derived(bank_id, document, w.storage_key, made.files, w.strategy, caller, depth, settings)
             return None
         # A strategy that returned passages has done the splitting already.
+        doc.drop_original = not made.keep_original
         emitted = _drafts_of(made.passages or [])
         for d in emitted:
             self._check_passage_modality(d.modality, settings)
@@ -1881,6 +1950,7 @@ class KnowledgeService:
                 end_ms=draft.end_ms,
                 media_key=key,
                 embedding=mine[0],
+                view_of=draft.view_of,
                 extra_vectors=[RoleVector(e.role, e.n, v) for e, v in zip(plan[1:], mine[1:], strict=True) if e.role],
             )
 
@@ -2255,18 +2325,39 @@ class KnowledgeService:
         rerank: bool,
         trace: SearchTrace | None = None,
     ) -> StoreSearchResult:
-        return await self.store.search(
-            bank_id,
-            vector,
-            top_k=SEARCH_CANDIDATES[request.budget],
-            filters=request.filters,
-            text_weight=get_config().kb_pdf_text_weight,
-            query_text=request.query,
-            keyword_weight=get_config().kb_keyword_weight,
-            # What the reranker shows around a text hit, or else what the budget may widen it by.
-            around=_JUDGE_SPAN if rerank else MAX_CONTEXT_PASSAGES - 1,
-            trace=trace.store if trace is not None else None,
-        )
+        """The store's ranked hits for ``request``, as deep as its budget says, counting the views of one
+        thing (``view_of``) once. A bank without views is asked once, as before. When views left the depth's
+        hits short of ``depth`` things, the store is asked once more, deeper by the views per thing those hits
+        showed (at most ``MAX_VIEWS_PER_THING``), and the views it finds of the first ``depth`` things are kept.
+        Still short after that, the search returns what it holds. The deeper search is the store's own ranking at
+        that depth, as a deeper budget is: it may score close candidates differently than the first. Grouped
+        search in vector databases does the same: it asks again, excluding or past what it has, until it holds
+        enough groups."""
+        depth = SEARCH_CANDIDATES[request.budget]
+
+        async def ask(top_k: int) -> StoreSearchResult:
+            if trace is not None:
+                trace.store = StoreSearchTrace()
+            return await self.store.search(
+                bank_id,
+                vector,
+                top_k=top_k,
+                filters=request.filters,
+                text_weight=get_config().kb_pdf_text_weight,
+                query_text=request.query,
+                keyword_weight=get_config().kb_keyword_weight,
+                # What the reranker shows around a text hit, or else what the budget may widen it by.
+                around=_JUDGE_SPAN if rerank else MAX_CONTEXT_PASSAGES - 1,
+                trace=trace.store if trace is not None else None,
+            )
+
+        found = await ask(depth)
+        things = _thing_count(found.hits)
+        # Only views make the hits hold fewer things than hits, and only a full answer has more behind it.
+        # Asked as deep as ``depth`` things need at the views per thing seen, not a whole multiple of it.
+        if len(found.hits) >= depth and things < depth:
+            found = await ask(min(math.ceil(depth * len(found.hits) / things), depth * MAX_VIEWS_PER_THING))
+        return replace(found, hits=_first_things(found.hits, depth))
 
     async def _reranked(self, request: SearchRequest, found: StoreSearchResult) -> list[SearchHit] | None:
         """``hits`` with the best of them reordered by the knowledge reranker; the rest keep the search's order.
@@ -2281,9 +2372,9 @@ class KnowledgeService:
         order. With ``kb_reranker_images``, an image or PDF page hit is shown by its picture
         (``media.judge_picture``) and its text, and, with ``kb_reranker_query_images``, a search by an image
         is reranked with that picture as its query, with or without text. A video hit is not shown: it keeps
-        its search place. A search is reranked when it has text or a picture the reranker takes: the reranker
-        scores the hits against it. A search by a video (alone or with text) is reranked by its text, never by
-        the clip."""
+        its search place, and so does a hit with nothing to read (a recording, a picture not sent with no
+        text). A search is reranked when it has text or a picture the reranker takes: the reranker scores the
+        hits against it. A search by a video (alone or with text) is reranked by its text, never by the clip."""
         hits = found.hits
         reranker = self.reranker
         text = (request.query or "").strip()
@@ -2315,9 +2406,7 @@ class KnowledgeService:
                 groups.append([i])
         # Videos are left out: judged by four still frames (rerankers take images, not video), a clip
         # ranked worse than search alone (MSR-VTT nDCG@10 65.85 -> 61.54). Until a reranker reads video.
-        shown = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
-        if len(shown) < 2:
-            return None
+        candidates = [n for n, group in enumerate(groups) if pool[group[0]].passage.modality != "video"]
         encoding = config.kb_reranker_tokenizer
 
         def capped(text: str) -> str:
@@ -2331,13 +2420,21 @@ class KnowledgeService:
         # Alone, a clause every contract of a kind has ("the Recipient shall return or destroy ...") cannot be
         # told from the same clause in another one: on LegalBench-RAG's NDAs the reranker put other NDAs'
         # clauses over the asked one's (recall@5 26.3) while search alone had it first.
-        shown_text = [capped(_titled(pool[groups[n][0]], texts[groups[n][0]])) for n in shown]
-        has_picture = [
+        candidate_text = [capped(_titled(pool[groups[n][0]], texts[groups[n][0]])) for n in candidates]
+        candidate_picture = [
             config.kb_reranker_images
             and pool[groups[n][0]].passage.modality == "image"
             and bool(pool[groups[n][0]].passage.media_key)
-            for n in shown
+            for n in candidates
         ]
+        # A candidate with nothing to read (a recording, a picture without text when pictures are not sent)
+        # is not shown, like a video: scoring "" says nothing about it, and it keeps its search place.
+        keep = [m for m in range(len(candidates)) if candidate_picture[m] or candidate_text[m].strip()]
+        shown = [candidates[m] for m in keep]
+        shown_text = [candidate_text[m] for m in keep]
+        has_picture = [candidate_picture[m] for m in keep]
+        if len(shown) < 2:
+            return None
         costs = [
             count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if picture else 0)
             for text, picture in zip(shown_text, has_picture, strict=True)
@@ -2349,11 +2446,16 @@ class KnowledgeService:
         query_cost = count_tokens(text, encoding) + _CANDIDATE_TOKENS + (JUDGE_PICTURE_TOKENS if query_picture else 0)
         seen = list(range(fitting(costs, window - query_cost)))
         pictures = await self._pictures([pool[groups[shown[m]][0]] if has_picture[m] else None for m in seen])
+        # A picture the reranker cannot take leaves the hit its text; with none, it is not shown either.
+        sent = [(m, p) for m, p in zip(seen, pictures, strict=True) if p is not None or shown_text[m].strip()]
+        if len(sent) < 2:
+            return None
+        seen = [m for m, _ in sent]
         documents: list[str | dict[str, str]] = [
             shown_text[m]
             if picture is None
             else {"type": "image", "b64": base64.b64encode(picture).decode(), "text": shown_text[m]}
-            for m, picture in zip(seen, pictures, strict=True)
+            for m, picture in sent
         ]
         policy = reranker_retry_policy()
         try:
@@ -2367,7 +2469,7 @@ class KnowledgeService:
             # Named for what failed: the routes report any other upstream error as the embedder's outage.
             raise KnowledgeBankError(f"knowledge reranker unavailable: {exc}", 503) from exc
         score_of = {shown[m]: score for m, score in zip(seen, scores, strict=True)}
-        # The head is every candidate up to the last one shown, videos among them in their places.
+        # The head is every candidate up to the last one shown, those not shown among them in their places.
         head = list(range(max(score_of) + 1))
         fused_documents = [fusion_document(pool[g[0]]) for g in groups]
         order = reranked_order(head, score_of, fused_documents) + list(range(len(head), len(groups)))
@@ -2408,7 +2510,8 @@ class KnowledgeService:
         """The ranked hits that fit in ``max_tokens``, each text hit with the passages around it as its
         ``context``. In rank order, a text hit comes with one passage on each side (the query-time step that
         paid, CHUNKING.md), never repeating a passage another result holds, or alone if only that fits; a hit
-        another result already holds comes back there (merged), and that result does not grow. What is
+        another result already holds comes back there (merged), and that result does not grow. Another view of a
+        thing a result already shows (``view_of``) is left out, at no cost (merged too). What is
         left then widens the best results, one passage a side at a time, up to ``MAX_CONTEXT_PASSAGES``. A hit with no text of its own costs
         ``MEDIA_HIT_TOKENS`` plus its text. This replaced ``top_k`` and ``neighbors``: a caller holds a token
         budget, and a count of hits said nothing about how much text came back. ``passages`` are the ones
@@ -2425,6 +2528,8 @@ class KnowledgeService:
         items: list[SearchResultItem] = []
         windows: list[_Window] = []
         held: dict[str, set[int]] = {}  # per document, the passages some window already returns
+        shown: dict[_Thing, SearchHit] = {}  # per thing, the view that is the result
+        left_out: dict[int, SearchHit] = {}  # id of a view left out -> the view returned for its thing
         used = 0
 
         def step(
@@ -2438,10 +2543,20 @@ class KnowledgeService:
         for hit in hits:
             document_id, index = hit.document.document_id, hit.passage.index
             if hit.passage.modality != "text":
+                # Views of one thing (passages an extension marks with the same ``view_of``) are one result: the
+                # best-ranked view. Returned each as its own, one thing filled several results and the budget
+                # held a fraction as many things.
+                view = _view_key(hit)
+                if view is not None and view in shown:
+                    left_out[id(hit)] = shown[view]
+                    step("merged", hit, shown[view].passage.index, shown[view].passage.index, 0, into=shown[view])
+                    continue
                 weight = MEDIA_HIT_TOKENS + count_tokens(hit.passage.text or "")
                 if used + weight <= max_tokens:
                     items.append(SearchResultItem(hit))
                     used += weight
+                    if view is not None:
+                        shown[view] = hit
                     step("media", hit, index, index, weight)
                 else:
                     step("skipped", hit, index, index, 0)
@@ -2504,7 +2619,7 @@ class KnowledgeService:
             )
         if trace is not None:
             trace.tokens_used = used
-            trace.hits = [_traced(hit, items, windows) for hit in hits]
+            trace.hits = [_traced(hit, items, windows, left_out) for hit in hits]
         return _Budgeted(items, used)
 
 
@@ -2549,10 +2664,51 @@ def _judged_texts(hits: list[SearchHit], nearby: dict[tuple[str, int], Knowledge
     return out
 
 
-def _traced(hit: SearchHit, items: list[SearchResultItem], windows: list[_Window]) -> TracedHit:
-    """What the budget did with one ranked hit, read off the results it built."""
+@dataclass(frozen=True)
+class _Thing:
+    """What views of one thing share: their document and the ``view_of`` the extension gave them."""
+
+    document_id: str
+    view_of: str
+
+
+def _view_key(hit: SearchHit) -> _Thing | None:
+    """The thing a picture or clip is a view of, or None for a hit that is a thing of its own: text (cut into
+    windows, not views), and a passage with no ``view_of`` or an empty one."""
+    if hit.passage.modality == "text" or not hit.passage.view_of:
+        return None
+    return _Thing(hit.document.document_id, hit.passage.view_of)
+
+
+def _thing_count(hits: list[SearchHit]) -> int:
+    """How many things ``hits`` show: the views of one thing count once, any other hit is a thing of its own."""
+    views = {key for key in map(_view_key, hits) if key is not None}
+    return len(views) + sum(1 for hit in hits if _view_key(hit) is None)
+
+
+def _first_things(hits: list[SearchHit], depth: int) -> list[SearchHit]:
+    """The hits of the first ``depth`` things in rank order, every view of each: the views of one thing count
+    once, and any other hit is a thing of its own. The budget then returns each thing once (``_within_budget``)."""
+    things: set[_Thing | int] = set()
+    kept: list[SearchHit] = []
+    for hit in hits:
+        thing = _view_key(hit) or id(hit)
+        if thing not in things:
+            if len(things) == depth:
+                continue
+            things.add(thing)
+        kept.append(hit)
+    return kept
+
+
+def _traced(
+    hit: SearchHit, items: list[SearchResultItem], windows: list[_Window], left_out: dict[int, SearchHit]
+) -> TracedHit:
+    """What the budget did with one ranked hit, read off the results it built and the views it left out."""
     if any(item.hit is hit for item in items):
         return TracedHit(hit, "returned")
+    if id(hit) in left_out:
+        return TracedHit(hit, "merged", merged_into=left_out[id(hit)])
     document_id, index = hit.document.document_id, hit.passage.index
     for w in windows:
         if w.document_id == document_id and w.first <= index <= w.last:
@@ -2678,6 +2834,21 @@ def _is_hash(token: str) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=8)
+def _compiled(pattern: str) -> re.Pattern[str]:
+    return re.compile(pattern)
+
+
+def _embedded_tags(tags: list[str]) -> tuple[str, ...]:
+    """The tags a media passage is embedded with: all of the document's, but those the server keeps
+    out of embeddings (``HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS``, matched against the whole tag)."""
+    pattern = get_config().kb_embed_exclude_tags
+    if not pattern:
+        return tuple(tags)
+    excluded = _compiled(pattern)
+    return tuple(t for t in tags if not excluded.fullmatch(t))
+
+
 def _title_hint(document: KnowledgeDocument) -> str | None:
     """The file name without its extension: the embedder's "title: ..." prompt slot. None for the name
     a text write gets when it has none (``<document_id>.md``): an id, often a UUID, is not a title. A
@@ -2719,6 +2890,8 @@ def _drafts_of(passages: list[ingest_strategy.OutputPassage]) -> list[media.Pass
                 page=p.page,
                 start_ms=p.start_ms,
                 end_ms=p.end_ms,
+                # Text is cut into windows, not views: a mark on it would show a grouping search never makes.
+                view_of=None if p.modality == "text" else p.view_of,
             )
         )
     return drafts

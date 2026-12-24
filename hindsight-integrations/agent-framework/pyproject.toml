@@ -1,6 +1,6 @@
 [project]
 name = "hindsight-agent-framework"
-version = "0.1.0"
+version = "0.2.0"
 description = "Microsoft Agent Framework integration for Hindsight - persistent memory for AI agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,7 +33,7 @@ dependencies = [
     # Pinned to the 1.x line — the context-provider API has churned across
     # minors, so the tests subclass the real base class to catch drift.
     "agent-framework-core>=1.7,<2",
-    "hindsight-client>=0.4.0",
+    "hindsight-client>=0.6.0",
 ]
 
 [project.urls]

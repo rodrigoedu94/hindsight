@@ -16,7 +16,7 @@
  *   - flush()                       : host is exiting -> wait (bounded) for in-flight write-backs
  * No opencode/claude specifics live here — only the memory logic.
  */
-import { loadConfig, type Config } from "./config";
+import { loadConfig, usesSessionsApi, type Config } from "./config";
 import { maybeAutoUpdate } from "./auto-update";
 import { DAEMON_WAIT_RETAIN_MS, DAEMON_WAIT_SESSION_START_MS, ensureDaemon } from "./daemon";
 import { diag } from "./diag";
@@ -31,12 +31,14 @@ import { retainLiveSession, type TransportTurn } from "./chat";
 import { fingerprintTurns, type RetainCursorStore } from "./retain-cursor";
 import { memoryUsageCursorStore, recordUsage } from "./usage";
 import { buildRetainStamp } from "./retain-stamp";
+import { turnSessionOptions } from "./session-turns";
 import { buildSessionStartContext } from "./session-start";
 import { syncCompanionSkill } from "./skill-sync";
 import { buildHookOutput } from "./hook";
-import { stripInjectedMemory } from "./transcript-util";
+import { promptQuery, stripInjectedMemory } from "./transcript-util";
 import {
   fileCursorStore,
+  readSessionCache,
   resetSessionCache,
   sessionCacheFile,
   writeSessionCache,
@@ -61,7 +63,6 @@ interface SessionState {
 
 export class RuntimeCore {
   private readonly injection = new Map<string, string>(); // sessionId -> this turn's injection block
-  private readonly turnCount = new Map<string, number>(); // sessionId -> user-turn counter (cadence)
   private readonly sessionState = new Map<string, SessionState>();
   /** Write-back cursors, on disk like the hook harnesses': a write that fails before the host exits
    *  stays marked as owed, so a later process can replay it (see replayOrphans). */
@@ -127,6 +128,7 @@ export class RuntimeCore {
       pageTrigger: buildPageTrigger(this.cfg),
       reflectTimeoutMs: this.cfg.reflectToolTimeoutMs,
       reflectBudget: this.cfg.reflectBudget,
+      reflectIncludeSources: this.cfg.reflectIncludeSources,
       toolGuideExtra: this.cfg.toolGuideExtra,
       writeTools: this.cfg.writeTools,
       stampFor: () =>
@@ -217,19 +219,19 @@ export class RuntimeCore {
       this.injection.delete(sessionId);
       return;
     }
-    const turns = (this.turnCount.get(sessionId) ?? 0) + 1;
-    this.turnCount.set(sessionId, turns);
-
     const cacheFile = sessionCacheFile(this.harness, sessionId);
     if (this.deferInitialReflect) {
       // `seedIfCold` has no session id. Transfer its SessionStart decision to the first concrete
       // session here; `buildHookOutput` consumes it exactly once, like hook harnesses do.
       this.deferInitialReflect = false;
-      writeSessionCache(cacheFile, { deferInitialReflect: true });
+      // Merged into the existing cache, not written over it: a resumed session after a host
+      // restart already has one, and wiping its turn count would send it the preamble again (#7039).
+      writeSessionCache(cacheFile, { ...readSessionCache(cacheFile), deferInitialReflect: true });
     }
     const output = await buildHookOutput({
       harness: this.harness,
-      prompt,
+      // Same query cleaning as runHook (#7063).
+      prompt: promptQuery(prompt, this.cfg.injectQueryStrip),
       cfg: this.cfg,
       client: this.client,
       cacheFile,
@@ -242,7 +244,10 @@ export class RuntimeCore {
     // plugin load: that one is a process-lifetime snapshot, so a host started before the pages
     // existed told every later session "No pages yet" while the same turn's memory block
     // listed pages by id (#4607).
-    if (turns === 1) {
+    // The turn number comes from the session cache, not a counter in this process: these hosts
+    // restart while a session lives on, and a fresh counter re-sent the preamble into the resumed
+    // session's transcript after every restart (#7039).
+    if (output.turns === 1) {
       blocks.push(buildPagesPreamble(output.pages, toolGuideOpts(this.cfg)));
       const pinned = await loadSessionContext(this.client, this.cfg.sessionContext, this.harness);
       if (pinned) blocks.push(pinned);
@@ -267,7 +272,6 @@ export class RuntimeCore {
    */
   onCompacted(sessionId: string): void {
     resetSessionCache(sessionCacheFile(this.harness, sessionId));
-    this.turnCount.delete(sessionId);
     this.injection.delete(sessionId);
     diag(this.harness, "session_compacted", { session: sessionId });
   }
@@ -314,7 +318,7 @@ export class RuntimeCore {
     this.recordUsage(sessionId, turns, lastTurnComplete);
     if (!this.writeBackEnabled) return;
     const st = this.stateFor(sessionId);
-    this.retain(sessionId, turns, st.startTs);
+    this.retain(sessionId, turns, st.startTs, "turn", lastTurnComplete);
   }
 
   /**
@@ -329,7 +333,14 @@ export class RuntimeCore {
    * Cadence is deliberately bypassed: idle means "there may be nothing after this", so a pending
    * turn must not wait for a threshold it will never reach.
    */
-  async onSessionIdle(sessionId: string): Promise<void> {
+  onSessionIdle(sessionId: string): Promise<void> {
+    // Tracked from the start, not only once the retain is sent: a host that exits right after its
+    // idle event (a one-shot `opencode2 run`, #7671) does so while the transcript is still being
+    // fetched, and `flush` must already see this write-back coming.
+    return this.track(this.sessionIdle(sessionId));
+  }
+
+  private async sessionIdle(sessionId: string): Promise<void> {
     if (process.env.HINDSIGHT_DISABLE_HOOKS) return; // anti-recursion (see seedIfCold)
     if (!sessionId || !this.fetchTranscript) return;
     let turns: TransportTurn[];
@@ -361,7 +372,7 @@ export class RuntimeCore {
       });
     st.retainedTurns = turns.length;
     st.retainedFingerprint = fingerprint;
-    this.retain(sessionId, turns, st.startTs, "idle");
+    this.retain(sessionId, turns, st.startTs, "idle", true);
   }
 
   private recordUsage(sessionId: string, turns: TransportTurn[], lastTurnComplete: boolean): void {
@@ -395,15 +406,25 @@ export class RuntimeCore {
    * stalled server cannot hold the host's exit open. Never throws.
    */
   async flush(timeoutMs = FLUSH_TIMEOUT_MS): Promise<void> {
-    if (!this.inFlight.size) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([
-      Promise.all(this.inFlight),
-      new Promise<void>((r) => {
-        timer = setTimeout(r, timeoutMs);
-      }),
-    ]);
+    const timedOut = new Promise<true>((r) => {
+      timer = setTimeout(() => r(true), timeoutMs);
+    });
+    // Loop, because settling one entry can start another: an idle write-back sends its retain only
+    // after the transcript fetch it is waiting on returns.
+    while (this.inFlight.size) {
+      if (await Promise.race([Promise.allSettled(this.inFlight).then(() => false), timedOut]))
+        break;
+    }
     clearTimeout(timer);
+  }
+
+  /** Add `p` to what `flush` waits for, until it settles. */
+  private track(p: Promise<void>): Promise<void> {
+    this.inFlight.add(p);
+    const settled = () => void this.inFlight.delete(p);
+    p.then(settled, settled); // both arms, so a rejection stays the caller's to handle
+    return p;
   }
 
   /** Fire-and-forget upsert of the session transcript; never throws into the host. */
@@ -411,9 +432,17 @@ export class RuntimeCore {
     sessionId: string,
     turns: TransportTurn[],
     startTs: string,
-    trigger = "turn"
+    trigger: string,
+    /** Whether the agent finished the last turn: a session's turn ends with this write. */
+    turnEnd: boolean
   ): void {
     const t0 = Date.now();
+    const stamp = buildRetainStamp(this.cfg, {
+      directory: this.projectDir,
+      harness: this.harness,
+      bankId: this.bankId,
+      sessionId,
+    });
     // Daemon mode: the write path is the last chance to get a daemon up — the Stop-hook role, for
     // hosts that have no Stop hook. A daemon that died mid-session would otherwise take the whole
     // exchange with it. The wait sits INSIDE the fire-and-forget chain, so
@@ -433,12 +462,13 @@ export class RuntimeCore {
           this.harness,
           {
             cursors: this.cursors,
-            stamp: buildRetainStamp(this.cfg, {
-              directory: this.projectDir,
-              harness: this.harness,
-              bankId: this.bankId,
-              sessionId,
-            }),
+            stamp,
+            ...(usesSessionsApi(this.cfg, this.harness)
+              ? {
+                  session: turnSessionOptions(this.cfg, sessionId, this.harness, stamp),
+                  turnEnd,
+                }
+              : {}),
           }
         )
       )
@@ -460,8 +490,7 @@ export class RuntimeCore {
           trigger,
         })
       );
-    this.inFlight.add(write);
-    void write.finally(() => this.inFlight.delete(write));
+    this.track(write);
   }
 
   /**

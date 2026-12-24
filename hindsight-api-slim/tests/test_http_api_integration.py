@@ -63,6 +63,7 @@ def _make_operation_validator(
     validator.filter_bank_list = AsyncMock(side_effect=lambda ctx: BankListResult(banks=ctx.banks))
     # No declared scope, so the list reaches the filter above.
     validator.bank_list_scope = AsyncMock(return_value=None)
+    validator.present_bank_list = AsyncMock(side_effect=lambda ctx: ctx.banks)
     return validator
 
 
@@ -1773,7 +1774,7 @@ async def test_update_bank_validates_against_projected_default_config(memory, mo
         "default_bank_template",
         {
             "version": "1",
-            "bank": {"retain_chunk_size": raw.retain_max_completion_tokens},
+            "bank": {"retain_chunk_size": raw.retain_max_completion_tokens * 4},  # chars, ~4 per token
         },
     )
 

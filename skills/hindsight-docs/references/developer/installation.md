@@ -73,13 +73,14 @@ Hindsight is designed to run on commodity hardware. The footprint depends mainly
 | Component | Minimum RAM | Recommended RAM | Notes |
 |-----------|-------------|-----------------|-------|
 | **API — Full image** | 1.5 GB | 2 GB | Loads local BGE embedder (~130 MB) and MiniLM cross-encoder (~90 MB) into memory, plus PyTorch/ONNX runtime arenas. Idle RSS settles around 0.8–1.0 GB; expect 1.2–1.5 GB under load. |
+| **+ Knowledge banks (local embedder)** | +4 GB | +6 GB | The full image's default knowledge-bank embedder (EmbeddingGemma 2, `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER=local`) loads on the first knowledge-bank ingest or search and stays loaded: about 3.7 GB resident, peaking above 5 GB while embedding PDF pages. Add this on top of the row above, so plan on **8 GB** for the full image when knowledge banks are used. |
 | **API — Slim image** | 512 MB | 1 GB | No local models. Steady-state RSS is dominated by Python runtime and DB connections. Requires [external embedding and reranker providers](./configuration.md#embeddings) (e.g. TEI, OpenAI, Cohere). |
 | **Control Plane (UI)** | 128 MB | 256 MB | Next.js process, lightweight. |
 | **Worker** (if separated) | Same as API image variant | Same as API image variant | Workers load the same models as the API server. |
 | **PostgreSQL** | 512 MB | 1 GB+ | Scales with the number of memories and indexes. |
 
 :::tip Reducing the footprint
-The bulk of the full image's memory comes from the bundled embedding and reranker models and their PyTorch/ONNX runtimes. To shrink the deployment to a few hundred MB of RAM, switch to the **slim** image and configure [external embedding and reranker providers](./configuration.md#embeddings).
+The bulk of the full image's memory comes from the bundled embedding and reranker models and their PyTorch/ONNX runtimes. To shrink the deployment to a few hundred MB of RAM, switch to the **slim** image and configure [external embedding and reranker providers](./configuration.md#embeddings). For knowledge banks, set `HINDSIGHT_API_KB_EMBEDDINGS_PROVIDER` to a hosted embedder (or `text`) so the local EmbeddingGemma 2 model is never loaded; see [Knowledge Banks](./knowledge-banks.md#memory).
 :::
 
 CPU vs GPU: 2 vCPUs on CPU-only is fine for development and basic workloads. For production traffic, the local reranker (cross-encoder) is the main bottleneck and typically benefits from a GPU to keep recall latency reasonable; alternatively, offload reranking to an [external reranker provider](./configuration.md#embeddings) (e.g. TEI, Cohere) on dedicated GPU hardware.
@@ -136,7 +137,7 @@ Set `HINDSIGHT_API_WORKER_ID` to a stable value (e.g., `-e HINDSIGHT_API_WORKER_
 | Variant | Size (AMD64) | Size (ARM64) | When to use |
 |---------|--------------|--------------|-------------|
 | **Full** (`latest`) | ~4.5 GB (~2.2 GB download) | ~4.4 GB (~2.1 GB download) | Default. Embeddings and reranking run in the image, and the knowledge banks' EmbeddingGemma 2 model (~1.5 GB) is bundled so they work offline; the LLM is always external, including for local inference. |
-| **Slim** (`latest-slim`) | ~1.4 GB (~600 MB download) | ~1.4 GB (~570 MB download) | Use when you already rely on external services for embeddings and reranking (OpenAI, Cohere, TEI). Significantly smaller image, faster deploys. Requires [external providers](./configuration.md#embeddings). |
+| **Slim** (`latest-slim`) | ~1.4 GB (~600 MB download) | ~1.4 GB (~570 MB download) | Use when you already rely on external services for embeddings and reranking (OpenAI, Cohere, TEI). Significantly smaller image, faster deploys. Requires [external providers](./configuration.md#embeddings). Knowledge banks can't ingest audio, video or HEIC without adding PyAV (see [Knowledge Banks](./knowledge-banks.md)). |
 
 Sizes are on disk once pulled; the download is the compressed size. The slim image corresponds to the [`hindsight-api-slim`](#bare-metal-pip) pip package. See [Configuration](./configuration.md#embeddings) for external provider options.
 

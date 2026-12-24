@@ -21,13 +21,14 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { ZodRawShape } from "zod";
-import type { HindsightClient } from "./hindsight";
+import { REFLECT_SOURCE_MAX_CHARS, type HindsightClient } from "./hindsight";
 import { syncStatus } from "./status";
 import { applyBankConfig, DEFAULT_REFLECT_TOOL_TIMEOUT_MS, loadConfig } from "./config";
 import { diagFilePath } from "./diag";
 import { describeError } from "./log";
 import type { RetainStamp } from "./retain-stamp";
 import type { PageTrigger } from "./missions";
+import { THOUGHT_QUERY } from "./session-sync";
 
 export interface ToolResult {
   // Index signature so this structurally satisfies the MCP SDK's CallToolResult (which carries
@@ -72,6 +73,13 @@ const CREDIT_REMINDER =
   "silently — an unhelpful search needs no mention. These are past records: check a claim that " +
   "something was fixed or works against the code before relying on it.";
 
+/** Added to the `hindsight_reflect` description only with `reflectIncludeSources` on, so the agent
+ *  knows what the extra field is; off, the description is unchanged. */
+const SOURCES_NOTE =
+  " Returns {answer, sources}: sources are the memories the answer is based on (id, document_id, " +
+  `type, text cut to ${REFLECT_SOURCE_MAX_CHARS} characters), so you can check a claim against ` +
+  "the note it came from.";
+
 const WRITE_TOOL_NAMES = new Set(["hindsight_capture_initiative", "hindsight_ingest_document"]);
 
 export interface ToolSpec {
@@ -112,6 +120,78 @@ function guarded(fn: (args: any) => Promise<unknown>): (args: any) => Promise<To
   };
 }
 
+/** How a live session's agent credits what it asked memory for. */
+const LIVE_CREDIT =
+  'When the answer changes what you do, say so in your reply: "> 🧠 **From Hindsight memory** — <what it told you>".';
+
+/** The agent's question, then the coding rules a session's checks add (THOUGHT_QUERY), the way the
+ *  server adds them to its own check: "Also: ...". Reflect treats the query as its instructions (the
+ *  request's `context` is only appended to it as "Additional context"), and since 2026-12-17 the
+ *  server's prompt holds no code rule. Without it, an agent double-checking a thought on sde-bench got
+ *  the current buggy code back as the decision and dismissed the correct thought. */
+function withCodingRules(query: string): string {
+  return `${query}\n\nAlso: ${THOUGHT_QUERY}`;
+}
+
+/**
+ * A live session's tools: two reads, so the agent can ask when it knows what it is missing. Live
+ * mode had none (2026-10-21): memory reached the agent only as the watcher's thoughts, which guess
+ * what the agent needs. On 2026-12-09 a user told an agent "why don't you ask hindsight": it found no
+ * tool and spent about 20 calls trying to reach the API by hand, then gave up. Observations only, as
+ * the watcher's checks read: no pages, no writes.
+ */
+export function buildLiveTools(
+  client: HindsightClient,
+  opts: {
+    reflectTimeoutMs?: number;
+    recallTimeoutMs?: number;
+    reflectBudget?: "low" | "mid" | "high";
+    /** cfg.reflectIncludeSources: list the memories the answer is based on under it (#7270). */
+    reflectIncludeSources?: boolean;
+  } = {}
+): ToolSpec[] {
+  return [
+    {
+      name: "hindsight_recall",
+      description:
+        "Search this project's memory (what past sessions and commits established) and get back the " +
+        "matching memories as short separate facts, in about a second. Sparse: each fact stands " +
+        "alone, nothing is put together or explained. Use it for a quick lookup: a name, a value, " +
+        "where something lives, whether something was tried. " +
+        LIVE_CREDIT,
+      inputSchema: { query: z.string().describe("what to look for, in a few words or a question") },
+      annotations: READ_ONLY_ANNOTATIONS,
+      handler: guarded(async ({ query }: { query: string }) => ({
+        memories: await client.recallObservations(query, {
+          timeoutMs: opts.recallTimeoutMs ?? 15000,
+        }),
+      })),
+    },
+    {
+      name: "hindsight_reflect",
+      description:
+        "Ask this project's memory a question and get one complete answer, reasoned over everything " +
+        "memory holds on it (what was decided and why, how it was done before, what was tried and how " +
+        "it went). Slower than hindsight_recall (several seconds to a minute) but it puts the pieces " +
+        "together. Use it when you are stuck, unsure, or need the why. " +
+        LIVE_CREDIT +
+        (opts.reflectIncludeSources ? SOURCES_NOTE : ""),
+      inputSchema: { query: z.string().describe("the question to answer from memory") },
+      annotations: READ_ONLY_ANNOTATIONS,
+      handler: guarded(async ({ query }: { query: string }) => {
+        const reflectOpts = {
+          budget: opts.reflectBudget ?? "high",
+          timeoutMs: opts.reflectTimeoutMs ?? DEFAULT_REFLECT_TOOL_TIMEOUT_MS,
+          observationsOnly: true,
+        };
+        return opts.reflectIncludeSources
+          ? client.reflectWithSources(withCodingRules(query), reflectOpts)
+          : { answer: await client.reflect(withCodingRules(query), reflectOpts) };
+      }),
+    },
+  ];
+}
+
 /** Build the page + recall MCP tool specs, bound to one client/bank. */
 export function buildPageTools(
   client: HindsightClient,
@@ -128,6 +208,9 @@ export function buildPageTools(
     reflectTimeoutMs?: number;
     /** Reflect budget for `hindsight_reflect` (cfg.reflectBudget, default "high"). */
     reflectBudget?: "low" | "mid" | "high";
+    /** cfg.reflectIncludeSources: `hindsight_reflect` returns `{answer, sources}` instead of the
+     *  bare answer (#7270). */
+    reflectIncludeSources?: boolean;
     /** cfg.toolGuideExtra, added after the crediting note in the search tool's description. */
     toolGuideExtra?: string;
     /** cfg.writeTools: false leaves out the two tools that write to the bank (#6487). */
@@ -213,7 +296,9 @@ export function buildPageTools(
         "hybrid full-text + semantic search, server-side. Call this when the user's question may " +
         "be answered by the project's accumulated knowledge (architecture, conventions, decisions, " +
         "initiatives) rather than by reading code. Returns ranked pages, each with its opening " +
-        "text (not the passage that matched, and not filtered by relevance); " +
+        "text (not the passage that matched); pages that match the query neither in meaning nor " +
+        "by a shared word are normally left out, so an empty list means no page covers it, but a " +
+        "hit is only the closest page, not proof it answers the question; " +
         // Same sentence the payload carries, from the same constant: two copies of a rule this
         // fiddly drift apart, and the description is what a host shows when the tool is listed.
         "read a full page with hindsight_read_page. " +
@@ -225,6 +310,15 @@ export function buildPageTools(
           // Limit comes from the client (`pageSearchLimit`), so the tool and the hook's injection
           // can never drift apart — this used to pass its own literal 3.
           const hits = await client.searchPages(args.query);
+          // Said in words, not as a bare `[]`: with the `pageSearchMinScores` floor, nothing left is an
+          // answer ("no page is about this"), and the agent should move on instead of retrying.
+          if (!hits.length) {
+            return ok({
+              pages: [],
+              message:
+                "No relevant page found for this query. Search with other words or read the code.",
+            });
+          }
           // No `score`. The server fuses BM25 and vector search with reciprocal rank fusion, so the
           // number is ~1/(60+rank) summed over two retrievers: a perfect top hit scores about 0.03
           // and nothing ever approaches 1. Handed that, a model reads a strong match as 3% relevant
@@ -287,15 +381,19 @@ export function buildPageTools(
         "decision and exact rule/values that explain a behavior, bug, or convention. Slower than " +
         "hindsight_search_pages (several seconds): reach for it when pages are too " +
         "shallow and you need the root cause or the decided literals. When the answer informs " +
-        'your reply, credit it visibly with a blockquote header: "> 🧠 **From Hindsight memory** — <summary>".',
+        'your reply, credit it visibly with a blockquote header: "> 🧠 **From Hindsight memory** — <summary>".' +
+        (opts.reflectIncludeSources ? SOURCES_NOTE : ""),
       inputSchema: { query: z.string().describe("the question to reason over memory about") },
       annotations: READ_ONLY_ANNOTATIONS,
-      handler: guarded(async ({ query }: { query: string }) =>
-        client.reflect(query, {
+      handler: guarded(async ({ query }: { query: string }) => {
+        const reflectOpts = {
           budget: opts.reflectBudget ?? "high",
           timeoutMs: opts.reflectTimeoutMs ?? DEFAULT_REFLECT_TOOL_TIMEOUT_MS,
-        })
-      ),
+        };
+        return opts.reflectIncludeSources
+          ? client.reflectWithSources(withCodingRules(query), reflectOpts)
+          : client.reflect(withCodingRules(query), reflectOpts);
+      }),
     },
     {
       name: "hindsight_capture_initiative",
@@ -350,10 +448,20 @@ export function buildPageTools(
         "(that's captured automatically at session end). This is ALSO the correction mechanism: " +
         "when you verify that a retrieved memory is wrong or outdated, ingest a document titled " +
         "'Correction: <topic>' stating what memory claimed, what is actually true, and the " +
-        "evidence — the newer fact supersedes the stale one in future retrieval.",
-      inputSchema: { title: z.string(), content: z.string() },
+        "evidence — the newer fact supersedes the stale one in future retrieval. Optionally name " +
+        "the entities it is about (hosts, services, projects) in `entities`; re-saving a title with " +
+        "unchanged content does not apply new entities until the document is reprocessed.",
+      inputSchema: {
+        title: z.string(),
+        content: z.string(),
+        // Optional (#7271): a caller that never sends it gets the same request as before.
+        entities: z
+          .array(z.object({ text: z.string(), type: z.string().optional() }))
+          .optional()
+          .describe("entities this document is about, e.g. [{text: 'build-server', type: 'HOST'}]"),
+      },
       annotations: NON_DESTRUCTIVE_WRITE_ANNOTATIONS,
-      handler: guarded(async ({ title, content }) => {
+      handler: guarded(async ({ title, content, entities }) => {
         const slug = title
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
@@ -382,7 +490,10 @@ export function buildPageTools(
             ]),
           ],
           "document",
-          Object.keys(metadata).length ? { metadata } : {}
+          {
+            ...(Object.keys(metadata).length ? { metadata } : {}),
+            ...(entities?.length ? { entities } : {}),
+          }
         );
         return { ok: true, doc_id: docId };
       }),

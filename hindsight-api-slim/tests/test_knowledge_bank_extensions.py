@@ -7,11 +7,12 @@ the validator sees and what a strategy's output becomes, not retrieval quality.
 
 import json
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pytest
 
 from hindsight_api.config import clear_config_cache
+from hindsight_api.engine.schema import fq_table
 from hindsight_api.extensions import (
     BankListResult,
     BankListScope,
@@ -29,7 +30,17 @@ from hindsight_api.knowledge.ingest_strategy import (
     OutputFile,
     OutputPassage,
 )
-from tests.test_knowledge_banks import KB, _png, _search, _upload, fake_embedder, judge, kb  # noqa: F401  (fixtures)
+from hindsight_api.knowledge.service import get_knowledge_service
+from tests.test_knowledge_banks import (  # noqa: F401  (fixtures)
+    KB,
+    _png,
+    _search,
+    _upload,
+    fake_embedder,
+    judge,
+    kb,
+    memory_budget_mb,
+)
 
 # --- access control (operation validator) ---------------------------------------------------------
 
@@ -387,8 +398,6 @@ async def test_reflect_leaves_out_a_linked_bank_the_caller_cannot_read(
     request_context,
     install_validator,
 ):
-    from dataclasses import replace
-
     from hindsight_api.engine.reflect.tools import tool_recall
 
     secret = f"secret-{uuid.uuid4().hex[:8]}"
@@ -442,6 +451,30 @@ class LinePassages(IngestExtension):
         return IngestOutput(passages=[OutputPassage(modality="text", text=f"{prefix} {x}") for x in lines])
 
 
+class PassagesWithoutOriginal(IngestExtension):
+    """One text passage per line, and the upload is not kept: the passages are all the bank needs."""
+
+    async def ingest(self, file: IngestFile) -> IngestOutput:
+        lines = [line for line in file.data.decode().splitlines() if line.strip()]
+        return IngestOutput(passages=[OutputPassage(modality="text", text=x) for x in lines], keep_original=False)
+
+
+class DrawsViews(IngestExtension):
+    """A JSON file {"view_of": name or null, "colors": [[r, g, b], ...]}: one picture per color, each marked as
+    a view of ``view_of``, the way a 3D model is drawn from several corners."""
+
+    version = "test-1"
+
+    async def ingest(self, file: IngestFile) -> IngestOutput:
+        spec = json.loads(file.data)
+        return IngestOutput(
+            passages=[
+                OutputPassage(modality="image", data=_png(tuple(c)), mime="image/png", view_of=spec["view_of"])
+                for c in spec["colors"]
+            ]
+        )
+
+
 class EmitsAnUnreadableFile(IngestExtension):
     async def ingest(self, file: IngestFile) -> IngestOutput:
         return IngestOutput(files=[OutputFile(name="x", data=b"\x00", filename="x.bin")])
@@ -453,9 +486,14 @@ def _entry(cls: type, **settings) -> dict:
 
 STRATEGIES = {
     # .bundle files are unpacked; .log files are chunked by the extension, by extension or content type.
-    "assets": {".bundle": _entry(Unbundle), "text/x-log": _entry(LinePassages, prefix="LOG")},
+    "assets": {
+        ".bundle": _entry(Unbundle),
+        "text/x-log": _entry(LinePassages, prefix="LOG"),
+        ".views": _entry(DrawsViews),
+    },
     "other-prefix": {".log": _entry(LinePassages, prefix="OTHER")},
     "broken": {".bundle": _entry(EmitsAnUnreadableFile)},
+    "passages-only": {".model": _entry(PassagesWithoutOriginal)},
 }
 
 
@@ -548,6 +586,162 @@ async def test_a_raw_file_we_cannot_chunk_fails_its_source_with_the_reason(api_c
     assert doc["status"] == "failed" and "unsupported file type" in doc["error"]
 
 
+async def test_an_extension_can_keep_its_passages_and_not_the_original(api_client, memory, kb, strategies, monkeypatch):  # noqa: F811
+    deleted: list[str] = []
+    real_delete = memory._file_storage.delete
+
+    async def delete(key: str) -> None:
+        deleted.append(key)
+        await real_delete(key)
+
+    monkeypatch.setattr(memory._file_storage, "delete", delete)
+    model = b"a red chair\na wooden table\n"
+    # A slash in the id, as a document named after where its original lives.
+    doc_id = "s3://assets/props/chair.model"
+    opts = [{"document_id": doc_id, "strategy": "passages-only"}]
+    await _upload(api_client, kb, [("chair.model", model, "application/octet-stream")], opts)
+
+    # Ready and searchable from its passages; the upload itself is gone from storage.
+    detail = (await api_client.get(f"{KB}/{kb}/documents/{doc_id}")).json()
+    assert detail["status"] == "ready", detail
+    assert _passages(detail) == ["a red chair", "a wooden table"]
+    assert detail["has_original"] is False
+    assert (await api_client.get(f"{KB}/{kb}/documents/{doc_id}/file")).status_code == 404
+    assert len(deleted) == 1
+    with pytest.raises(FileNotFoundError):
+        await memory._file_storage.retrieve(deleted[0])
+    assert [r["document_id"] for r in await _search(api_client, kb, query="chair")] == [doc_id]
+
+    # The same file again is recognised as unchanged, though its original is not there to compare.
+    again = await _upload(api_client, kb, [("chair.model", model, "application/octet-stream")], opts)
+    assert again.json()["unchanged_document_ids"] == [doc_id], again.text
+
+    # A changed file is ingested again, and its upload dropped the same way.
+    await _upload(api_client, kb, [("chair.model", b"a blue chair\n", "application/octet-stream")], opts)
+    detail = (await api_client.get(f"{KB}/{kb}/documents/{doc_id}")).json()
+    assert _passages(detail) == ["a blue chair"] and detail["has_original"] is False
+    assert len(deleted) == 2
+
+
+@pytest.fixture
+def after_commit(memory, monkeypatch):
+    """Runs something between the commit of a document's passages and the drop of its original."""
+    store = get_knowledge_service(memory).store
+    real = store.replace_passages
+
+    def configure(change_items=lambda items: items, then=None) -> None:
+        async def commit(bank_id, items):
+            done = await real(bank_id, change_items(items))
+            if then:
+                await then(store, bank_id, items)
+            return done
+
+        monkeypatch.setattr(store, "replace_passages", commit)
+
+    return configure
+
+
+async def _ingest_model(api_client, memory, kb, text: bytes = b"a red chair\na wooden table\n"):  # noqa: F811
+    opts = [{"document_id": "m", "strategy": "passages-only"}]
+    await _upload(api_client, kb, [("chair.model", text, "application/octet-stream")], opts)
+    return (await get_knowledge_service(memory).store.get_documents(kb, ["m"]))["m"]
+
+
+async def test_the_original_stays_when_the_committed_document_is_short(  # noqa: F811
+    api_client, memory, kb, strategies, after_commit
+):
+    # Two copies of one task running at once can lose staged pieces: the original is then the only whole copy.
+    after_commit(change_items=lambda items: [replace(i, passages=i.passages[:-1]) for i in items])
+    doc = await _ingest_model(api_client, memory, kb)
+    assert doc.status == "ready" and doc.passage_count == 1
+    assert doc.storage_key and await memory._file_storage.retrieve(doc.storage_key)
+
+
+async def test_the_original_stays_when_staged_pieces_were_lost_but_the_count_says_otherwise(  # noqa: F811
+    api_client, memory, kb, strategies, after_commit
+):
+    # A store may record the count the commit announced, so the passages themselves are what is checked.
+    async def lose_one(store, bank_id, items):
+        async with (await store._pool()).acquire() as conn:
+            await conn.execute(f"DELETE FROM {fq_table('kb_passages')} WHERE bank_id = $1 AND idx = 0", bank_id)
+
+    after_commit(then=lose_one)
+    doc = await _ingest_model(api_client, memory, kb)
+    assert doc.status == "ready" and doc.passage_count == 2
+    assert await memory._file_storage.retrieve(doc.storage_key)
+
+
+async def test_a_newer_upload_is_not_dropped_for_the_version_before_it(  # noqa: F811
+    api_client, memory, kb, strategies, after_commit
+):
+    newer = "kb/files/newer/chair.model"
+    await memory._file_storage.store(b"newer", newer)
+
+    async def upload_lands(store, bank_id, items):
+        async with (await store._pool()).acquire() as conn:
+            await conn.execute(
+                f"UPDATE {fq_table('kb_documents')} SET storage_key = $1, status = 'pending' "
+                "WHERE bank_id = $2 AND document_id = 'm'",
+                newer,
+                bank_id,
+            )
+
+    after_commit(then=upload_lands)
+    doc = await _ingest_model(api_client, memory, kb)
+    assert (doc.storage_key, doc.status) == (newer, "pending")
+    assert await memory._file_storage.retrieve(newer) == b"newer"
+
+
+async def test_a_document_is_ready_when_its_original_cannot_be_dropped(  # noqa: F811
+    api_client, memory, kb, strategies, monkeypatch
+):
+    store = get_knowledge_service(memory).store
+    real = store.set_statuses
+
+    async def set_statuses(bank_id, updates):
+        if any(u.drop_file for u in updates):
+            raise RuntimeError("database away")
+        return await real(bank_id, updates)
+
+    monkeypatch.setattr(store, "set_statuses", set_statuses)
+    doc = await _ingest_model(api_client, memory, kb)
+    assert doc.status == "ready" and doc.passage_count == 2
+    assert await memory._file_storage.retrieve(doc.storage_key)
+
+
+async def test_a_document_ingested_in_staged_pieces_drops_its_original(  # noqa: F811
+    api_client, memory, kb, strategies, monkeypatch, memory_budget_mb
+):
+    memory_budget_mb(1)
+    store = get_knowledge_service(memory).store
+    pieces: list[int] = []
+    real = store.stage_passages
+
+    async def spy(bank_id, items):
+        pieces.extend(len(i.passages) for i in items)
+        return await real(bank_id, items)
+
+    monkeypatch.setattr(store, "stage_passages", spy)
+    lines = "\n".join(f"part {n} " + "word " * 400 for n in range(1000))  # ~2 MB
+    doc = await _ingest_model(api_client, memory, kb, lines.encode())
+    assert pieces and doc.status == "ready" and doc.passage_count == 1000 > sum(pieces)
+    assert doc.storage_key is None
+
+
+async def test_an_extension_keeps_the_original_unless_it_says_otherwise(api_client, kb, strategies):  # noqa: F811
+    opts = [{"document_id": "log", "strategy": "assets"}]
+    await _upload(api_client, kb, [("app.log", b"boot ok\n", "text/x-log")], opts)
+    detail = (await api_client.get(f"{KB}/{kb}/documents/log")).json()
+    assert detail["status"] == "ready" and detail["has_original"] is True
+    assert (await api_client.get(f"{KB}/{kb}/documents/log/file")).content == b"boot ok\n"
+
+
+def test_only_passages_can_leave_the_original_behind():
+    IngestOutput(passages=[], keep_original=False)
+    with pytest.raises(ValueError, match="keep_original=False applies to passages"):
+        IngestOutput(files=[], keep_original=False)
+
+
 def test_strategies_are_parsed_and_matched_by_extension_or_content_type():
     parsed = ingest_strategy.parse_strategies(
         {"zip": {".ZIP": {"extension": "m:C"}, "application/zip": {"extension": "m:C", "settings": {"a": 1}}}}
@@ -592,3 +786,76 @@ async def test_a_split_document_stays_ready_when_another_document_of_its_batch_f
     # The split committed before the embedder went down on "b": it is not reset by that failure.
     statuses = {d: (await api_client.get(f"{KB}/{kb}/documents/{d}")).json()["status"] for d in ("pack", "b")}
     assert statuses == {"pack": "ready", "b": "failed"}
+
+
+async def test_views_an_extension_marks_come_back_as_one_result(api_client, kb, strategies):  # noqa: F811
+    """Three red pictures marked as views of one model are one search result; three unmarked red pictures of
+    another file are three. The document keeps every view, and the trace points each left-out view at the
+    result that shows its model."""
+    reds = [[255, 0, 0], [250, 10, 10], [245, 20, 20]]
+    for document_id, view_of in (("model", "model"), ("frames", None)):
+        spec = json.dumps({"view_of": view_of, "colors": reds}).encode()
+        await _upload(
+            api_client,
+            kb,
+            [(f"{document_id}.views", spec, "application/json")],
+            [{"document_id": document_id, "strategy": "assets"}],
+        )
+    detail = (await api_client.get(f"{KB}/{kb}/documents/model")).json()
+    assert [p["view_of"] for p in detail["passages"]] == ["model"] * 3
+
+    r = await api_client.post(f"{KB}/{kb}/search", json={"query": "red", "trace": True})
+    assert r.status_code == 200, r.text
+    found = r.json()
+    assert sorted(h["document_id"] for h in found["results"]) == ["frames", "frames", "frames", "model"]
+    # A client finds the other views of a result by its view_of, among the document's passages.
+    assert {h["document_id"]: h["view_of"] for h in found["results"]} == {"frames": None, "model": "model"}
+    model_rank = next(n for n, h in enumerate(found["results"], 1) if h["document_id"] == "model")
+    traced = [h for h in found["trace"]["hits"] if h["document_id"] == "model"]
+    assert [h["outcome"] for h in traced].count("returned") == 1
+    returned = next(h for h in traced if h["outcome"] == "returned")
+    assert returned["result_rank"] == model_rank
+    left_out = [h for h in traced if h["outcome"] == "merged"]
+    assert len(left_out) == 2 and all(h["merged_into_rank"] == returned["rank"] for h in left_out)
+
+
+async def test_a_search_of_views_holds_as_many_things_as_its_depth(api_client, kb, strategies, monkeypatch):  # noqa: F811
+    """Two models, each three identical pictures, so a model's views rank side by side. Two pictures deep holds
+    one model; the search sees two views per thing, asks again four deep, and returns both models once each."""
+    from hindsight_api.knowledge import service as service_module
+
+    for document_id, color in (("a", [255, 0, 0]), ("b", [235, 30, 30])):
+        spec = json.dumps({"view_of": "model", "colors": [color] * 3}).encode()
+        await _upload(
+            api_client,
+            kb,
+            [(f"{document_id}.views", spec, "application/json")],
+            [{"document_id": document_id, "strategy": "assets"}],
+        )
+    monkeypatch.setitem(service_module.SEARCH_CANDIDATES, "mid", 2)
+    r = await api_client.post(f"{KB}/{kb}/search", json={"query": "red", "budget": "mid", "trace": True})
+    assert r.status_code == 200, r.text
+    found = r.json()
+    assert sorted(h["document_id"] for h in found["results"]) == ["a", "b"]
+    # The trace describes the deeper search alone: each candidate once, not both searches' lists together.
+    for arm in found["trace"]["candidate_searches"]:
+        seen = [(h["document_id"], h["index"]) for h in arm["results"]]
+        assert len(seen) == len(set(seen)), arm
+    traced = [(h["document_id"], h["index"]) for h in found["trace"]["hits"]]
+    assert len(traced) == len(set(traced))
+    returned = {h["document_id"]: h["rank"] for h in found["trace"]["hits"] if h["outcome"] == "returned"}
+    for h in found["trace"]["hits"]:
+        if h["outcome"] == "merged":
+            assert h["merged_into_rank"] == returned[h["document_id"]]
+
+
+async def test_a_view_name_with_a_nul_is_stored_without_it(api_client, kb, strategies):  # noqa: F811
+    """Postgres text cannot hold NUL. A ``view_of`` an extension read out of a binary file may carry one; it is
+    stripped like a passage's text, so the ingest succeeds and the views still group."""
+    spec = json.dumps({"view_of": "mesh\u0000", "colors": [[255, 0, 0], [250, 10, 10]]}).encode()
+    await _upload(api_client, kb, [("m.views", spec, "application/json")], [{"document_id": "m", "strategy": "assets"}])
+    detail = (await api_client.get(f"{KB}/{kb}/documents/m")).json()
+    assert detail["status"] == "ready", detail
+    assert [p["view_of"] for p in detail["passages"]] == ["mesh", "mesh"]
+    r = await api_client.post(f"{KB}/{kb}/search", json={"query": "red"})
+    assert [h["document_id"] for h in r.json()["results"]] == ["m"]

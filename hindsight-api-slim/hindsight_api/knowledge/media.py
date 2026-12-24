@@ -100,14 +100,19 @@ class PassageDraft:
     embed_text: str | None = None
     # A text passage's window: the stretch of text around it it is also found by (``split_text``).
     window_text: str | None = None
+    # Which thing this picture or clip is one view of (``OutputPassage.view_of``); set by ingest extensions only.
+    view_of: str | None = None
 
     def __post_init__(self) -> None:
         # Postgres text cannot hold NUL, and one NUL failed every document in the same ingest
         # batch (BRIGHT-Pro economics lost 100). Every passage is built here, so strip it once.
-        for name in ("text", "embed_text", "window_text"):
+        for name in ("text", "embed_text", "window_text", "view_of"):
             value = getattr(self, name)
             if value and "\x00" in value:
                 object.__setattr__(self, name, value.replace("\x00", ""))
+        # An empty name (or one that was only NUL) marks nothing: it would group unrelated pictures.
+        if self.view_of == "":
+            object.__setattr__(self, "view_of", None)
 
     @property
     def extension(self) -> str:
@@ -614,8 +619,12 @@ def _worker_address_space() -> int:
 
 def _first_to_kill(address_space: int) -> None:
     """In the worker: its address space is capped (``_worker_address_space``), and when memory runs out
-    anyway the kernel kills this process, not the server it works for. Linux only; elsewhere a no-op."""
-    import resource
+    anyway the kernel kills this process, not the server it works for. Linux only; elsewhere a no-op
+    (Windows has no ``resource`` module, #7732)."""
+    try:
+        import resource
+    except ImportError:
+        return
 
     if address_space > 0:
         with contextlib.suppress(OSError, ValueError):
@@ -955,12 +964,25 @@ def split_text(text: str, *, tokens: int) -> list[PassageDraft]:
 # nothing is needed on the system.
 
 
+def _av() -> Any:
+    """PyAV, or a MediaError (a failure the worker does not retry) when it is not installed: it comes
+    with the local-ml extra, so the slim image has none. Every audio/video step imports it through here."""
+    try:
+        import av
+    except ImportError as exc:
+        raise MediaError(
+            "audio, video and HEIC images need PyAV, which the slim image does not include: use the full "
+            "image or install the local-ml extra"
+        ) from exc
+    return av
+
+
 def _av_open(data: Source) -> Any:
     """Opens ``data`` for reading, whatever bytes its tags (title, artist...) hold.
     PyAV 18 raises UnicodeDecodeError on a tag that is not UTF-8 unless told to replace the bad bytes;
     PyAV 19 dropped that argument (passing it is a TypeError) and never raises. Python 3.11 only gets
     PyAV 18 (19 needs 3.12), so both are installed in the wild: drop the branch with Python 3.11."""
-    import av
+    av = _av()
 
     if int(av.__version__.split(".")[0]) < 19:
         return av.open(_readable(data), metadata_errors="replace")
@@ -968,10 +990,7 @@ def _av_open(data: Source) -> Any:
 
 
 def _open(data: Source) -> Any:
-    try:
-        import av
-    except ImportError as exc:
-        raise MediaError("audio and video need the local-ml extra (PyAV)") from exc
+    av = _av()
     try:
         return _av_open(data)
     except av.FFmpegError as exc:
@@ -999,7 +1018,7 @@ class Window:
 
 def probe(data: Source) -> MediaInfo:
     """Duration, tracks and (for video) frame size, rate and seekability of a media file, from its header."""
-    import av
+    av = _av()
 
     with _open(data) as container:
         duration = container.duration / 1_000_000 if container.duration else 0.0
@@ -1156,7 +1175,7 @@ def split_media(
         kind = "audio"
     if kind == "audio" and not info.has_audio:
         raise MediaError("the file has no audio track")
-    import av
+    av = _av()
 
     # A damaged file still gives what decodes, as ffmpeg itself does: a window with nothing in it, or
     # one the codec refuses, is skipped. Only a file with no window left fails, and for good (a
@@ -1207,7 +1226,7 @@ def _cut(data: Source, w: Window, *, video: bool, audio: bool, meter: _WorkMeter
 def _decoded(src: Any, streams: list[Any]) -> Iterator[Any]:
     """The frames of ``streams``, past what is damaged: a packet the decoder refuses is dropped, and a
     container that breaks off ends the stream, as ffmpeg's own command line does with them."""
-    import av
+    av = _av()
 
     try:
         for packet in src.demux(*streams):
@@ -1228,7 +1247,7 @@ def _seeked(data: Source, start: float) -> Iterator[Any]:
     the container it refused gives no more frames; it is opened again and read from the beginning:
     slower, the same result, since frames before the window are skipped.
     """
-    import av
+    av = _av()
 
     src = _open(data)
     try:
@@ -1248,7 +1267,7 @@ def _encode_window(
     """Encode window ``w`` of ``data`` into ``out``; how many frames it wrote (0: nothing decoded there)."""
     from fractions import Fraction
 
-    import av
+    av = _av()
 
     with (
         _seeked(data, w.start) as src,
@@ -1313,7 +1332,7 @@ def _encode_window(
 
 def decode_audio_pcm(data: bytes, *, required: bool = True) -> np.ndarray | None:
     """Mono 16 kHz float32 samples of a clip's soundtrack."""
-    import av
+    av = _av()
 
     with _open(data) as container:
         if not container.streams.audio:

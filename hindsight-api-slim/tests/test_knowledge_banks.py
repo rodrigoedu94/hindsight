@@ -14,7 +14,7 @@ import math
 import sys
 import uuid
 from collections.abc import AsyncIterator
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import pytest
 from PIL import Image
@@ -177,6 +177,12 @@ def test_windows_cover_the_media_with_overlap_and_fold_a_short_tail():
     # A 5s tail after the last full window is folded into it rather than standing alone.
     assert spans(120, 60, 5)[-1][1] == 120
     assert all(end - start >= 20 for start, end in spans(121, 60, 5))
+
+
+def test_worker_setup_is_a_no_op_without_the_resource_module(monkeypatch):
+    """Windows has no ``resource`` module: the worker initializer must skip, not crash (#7732)."""
+    monkeypatch.setitem(sys.modules, "resource", None)  # makes `import resource` raise ImportError
+    media._first_to_kill(1 << 30)
 
 
 def test_pdf_becomes_one_page_image_per_passage():
@@ -382,6 +388,25 @@ def test_a_pdf_page_that_cannot_load_is_skipped_and_the_rest_kept():
 def test_unreadable_media_is_a_media_error():
     with pytest.raises(media.MediaError, match="unreadable media"):
         list(media.split_media(b"not a video", "video", window_seconds=30, overlap_seconds=5, max_seconds=60))
+
+
+def test_without_pyav_every_media_step_says_so(monkeypatch):
+    # The slim image has no PyAV. The length check used to import it first and fail with a raw
+    # ModuleNotFoundError, which the worker retried; a MediaError fails the file once, and says why.
+    clip = _tone(1, video=False)
+    monkeypatch.setitem(sys.modules, "av", None)
+    calls = {
+        "probe": lambda: media.probe(clip),
+        "split_media": lambda: list(
+            media.split_media(clip, "audio", window_seconds=30, overlap_seconds=5, max_seconds=60)
+        ),
+        "decode_audio_pcm": lambda: media.decode_audio_pcm(clip),
+        "decode_video_frames": lambda: media.decode_video_frames(clip),
+        "split_image (HEIC fallback)": lambda: media.split_image(b"not an image Pillow reads"),
+    }
+    for call in calls.values():
+        with pytest.raises(media.MediaError, match="need PyAV"):
+            call()
 
 
 # --- HTTP ---------------------------------------------------------------------------------------
@@ -1038,8 +1063,11 @@ async def test_a_search_by_an_image_sends_the_picture_as_the_query_even_without_
     (query,) = judge.queries
     assert isinstance(query, dict) and query["text"] == "blue" and query["type"] == "image"
 
-    # A reranker that reads no images is sent the text, and an image alone is not reranked.
+    # A reranker that reads no images is sent the text, and an image alone is not reranked. The pages have
+    # no text then, so they are not shown: a second note gives the reranker two candidates to compare.
     judge.settings["kb_reranker_images"] = False
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "more", "text": "more notes"}]})
+    assert r.status_code == 200, r.text
     judge.queries.clear()
     await _search(api_client, kb, query="blue", query_image=b64)
     assert judge.queries == ["blue"]
@@ -1148,6 +1176,7 @@ async def test_a_picture_too_small_for_the_reranker_is_judged_by_its_text(api_cl
     hits = await _search(api_client, kb, query="blue icon")
     assert {h["document_id"] for h in hits} == {"icon", "faq"}
     assert judge.pictures == []
+    assert "" not in judge.texts  # the icon has no text either: it is not shown, it keeps its place
 
 
 async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, kb, judge):
@@ -1161,6 +1190,24 @@ async def test_a_reranker_without_images_judges_pages_by_their_text(api_client, 
     assert r.status_code == 200, r.text  # not a 503 for the picture it cannot take
     assert judge.pictures == []
     assert "Emergency exits are on floor nine" in judge.texts
+
+
+async def test_hits_with_nothing_to_read_are_not_sent_to_the_reranker(api_client, kb, judge):
+    # A recording, and a picture with pictures not sent, have no text: scoring "" says nothing about them.
+    judge.settings["kb_reranker_images"] = False
+    await _upload(
+        api_client,
+        kb,
+        [("talk.m4a", _tone(6, video=False), "audio/mp4"), ("a.png", _png((0, 0, 255), size=(300, 300)), "image/png")],
+        [{"document_id": "talk"}, {"document_id": "a"}],
+    )
+    items = [{"document_id": "faq", "text": "ferry times"}, {"document_id": "notes", "text": "ferry tickets"}]
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": items})
+    assert r.status_code == 200, r.text
+
+    hits = await _search(api_client, kb, query="ferry")
+    assert {h["document_id"] for h in hits} == {"talk", "a", "faq", "notes"}
+    assert judge.requests == [2] and "" not in judge.texts
 
 
 async def test_the_rerank_fills_one_request_and_a_low_budget_holds_less(api_client, kb, judge, monkeypatch):
@@ -1561,6 +1608,53 @@ async def test_media_is_embedded_with_its_name_and_tags_in_one_input():
     named, bare = seen[0]["messages"][0]["content"], seen[1]["messages"][0]["content"]
     assert named[0] == {"type": "text", "text": "title: footstep_gravel_03 | tags: sfx, walk | text: "}
     assert named[1]["type"] == "audio_url" and [p["type"] for p in bare] == ["audio_url"]
+
+
+async def test_tags_the_server_keeps_out_of_embeddings_still_filter(api_client, kb, fake_embedder, monkeypatch):
+    # An integration's own bookkeeping tags (an id, a version) say nothing about the picture: they are
+    # stored and filter like any tag, but the embedder sees only the tags that describe the content.
+    from hindsight_api.config import clear_config_cache
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", r"sync:[0-9a-f]+|sync-version:.*")
+    clear_config_cache()
+    try:
+        fake_embedder.calls.clear()
+        tags = ["kit:sports", "sync:9f3a", "sync-version:7", "sync:not-an-id"]
+        r = await _upload(
+            api_client, kb, [("ball.png", _png((200, 90, 20)), "image/png")], [{"document_id": "ball", "tags": tags}]
+        )
+        assert r.is_success, r.text
+        (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+        # Matched against the whole tag: "sync:not-an-id" is not an id, so it stays.
+        assert image.tags == ("kit:sports", "sync:not-an-id") and image.title == "ball"
+        detail = (await api_client.get(f"{KB}/{kb}/documents/ball")).json()
+        assert sorted(detail["tags"]) == sorted(tags)
+        hits = await _search(api_client, kb, query="ball", tags=["sync:9f3a"])
+        assert [h["document_id"] for h in hits] == ["ball"]
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
+
+    fake_embedder.calls.clear()
+    r = await _upload(
+        api_client, kb, [("cup.png", _png((20, 90, 200)), "image/png")], [{"document_id": "cup", "tags": ["sync:9f3a"]}]
+    )
+    assert r.is_success, r.text
+    (image,) = [i for call in fake_embedder.calls for i in call if i.modality == "image"]
+    assert image.tags == ("sync:9f3a",)  # unset: every tag, as before
+
+
+def test_an_invalid_embed_exclude_pattern_is_refused_at_startup(monkeypatch):
+    from hindsight_api.config import clear_config_cache, get_config
+
+    monkeypatch.setenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS", "sync:(")
+    clear_config_cache()
+    try:
+        with pytest.raises(ValueError, match="HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS is not a valid regular expression"):
+            get_config()
+    finally:
+        monkeypatch.delenv("HINDSIGHT_API_KB_EMBED_EXCLUDE_TAGS")
+        clear_config_cache()
 
 
 async def test_remote_embedder_retries_a_dropped_connection():
@@ -2267,6 +2361,23 @@ async def test_staged_pieces_stay_out_of_sight_until_their_commit(api_client, me
     assert "old blue" not in [h["text"] for h in await _search(api_client, kb, query="blue")]
 
 
+async def test_staged_pieces_keep_what_their_views_are_of(api_client, memory, kb, fake_embedder):
+    """A file too big for one batch's memory is staged in pieces and moved in at its commit. Views marked in an
+    early piece keep their ``view_of`` through the move, so search still returns their thing once."""
+    from hindsight_api.knowledge.store import PassageReplacement, PassageStage
+
+    store = get_knowledge_service(memory).store
+    r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "d", "text": "old blue"}]})
+    assert r.status_code == 200, r.text
+    key = (await store.get_documents(kb, ["d"]))["d"].storage_key
+    early = [replace(p, view_of="model") for p in _passages(0, "red one", "red two")]
+    assert await store.stage_passages(kb, [PassageStage("d", early, key)]) == []
+    last = [replace(p, view_of="model") for p in _passages(2, "red three")]
+    done = await store.replace_passages(kb, [PassageReplacement("d", last, key, staged=2)])
+    assert done.skipped_document_ids == []
+    assert [p.view_of for p in (await store.list_passages(kb, ["d"]))["d"]] == ["model"] * 3
+
+
 async def test_a_piece_for_a_replaced_file_is_skipped(api_client, memory, kb):
     from hindsight_api.knowledge.store import PassageStage
 
@@ -2617,6 +2728,193 @@ async def test_media_hits_cost_a_fixed_amount_of_the_budget(api_client, kb):
     assert len(await _search(api_client, kb, query="red", max_tokens=3 * MEDIA_HIT_TOKENS)) == 3
 
 
+def _picture_hits(*hits: tuple[str, int, str | None]) -> list:
+    """Ranked picture hits, best first, as (document, passage index, view_of)."""
+    from hindsight_api.knowledge.store import KnowledgeDocument, KnowledgePassage, SearchHit
+
+    documents = {
+        d: KnowledgeDocument(
+            document_id=d,
+            filename=f"{d}.glb",
+            content_type="model/gltf-binary",
+            media_type="document",
+            size_bytes=1,
+            storage_key=None,
+            content_hash=d,
+            status="ready",
+            error=None,
+            passage_count=4,
+            tags=[],
+        )
+        for d, _, _ in hits
+    }
+    return [
+        SearchHit(KnowledgePassage(i, "image", view_of=view_of), documents[d], 1.0 - n / 10)
+        for n, (d, i, view_of) in enumerate(hits)
+    ]
+
+
+def test_views_of_one_thing_come_back_as_one_result():
+    """Pictures an extension marks as views of one thing (a 3D model drawn from its corners) are one result:
+    the best-ranked view. The others are left out at no cost, and the trace says which result shows them."""
+    from hindsight_api.knowledge.service import MEDIA_HIT_TOKENS, SearchTrace
+
+    class _Engine:
+        _knowledge_service = None
+
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    hits = _picture_hits(
+        ("car", 0, "model"), ("car", 2, "model"), ("van", 1, "model"), ("car", 3, "model"), ("bus", 0, "model")
+    )
+    trace = SearchTrace()
+    budgeted = service._within_budget(hits, {}, 2 * MEDIA_HIT_TOKENS, trace)
+    assert [(i.hit.document.document_id, i.hit.passage.index) for i in budgeted.items] == [("car", 0), ("van", 1)]
+    assert budgeted.tokens_used == 2 * MEDIA_HIT_TOKENS
+    assert [(t.outcome, t.merged_into is hits[0]) for t in trace.hits] == [
+        ("returned", False),
+        ("merged", True),
+        ("returned", False),
+        ("merged", True),
+        ("over_budget", False),
+    ]
+    assert [s.action for s in trace.budget_steps] == ["media", "merged", "media", "merged", "skipped"]
+
+
+def test_pictures_not_marked_as_views_stay_results_of_their_own():
+    """Only the extension's mark groups pictures. Unmarked pictures of one file (keyframes, a PDF's pages) are
+    each a result, and so are two different things in one file."""
+    from hindsight_api.knowledge.service import MEDIA_HIT_TOKENS
+
+    class _Engine:
+        _knowledge_service = None
+
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    unmarked = _picture_hits(("clip", 4, None), ("clip", 0, None), ("clip", 7, None))
+    assert [i.hit.passage.index for i in service._within_budget(unmarked, {}, 3 * MEDIA_HIT_TOKENS).items] == [4, 0, 7]
+    two_things = _picture_hits(("set", 0, "chair"), ("set", 1, "table"), ("set", 2, "chair"))
+    assert [i.hit.passage.index for i in service._within_budget(two_things, {}, 3 * MEDIA_HIT_TOKENS).items] == [0, 1]
+
+
+class _RanksPictures:
+    """A store whose search returns the pictures it was built with, as deep as it is asked."""
+
+    def __init__(self, hits: list) -> None:
+        self.hits = hits
+        self.asked: list[int] = []
+
+    async def search(self, bank_id: str, vector: list[float], *, top_k: int, **_: object) -> "StoreSearchResult":
+        from hindsight_api.knowledge.store import StoreSearchResult
+
+        self.asked.append(top_k)
+        return StoreSearchResult(self.hits[:top_k])
+
+
+@dataclass
+class _Searched:
+    #: (document, passage index) of each hit ``_search`` kept, best first.
+    kept: list[tuple[str, int]]
+    #: Each depth the store was asked for, in order.
+    asked: list[int]
+
+
+async def _searched(monkeypatch, hits: list, depth: int) -> _Searched:
+    """What ``_search`` keeps from a store holding ``hits``, ``depth`` deep, and each depth it asked the store for."""
+    from hindsight_api.knowledge import service as service_module
+
+    class _Engine:
+        _knowledge_service = None
+
+    monkeypatch.setitem(service_module.SEARCH_CANDIDATES, "low", depth)
+    service = get_knowledge_service(_Engine())  # type: ignore[arg-type]
+    store = _RanksPictures(hits)
+    service._store = store
+    request = service_module.SearchRequest(
+        query="car", query_image=None, filters=service_module.SearchFilters(), budget="low"
+    )
+    found = await service._search("bank", request, [0.0], rerank=False)
+    return _Searched([(h.document.document_id, h.passage.index) for h in found.hits], store.asked)
+
+
+async def test_a_search_short_of_things_asks_again_as_deep_as_their_views_need(monkeypatch):
+    """Views of one thing count once toward the depth. When the depth's hits hold fewer things than the depth
+    because of views, the search asks the store once more, as deep as the views per thing it saw need, and keeps
+    the views it finds of the first ``depth`` things."""
+    hits = _picture_hits(
+        ("car", 0, "model"),
+        ("car", 1, "model"),
+        ("van", 0, "model"),
+        ("car", 2, "model"),
+        ("bus", 0, "model"),
+        ("van", 1, "model"),
+        ("cab", 0, "model"),
+        ("bus", 1, "model"),
+    )
+    # 3 hits held 2 things, 1.5 views each: 3 things need 4.5 hits, asked again 5 deep.
+    got = await _searched(monkeypatch, hits, depth=3)
+    assert got.asked == [3, 5]
+    assert got.kept == [("car", 0), ("car", 1), ("van", 0), ("car", 2), ("bus", 0)]
+
+
+async def test_a_search_with_no_views_asks_the_store_once(monkeypatch):
+    """Unmarked results are each a thing of their own: the depth's hits are the depth's things, as before."""
+    hits = _picture_hits(("clip", 4, None), ("clip", 0, None), ("clip", 7, None), ("clip", 2, None))
+    got = await _searched(monkeypatch, hits, depth=2)
+    assert got.asked == [2]
+    assert got.kept == [("clip", 4), ("clip", 0)]
+
+
+async def test_a_bank_with_fewer_hits_than_the_depth_is_not_asked_again(monkeypatch):
+    """The store returning less than it was asked for has nothing deeper to give."""
+    hits = _picture_hits(("car", 0, "model"), ("car", 1, "model"), ("van", 0, "model"))
+    got = await _searched(monkeypatch, hits, depth=5)
+    assert got.asked == [5]
+    assert got.kept == [("car", 0), ("car", 1), ("van", 0)]
+
+
+async def test_the_second_ask_is_bounded_and_the_search_stops_there(monkeypatch):
+    """One thing's many views ask at most ``MAX_VIEWS_PER_THING`` times deeper, once: still short, the search
+    returns what it holds rather than asking again."""
+    from hindsight_api.knowledge.service import MAX_VIEWS_PER_THING
+
+    # 20 hits, all views of one car: 20 views per thing, asked again at most 16 times deeper, and only once.
+    hits = _picture_hits(*[("car", n, "model") for n in range(40)], ("van", 0, "model"))
+    got = await _searched(monkeypatch, hits, depth=20)
+    assert got.asked == [20, 20 * MAX_VIEWS_PER_THING]
+    assert {d for d, _ in got.kept} == {"car", "van"}
+
+
+def test_only_named_views_of_pictures_and_clips_are_stored():
+    """A ``view_of`` on text, or an empty one (or one that was only NUL), is not stored: the API would show a
+    grouping search never makes."""
+    from hindsight_api.knowledge.ingest_strategy import OutputPassage
+    from hindsight_api.knowledge.service import _drafts_of
+
+    drafts = _drafts_of(
+        [
+            OutputPassage(modality="text", text="red", view_of="model"),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of=""),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of="\x00"),
+            OutputPassage(modality="image", data=b"x", mime="image/png", view_of="model"),
+        ]
+    )
+    assert [d.view_of for d in drafts] == [None, None, None, "model"]
+
+
+async def test_a_text_hit_is_a_thing_of_its_own_even_marked_as_a_view(monkeypatch):
+    """Text is cut into windows, not views: a text hit counts as its own thing, whatever its ``view_of``, and so
+    does a picture whose ``view_of`` is empty."""
+    from hindsight_api.knowledge.store import KnowledgePassage, SearchHit
+
+    pictures = _picture_hits(("car", 0, "model"), ("car", 1, "model"), ("pic", 0, ""), ("pic", 1, ""))
+    note_document = _picture_hits(("note", 0, None))[0].document
+    note = SearchHit(KnowledgePassage(0, "text", text="red", view_of="model"), note_document, 0.95)
+    hits = [note, pictures[0], pictures[1], pictures[2], pictures[3]]
+    # The first 3 hits hold 2 things (the note, the car): asked again ceil(3 * 3 / 2) = 5 deep.
+    got = await _searched(monkeypatch, hits, depth=3)
+    assert got.asked == [3, 5]
+    assert got.kept == [("note", 0), ("car", 0), ("car", 1), ("pic", 0)]
+
+
 async def test_a_small_bank_finds_its_passages_next_to_a_big_one(api_client, memory, kb, monkeypatch):
     """A small bank's search walks its own vectors, not a big bank's (#6607).
 
@@ -2895,21 +3193,26 @@ async def test_each_bank_has_its_own_vector_index_that_its_search_uses(api_clien
     once other banks' vectors crowded out the filtered ones)."""
     from hindsight_api.engine.db_utils import acquire_with_retry
     from hindsight_api.engine.schema import fq_table
+    from hindsight_api.knowledge.store import _bank_index
 
     other = f"kb-{uuid.uuid4().hex[:8]}"
     assert (await api_client.post(KB, json={"bank_id": other})).status_code == 200
     r = await api_client.post(f"{KB}/{kb}/ingest", json={"items": [{"document_id": "a", "text": "red key"}]})
     assert r.status_code == 200, r.text
 
-    # The catalog, directly: which indexes exist is a storage fact no API reports.
+    # The catalog, directly: which indexes exist is a storage fact no API reports. Looked up by
+    # name, never by definition: pg_indexes renders the definition of every index on the shared
+    # table, and another worker dropping its bank's index meanwhile fails that with "cache lookup
+    # failed for attribute" (#7552).
     async def indexes(bank_id: str) -> list[str]:
+        names = [_bank_index(table, bank_id) for table in ("kb_passages", "kb_passage_vectors")]
         async with acquire_with_retry(await memory._get_backend()) as conn:
             rows = await conn.fetch(
-                "SELECT indexname FROM pg_indexes WHERE tablename IN ('kb_passages', 'kb_passage_vectors') "
-                "AND indexdef LIKE '%hnsw%' AND indexdef LIKE $1",
-                f"%bank_id = '{bank_id}'%",
+                "SELECT c.relname FROM pg_class c JOIN pg_am a ON a.oid = c.relam "
+                "WHERE c.relname = ANY($1::text[]) AND a.amname = 'hnsw'",
+                names,
             )
-            return sorted(r["indexname"] for r in rows)
+            return sorted(r["relname"] for r in rows)
 
     names = await indexes(kb)
     assert len(names) == 2 and len(await indexes(other)) == 2 and set(names).isdisjoint(await indexes(other))

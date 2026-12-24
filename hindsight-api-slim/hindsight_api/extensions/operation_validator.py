@@ -53,6 +53,9 @@ class ValidationResult:
     tags: list[str] | None = None  # Enriched recall tags
     tags_match: "TagsMatch | None" = None  # Enriched recall tags match mode
     tag_groups: "list[TagGroup] | None" = None  # Enriched recall tag_groups
+    # Only read by validate_reflect: True answers the reflect without mental models
+    # (as if ``exclude_mental_models`` had been requested).
+    exclude_mental_models: bool = False
 
     @classmethod
     def accept(cls) -> "ValidationResult":
@@ -67,11 +70,13 @@ class ValidationResult:
         tags: list[str] | None = None,
         tags_match: "TagsMatch | None" = None,
         tag_groups: "list[TagGroup] | None" = None,
+        exclude_mental_models: bool = False,
     ) -> "ValidationResult":
         """Create an accepted validation result with enriched data.
 
         The engine will use the returned values instead of the original request
         parameters. Only non-None fields are applied; None means "keep original".
+        ``exclude_mental_models`` (reflect only) can only narrow a reflect.
         """
         return cls(
             allowed=True,
@@ -79,6 +84,7 @@ class ValidationResult:
             tags=tags,
             tags_match=tags_match,
             tag_groups=tag_groups,
+            exclude_mental_models=exclude_mental_models,
         )
 
     @classmethod
@@ -224,6 +230,10 @@ class ReflectContext:
     request_context: "RequestContext"
     budget: "Budget | None" = None
     context: str | None = None
+    #: What the reflect is for: ``"reflect"`` for a caller's reflect, ``"session_check"`` for the
+    #: check a session runs on its own (an internal context, so a validator that skips internal work
+    #: can still tell it apart and gate or meter it as its own operation).
+    operation: str = "reflect"
 
 
 # =============================================================================
@@ -361,6 +371,8 @@ class ReflectResultContext:
     result: "ReflectResult | None" = None
     success: bool = True
     error: str | None = None
+    #: As ``ReflectContext.operation``.
+    operation: str = "reflect"
 
 
 # =============================================================================
@@ -505,6 +517,11 @@ class BankReadOperation(StrEnum):
     GET_MENTAL_MODEL_HISTORY = "get_mental_model_history"
     GET_OBSERVATION_HISTORY = "get_observation_history"
     GET_OPERATION_STATUS = "get_operation_status"
+    # Asked in addition to GET_OPERATION_STATUS when the caller wants the operation's
+    # submitted payload: for a retain that is the text itself, so a validator may
+    # allow an operation's status while refusing what it was given.
+    GET_OPERATION_PAYLOAD = "get_operation_payload"
+    GET_SESSION = "get_session"
     LIST_BANK_ALIASES = "list_bank_aliases"
     LIST_DIRECTIVES = "list_directives"
     LIST_DOCUMENT_CHUNKS = "list_document_chunks"
@@ -515,16 +532,19 @@ class BankReadOperation(StrEnum):
     LIST_MENTAL_MODELS = "list_mental_models"
     LIST_OBSERVATION_SCOPES = "list_observation_scopes"
     LIST_OPERATIONS = "list_operations"
+    LIST_SESSIONS = "list_sessions"
     LIST_TAGS = "list_tags"
     LIST_WEBHOOK_DELIVERIES = "list_webhook_deliveries"
     LIST_WEBHOOKS = "list_webhooks"
     SEARCH_KNOWLEDGE_BASE = "search_knowledge_base"
     SEARCH_MENTAL_MODELS = "search_mental_models"
+    SEARCH_SESSIONS = "search_sessions"
 
 
 class BankWriteOperation(StrEnum):
     """Bank-scoped write operation names passed to validate_bank_write."""
 
+    APPEND_SESSION = "append_session"
     CANCEL_OPERATION = "cancel_operation"
     CLEAR_MENTAL_MODEL = "clear_mental_model"
     CLEAR_OBSERVATIONS = "clear_observations"
@@ -542,6 +562,7 @@ class BankWriteOperation(StrEnum):
     DELETE_KNOWLEDGE_NODE = "delete_knowledge_node"
     DELETE_MENTAL_MODEL = "delete_mental_model"
     DELETE_OPERATION = "delete_operation"
+    DELETE_SESSION = "delete_session"
     DELETE_WEBHOOK = "delete_webhook"
     IMPORT_DOCUMENTS = "import_documents"
     MOVE_KNOWLEDGE_NODE = "move_knowledge_node"
@@ -555,6 +576,7 @@ class BankWriteOperation(StrEnum):
     SUBMIT_ASYNC_CONSOLIDATION = "submit_async_consolidation"
     SUBMIT_ASYNC_GRAPH_MAINTENANCE = "submit_async_graph_maintenance"
     SUBMIT_ASYNC_VECTOR_INDEX_MAINTENANCE = "submit_async_vector_index_maintenance"
+    UPDATE_SESSION = "update_session"
     UPDATE_BANK = "update_bank"
     UPDATE_BANK_CONFIG = "update_bank_config"
     UPDATE_BANK_DISPOSITION = "update_bank_disposition"
@@ -596,6 +618,11 @@ class BankWriteContext:
     bank_id: str
     operation: BankWriteOperation
     request_context: "RequestContext"
+    #: False when the engine queues this itself as the follow-on of a write the
+    #: caller was already allowed to make (consolidation, graph maintenance or
+    #: vector-index maintenance after a retain, import or delete), so a validator
+    #: can tell it apart from the caller asking for the same operation.
+    caller_requested: bool = True
 
 
 @dataclass
@@ -764,6 +791,19 @@ class MemoryUpdateContext:
 
 
 @dataclass
+class BankDeleteResult:
+    """Result context for the post-delete hook of a bank, memory or knowledge.
+
+    Fired once the bank itself is gone. Clearing a bank's memories, all of them
+    or one type, keeps the bank and doesn't fire it, although both are validated
+    as ``BankWriteOperation.DELETE_BANK``.
+    """
+
+    bank_id: str
+    request_context: "RequestContext"
+
+
+@dataclass
 class MemoryUpdateResult:
     """Result context for the post-curation hook.
 
@@ -798,6 +838,39 @@ class MemoryUpdateResult:
 # Knowledge banks (banks of files, searched by meaning and exact text) have hooks of their own:
 # none of the memory-bank hooks above runs for them, so a validator written for memory banks
 # never applies to a knowledge bank by accident. Each hook below allows everything by default.
+
+
+@dataclass
+class SessionTurnsAppended:
+    """Fired after an append to a session commits turns to the turn store.
+
+    ``tokens`` counts what the turns keep (each turn's text and its tool calls' names and
+    arguments), so an extension can meter the stored conversation the way it meters any other
+    stored content. A retried append that brings no new turn does not fire. ``from_seq`` and
+    ``to_seq`` are the new turns' range in the session.
+    """
+
+    bank_id: str
+    session_id: str
+    request_context: "RequestContext"
+    turns: int
+    tokens: int
+    from_seq: int
+    to_seq: int
+
+
+@dataclass
+class SessionSearchResult:
+    """Fired after a search over a bank's session turns returns (``search_sessions``).
+
+    The read gate (``validate_bank_read`` with ``SEARCH_SESSIONS``) runs before the search; this
+    fires after, with how many hits came back, so an extension can meter searches that ran.
+    """
+
+    bank_id: str
+    query: str
+    request_context: "RequestContext"
+    result_count: int
 
 
 class KnowledgeBankReadOperation(StrEnum):
@@ -1089,6 +1162,8 @@ class OperationValidatorExtension(Extension, ABC):
 
         Returns:
             ValidationResult indicating whether the operation is allowed.
+            ``ValidationResult.accept_with(exclude_mental_models=True)`` answers it
+            without mental models (or the knowledge pages built on them).
         """
         ...
 
@@ -1316,9 +1391,46 @@ class OperationValidatorExtension(Extension, ABC):
         An untagged item counts as outside any scope: it belongs to everyone. As with
         the read scope, whole-bank operations are refused to a write-scoped caller.
 
+        An entry starting with ``!`` excludes the tags it matches: ``["project:*",
+        "!project:legal"]`` allows every project tag but ``project:legal``, and an item
+        already carrying an excluded tag can't be changed. A scope of exclusions only
+        (``["!project:legal"]``) leaves every other write allowed, untagged ones included.
+
         Return None (the default) to leave writes unrestricted.
         """
         return None
+
+    async def present_bank_list(self, ctx: BankListContext) -> list[dict]:
+        """
+        The page of banks about to be returned by the bank list, for this caller.
+
+        Called on every page, after the banks the caller may list have been chosen.
+        Return the page as it should be shown: a validator can clear the details of
+        a bank the caller may list but may not read the settings of (its mission,
+        disposition, fact count and last-activity times), leaving its id and name.
+        Don't add or drop banks here; ``bank_list_scope`` decides which are listed.
+
+        Return ``ctx.banks`` unchanged (the default) to show every detail.
+        """
+        return ctx.banks
+
+    async def allows_bank_wide_read(self, ctx: BankReadContext) -> bool:
+        """
+        Whether a tag-scoped caller may still make this whole-bank read.
+
+        A caller confined to a tag scope is refused reads answered for the whole bank,
+        because they can't be narrowed to the scope. Only these three operations can be
+        let through: ``GET_BANK_STATS`` (counts), ``LIST_OPERATIONS`` (what ran: type,
+        status, document ids and errors, never an operation's payload) and
+        ``LIST_WEBHOOKS`` (the bank's webhook settings). Return True for one of them to
+        let this caller make it anyway, e.g. an administrator who may run the bank but
+        not read every memory in it. Exports, clones, imports, clears, config changes,
+        audit logs, LLM request logs and webhook deliveries stay refused whatever this
+        returns.
+
+        Return False (the default) to keep refusing.
+        """
+        return False
 
     # =========================================================================
     # Mental Model - Pre-operation validation hook (optional - override to implement)
@@ -1511,6 +1623,24 @@ class OperationValidatorExtension(Extension, ABC):
         """
         return ValidationResult.accept()
 
+    async def on_bank_delete_complete(self, result: BankDeleteResult) -> None:
+        """
+        Called after a memory bank or a knowledge bank has been deleted.
+
+        Override to drop state an extension keeps about the bank outside the
+        engine's tables, so a bank created later with the same id starts fresh.
+        Not called when a bank's memories are cleared, since the bank remains.
+        Deleting a bank that doesn't exist calls it too, so repeating a delete
+        retries a cleanup that failed. Errors raised here are logged and do not
+        fail the delete.
+
+        Args:
+            result: Result context containing:
+                - bank_id: Bank identifier
+                - request_context: Request context with auth info
+        """
+        pass
+
     async def validate_create_bank(self, ctx: CreateBankContext) -> ValidationResult:
         """
         Validate creation of a new bank before the bank row is inserted.
@@ -1619,6 +1749,16 @@ class OperationValidatorExtension(Extension, ABC):
     async def filter_knowledge_bank_list(self, ctx: KnowledgeBankListContext) -> BankListResult:
         """Filter the knowledge bank list; runs only when knowledge_bank_list_scope returns None."""
         return BankListResult(banks=ctx.banks)
+
+    async def on_session_turns_appended(self, result: SessionTurnsAppended) -> None:
+        """Called after an append commits new turns to a session, with what they weigh in tokens.
+        Default: do nothing."""
+        return None
+
+    async def on_session_search_complete(self, result: SessionSearchResult) -> None:
+        """Called after a search over a bank's session turns returns, with its hit count.
+        Default: do nothing."""
+        return None
 
     async def on_knowledge_bank_search_complete(self, result: KnowledgeBankSearchResult) -> None:
         """Called after a knowledge-bank search returns, with what its results weigh.
