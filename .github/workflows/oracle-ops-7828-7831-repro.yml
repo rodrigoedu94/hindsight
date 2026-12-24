@@ -22,11 +22,15 @@ jobs:
   repro:
     name: ${{ matrix.code }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         code: [official, fixed]
+    env:
+      STATE: ${{ github.workspace }}/../oracle-state
+      # Autonomous Transaction Processing in a container, the same pin as the other Oracle workflows
+      ADB_IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
     steps:
       - uses: actions/checkout@v6
         with:
@@ -51,30 +55,37 @@ jobs:
           git diff --stat "$OFFICIAL" -- hindsight-api-slim/hindsight_api
           cp ../repro/hindsight-api-slim/tests/test_oracle_ops_7828_7831_repro.py hindsight-api-slim/tests/
 
-      - name: Install and start the database
-        working-directory: code/hindsight-api-slim
+      - name: Start disposable Autonomous Database and install dependencies
         run: |
-          docker run -q -d --name oracle-free -p 127.0.0.1:1521:1521 -e ORACLE_PWD=oracle \
-            container-registry.oracle.com/database/free:latest
-          uv venv -q --python 3.12 "$RUNNER_TEMP/venv"
-          uv pip install -q --torch-backend cpu --python "$RUNNER_TEMP/venv" \
+          umask 077
+          mkdir "$STATE"
+          for name in ADMIN WALLET; do
+            value="Hs9$(openssl rand -hex 11)"
+            echo "::add-mask::$value"
+            echo "$value" > "$STATE/$name"
+          done
+          printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
+          docker run -q -d --name adb-free --cap-add SYS_ADMIN --device /dev/fuse \
+            -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$ADB_IMAGE"
+          cd code/hindsight-api-slim
+          uv venv -q --python 3.12 "$STATE/venv"
+          uv pip install -q --torch-backend cpu --python "$STATE/venv" \
             -e '.[oracle,local-ml,embedded-db,test]' pytest-rerunfailures
 
       - name: Wait for the database
-        run: |
-          timeout 900 bash -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" oracle-free)" = healthy ]; do sleep 5; done'
-          docker exec oracle-free bash -c 'echo "SELECT banner_full FROM v\$version;" | sqlplus -s system/oracle@localhost:1521/FREEPDB1'
+        run: '"$STATE/venv/bin/python" repro/.github/scripts/oracle_adb_repro_setup.py'
 
       - name: Tests
         working-directory: code/hindsight-api-slim
         env:
-          ORACLE_ADMIN_DSN: oracle://system:oracle@localhost:1521/FREEPDB1
+          ORACLE_TEST_TABLESPACE: DATA
           HINDSIGHT_API_LLM_PROVIDER: mock
           PYTHON_DOTENV_DISABLED: '1'
         run: >-
-          "$RUNNER_TEMP/venv/bin/python" -m pytest tests/test_oracle_ops_7828_7831_repro.py -n0 -o log_cli=false
+          test -n "$ORACLE_ADMIN_DSN" &&
+          "$STATE/venv/bin/python" -m pytest tests/test_oracle_ops_7828_7831_repro.py -n0 -o log_cli=false
           --tb=short --show-capture=stdout -rA
 
       - name: Database log
         if: failure()
-        run: docker logs --tail 30 oracle-free
+        run: docker logs --tail 30 adb-free

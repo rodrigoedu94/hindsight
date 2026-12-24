@@ -6,7 +6,8 @@ reproduction and a pass means the claim does not hold.
     ORACLE_ADMIN_DSN=oracle://system:oracle@localhost:1521/FREEPDB1 \
     uv run pytest tests/test_oracle_ops_7828_7831_repro.py -n0
 
-The admin user only creates and drops a disposable schema.
+The admin user only creates and drops a disposable schema. On Autonomous, set
+ORACLE_TEST_TABLESPACE=DATA.
 """
 
 import asyncio
@@ -34,6 +35,7 @@ from hindsight_api.engine.task_backend import WorkerTaskBackend
 oracledb = pytest.importorskip("oracledb")
 
 ADMIN_DSN = os.getenv("ORACLE_ADMIN_DSN")
+TABLESPACE = os.getenv("ORACLE_TEST_TABLESPACE", "USERS")
 T0 = datetime(2026, 1, 1, tzinfo=UTC)
 
 pytestmark = [
@@ -61,7 +63,8 @@ def schema_url():
     with _connect(ADMIN_DSN) as admin:
         cursor = admin.cursor()
         cursor.execute(
-            f'CREATE USER {owner} IDENTIFIED BY "{password}" DEFAULT TABLESPACE USERS QUOTA UNLIMITED ON USERS'
+            f'CREATE USER {owner} IDENTIFIED BY "{password}" '
+            f"DEFAULT TABLESPACE {TABLESPACE} QUOTA UNLIMITED ON {TABLESPACE}"
         )
         cursor.execute(
             "GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, "
