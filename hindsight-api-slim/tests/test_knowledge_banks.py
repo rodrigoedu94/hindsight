@@ -101,17 +101,21 @@ def _pdf(*colors: tuple[int, int, int]) -> bytes:
     return out.getvalue()
 
 
-def _text_pdf(text: str) -> bytes:
-    """A one-page PDF with a real text layer (PIL-made PDFs are images only)."""
-    stream = f"BT /F1 24 Tf 40 700 Td ({text}) Tj ET".encode()
+def _text_pdf(*pages: str) -> bytes:
+    """PIL produces image-only PDFs, so write the text layer directly."""
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> >> >>",
-        b"<< /Length %d >>stream\n" % len(stream) + stream + b"\nendstream",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
+    for i, text in enumerate(pages):
+        stream = f"BT /F1 24 Tf 40 700 Td ({text}) Tj ET".encode()
+        objects += [
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * i} 0 R "
+            "/Resources << /Font << /F1 3 0 R >> >> >>".encode(),
+            b"<< /Length %d >>stream\n" % len(stream) + stream + b"\nendstream",
+        ]
     out, offsets = io.BytesIO(), []
     out.write(b"%PDF-1.4\n")
     for i, body in enumerate(objects, 1):
@@ -829,6 +833,34 @@ async def test_bad_writes_are_refused_or_reported_never_silently_dropped(api_cli
     r = await _upload(api_client, kb, [("p.png", _png((1, 2, 3)), "image/png")])
     assert r.status_code == 415 and "only embeds text" in r.text
     assert (await api_client.post(f"{KB}/{kb}/search", json={})).status_code == 400
+
+
+async def test_text_only_pdf_keeps_searchable_pages_and_original_page_numbers(api_client, kb, fake_embedder):
+    fake_embedder.modalities = frozenset({"text"})
+    pdf = _text_pdf("blue invoice", "   ", "red key")
+    r = await _upload(api_client, kb, [("scan_003.pdf", pdf, "application/pdf")], [{"document_id": "mixed"}])
+    assert r.status_code == 202, r.text
+    doc = (await api_client.get(f"{KB}/{kb}/documents/mixed")).json()
+    assert doc["status"] == "ready", doc["error"]
+    assert [p["page"] for p in doc["passages"]] == [1, 3]
+    assert (await _search(api_client, kb, query="red key"))[0]["page"] == 3
+
+
+async def test_text_only_scan_needs_a_searchable_title(api_client, kb, fake_embedder):
+    fake_embedder.modalities = frozenset({"text"})
+    scan = _pdf((10, 20, 30))
+    r = await _upload(
+        api_client,
+        kb,
+        [("scan_003.pdf", scan, "application/pdf"), ("red key.pdf", scan, "application/pdf")],
+        [{"document_id": "untitled"}, {"document_id": "named"}],
+    )
+    assert r.status_code == 202, r.text
+    untitled = (await api_client.get(f"{KB}/{kb}/documents/untitled")).json()
+    assert untitled["status"] == "failed"
+    assert "no text" in untitled["error"]
+    named = (await api_client.get(f"{KB}/{kb}/documents/named")).json()
+    assert named["status"] == "ready", named["error"]
 
 
 async def test_audio_and_video_passages_carry_their_time_ranges_and_clips(api_client, kb):

@@ -1334,9 +1334,8 @@ class KnowledgeService:
 
     # --- ingest (worker) --------------------------------------------------------------------
 
-    def _drafts(
-        self, document: KnowledgeDocument, data: media.Source, s: KnowledgeBankSettings
-    ) -> Iterator[media.PassageDraft]:
+    def _drafts(self, doc: _InFlight, data: media.Source, s: KnowledgeBankSettings) -> Iterator[media.PassageDraft]:
+        document = doc.document
         kind = media.classify(document.content_type, document.filename)
         if kind == "pdf":
             return media.split_pdf(
@@ -1344,6 +1343,7 @@ class KnowledgeService:
                 page_pixels=s.pdf_page_pixels,
                 max_pages=s.max_pdf_pages,
                 bands=s.pdf_bands,
+                require_text=doc.title is None and "image" not in self.embedder.modalities,
             )
         if kind == "image":
             return iter(media.split_image(data, max_megapixels=get_config().kb_max_image_megapixels))
@@ -1845,7 +1845,7 @@ class KnowledgeService:
             path = await self._download(w.storage_key, document.filename)
             # Splitting is blocking (pdfium, PyAV): it runs in a thread, one draft at a time.
             try:
-                drafts = await _split(self._drafts, document, path, settings)
+                drafts = await _split(self._drafts, doc, path, settings)
             except BaseException:
                 _unlink(path)
                 raise
