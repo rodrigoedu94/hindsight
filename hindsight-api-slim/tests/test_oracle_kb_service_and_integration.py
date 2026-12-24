@@ -18,6 +18,7 @@ from hindsight_api.engine.db.oracle import OracleLiteralStr, _convert_arg
 from hindsight_api.knowledge.service import KnowledgeService
 from hindsight_api.knowledge.store import SearchFilters
 from hindsight_api.knowledge.store_oracle import OracleKnowledgeStore
+from tests.oracle_kb_plan import check_candidate_plans
 
 
 class _FakeConn:
@@ -372,10 +373,9 @@ async def test_oracle_small_bank_finds_its_passages_next_to_a_big_one(
         await _seed_small_and_big_banks(
             backend, {"big": big, "small": small, "big_vec": big_vec, "small_vecs": small_vecs, "kind": KIND}
         )
-        assert (
-            len((await store.search(big, list(big_vec), top_k=10, filters=SearchFilters(), query_text="red")).hits)
-            == 10
-        )
+        with check_candidate_plans():
+            big_res = await store.search(big, list(big_vec), top_k=10, filters=SearchFilters(), query_text="red")
+        assert len(big_res.hits) == 10
         assert {
             h.document.document_id
             for h in (await store.search(small, small_vecs[0], top_k=10, filters=SearchFilters())).hits

@@ -128,7 +128,7 @@ class _ParallelKbConn:
             ("term_idx", [{"term_idx": 0, "df": 5}, {"term_idx": 1, "df": 10}]),
             ("CONTAINS(x.text", [{"document_id": "doc-1", "idx": 0, "arm_score": 45.0}]),
             (
-                "kb_passages p JOIN",
+                "kb_passages p ",
                 [
                     _sample_passage_row("doc-1", 0, page=1, text="oracle vector index", score=0.90),
                     _sample_passage_row("doc-2", 0, page=None, text="unpaged passage", score=0.60),
@@ -323,8 +323,11 @@ async def test_kb_parallel_search_stage3_elimination_and_cancellation() -> None:
         "AS total_n",
         "FIRST_ROWS(",
         "DOMAIN_INDEX_SORT",
-        "/*+ LEADING(k) USE_NL(p d) */",
-        "/*+ LEADING(k) USE_NL(v) */",
+        "FROM JSON_TABLE($3",
+        "ORDERED USE_NL(p d)",
+        "INDEX(p (bank_id document_id idx))",
+        "INDEX(d (bank_id document_id))",
+        "INDEX(v (bank_id document_id idx role n))",
     ):
         assert token in joined_sql
     assert "GROUP BY v.document_id, v.idx" not in joined_sql
