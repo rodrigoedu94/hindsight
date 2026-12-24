@@ -9,8 +9,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from hindsight_api.config import get_config
 from hindsight_api.engine.db.oracle import OracleLiteralStr
+from hindsight_api.engine.memory_engine import MentalModelRefreshError
 from hindsight_api.engine.sessions.models import MAX_EVENT_TEXT, SessionAppendRequest, SessionMessage, SessionOptions
+from tests import test_mental_model_scheduled_refresh as refresh
 from tests import test_session_sync_retry as sync_retry
 from tests import test_sessions as pg
 from tests import test_sessions_metering_and_activity as v14
@@ -266,9 +269,7 @@ async def test_statistics_are_left_to_the_database_when_the_user_is_not_the_owne
         await gather_oracle_table_stats(conn, ["session_turns"], timeout=30.0)
 
 
-@pytest.mark.asyncio
-async def test_uuid_model_pause_records_failure(oracle_bank):
-    engine, backend, bank = oracle_bank
+async def _insert_mental_model(backend, bank) -> str:
     mid = str(uuid.uuid4())
     async with backend.acquire() as conn:
         await conn.execute(
@@ -277,6 +278,13 @@ async def test_uuid_model_pause_records_failure(oracle_bank):
             OracleLiteralStr(mid),
             bank,
         )
+    return mid
+
+
+@pytest.mark.asyncio
+async def test_uuid_model_pause_records_failure(oracle_bank):
+    engine, backend, bank = oracle_bank
+    mid = await _insert_mental_model(backend, bank)
     await engine._pause_automatic_refresh(bank, mid)
     async with backend.acquire() as conn:
         assert (
@@ -287,6 +295,27 @@ async def test_uuid_model_pause_records_failure(oracle_bank):
             )
             is not None
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "paused"), [(400, True), (503, False)])
+async def test_the_last_failed_refresh_pauses_only_when_permanent(oracle_bank, monkeypatch, status, paused):
+    engine, backend, bank = oracle_bank
+    mid = await _insert_mental_model(backend, bank)
+
+    async def fail(*args, **kwargs):
+        raise refresh._reflect_tool_failure(refresh._ProviderStatusError(status))
+
+    monkeypatch.setattr(engine, "_execute_mental_model_refresh", fail)
+    task = {
+        "type": "refresh_mental_model",
+        "bank_id": bank,
+        "mental_model_id": mid,
+        "_retry_count": get_config().worker_max_retries,
+    }
+    with pytest.raises(MentalModelRefreshError):
+        await engine.execute_task(task)
+    assert await engine._automatic_refresh_paused(bank, mid) is paused
 
 
 @pytest.mark.asyncio
