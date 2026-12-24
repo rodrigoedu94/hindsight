@@ -1,0 +1,80 @@
+name: oracle-ops-7828-7831-repro
+
+# The same tests over the official code and over the official code plus the proposed fixes.
+# A red "official" job is the reproduction of #7828, #7829, #7830 and #7831.
+on:
+  push:
+    branches: [chore/LIN-867-repro-oracle-ops]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+env:
+  OFFICIAL: fc7ea87f381d
+  # upstream/perf-oracle-pr2, which contains upstream/fix-oracle-pr1
+  FIXES: f681748b2
+
+jobs:
+  repro:
+    name: ${{ matrix.code }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [official, fixed]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: repro
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: code
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+
+      - name: Code under test
+        working-directory: code
+        run: |
+          git checkout -q "$OFFICIAL"
+          if [ "${{ matrix.code }}" = fixed ]; then
+            git -c user.name=ci -c user.email=ci@localhost merge -q --no-edit "$FIXES"
+            git apply --verbose ../repro/.github/scripts/oracle_7828_session_binds.patch
+          fi
+          git log -1 --format='%H %ci %s'
+          git diff --stat "$OFFICIAL" -- hindsight-api-slim/hindsight_api
+          cp ../repro/hindsight-api-slim/tests/test_oracle_ops_7828_7831_repro.py hindsight-api-slim/tests/
+
+      - name: Install and start the database
+        working-directory: code/hindsight-api-slim
+        run: |
+          docker run -q -d --name oracle-free -p 127.0.0.1:1521:1521 -e ORACLE_PWD=oracle \
+            container-registry.oracle.com/database/free:latest
+          uv venv -q --python 3.12 "$RUNNER_TEMP/venv"
+          uv pip install -q --torch-backend cpu --python "$RUNNER_TEMP/venv" \
+            -e '.[oracle,local-ml,embedded-db,test]' pytest-rerunfailures
+
+      - name: Wait for the database
+        run: |
+          timeout 900 bash -c 'until [ "$(docker inspect -f "{{.State.Health.Status}}" oracle-free)" = healthy ]; do sleep 5; done'
+          docker exec oracle-free bash -c 'echo "SELECT banner_full FROM v\$version;" | sqlplus -s system/oracle@localhost:1521/FREEPDB1'
+
+      - name: Tests
+        working-directory: code/hindsight-api-slim
+        env:
+          ORACLE_ADMIN_DSN: oracle://system:oracle@localhost:1521/FREEPDB1
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          "$RUNNER_TEMP/venv/bin/python" -m pytest tests/test_oracle_ops_7828_7831_repro.py -n0 -o log_cli=false
+          --tb=short --show-capture=stdout -rA
+
+      - name: Database log
+        if: failure()
+        run: docker logs --tail 30 oracle-free

@@ -1,0 +1,42 @@
+diff --git a/hindsight-api-slim/hindsight_api/engine/memory_engine.py b/hindsight-api-slim/hindsight_api/engine/memory_engine.py
+index df30100bd..fe0d06712 100644
+--- a/hindsight-api-slim/hindsight_api/engine/memory_engine.py
++++ b/hindsight-api-slim/hindsight_api/engine/memory_engine.py
+@@ -122,6 +122,7 @@ from .bank_stats_cache import BankStatsCache, DistributedBankStatsCache
+ from .chunk_ids import parse_chunk_id
+ from .db import DatabaseBackend, DatabaseConnection, ResultRow, create_database_backend
+ from .db.ops_postgresql import pg_search_vector_expr
++from .db.oracle import OracleLiteralStr
+ from .db.postgresql import PostgreSQLBackend
+ from .db.postgresql import apply_session_settings as _apply_session_settings
+ from .db_budget import budgeted_operation
+@@ -25473,7 +25474,7 @@ class MemoryEngine(MemoryEngineInterface):
+                         """,
+                         bank_id,
+                         operation_type,
+-                        subject,
++                        OracleLiteralStr(subject) if isinstance(subject, str) else subject,
+                     )
+                     if existing_id is not None:
+                         logger.debug(
+diff --git a/hindsight-api-slim/hindsight_api/engine/sessions/service.py b/hindsight-api-slim/hindsight_api/engine/sessions/service.py
+index 31ca5e4a5..92a7570c1 100644
+--- a/hindsight-api-slim/hindsight_api/engine/sessions/service.py
++++ b/hindsight-api-slim/hindsight_api/engine/sessions/service.py
+@@ -58,6 +58,7 @@ from ...extensions import (
+     SessionTurnsAppended,
+ )
+ from ...worker.exceptions import DeferOperation
++from ..db.oracle import OracleLiteralStr
+ from ..db_utils import acquire_with_retry, escape_like
+ from ..llm_trace import new_trace_context, reset_trace_context, set_trace_context
+ from ..llm_wrapper import sanitize_value
+@@ -979,7 +980,7 @@ class SessionService:
+                   AND task_payload->>'session_id' = $2 AND next_retry_at IS NOT NULL
+                 """,
+                 bank_id,
+-                session_id,
++                OracleLiteralStr(session_id),
+             )
+ 
+     @staticmethod
