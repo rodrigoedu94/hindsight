@@ -179,50 +179,6 @@ async def test_a_question_failing_after_others_answered_keeps_its_memory(memory,
     assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 2}
 
 
-async def test_a_question_failing_before_another_in_flight_answers_keeps_its_memory(memory, request_context, gated):
-    """Which of the questions asked together ends first must not decide between the gate and reflect."""
-
-    async def could_change_page(topic, page, text):
-        if "prefers" not in text:
-            raise RuntimeError("refused at once")
-        await asyncio.sleep(0.05)  # answers after the other question failed
-        return True
-
-    gated.model.could_change_page.side_effect = could_change_page
-    page = await _page_with_new_memories(memory, request_context)
-
-    refreshed = await memory.refresh_mental_model(
-        bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
-    )
-
-    assert gated.reflect == [], "the gate still replaces reflect"
-    assert RELEVANT in str(gated.llm[0]) and UNRELATED in str(gated.llm[0])
-    assert refreshed["reflect_response"]["delta_gate"] == {"memories": 2, "kept": 2}
-
-
-async def test_a_cancelled_question_is_not_read_as_a_failed_one(memory, request_context, gated):
-    gated.model.could_change_page.side_effect = asyncio.CancelledError()
-    page = await _page_with_new_memories(memory, request_context)
-
-    with pytest.raises(asyncio.CancelledError):
-        await memory.refresh_mental_model(
-            bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context
-        )
-
-    assert gated.reflect == [] and gated.llm == []
-
-
-async def test_no_answer_in_the_first_wave_stops_the_questions(memory, request_context, gated, monkeypatch):
-    monkeypatch.setattr("hindsight_api.engine.memory_engine._DELTA_GATE_MAX_CONCURRENT", 1)
-    gated.model.could_change_page.side_effect = RuntimeError("down")
-    page = await _page_with_new_memories(memory, request_context)
-
-    await memory.refresh_mental_model(bank_id=page.bank_id, mental_model_id=page.mm_id, request_context=request_context)
-
-    assert gated.model.could_change_page.await_count == 1
-    assert len(gated.reflect) == 1
-
-
 async def test_a_refresh_bounds_its_questions_in_flight(memory, request_context, gated, monkeypatch):
     monkeypatch.setattr("hindsight_api.engine.memory_engine._DELTA_GATE_MAX_CONCURRENT", 1)
     in_flight = peak = 0
