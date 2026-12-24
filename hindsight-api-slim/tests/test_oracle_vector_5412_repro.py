@@ -15,7 +15,7 @@ import os
 import random
 import secrets
 import uuid
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
@@ -25,6 +25,7 @@ import pytest
 from hindsight_api import MemoryEngine, RequestContext
 from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
+from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params, _rewrite_pg_to_oracle
 from hindsight_api.engine.embeddings import Embeddings
 from hindsight_api.engine.sql.oracle import OracleDialect
@@ -103,19 +104,27 @@ def schema_url():
         yield url
 
 
-@pytest.fixture
-async def conn(shared_url):
+@asynccontextmanager
+async def _backend(url: str):
     backend = OracleBackend()
-    await backend.initialize(shared_url, min_size=1, max_size=2)
+    await backend.initialize(url, min_size=1, max_size=2)
     try:
-        async with backend.acquire() as connection:
-            yield connection
+        yield backend
     finally:
         await backend.shutdown()
 
 
+@pytest.fixture
+async def backend(shared_url):
+    async with _backend(shared_url) as backend:
+        yield backend
+
+
 def _vector(rng: random.Random, dimension: int) -> list[float]:
-    return [rng.uniform(-1.0, 1.0) for _ in range(dimension)]
+    """Unit length, as embedding models return: str() takes about 22 bytes per dimension."""
+    raw = [rng.gauss(0.0, 1.0) for _ in range(dimension)]
+    norm = sum(x * x for x in raw) ** 0.5
+    return [x / norm for x in raw]
 
 
 # --- 1. Embedding binds -------------------------------------------------------------------------
@@ -139,31 +148,67 @@ def _stored(shared_url: str, table: str) -> dict[int, np.ndarray]:
 
 
 @pytest.mark.parametrize("statement", ["insert", "update", "merge", "executemany"])
-async def test_embedding_is_written(conn, scratch, shared_url, statement):
+async def test_embedding_is_written(backend, scratch, shared_url, statement):
     table, dimension = scratch
     rng = random.Random(1)
     first, second = _vector(rng, dimension), _vector(rng, dimension)
-    if statement == "insert":
-        await conn.execute(f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", 1, str(first))
-    elif statement == "update":
-        await conn.execute(f"INSERT INTO {table} (id) VALUES ($1)", 1)
-        await conn.execute(f"UPDATE {table} SET embedding = $1 WHERE id = $2", str(first), 1)
-    elif statement == "merge":
-        # The upsert the engine writes; the adapter turns ON CONFLICT into MERGE.
-        await conn.execute(
-            f"INSERT INTO {table} (id, embedding) VALUES ($1, $2) "
-            "ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding",
-            1,
-            str(first),
-        )
-    else:
-        await conn.executemany(
-            f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", [(1, str(first)), (2, str(second))]
-        )
+    # The commit comes with the release of the connection.
+    async with backend.acquire() as conn:
+        if statement == "insert":
+            await conn.execute(f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", 1, str(first))
+        elif statement == "update":
+            await conn.execute(f"INSERT INTO {table} (id) VALUES ($1)", 1)
+            await conn.execute(f"UPDATE {table} SET embedding = $1 WHERE id = $2", str(first), 1)
+        elif statement == "merge":
+            # The upsert the engine writes; the adapter turns ON CONFLICT into MERGE.
+            await conn.execute(
+                f"INSERT INTO {table} (id, embedding) VALUES ($1, $2) "
+                "ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding",
+                1,
+                str(first),
+            )
+        else:
+            await conn.executemany(
+                f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", [(1, str(first)), (2, str(second))]
+            )
     stored = _stored(shared_url, table)
     np.testing.assert_array_equal(stored[1], np.array(first, dtype=np.float32))
     if statement == "executemany":
         np.testing.assert_array_equal(stored[2], np.array(second, dtype=np.float32))
+
+
+@pytest.mark.parametrize("dimension", [384, 1536, 3072])
+async def test_retain_batch_is_written(schema_url, dimension):
+    """OracleOps.insert_facts_batch is how retain stores facts."""
+    with _connect(schema_url) as db:
+        # What an operator does by hand today for a model that is not 384-dimensional.
+        cursor = db.cursor()
+        cursor.execute("DROP INDEX idx_mu_embedding_hnsw")
+        cursor.execute("ALTER TABLE memory_units DROP COLUMN embedding")
+        cursor.execute(f"ALTER TABLE memory_units ADD (embedding VECTOR({dimension}, FLOAT32))")
+    vector, now = _vector(random.Random(4), dimension), datetime.now(timezone.utc)
+    async with _backend(schema_url) as backend, backend.acquire() as conn:
+        await OracleOps().insert_facts_batch(
+            conn,
+            bank_id="bank-0",
+            fact_texts=["Alice works in Paris"],
+            embeddings=[str(vector)],
+            event_dates=[now],
+            occurred_starts=[None],
+            occurred_ends=[None],
+            mentioned_ats=[now],
+            contexts=["test"],
+            fact_types=["world"],
+            metadata_jsons=["{}"],
+            chunk_ids=[None],
+            document_ids=[None],
+            tags_list=["[]"],
+            observation_scopes_list=[None],
+            text_signals_list=[None],
+            attachment_ids_list=[None],
+        )
+    (stored,) = _stored(schema_url, "memory_units").values()
+    np.testing.assert_array_equal(stored, np.array(vector, dtype=np.float32))
 
 
 @pytest.mark.parametrize(
@@ -174,7 +219,7 @@ async def test_embedding_is_written(conn, scratch, shared_url, statement):
         pytest.param("VECTOR_DISTANCE(embedding, TO_VECTOR($1), COSINE)", id="links"),
     ],
 )
-async def test_embedding_is_searched(conn, scratch, shared_url, distance):
+async def test_embedding_is_searched(backend, scratch, shared_url, distance):
     table, dimension = scratch
     rng = random.Random(2)
     vectors = {i: _vector(rng, dimension) for i in (1, 2, 3)}
@@ -183,7 +228,8 @@ async def test_embedding_is_searched(conn, scratch, shared_url, distance):
             f"INSERT INTO {table} VALUES (:1, :2)", [(i, array.array("f", v)) for i, v in vectors.items()]
         )
         db.commit()
-    rows = await conn.fetch(f"SELECT id FROM {table} ORDER BY {distance} LIMIT 1", str(vectors[2]))
+    async with backend.acquire() as conn:
+        rows = await conn.fetch(f"SELECT id FROM {table} ORDER BY {distance} LIMIT 1", str(vectors[2]))
     assert [row["id"] for row in rows] == [2]
 
 
@@ -191,7 +237,7 @@ async def test_embedding_is_searched(conn, scratch, shared_url, distance):
 # memory_units has one global IVF index and every search filters by bank.
 
 BANKS = 8
-ROWS_PER_BANK = 400
+ROWS_PER_BANK = 2000
 
 
 @pytest.fixture(scope="module", params=["index-from-migration", "index-rebuilt-on-data"])
@@ -219,6 +265,7 @@ def bank(request):
                 baseline = importlib.import_module("hindsight_api.alembic.versions.o1a2b3c4d5e6_oracle_baseline")
                 cursor.execute("DROP INDEX idx_mu_embedding_hnsw")
                 cursor.execute(baseline._VECTOR_INDEX)
+            cursor.callproc("DBMS_STATS.GATHER_TABLE_STATS", [None, "MEMORY_UNITS"])
         yield url, vectors, rng.uniform(-1.0, 1.0, SCHEMA_DIMENSION).astype(np.float32)
 
 
@@ -243,6 +290,28 @@ def _semantic_sql(shape: str) -> str:
     return "\nUNION ALL\n".join(arms)
 
 
+def _plan(url: str, sql: str, query: np.ndarray) -> tuple[str, bool]:
+    with _connect(url) as db:
+        cursor = db.cursor()
+        cursor.execute("EXPLAIN PLAN FOR " + sql, {"1": array.array("f", query), "2": "bank-0"})
+        cursor.execute("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC'))")
+        plan = "\n".join(row[0] for row in cursor)
+    return plan, "VECTOR$" in plan or "VECTOR INDEX" in plan
+
+
+def test_control_approx_reads_the_index(bank):
+    """Without this the exactness test proves nothing: the index must be one the optimizer would use."""
+    url, _, query = bank
+    base = (
+        "SELECT id FROM memory_units WHERE bank_id = :2 AND embedding IS NOT NULL "
+        "ORDER BY VECTOR_DISTANCE(embedding, :1, COSINE) FETCH {} 20 ROWS ONLY"
+    )
+    used = {mode: _plan(url, base.format(mode), query)[1] for mode in ("APPROX FIRST", "FIRST", "EXACT FIRST")}
+    print(f"REPRO index used by row limit: {used}")
+    assert used["APPROX FIRST"]
+    assert not used["EXACT FIRST"]
+
+
 @pytest.mark.parametrize("shape", ["one-fact-type", "two-fact-types", "rewritten-limit"])
 async def test_search_returns_the_true_top_k(bank, shape, record_property):
     url, vectors, query = bank
@@ -262,14 +331,7 @@ async def test_search_returns_the_true_top_k(bank, shape, record_property):
         await backend.shutdown()
     found = {uuid.UUID(str(row["id"])).hex for row in rows}
 
-    with _connect(url) as db:
-        cursor = db.cursor()
-        cursor.execute(
-            "EXPLAIN PLAN FOR " + _rewrite_pg_to_oracle(sql)[0], {"1": array.array("f", query), "2": "bank-0"}
-        )
-        cursor.execute("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC'))")
-        plan = "\n".join(row[0] for row in cursor)
-    uses_index = "VECTOR$" in plan or "VECTOR INDEX" in plan
+    plan, uses_index = _plan(url, _rewrite_pg_to_oracle(sql)[0], query)
     recall = len(found & expected) / TOP_K
     print(f"REPRO shape={shape} rows={len(rows)} recall@{TOP_K}={recall:.2f} vector_index={uses_index}")
     assert found == expected, f"recall@{TOP_K}={recall:.2f}, rows={len(rows)}, vector index used={uses_index}\n{plan}"
@@ -326,6 +388,7 @@ def _column(url: str) -> str:
 
 def _seed(url: str) -> None:
     with _connect(url) as db:
+        db.cursor().execute("INSERT INTO banks (bank_id, name) VALUES ('bank-0', 'bank-0')")
         db.cursor().execute(
             "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
             "VALUES (:1, 'bank-0', 'Alice works in Paris', :2, SYSTIMESTAMP, 'world')",
