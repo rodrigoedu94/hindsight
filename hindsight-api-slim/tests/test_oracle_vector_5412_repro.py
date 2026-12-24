@@ -1,0 +1,375 @@
+"""Reproduction of the three gaps described in issue #5412, against a real Oracle database.
+
+Every test states the behaviour a deployment needs, so a failure on the official code is the
+reproduction and a pass means the claim does not hold for that database.
+
+    ORACLE_ADMIN_DSN=oracle://system:oracle@localhost:1521/FREEPDB1 \
+    uv run pytest tests/test_oracle_vector_5412_repro.py -n0
+
+The admin user only creates and drops disposable schemas.
+"""
+
+import array
+import importlib
+import os
+import random
+import secrets
+import uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from urllib.parse import urlparse
+
+import numpy as np
+import pytest
+
+from hindsight_api import MemoryEngine, RequestContext
+from hindsight_api.config import clear_config_cache
+from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
+from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params, _rewrite_pg_to_oracle
+from hindsight_api.engine.embeddings import Embeddings
+from hindsight_api.engine.sql.oracle import OracleDialect
+from hindsight_api.engine.task_backend import SyncTaskBackend
+
+oracledb = pytest.importorskip("oracledb")
+
+ADMIN_DSN = os.getenv("ORACLE_ADMIN_DSN")
+TABLESPACE = os.getenv("ORACLE_TEST_TABLESPACE", "USERS")
+SCHEMA_DIMENSION = 384
+OTHER_DIMENSION = 768
+TOP_K = 20
+
+pytestmark = [
+    pytest.mark.oracle,
+    pytest.mark.memory_backend_incompatible,
+    pytest.mark.skipif(not ADMIN_DSN, reason="ORACLE_ADMIN_DSN not set"),
+]
+
+
+@contextmanager
+def _connect(url: str):
+    conn = oracledb.connect(**_oracle_connect_params(url))
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
+@contextmanager
+def _disposable_schema():
+    """A migrated schema of its own, exactly as the code under test creates it."""
+    from hindsight_api.migrations import run_migrations
+
+    owner, password = f"HS_{secrets.token_hex(5).upper()}", "Hs9" + secrets.token_hex(11)
+    with _connect(ADMIN_DSN) as admin:
+        cursor = admin.cursor()
+        cursor.execute(
+            f'CREATE USER {owner} IDENTIFIED BY "{password}" '
+            f"DEFAULT TABLESPACE {TABLESPACE} QUOTA UNLIMITED ON {TABLESPACE}"
+        )
+        cursor.execute(
+            "GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, "
+            f"CREATE TRIGGER, CREATE TYPE, CTXAPP TO {owner}"
+        )
+    parsed = urlparse(ADMIN_DSN)
+    url = parsed._replace(netloc=f"{owner}:{password}@{parsed.netloc.rpartition('@')[2]}").geturl()
+    try:
+        run_migrations(url)
+        yield url
+    finally:
+        with _connect(ADMIN_DSN) as admin:
+            try:
+                admin.cursor().execute(f"DROP USER {owner} CASCADE")
+            except oracledb.DatabaseError as exc:
+                print(f"{owner} was not dropped: {exc}")
+
+
+@pytest.fixture(autouse=True)
+def _oracle_config(monkeypatch):
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+    clear_config_cache()
+    yield
+    clear_config_cache()
+
+
+@pytest.fixture(scope="module")
+def shared_url():
+    with _disposable_schema() as url:
+        yield url
+
+
+@pytest.fixture
+def schema_url():
+    with _disposable_schema() as url:
+        yield url
+
+
+@pytest.fixture
+async def conn(shared_url):
+    backend = OracleBackend()
+    await backend.initialize(shared_url, min_size=1, max_size=2)
+    try:
+        async with backend.acquire() as connection:
+            yield connection
+    finally:
+        await backend.shutdown()
+
+
+def _vector(rng: random.Random, dimension: int) -> list[float]:
+    return [rng.uniform(-1.0, 1.0) for _ in range(dimension)]
+
+
+# --- 1. Embedding binds -------------------------------------------------------------------------
+# The engine passes embeddings as text, str() of a list of floats: about 20 bytes per dimension.
+
+
+@pytest.fixture(params=[384, 1536, 3072])
+def scratch(request, shared_url):
+    name = f"T_{uuid.uuid4().hex[:8].upper()}"
+    with _connect(shared_url) as db:
+        db.cursor().execute(f"CREATE TABLE {name} (id NUMBER PRIMARY KEY, embedding VECTOR({request.param}, FLOAT32))")
+        yield name, request.param
+        db.cursor().execute(f"DROP TABLE {name} PURGE")
+
+
+def _stored(shared_url: str, table: str) -> dict[int, np.ndarray]:
+    with _connect(shared_url) as db:
+        cursor = db.cursor()
+        cursor.execute(f"SELECT id, embedding FROM {table}")
+        return {row[0]: np.array(row[1], dtype=np.float32) for row in cursor}
+
+
+@pytest.mark.parametrize("statement", ["insert", "update", "merge", "executemany"])
+async def test_embedding_is_written(conn, scratch, shared_url, statement):
+    table, dimension = scratch
+    rng = random.Random(1)
+    first, second = _vector(rng, dimension), _vector(rng, dimension)
+    if statement == "insert":
+        await conn.execute(f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", 1, str(first))
+    elif statement == "update":
+        await conn.execute(f"INSERT INTO {table} (id) VALUES ($1)", 1)
+        await conn.execute(f"UPDATE {table} SET embedding = $1 WHERE id = $2", str(first), 1)
+    elif statement == "merge":
+        # The upsert the engine writes; the adapter turns ON CONFLICT into MERGE.
+        await conn.execute(
+            f"INSERT INTO {table} (id, embedding) VALUES ($1, $2) "
+            "ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding",
+            1,
+            str(first),
+        )
+    else:
+        await conn.executemany(
+            f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", [(1, str(first)), (2, str(second))]
+        )
+    stored = _stored(shared_url, table)
+    np.testing.assert_array_equal(stored[1], np.array(first, dtype=np.float32))
+    if statement == "executemany":
+        np.testing.assert_array_equal(stored[2], np.array(second, dtype=np.float32))
+
+
+@pytest.mark.parametrize(
+    "distance",
+    [
+        pytest.param("embedding <=> $1::vector", id="operator"),
+        pytest.param("VECTOR_DISTANCE(embedding, $1, COSINE)", id="recall"),
+        pytest.param("VECTOR_DISTANCE(embedding, TO_VECTOR($1), COSINE)", id="links"),
+    ],
+)
+async def test_embedding_is_searched(conn, scratch, shared_url, distance):
+    table, dimension = scratch
+    rng = random.Random(2)
+    vectors = {i: _vector(rng, dimension) for i in (1, 2, 3)}
+    with _connect(shared_url) as db:
+        db.cursor().executemany(
+            f"INSERT INTO {table} VALUES (:1, :2)", [(i, array.array("f", v)) for i, v in vectors.items()]
+        )
+        db.commit()
+    rows = await conn.fetch(f"SELECT id FROM {table} ORDER BY {distance} LIMIT 1", str(vectors[2]))
+    assert [row["id"] for row in rows] == [2]
+
+
+# --- 2. Exactness of the row limit --------------------------------------------------------------
+# memory_units has one global IVF index and every search filters by bank.
+
+BANKS = 8
+ROWS_PER_BANK = 400
+
+
+@pytest.fixture(scope="module", params=["index-from-migration", "index-rebuilt-on-data"])
+def bank(request):
+    """(url, bank vectors by id, query). The rebuilt index is what a populated deployment has."""
+    with _disposable_schema() as url:
+        rng = np.random.default_rng(7)
+        vectors: dict[str, np.ndarray] = {}
+        rows = []
+        for n in range(BANKS * ROWS_PER_BANK):
+            unit, vector = uuid.uuid4(), rng.uniform(-1.0, 1.0, SCHEMA_DIMENSION).astype(np.float32)
+            name = f"bank-{n % BANKS}"
+            if name == "bank-0":
+                vectors[unit.hex] = vector
+            rows.append((unit.bytes, name, f"fact {n}", array.array("f", vector), datetime.now(timezone.utc)))
+        with _connect(url) as db:
+            cursor = db.cursor()
+            cursor.executemany(
+                "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
+                "VALUES (:1, :2, :3, :4, :5, 'world')",
+                rows,
+            )
+            db.commit()
+            if request.param == "index-rebuilt-on-data":
+                baseline = importlib.import_module("hindsight_api.alembic.versions.o1a2b3c4d5e6_oracle_baseline")
+                cursor.execute("DROP INDEX idx_mu_embedding_hnsw")
+                cursor.execute(baseline._VECTOR_INDEX)
+        yield url, vectors, rng.uniform(-1.0, 1.0, SCHEMA_DIMENSION).astype(np.float32)
+
+
+def _semantic_sql(shape: str) -> str:
+    if shape == "rewritten-limit":
+        # As in the temporal arm: PostgreSQL text, translated by the adapter.
+        return (
+            "SELECT id, 1 - (embedding <=> $1::vector) AS similarity FROM memory_units "
+            "WHERE bank_id = $2 AND fact_type = 'world' AND embedding IS NOT NULL "
+            f"ORDER BY embedding <=> $1::vector LIMIT {TOP_K}"
+        )
+    types = ["world"] if shape == "one-fact-type" else ["world", "experience"]
+    arms = OracleDialect().build_semantic_arms(
+        table="memory_units",
+        cols="id, fact_type",
+        fact_types=types,
+        embedding_param="$1",
+        bank_id_param="$2",
+        fetch_limit=TOP_K,
+        min_similarity=-1.0,
+    )
+    return "\nUNION ALL\n".join(arms)
+
+
+@pytest.mark.parametrize("shape", ["one-fact-type", "two-fact-types", "rewritten-limit"])
+async def test_search_returns_the_true_top_k(bank, shape, record_property):
+    url, vectors, query = bank
+    ids = list(vectors)
+    matrix = np.stack([vectors[i] for i in ids])
+    similarity = (matrix @ query) / (np.linalg.norm(matrix, axis=1) * np.linalg.norm(query))
+    expected = {ids[i] for i in np.argsort(-similarity)[:TOP_K]}
+
+    sql = _semantic_sql(shape)
+    text = str([float(x) for x in query])
+    backend = OracleBackend()
+    await backend.initialize(url, min_size=1, max_size=1)
+    try:
+        async with backend.acquire() as connection:
+            rows = await connection.fetch(sql, text, "bank-0")
+    finally:
+        await backend.shutdown()
+    found = {uuid.UUID(str(row["id"])).hex for row in rows}
+
+    with _connect(url) as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "EXPLAIN PLAN FOR " + _rewrite_pg_to_oracle(sql)[0], {"1": array.array("f", query), "2": "bank-0"}
+        )
+        cursor.execute("SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY(NULL, NULL, 'BASIC'))")
+        plan = "\n".join(row[0] for row in cursor)
+    uses_index = "VECTOR$" in plan or "VECTOR INDEX" in plan
+    recall = len(found & expected) / TOP_K
+    print(f"REPRO shape={shape} rows={len(rows)} recall@{TOP_K}={recall:.2f} vector_index={uses_index}")
+    assert found == expected, f"recall@{TOP_K}={recall:.2f}, rows={len(rows)}, vector index used={uses_index}\n{plan}"
+
+
+# --- 3. Embedding dimension at startup ----------------------------------------------------------
+
+
+class _FakeEmbeddings(Embeddings):
+    def __init__(self, dimension: int):
+        self._dimension = dimension
+
+    @property
+    def provider_name(self) -> str:
+        return "fake"
+
+    @property
+    def dimension(self) -> int:
+        return self._dimension
+
+    async def initialize(self) -> None:
+        pass
+
+    async def encode(self, texts: list[str]) -> list[list[float]]:
+        return [_vector(random.Random(text), self._dimension) for text in texts]
+
+
+async def _boot(url: str, dimension: int, *, run_migrations: bool) -> MemoryEngine:
+    engine = MemoryEngine(
+        db_url=url,
+        memory_llm_provider="mock",
+        memory_llm_api_key="mock",
+        memory_llm_model="mock",
+        embeddings=_FakeEmbeddings(dimension),
+        cross_encoder=RRFPassthroughCrossEncoder(),
+        pool_min_size=1,
+        pool_max_size=4,
+        run_migrations=run_migrations,
+        task_backend=SyncTaskBackend(),
+        skip_llm_verification=True,
+    )
+    await engine.initialize()
+    return engine
+
+
+def _column(url: str) -> str:
+    with _connect(url) as db:
+        cursor = db.cursor()
+        cursor.execute(
+            "SELECT vector_info FROM user_tab_columns WHERE table_name = 'MEMORY_UNITS' AND column_name = 'EMBEDDING'"
+        )
+        return cursor.fetchone()[0]
+
+
+def _seed(url: str) -> None:
+    with _connect(url) as db:
+        db.cursor().execute(
+            "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
+            "VALUES (:1, 'bank-0', 'Alice works in Paris', :2, SYSTIMESTAMP, 'world')",
+            [uuid.uuid4().bytes, array.array("f", _vector(random.Random(3), SCHEMA_DIMENSION))],
+        )
+        db.commit()
+
+
+async def test_boot_with_the_schema_dimension_still_works(schema_url):
+    _seed(schema_url)
+    engine = await _boot(schema_url, SCHEMA_DIMENSION, run_migrations=True)
+    try:
+        result = await engine.recall_async("bank-0", "Alice", request_context=RequestContext(), fact_type=["world"])
+        assert [fact.text for fact in result.results] == ["Alice works in Paris"]
+    finally:
+        await engine.close()
+
+
+async def test_boot_resizes_an_empty_schema_to_the_model(schema_url):
+    engine = await _boot(schema_url, OTHER_DIMENSION, run_migrations=True)
+    await engine.close()
+    assert _column(schema_url).startswith(f"VECTOR({OTHER_DIMENSION},")
+
+
+async def test_boot_refuses_a_model_that_does_not_match_stored_embeddings(schema_url):
+    _seed(schema_url)
+    engine = None
+    try:
+        with pytest.raises(RuntimeError, match="dimension"):
+            engine = await _boot(schema_url, OTHER_DIMENSION, run_migrations=True)
+    finally:
+        if engine is not None:
+            await engine.close()
+
+
+async def test_recall_after_a_model_change_is_not_silent(schema_url):
+    """#5412 says recall "degrades without an error". This records what really happens."""
+    _seed(schema_url)
+    engine = await _boot(schema_url, OTHER_DIMENSION, run_migrations=False)
+    try:
+        with pytest.raises(Exception) as raised:
+            result = await engine.recall_async("bank-0", "Alice", request_context=RequestContext(), fact_type=["world"])
+            print(f"REPRO recall returned {len(result.results)} result(s) without an error")
+        print(f"REPRO recall raised {type(raised.value).__name__}: {str(raised.value)[:300]}")
+        assert "ORA-51" in str(raised.value)
+    finally:
+        await engine.close()

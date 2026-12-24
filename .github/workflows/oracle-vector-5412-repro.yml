@@ -1,0 +1,85 @@
+name: oracle-vector-5412-repro
+
+# The same tests over the official code and over the proposed fix, on both Oracle databases.
+# A red "official" job is the reproduction of #5412.
+on:
+  push:
+    branches: [chore/LIN-864-repro-oracle-vector]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
+
+jobs:
+  repro:
+    name: ${{ matrix.code.name }} on ${{ matrix.database }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [free, adb]
+        code:
+          - name: official
+            ref: fc7ea87f3
+          - name: fix
+            ref: 769ea54c8
+    env:
+      STATE: ${{ github.workspace }}/../oracle-state
+      FREE_IMAGE: container-registry.oracle.com/database/free:latest
+      ADB_IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: repro
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          path: code
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7.6.0
+
+      - name: Code under test
+        working-directory: code
+        run: |
+          git checkout -q ${{ matrix.code.ref }}
+          git log -1 --format='%H %ci %s'
+          cp ../repro/hindsight-api-slim/tests/test_oracle_vector_5412_repro.py hindsight-api-slim/tests/
+
+      - name: Install and start the database
+        run: |
+          umask 077; mkdir -p "$STATE"
+          for name in ADMIN WALLET; do
+            value="Hs9$(openssl rand -hex 11)"; echo "::add-mask::$value"; echo "$value" > "$STATE/$name"
+          done
+          (cd code/hindsight-api-slim && uv venv -q --python 3.12 "$STATE/venv" && uv pip install -q --torch-backend cpu --python "$STATE/venv" -e '.[oracle,local-ml,embedded-db,test]' pytest-rerunfailures) &
+          install=$!
+          if [ "${{ matrix.database }}" = adb ]; then
+            printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
+            docker run -q -d --name adb-free --cap-add SYS_ADMIN --device /dev/fuse \
+              -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$ADB_IMAGE"
+          else
+            docker run -q -d --name oracle-free -p 127.0.0.1:1521:1521 -e ORACLE_PWD=oracle "$FREE_IMAGE"
+          fi
+          wait $install
+
+      - name: Wait for the database
+        run: '"$STATE/venv/bin/python" repro/.github/scripts/oracle_vector_repro_setup.py ${{ matrix.database }}'
+
+      - name: Tests
+        working-directory: code/hindsight-api-slim
+        env:
+          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          "$STATE/venv/bin/python" -m pytest tests/test_oracle_vector_5412_repro.py -n0 -o log_cli=false
+          --tb=short --show-capture=stdout -rA
+
+      - name: Database log
+        if: failure()
+        run: docker ps -a; docker logs --tail 30 "$(docker ps -aq | head -1)"
