@@ -432,7 +432,13 @@ async def test_recall_after_a_model_change_is_not_silent(schema_url):
         with pytest.raises(Exception) as raised:
             result = await engine.recall_async("bank-0", "Alice", request_context=RequestContext(), fact_type=["world"])
             print(f"REPRO recall returned {len(result.results)} result(s) without an error")
-        print(f"REPRO recall raised {type(raised.value).__name__}: {str(raised.value)[:300]}")
-        assert "ORA-51" in str(raised.value)
+        # The engine wraps the database error, so its code is in the chain and not in the message.
+        errors, error = [], raised.value
+        while error is not None:
+            errors.append(f"{type(error).__name__}: {error}")
+            error = error.__cause__ or error.__context__
+        chain = " <- ".join(errors)
+        print(f"REPRO recall raised {chain[:600]}")
+        assert "ORA-51808" in chain
     finally:
         await engine.close()
