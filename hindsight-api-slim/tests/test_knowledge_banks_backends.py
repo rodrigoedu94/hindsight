@@ -164,7 +164,8 @@ async def _statistics(memory, call: str, *, expect_empty: bool) -> None:
         for table in KB_TABLES:
             if expect_empty:
                 assert not await conn.fetchval(f"SELECT COUNT(*) FROM {table}"), f"{table} is not empty"
-            await conn.execute(f"BEGIN DBMS_STATS.{call}(USER, '{table}'); END;")
+            # no_invalidate: or Oracle may go on using the plan an earlier test left for the same query.
+            await conn.execute(f"BEGIN DBMS_STATS.{call}(USER, '{table}', no_invalidate => FALSE); END;")
 
 
 @pytest.mark.oracle

@@ -428,7 +428,7 @@ def _make_live_kb_components(forbidden_id: str) -> tuple[Any, Any, Any, Any]:
         async def embed_documents(self, items: list[Any]) -> list[list[float]]:
             return await self._emb.encode([getattr(i, "text", None) or "" for i in items])
 
-        async def embed_query(self, text: str | None, **_kwargs: Any) -> list[float]:
+        async def embed_query(self, text: str | None, *_media: Any) -> list[float]:
             return (await self._emb.encode([text or ""]))[0]
 
     class _HideForbiddenKB(OperationValidatorExtension):
