@@ -68,7 +68,7 @@ def schema_url():
         )
         cursor.execute(
             "GRANT CREATE SESSION, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, "
-            f"CREATE TRIGGER, CREATE TYPE, CTXAPP, SELECT ANY DICTIONARY TO {owner}"
+            f"CREATE TRIGGER, CREATE TYPE, CTXAPP TO {owner}"
         )
     parsed = urlparse(ADMIN_DSN)
     url = parsed._replace(netloc=f"{owner}:{password}@{parsed.netloc.rpartition('@')[2]}").geturl()
@@ -364,26 +364,30 @@ HELPERS = {
 }
 
 
-async def _trips(conn) -> int:
-    return await conn.fetchval(
-        "SELECT s.value FROM v$mystat s JOIN v$statname n ON n.statistic# = s.statistic# "
-        "WHERE n.name = 'SQL*Net roundtrips to/from client'"
+def _trips(admin, sid) -> int:
+    """Read from the admin session: Autonomous hides v$statname from ordinary users."""
+    cursor = admin.cursor()
+    cursor.execute(
+        "SELECT s.value FROM v$sesstat s JOIN v$statname n ON n.statistic# = s.statistic# "
+        "WHERE n.name = 'SQL*Net roundtrips to/from client' AND s.sid = :1",
+        [int(sid)],
     )
+    return cursor.fetchone()[0]
 
 
 @pytest.mark.parametrize("name", HELPERS)
 async def test_7831_round_trips_do_not_grow_with_the_items(bench_url, name):
     call, measure, expected = HELPERS[name]
     used = {}
-    async with _backend(bench_url, max_size=1) as backend:
-        for n in (SMALL, LARGE):
-            async with backend.acquire() as conn:
-                first = await _trips(conn)
-                own = await _trips(conn) - first
-                before = await _trips(conn)
-                result = await call(backend.ops, conn, n)
-                used[n] = await _trips(conn) - before - own
-                assert measure(result) == expected(n)
-                await conn._conn.rollback()
+    with _connect(ADMIN_DSN) as admin:
+        async with _backend(bench_url, max_size=1) as backend:
+            for n in (SMALL, LARGE):
+                async with backend.acquire() as conn:
+                    sid = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SID') FROM dual")
+                    before = _trips(admin, sid)
+                    result = await call(backend.ops, conn, n)
+                    used[n] = _trips(admin, sid) - before
+                    assert measure(result) == expected(n)
+                    await conn._conn.rollback()
     print(f"{name}: {used[SMALL]} round trips for {SMALL} items, {used[LARGE]} for {LARGE}")
     assert used[LARGE] - used[SMALL] < (LARGE - SMALL) / 4, used
