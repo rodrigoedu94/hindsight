@@ -135,6 +135,8 @@ _VECTOR_DISTANCE_CALL_RE = re.compile(r"\bVECTOR_DISTANCE\s*\(", re.IGNORECASE)
 _EMBEDDING_ASSIGN_PARAM_RE = re.compile(r'\b"?embedding"?\s*=\s*(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?', re.IGNORECASE)
 _MERGE_SOURCE_EMBEDDING_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?\s+AS\s+\"?embedding\"?", re.IGNORECASE)
 _BANK_ID_PARAM_RE = re.compile(r'\bbank_id"?\s*(?:=|<>|!=)\s*:(\d+)\b', re.IGNORECASE)
+# ``bank_id = ANY(:N)`` once rewritten. The marker is a comment, so this one reads the unmasked query.
+_BANK_ID_LIST_RE = re.compile(r'\bbank_id"?\s+(?:NOT\s+)?IN\s*\(\s*/\*EXPAND:(\d+)\*/', re.IGNORECASE)
 _MERGE_SOURCE_BANK_ID_RE = re.compile(r':(\d+)\s+AS\s+"?bank_id\b', re.IGNORECASE)
 _INSERT_COLUMNS_VALUES_RE = re.compile(
     r"INSERT\s+INTO\s+[\w.\"]+\s*\(([^()]*)\)\s*VALUES\s*(\(.*)", re.IGNORECASE | re.DOTALL
@@ -481,40 +483,30 @@ def _split_respecting_parens(s: str) -> list[str]:
     return parts
 
 
+_PAREN_LIST_TOKEN_RE = re.compile(r"'(?:''|[^'])*'|[()]|[^\s,()']+")
+
+
 def _top_level_paren_contents(s: str) -> list[str]:
     """Inner text of each top-level parenthesized group in ``s``.
 
     e.g. "(:1, :2), (:3, :4)" → [":1, :2", ":3, :4"] — the row groups of a
     multi-row VALUES list, which naive splitting mispairs against the columns.
+    The list ends at the first other text (``RETURNING``, ``ON CONFLICT``).
     Ignores parentheses inside single-quoted SQL string literals.
     """
     groups: list[str] = []
-    depth = 0
-    start = -1
-    in_quote = False
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if in_quote:
-            if ch == "'":
-                if i + 1 < n and s[i + 1] == "'":
-                    i += 2
-                    continue
-                in_quote = False
-        else:
-            if ch == "'":
-                in_quote = True
-            elif ch == "(":
-                if depth == 0:
-                    start = i + 1
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-                if depth == 0 and start >= 0:
-                    groups.append(s[start:i])
-                    start = -1
-        i += 1
+    depth = start = 0
+    for token in _PAREN_LIST_TOKEN_RE.finditer(s):
+        if token[0] == "(":
+            depth += 1
+            if depth == 1:
+                start = token.end()
+        elif depth == 0:
+            break
+        elif token[0] == ")":
+            depth -= 1
+            if depth == 0:
+                groups.append(s[start : token.start()])
     return groups
 
 
@@ -1201,19 +1193,25 @@ class OracleConnection(DatabaseConnection):
         """Names of the bind parameters compared with, or written to, a ``bank_id`` column in ``query``."""
         sql = OracleConnection._mask_sql_text_and_comments(query)
         return frozenset(
-            {*_BANK_ID_PARAM_RE.findall(sql), *_MERGE_SOURCE_BANK_ID_RE.findall(sql)}
+            {*_BANK_ID_PARAM_RE.findall(sql), *_MERGE_SOURCE_BANK_ID_RE.findall(sql), *_BANK_ID_LIST_RE.findall(query)}
             | OracleConnection._insert_bind_keys(sql, "bank_id")
         )
 
     @staticmethod
     def _keep_bank_ids_as_text(query: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
         """A bank may be named with a UUID, but ``bank_id`` is text everywhere: never bind it as RAW(16)."""
-        if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in args):
+        named = [a for arg in args for a in (arg if isinstance(arg, (list, tuple)) else (arg,))]
+        if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in named):
             return args
         keys = OracleConnection._bank_id_bind_keys(query)
-        return tuple(
-            OracleLiteralStr(a) if isinstance(a, str) and str(i) in keys else a for i, a in enumerate(args, start=1)
-        )
+        bound: list[Any] = []
+        for i, arg in enumerate(args, start=1):
+            if str(i) in keys:
+                is_list = isinstance(arg, (list, tuple))
+                texts = [OracleLiteralStr(v) if isinstance(v, str) else v for v in (arg if is_list else (arg,))]
+                arg = texts if is_list else texts[0]
+            bound.append(arg)
+        return tuple(bound)
 
     @staticmethod
     def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
@@ -2037,13 +2035,17 @@ class OracleBackend(DatabaseBackend):
         logger.info(f"Oracle pool created (min={min_size}, max={max_size}, stmtcachesize={effective_stmt_cache})")
 
     async def shutdown(self) -> None:
-        await finish_oracle_post_load_stats(self)
-        # Drop the reference before awaiting close() so is_ready flips False for
-        # the whole teardown, not just after it completes (see PostgreSQLBackend).
+        # Drop the reference before awaiting so is_ready flips False for the whole teardown
+        # (see PostgreSQLBackend) and no gather starts on the pool while it closes.
         pool, self._pool = self._pool, None
-        if pool is not None:
-            await pool.close(force=True)
-            logger.info("Oracle pool closed")
+        released = await finish_oracle_post_load_stats(self)
+        if pool is None:
+            return
+        if not released:
+            logger.warning("Oracle pool left open: a cancelled statistics gather still holds a connection")
+            return
+        await pool.close(force=True)
+        logger.info("Oracle pool closed")
 
     @property
     def is_ready(self) -> bool:

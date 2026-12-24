@@ -462,13 +462,16 @@ class MaintenanceLoop:
                 logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
         return total
 
-    async def _bank_session_retention(self, schema: str, default_days: int) -> dict[str, int]:
+    async def _bank_session_retention(
+        self, schema: str, default_days: int, banks: list[str] | None = None
+    ) -> dict[str, int]:
         """The banks of ``schema`` that set ``session_retention_days`` in their config, with their window.
+        ``banks`` narrows the read to those.
 
         Read straight off ``banks.config``, so the sweep needs no request context per bank.
         """
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
-            return await retention.read_bank_days(conn, fq_table_explicit("banks", schema), default_days)
+            return await retention.read_bank_days(conn, fq_table_explicit("banks", schema), default_days, banks)
 
     async def _expire_store_turns(self, days: int) -> None:
         """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
@@ -517,7 +520,7 @@ class MaintenanceLoop:
                     if store is None:
                         continue
                     # Read per bank: a window set while an earlier bank's turns expired counts.
-                    bank_days = (await self._bank_session_retention(schema, days)).get(bank_id, days)
+                    bank_days = (await self._bank_session_retention(schema, days, [bank_id])).get(bank_id, days)
                     if bank_days <= 0:  # this bank (or the server, for a bank on its value) keeps forever
                         continue
                     try:

@@ -2,7 +2,8 @@
 
     compare_junit.py <directory> <parts>
 
-Reads ``<directory>/postgresql-{base,branch}-<part>/junit.xml``.
+Reads ``<directory>/postgresql-{base,branch}-<part>/junit.xml``. A file pytest could not collect
+is refused on either side: its tests are absent, so they would not count as lost.
 """
 
 import sys
@@ -16,6 +17,8 @@ def outcomes(directory, code, parts):
     for part in range(1, parts + 1):
         # A part without a report is an error, never an empty result.
         for case in ET.parse(directory / f"postgresql-{code}-{part}" / "junit.xml").iter("testcase"):
+            if any(child.get("message") == "collection failure" for child in case):
+                raise SystemExit(f"postgresql-{code}-{part} did not collect {case.get('name')}")
             tags = {child.tag for child in case}
             outcome = "failed" if tags & {"failure", "error"} else "skipped" if "skipped" in tags else "passed"
             results[f"{case.get('classname')}::{case.get('name')}"] = outcome

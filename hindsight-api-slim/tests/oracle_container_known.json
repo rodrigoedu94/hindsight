@@ -234,7 +234,7 @@
   "PostgreSQL only: a bank import commits in parts, on Oracle it is one transaction": [
     "tests/test_transfer_import_connection_scope.py::test_bank_import_decodes_history_with_no_connection_held"
   ],
-  "Difference: a null inside merged JSON becomes an absent key": [
+  "Missing on Oracle: a null inside merged JSON becomes an absent key": [
     "tests/test_refresh_outcome_metadata.py::test_a_retry_that_succeeds_clears_the_earlier_failure_reason",
     "tests/test_refresh_outcome_metadata.py::test_preserved_and_rewritten_differ_only_by_outcome"
   ],
