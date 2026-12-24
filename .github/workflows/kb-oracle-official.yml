@@ -1,0 +1,68 @@
+name: kb-oracle-official
+
+# Knowledge banks on official v1.4.1 plus the Oracle store, on both databases. LIN-865, LIN-866.
+on:
+  push:
+    branches: ['chore/LIN-865-**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kb-oracle-official-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: postgresql, select: 'tests/test_knowledge_banks_backends.py -m "not oracle"' }
+          - { name: oracle-pdf, select: 'tests/test_knowledge_banks_backends.py -m oracle -k pdf' }
+          - { name: oracle-search-100, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 100-short' }
+          - { name: oracle-search-500, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 500-short' }
+          - { name: oracle-search-116-long, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 116-long' }
+          - { name: oracle-store, select: 'tests/test_oracle_knowledge_banks.py tests/test_oracle_kb_search_wave2.py tests/test_oracle_kb_service_and_integration.py' }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      # The same image and user the project's own test-api-oracle job uses.
+      - name: Start Oracle
+        if: startsWith(matrix.name, 'oracle')
+        run: |
+          docker run -d --name oracle -e ORACLE_PWD=oracle -p 127.0.0.1:1521:1521 \
+            container-registry.oracle.com/database/free:latest
+          echo 'ORACLE_TEST_DSN=oracle+oracledb://hindsight_test:hindsight_test@localhost:1521/FREEPDB1' >> "$GITHUB_ENV"
+
+      - name: Install
+        run: uv sync --frozen --package hindsight-api-slim --extra oracle --extra embedded-db --extra test --index-strategy unsafe-best-match
+
+      - name: Create the Oracle user
+        if: startsWith(matrix.name, 'oracle')
+        run: |
+          timeout 600 bash -c 'until docker logs oracle 2>&1 | grep -q "DATABASE IS READY TO USE"; do sleep 5; done'
+          docker exec -i oracle sqlplus -s system/oracle@localhost:1521/FREEPDB1 <<'SQL'
+          WHENEVER SQLERROR EXIT FAILURE
+          CREATE BIGFILE TABLESPACE hindsight_ts DATAFILE 'hindsight_ts.dbf' SIZE 1G AUTOEXTEND ON NEXT 500M;
+          CREATE USER hindsight_test IDENTIFIED BY hindsight_test DEFAULT TABLESPACE hindsight_ts TEMPORARY TABLESPACE temp QUOTA UNLIMITED ON hindsight_ts;
+          GRANT CONNECT, RESOURCE, CREATE TABLE, CREATE SEQUENCE, CREATE VIEW, CREATE PROCEDURE, CTXAPP TO hindsight_test;
+          SELECT banner_full FROM v$version;
+          SQL
+
+      - name: Tests
+        working-directory: hindsight-api-slim
+        env:
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          uv run --no-sync python -m pytest ${{ matrix.select }}
+          -n 0 -q -rA --tb=short --show-capture=stdout -o log_cli=false
