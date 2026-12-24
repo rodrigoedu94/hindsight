@@ -18,6 +18,7 @@ from hindsight_api.engine.cross_encoder import CrossEncoderModel
 from hindsight_api.engine.embeddings import Embeddings
 from hindsight_api.knowledge.embedders import EmbedInput
 from hindsight_api.knowledge.service import get_knowledge_service
+from tests.oracle_kb_plan import check_candidate_plans
 from tests.test_knowledge_banks import FakeEmbedder
 
 KB = "/v1/default/knowledge-banks"
@@ -132,6 +133,7 @@ def _long_documents(count: int, passages: int) -> list[dict]:
 SHAPES = {
     "100-short": (_many_short_documents(100), 100),
     "500-short": (_many_short_documents(500), 500),
+    "5000-long": (_long_documents(50, 100), 5000),
     # 116 documents and about 12,400 passages: a real corpus waiting to be loaded.
     "116-long": (_long_documents(116, 107), 116 * 107),
 }
@@ -149,7 +151,17 @@ async def _check_search_time(memory, shape: str, record_property, before_search=
         print(f"MEASURED {shape}: {seconds:.3f}s, {passages} passages")
         record_property("search_seconds", round(seconds, 3))
         assert results[0]["document_id"] == "target"
-        assert seconds < SEARCH_SECONDS, f"{seconds:.1f}s to search {passages} passages"
+        assert seconds < SEARCH_SECONDS, f"{seconds:.3f}s to search {passages} passages"
+        if (await memory._get_backend()).backend_type == "oracle":
+            if shape == "500-short":
+                assert seconds < 0.5, f"{seconds:.3f}s to search 500 documents"
+            with check_candidate_plans():
+                repeat, _ = await _timed_search(client, url, "red key")
+            assert repeat == results
+            if shape == "100-short":
+                with check_candidate_plans(previous=True):
+                    prior, _ = await _timed_search(client, url, "red key")
+                assert prior == results
 
 
 @pytest.mark.timeout(900)
@@ -262,3 +274,39 @@ async def test_pdf_without_text_postgresql(memory, case):
 @pytest.mark.parametrize("case", PDF_CHECKS)
 async def test_pdf_without_text_oracle(oracle_memory, case):
     await PDF_CHECKS[case](oracle_memory)
+
+
+async def _search_pdf_pages(memory) -> None:
+    async with _bank(memory, TextOnlyEmbedder()) as (client, url):
+        for doc in range(20):
+            pages = [f"blue report {doc} section {letter}" for letter in "ABCDEFGHIJKLMNOPQRSTUVWXY"]
+            if doc == 19:
+                pages[7] = "the red key is in the drawer"
+            document = await _upload_pdf(client, url, f"scan_{doc:03}.pdf", *pages)
+            assert document["status"] == "ready", document["error"]
+
+        backend = await memory._get_backend()
+        async with backend.acquire() as conn:
+            extras = await conn.fetchval(
+                "SELECT COUNT(*) FROM kb_passage_vectors WHERE bank_id = $1", url.rsplit("/", 1)[1]
+            )
+        assert extras >= 1000
+        hits, seconds = await _timed_search(client, url, "red key")
+        print(f"MEASURED pdf: {seconds:.3f}s, 500 pages, {extras} extra vectors")
+        assert (hits[0]["filename"], hits[0]["page"]) == ("scan_019.pdf", 8)
+        assert seconds < SEARCH_SECONDS
+        if backend.backend_type == "oracle":
+            with check_candidate_plans():
+                repeat, _ = await _timed_search(client, url, "red key")
+            assert repeat == hits
+
+
+@pytest.mark.timeout(900)
+async def test_many_pdf_vectors_postgresql(memory):
+    await _search_pdf_pages(memory)
+
+
+@pytest.mark.oracle
+@pytest.mark.timeout(900)
+async def test_many_pdf_vectors_oracle(oracle_memory):
+    await _search_pdf_pages(oracle_memory)

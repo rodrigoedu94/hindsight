@@ -26,6 +26,7 @@ jobs:
           - { name: oracle-pdf, select: 'tests/test_knowledge_banks_backends.py -m oracle -k pdf' }
           - { name: oracle-search-100, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 100-short' }
           - { name: oracle-search-500, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 500-short' }
+          - { name: oracle-search-5000, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 5000-long' }
           - { name: oracle-search-116-long, select: 'tests/test_knowledge_banks_backends.py -m oracle -k 116-long' }
           - { name: oracle-store, select: 'tests/test_oracle_knowledge_banks.py tests/test_oracle_kb_search_wave2.py tests/test_oracle_kb_service_and_integration.py' }
     steps:

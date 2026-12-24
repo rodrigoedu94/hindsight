@@ -215,8 +215,7 @@ def _build_kb_arm2_sql(ctx: _KbSearchContext) -> str:
 
 
 def _build_stage2_sqls(ctx: _KbSearchContext) -> tuple[str, str]:
-    # With empty-table statistics Oracle can multiply documents by every key before visiting passages.
-    # Drive the joins from the candidate keys and probe each bank-scoped primary key.
+    # With empty-table statistics, LEADING(k) allowed a Cartesian join of documents and keys (LIN-865).
     keys = (
         "JSON_TABLE($3, '$[*]' COLUMNS (document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx')) k"
     )
