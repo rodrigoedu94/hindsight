@@ -9,16 +9,20 @@ import secrets
 from array import array
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.parse import urlparse
 
 import pytest
 
 oracledb = pytest.importorskip("oracledb")
 
+from hindsight_api import MemoryEngine
+from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params
 from hindsight_api.engine.retain.types import embedding_to_pgvector
-from hindsight_api.migrations import ensure_embedding_dimension, run_migrations
+from hindsight_api.migrations import ensure_embedding_dimension, run_migrations, run_migrations_for_schemas
 
 pytestmark = [
     pytest.mark.oracle,
@@ -30,6 +34,14 @@ INSERT = (
     "INSERT INTO memory_units (id, bank_id, text, embedding, event_date, fact_type) "
     "VALUES (SYS_GUID(), 'b', 't', :1, SYSTIMESTAMP, 'world')"
 )
+
+
+@pytest.fixture(autouse=True)
+def _oracle_config(monkeypatch):
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+    clear_config_cache()
+    yield
+    clear_config_cache()
 
 
 @pytest.fixture
@@ -86,6 +98,13 @@ def test_empty_schema_is_resized_by_concurrent_processes(schema_url):
     _assert_resized(schema_url, 768)
 
 
+@pytest.mark.parametrize("explicit_schema", [False, True])
+def test_run_db_migration_command_resizes_the_columns(schema_url, explicit_schema):
+    schema = urlparse(schema_url).username if explicit_schema else "public"
+    run_migrations_for_schemas(schema_url, [schema], embedding_dimension=768)
+    _assert_resized(schema_url, 768)
+
+
 @pytest.mark.parametrize(
     "interrupted_after",
     [
@@ -121,7 +140,7 @@ def test_flexible_column_is_checked_against_its_rows(schema_url):
         ensure_embedding_dimension(schema_url, 768)
 
 
-async def test_retain_stores_an_embedding_longer_than_a_text_bind(schema_url):
+async def test_embedding_longer_than_a_text_bind_is_stored_and_read_back(schema_url):
     ensure_embedding_dimension(schema_url, 3072)
     vector = array("f", [(i + 1) / 7e4 for i in range(3072)])
     literal = embedding_to_pgvector(vector)
@@ -131,7 +150,7 @@ async def test_retain_stores_an_embedding_longer_than_a_text_bind(schema_url):
     await backend.initialize(schema_url, min_size=1, max_size=1)
     try:
         async with backend.acquire() as conn:
-            await OracleOps().insert_facts_batch(
+            (unit_id,) = await OracleOps().insert_facts_batch(
                 conn,
                 bank_id="b",
                 fact_texts=["t"],
@@ -150,9 +169,9 @@ async def test_retain_stores_an_embedding_longer_than_a_text_bind(schema_url):
                 text_signals_list=[None],
                 attachment_ids_list=[None],
             )
+        # Recall's dedup reads it back.
+        engine = SimpleNamespace(_get_backend=AsyncMock(return_value=backend))
+        found = await MemoryEngine._candidate_embeddings(engine, "b", [unit_id])
     finally:
         await backend.shutdown()
-    with oracledb.connect(**_oracle_connect_params(schema_url)) as conn:
-        cursor = conn.cursor()
-        cursor.execute("SELECT embedding FROM memory_units")
-        assert cursor.fetchall() == [(vector,)]
+    assert found is not None and found[unit_id].tolist() == vector.tolist()

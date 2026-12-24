@@ -2019,7 +2019,9 @@ def _migrate_one_schema_pg(
     ensure_extensions: bool,
     store_owned_memories: bool = False,
 ) -> str:
-    """Run migrations + post-migration extension setup for a SINGLE PG schema.
+    """Run migrations + post-migration extension setup for a SINGLE schema.
+
+    Oracle has no extensions to reconcile, so there it is migrations and dimension only.
 
     Module-level (not a closure) so it is picklable and can run inside a
     ``ProcessPoolExecutor`` worker. The steps run strictly in order — this is
@@ -2027,6 +2029,19 @@ def _migrate_one_schema_pg(
     Returns the schema name on success; raises on the first failing step so the
     caller can attribute the failure back to this schema.
     """
+    if is_oracle_url(database_url):
+        # "public" is the PostgreSQL default; on Oracle it is the connecting user's own schema.
+        oracle_schema = None if schema == "public" else schema
+        run_migrations(database_url, schema=oracle_schema, migration_database_url=migration_database_url)
+        if embedding_dimension is not None:
+            ensure_embedding_dimension(
+                database_url,
+                embedding_dimension,
+                schema=oracle_schema,
+                store_owned_memories=store_owned_memories,
+            )
+        return schema
+
     run_migrations(database_url, schema=schema, migration_database_url=migration_database_url)
     if embedding_dimension is not None:
         ensure_embedding_dimension(
