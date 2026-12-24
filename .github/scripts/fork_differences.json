@@ -1,0 +1,30 @@
+{
+  "The fork runs observation deduplication on Oracle; its test asserts the opposite (test_dedup_active_enabled_on_oracle).": [
+    "tests.test_consolidation_dedup::test_dedup_active_skipped_on_oracle"
+  ],
+  "The fork runs the maintenance loop on Oracle (test_oracle_loop_runs_only_mm_refresh_when_enabled).": [
+    "tests.test_maintenance_loop::test_start_is_noop_on_oracle"
+  ],
+  "The fork escapes special characters in Oracle Text queries instead of dropping the word (test_prepare_bm25_text_escapes_reserved_words_and_operators).": [
+    "tests.test_db_abstraction.TestOracleDialect::test_prepare_bm25_text_special_chars_filtered"
+  ],
+  "The recovery of orphaned batches also closes one with a cancelled child, as the normal flow already does. This applies to PostgreSQL too.": [
+    "tests.test_worker.TestBatchParentRecoveryCandidates::test_unfinished_children_do_not_open_parent_transactions[cancelled]"
+  ],
+  "Same test under the same name without parameters, because the fork's Oracle query has another shape.": [
+    "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
+    "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]",
+    "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
+    "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]"
+  ],
+  "Same test with more parameters, so the ids changed.": [
+    "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[False]",
+    "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[True]",
+    "tests.test_sessions::test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again"
+  ],
+  "Renamed to test_gate_limits_must_be_positive_integers, which covers this setting and the batch size.": [
+    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[-1]",
+    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[0]",
+    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[lots]"
+  ]
+}

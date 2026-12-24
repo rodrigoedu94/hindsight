@@ -1,15 +1,22 @@
-"""Fail when a test that passes on the base branch does not pass on this one.
+"""Fail when a test that passes on a reference does not pass on this branch.
 
     compare_junit.py <directory> <parts>
 
-Reads ``<directory>/postgresql-{base,branch}-<part>/junit.xml``. A file pytest could not collect
-is refused on either side: its tests are absent, so they would not count as lost.
+Reads ``<directory>/postgresql-{base,official,branch}-<part>/junit.xml``. ``base`` is the fork's
+default branch; ``official`` is the upstream release the fork is built on, so a regression the
+fork already carries still counts. A file pytest could not collect is refused on every side: its
+tests are absent, so they would not count as lost.
+
+``fork_differences.json`` maps a reason to the official tests the fork fails or drops on purpose.
 """
 
+import json
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
+
+DIFFERENCES = Path(__file__).with_name("fork_differences.json")
 
 
 def outcomes(directory, code, parts):
@@ -25,21 +32,45 @@ def outcomes(directory, code, parts):
     return results
 
 
-def regressions(base, branch):
-    passed = [test for test, outcome in base.items() if outcome == "passed"]
-    lost = {test: branch.get(test, "missing") for test in passed if branch.get(test) != "passed"}
-    new = {test: outcome for test, outcome in branch.items() if test not in base and outcome == "failed"}
-    return {**lost, **new}
+def outcome_on(branch, test, reference):
+    """The outcome of a test, also when the fork split its module (test_x into test_x_*).
+
+    A test the reference already has elsewhere is not the moved one.
+    """
+    if test in branch:
+        return branch[test]
+    module, name = test.split("::", 1)
+    added = branch.keys() - reference.keys()
+    moved = {branch[other] for other in added if other.startswith(f"{module}_") and other.endswith(f"::{name}")}
+    return "missing" if not moved else "passed" if moved == {"passed"} else "failed"
 
 
-def main(directory, parts):
-    base, branch = (outcomes(Path(directory), code, int(parts)) for code in ("base", "branch"))
-    print("base  ", dict(Counter(base.values())))
-    print("branch", dict(Counter(branch.values())))
-    found = regressions(base, branch)
-    for test, outcome in sorted(found.items()):
-        print(f"{outcome}: {test}")
-    return 1 if found or "passed" not in base.values() else 0
+def lost(reference, branch):
+    outcomes = {test: outcome_on(branch, test, reference) for test, outcome in reference.items() if outcome == "passed"}
+    return {test: outcome for test, outcome in outcomes.items() if outcome != "passed"}
+
+
+def official_problems(official, branch, accepted):
+    different = lost(official, branch)
+    unexplained = [f"{different[test]}, passes on official: {test}" for test in different.keys() - accepted]
+    stale = [f"no longer a difference, remove it from the list: {test}" for test in accepted - different.keys()]
+    return unexplained + stale
+
+
+def base_problems(base, branch):
+    failed = {test for test, outcome in branch.items() if outcome == "failed"}
+    new = [f"failed, new: {test}" for test in failed - base.keys()]
+    return new + [f"{outcome}, passes on base: {test}" for test, outcome in lost(base, branch).items()]
+
+
+def main(directory, parts, differences=DIFFERENCES):
+    base, official, branch = (outcomes(Path(directory), code, int(parts)) for code in ("base", "official", "branch"))
+    for code, results in (("base", base), ("official", official), ("branch", branch)):
+        print(f"{code:8}", dict(Counter(results.values())))
+    accepted = {test for tests in json.loads(Path(differences).read_text()).values() for test in tests}
+    problems = base_problems(base, branch) + official_problems(official, branch, accepted)
+    print(*sorted(problems), sep="\n")
+    return 1 if problems or not all("passed" in results.values() for results in (base, official)) else 0
 
 
 if __name__ == "__main__":

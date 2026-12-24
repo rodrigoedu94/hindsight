@@ -686,7 +686,7 @@ async def test_tag_update_and_invalidate_of_its_own_memory_both_complete(
     bank = race.banks[0]
     unit_id = await race.setup.fetchval("SELECT id FROM memory_units WHERE bank_id=$1 AND document_id='a'", bank)
     # The fixture's bare engine has no resolver; the curation path only clears it on the way out.
-    second.entity_resolver = SimpleNamespace(discard_pending_stats=lambda: None)
+    second.entity_resolver = SimpleNamespace(snapshot_pending_stats=lambda: None, discard_pending_stats=lambda: None)
     paused, release = asyncio.Event(), asyncio.Event()
     fetchrow = PostgresConnection.fetchrow
 

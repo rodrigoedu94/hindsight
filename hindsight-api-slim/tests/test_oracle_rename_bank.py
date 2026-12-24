@@ -6,6 +6,7 @@ import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
@@ -463,9 +464,7 @@ async def test_move_bank_files_oracle_commits_each_repoint_before_delete_prefix(
     events: list[str] = []
 
     class _FakeStorage:
-        async def retrieve(self, key: str) -> bytes:
-            events.append(f"retrieve:{key}")
-            return b"payload"
+        retrieve = AsyncMock(side_effect=lambda key: events.append(f"retrieve:{key}") or b"payload")
 
         async def store(self, *, file_data: bytes, key: str) -> None:
             assert file_data == b"payload"
