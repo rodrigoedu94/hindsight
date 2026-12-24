@@ -28,6 +28,7 @@ from hindsight_api.engine.cross_encoder import RRFPassthroughCrossEncoder
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params, _rewrite_pg_to_oracle
 from hindsight_api.engine.embeddings import Embeddings
+from hindsight_api.engine.retain.types import embedding_to_pgvector, pack_embedding
 from hindsight_api.engine.sql.oracle import OracleDialect
 from hindsight_api.engine.task_backend import SyncTaskBackend
 
@@ -128,7 +129,8 @@ def _vector(rng: random.Random, dimension: int) -> list[float]:
 
 
 # --- 1. Embedding binds -------------------------------------------------------------------------
-# The engine passes embeddings as text, str() of a list of floats: about 20 bytes per dimension.
+# The engine passes embeddings as text. Single statements get str() of a list of floats, about 22 bytes
+# per dimension; retain, the only executemany, gets embedding_to_pgvector(), about 14.
 
 
 @pytest.fixture(params=[384, 1536, 3072])
@@ -147,11 +149,11 @@ def _stored(shared_url: str, table: str) -> dict[int, np.ndarray]:
         return {row[0]: np.array(row[1], dtype=np.float32) for row in cursor}
 
 
-@pytest.mark.parametrize("statement", ["insert", "update", "merge", "executemany"])
+@pytest.mark.parametrize("statement", ["insert", "update", "merge"])
 async def test_embedding_is_written(backend, scratch, shared_url, statement):
     table, dimension = scratch
     rng = random.Random(1)
-    first, second = _vector(rng, dimension), _vector(rng, dimension)
+    first = _vector(rng, dimension)
     # The commit comes with the release of the connection.
     async with backend.acquire() as conn:
         if statement == "insert":
@@ -159,7 +161,7 @@ async def test_embedding_is_written(backend, scratch, shared_url, statement):
         elif statement == "update":
             await conn.execute(f"INSERT INTO {table} (id) VALUES ($1)", 1)
             await conn.execute(f"UPDATE {table} SET embedding = $1 WHERE id = $2", str(first), 1)
-        elif statement == "merge":
+        else:
             # The upsert the engine writes; the adapter turns ON CONFLICT into MERGE.
             await conn.execute(
                 f"INSERT INTO {table} (id, embedding) VALUES ($1, $2) "
@@ -167,19 +169,13 @@ async def test_embedding_is_written(backend, scratch, shared_url, statement):
                 1,
                 str(first),
             )
-        else:
-            await conn.executemany(
-                f"INSERT INTO {table} (id, embedding) VALUES ($1, $2)", [(1, str(first)), (2, str(second))]
-            )
     stored = _stored(shared_url, table)
     np.testing.assert_array_equal(stored[1], np.array(first, dtype=np.float32))
-    if statement == "executemany":
-        np.testing.assert_array_equal(stored[2], np.array(second, dtype=np.float32))
 
 
-@pytest.mark.parametrize("dimension", [384, 1536, 3072])
+@pytest.mark.parametrize("dimension", [384, 1536, 2560, 3072])
 async def test_retain_batch_is_written(schema_url, dimension):
-    """OracleOps.insert_facts_batch is how retain stores facts."""
+    """OracleOps.insert_facts_batch is how retain stores facts, with the literal retain sends."""
     with _connect(schema_url) as db:
         # What an operator does by hand today for a model that is not 384-dimensional.
         cursor = db.cursor()
@@ -192,7 +188,7 @@ async def test_retain_batch_is_written(schema_url, dimension):
             conn,
             bank_id="bank-0",
             fact_texts=["Alice works in Paris"],
-            embeddings=[str(vector)],
+            embeddings=[embedding_to_pgvector(pack_embedding(vector))],
             event_dates=[now],
             occurred_starts=[None],
             occurred_ends=[None],

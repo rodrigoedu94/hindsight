@@ -26,7 +26,7 @@ jobs:
           - name: official
             ref: fc7ea87f3
           - name: fix
-            ref: 769ea54c8
+            ref: d69f99875be3384c3e5fc11430680987191ce284
     env:
       STATE: ${{ github.workspace }}/../oracle-state
       FREE_IMAGE: container-registry.oracle.com/database/free:latest
@@ -81,13 +81,38 @@ jobs:
           --tb=short --show-capture=stdout -rA
 
       - name: Probe
-        if: always() && matrix.code.name == 'official'
+        if: always()
         working-directory: code/hindsight-api-slim
         env:
           ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
           HINDSIGHT_API_LLM_PROVIDER: mock
+          HINDSIGHT_API_DATABASE_BACKEND: oracle
           PYTHONPATH: tests
-        run: '"$STATE/venv/bin/python" tests/oracle_vector_probe.py'
+        run: '"$STATE/venv/bin/python" tests/oracle_vector_probe.py quick'
+
+      - name: Tests of the fix
+        if: always() && matrix.code.name == 'fix'
+        working-directory: code/hindsight-api-slim
+        env:
+          ORACLE_TEST_TABLESPACE: ${{ matrix.database == 'adb' && 'DATA' || 'USERS' }}
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          ORACLE_TEST_DSN="$ORACLE_ADMIN_DSN" "$STATE/venv/bin/python" -m pytest
+          tests/test_oracle_embedding_dimension.py tests/test_db_abstraction.py -n0 -o log_cli=false --tb=short -rA
+
+      # The project's own Oracle tests, on both codes: a failure only in "fix" is a regression.
+      - name: Existing Oracle tests
+        if: always() && matrix.database == 'free'
+        timeout-minutes: 25
+        working-directory: code/hindsight-api-slim
+        env:
+          HINDSIGHT_API_DATABASE_BACKEND: oracle
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: >-
+          ORACLE_TEST_DSN="$ORACLE_ADMIN_DSN" "$STATE/venv/bin/python" -m pytest tests -m oracle -n0
+          -o log_cli=false --tb=line -q -rfE --timeout 300
+          --ignore tests/test_oracle_vector_5412_repro.py --ignore tests/test_oracle_embedding_dimension.py
 
       - name: Database log
         if: failure()

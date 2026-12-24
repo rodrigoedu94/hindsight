@@ -3,9 +3,12 @@
 import array
 import asyncio
 import importlib
+import os
 import random
 import re
 import statistics
+import subprocess
+import sys
 import time
 import traceback
 import uuid
@@ -214,20 +217,29 @@ def exactness():
 
 
 def cli():
-    from hindsight_api.migrations import run_migrations_for_schemas
-
-    with repro._disposable_schema() as url:
-        attempt(
-            "run_migrations_for_schemas on oracle",
-            lambda: run_migrations_for_schemas(url, [repro.urlparse(url).username], embedding_dimension=384),
-        )
+    """The command the documentation gives for changing the dimension."""
+    for flags in ([], ["--skip-extension-reconcile"], ["--embedding-dimension", "768"]):
+        for schema in ([], ["--schema"]):
+            with repro._disposable_schema() as url:
+                extra = [*flags, *([*schema, repro.urlparse(url).username] if schema else [])]
+                done = subprocess.run(
+                    [sys.executable, "-m", "hindsight_api.admin.cli", "run-db-migration", *extra],
+                    env={**os.environ, "HINDSIGHT_API_DATABASE_URL": url},
+                    capture_output=True,
+                    text=True,
+                )
+                errors = re.findall(r"^.*(?:Error|ORA-\d+).*$", done.stdout + done.stderr, re.M)
+                print(
+                    f"PROBE cli {flags} {schema}: exit={done.returncode} column={repro._column(url)} "
+                    f"{errors[-1].strip()[:160] if errors and done.returncode else ''}",
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":
-    import os
-
-    os.environ["HINDSIGHT_API_DATABASE_BACKEND"] = "oracle"
-    for step in (ddl, retain, dedup, cli, exactness):
+    # The configuration is cached on import: set after it, the ORA-00903 of the first run.
+    assert os.environ["HINDSIGHT_API_DATABASE_BACKEND"] == "oracle"
+    for step in (retain, dedup, cli) if "quick" in sys.argv else (ddl, retain, dedup, cli, exactness):
         try:
             result = step()
             if asyncio.iscoroutine(result):
