@@ -137,12 +137,14 @@ SHAPES = {
 }
 
 
-async def _check_search_time(memory, shape: str, record_property) -> None:
+async def _check_search_time(memory, shape: str, record_property, before_search=None) -> None:
     items, passages = SHAPES[shape]
     async with _bank(memory, FakeEmbedder()) as (client, url):
         await _ingest(client, url, items)
         stats = (await client.get(url)).json()
         assert (stats["ready_count"], stats["passage_count"]) == (len(items), passages)
+        if before_search:
+            await before_search()
         results, seconds = await _timed_search(client, url, "red key")
         print(f"MEASURED {shape}: {seconds:.3f}s, {passages} passages")
         record_property("search_seconds", round(seconds, 3))
@@ -156,26 +158,30 @@ async def test_search_time_postgresql(memory, shape, record_property):
     await _check_search_time(memory, shape, record_property)
 
 
-async def _set_statistics(memory, state: str) -> None:
-    """What the optimizer knows of the tables: nothing, or what the nightly job wrote while they were
-    empty, which is where a server whose first knowledge bank is filled today stands."""
-    call = {
-        "never-analyzed": "DBMS_STATS.DELETE_TABLE_STATS(USER, '{t}')",
-        "analyzed-empty": "DBMS_STATS.GATHER_TABLE_STATS(USER, '{t}', cascade => TRUE)",
-    }[state]
+async def _statistics(memory, call: str, *, expect_empty: bool) -> None:
+    """Run a ``DBMS_STATS`` procedure on each table: what it leaves is all the optimizer knows of them."""
     async with (await memory._get_backend()).acquire() as conn:
         for table in KB_TABLES:
-            assert not await conn.fetchval(f"SELECT COUNT(*) FROM {table}"), f"{table} is not empty"
-            await conn.execute(f"BEGIN {call.format(t=table)}; END;")
+            if expect_empty:
+                assert not await conn.fetchval(f"SELECT COUNT(*) FROM {table}"), f"{table} is not empty"
+            await conn.execute(f"BEGIN DBMS_STATS.{call}(USER, '{table}'); END;")
 
 
 @pytest.mark.oracle
 @pytest.mark.timeout(900)
-@pytest.mark.parametrize("statistics", ["never-analyzed", "analyzed-empty"])
+@pytest.mark.parametrize("statistics", ["never-analyzed", "analyzed-empty", "analyzed-again"])
 @pytest.mark.parametrize("shape", SHAPES)
 async def test_search_time_oracle(oracle_memory, shape, statistics, record_property):
-    await _set_statistics(oracle_memory, statistics)
-    await _check_search_time(oracle_memory, shape, record_property)
+    """``analyzed-empty`` is a server whose first bank is filled after the nightly statistics job ran;
+    ``analyzed-again`` is the same server once the job has seen the documents."""
+    before = "DELETE_TABLE_STATS" if statistics == "never-analyzed" else "GATHER_TABLE_STATS"
+    await _statistics(oracle_memory, before, expect_empty=True)
+
+    async def analyze_again() -> None:
+        await _statistics(oracle_memory, "GATHER_TABLE_STATS", expect_empty=False)
+
+    again = analyze_again if statistics == "analyzed-again" else None
+    await _check_search_time(oracle_memory, shape, record_property, again)
 
 
 # --- PDF pages with no text, on a server whose embedder reads only text -----------------------
