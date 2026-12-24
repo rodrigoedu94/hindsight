@@ -21,6 +21,7 @@ from hindsight_api import MemoryEngine
 from hindsight_api.config import clear_config_cache
 from hindsight_api.engine.db.ops_oracle import OracleOps
 from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params
+from hindsight_api.engine.retain.orchestrator import _run_final_semantic_ann
 from hindsight_api.engine.retain.types import embedding_to_pgvector
 from hindsight_api.migrations import ensure_embedding_dimension, run_migrations, run_migrations_for_schemas
 
@@ -150,28 +151,33 @@ async def test_embedding_longer_than_a_text_bind_is_stored_and_read_back(schema_
     await backend.initialize(schema_url, min_size=1, max_size=1)
     try:
         async with backend.acquire() as conn:
-            (unit_id,) = await OracleOps().insert_facts_batch(
+            unit_ids = await OracleOps().insert_facts_batch(
                 conn,
                 bank_id="b",
-                fact_texts=["t"],
-                embeddings=[literal],
-                event_dates=[now],
-                occurred_starts=[None],
-                occurred_ends=[None],
-                mentioned_ats=[now],
-                contexts=["c"],
-                fact_types=["world"],
-                metadata_jsons=["{}"],
-                chunk_ids=[None],
-                document_ids=[None],
-                tags_list=["[]"],
-                observation_scopes_list=[None],
-                text_signals_list=[None],
-                attachment_ids_list=[None],
+                fact_texts=["t"] * 2,
+                embeddings=[literal] * 2,
+                event_dates=[now] * 2,
+                occurred_starts=[None] * 2,
+                occurred_ends=[None] * 2,
+                mentioned_ats=[now] * 2,
+                contexts=["c"] * 2,
+                fact_types=["world"] * 2,
+                metadata_jsons=["{}"] * 2,
+                chunk_ids=[None] * 2,
+                document_ids=[None] * 2,
+                tags_list=["[]"] * 2,
+                observation_scopes_list=[None] * 2,
+                text_signals_list=[None] * 2,
+                attachment_ids_list=[None] * 2,
             )
-        # Recall's dedup reads it back.
+        # Retain's last step links the alike facts, and recall's dedup compares them.
+        await _run_final_semantic_ann(backend, "b", unit_ids, threshold=0.9, log_buffer=[])
+        async with backend.acquire() as conn:
+            links = await conn.fetch("SELECT from_unit_id, to_unit_id FROM memory_links WHERE link_type = 'semantic'")
         engine = SimpleNamespace(_get_backend=AsyncMock(return_value=backend))
-        found = await MemoryEngine._candidate_embeddings(engine, "b", [unit_id])
+        found = await MemoryEngine._candidate_embeddings(engine, "b", unit_ids)
     finally:
         await backend.shutdown()
-    assert found is not None and found[unit_id].tolist() == vector.tolist()
+    assert found is not None and {k: v.tolist() for k, v in found.items()} == dict.fromkeys(unit_ids, vector.tolist())
+    first, second = unit_ids
+    assert {(first, second), (second, first)} <= {(str(r["from_unit_id"]), str(r["to_unit_id"])) for r in links}

@@ -10685,12 +10685,11 @@ class MemoryEngine(MemoryEngineInterface):
                 rows = await get_memories().unit_embeddings(
                     conn=conn, fq_table=fq_table, bank_id=bank_id, unit_ids=unit_ids
                 )
-            # pgvector text, "[0.1,0.2,...]"; Oracle returns an array. Parsed inside the try: a malformed
-            # row must not fail the recall.
+            # pgvector text, "[0.1,0.2,...]". Parsed inside the try: a malformed row must not fail the recall.
             vectors = {
-                row["id"]: np.array(value[1:-1].split(",") if isinstance(value, str) else value, dtype=np.float32)
+                row["id"]: np.array(row["embedding"][1:-1].split(","), dtype=np.float32)
                 for row in rows
-                if (value := row["embedding"]) is not None
+                if row["embedding"] is not None
             }
         except Exception:
             logger.warning("recall dedup: embeddings unavailable, asking every pair", exc_info=True)
