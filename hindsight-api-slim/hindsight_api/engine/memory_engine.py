@@ -19713,13 +19713,21 @@ class MemoryEngine(MemoryEngineInterface):
             return None
         slots = asyncio.Semaphore(_DELTA_GATE_MAX_CONCURRENT)
 
-        async def ask(texts: list[str]) -> list[bool]:
+        async def ask(texts: list[str]) -> list[bool] | Exception:
             async with slots:
-                if len(texts) == 1:
-                    return [await decision_model.could_change_page(source_query, current_content, texts[0])]
-                return await decision_model.could_change_page_batch(
-                    source_query, current_content, texts, get_config().mental_model_delta_gate_batch_drop_above
-                )
+                try:
+                    if len(texts) == 1:
+                        return [await decision_model.could_change_page(source_query, current_content, texts[0])]
+                    return await decision_model.could_change_page_batch(
+                        source_query, current_content, texts, get_config().mental_model_delta_gate_batch_drop_above
+                    )
+                except Exception as exc:
+                    return exc
+
+        async def ask_together(batches: list[list[str]]) -> list[list[bool] | Exception]:
+            async with asyncio.TaskGroup() as group:
+                requests = [group.create_task(ask(batch)) for batch in batches]
+            return [request.result() for request in requests]
 
         texts = [m.text for m in memories]
         batch_size = get_config().mental_model_delta_gate_batch_size
@@ -19732,15 +19740,15 @@ class MemoryEngine(MemoryEngineInterface):
         # and search. Otherwise a request that ran out of retries is a "yes", as a doubt is: its
         # memories go to the LLM, the other verdicts are kept.
         first, rest = batches[:_DELTA_GATE_MAX_CONCURRENT], batches[_DELTA_GATE_MAX_CONCURRENT:]
-        replies = await asyncio.gather(*map(ask, first), return_exceptions=True)
-        if replies and all(isinstance(reply, BaseException) for reply in replies):
+        replies = await ask_together(first)
+        if replies and all(isinstance(reply, Exception) for reply in replies):
             logger.warning(f"[MENTAL_MODELS] Delta gate failed ({replies[0]!r}); searching instead")
             return None
-        replies += await asyncio.gather(*map(ask, rest), return_exceptions=True)
+        replies += await ask_together(rest)
         verdicts: list[bool] = []
         failed = 0
         for batch, reply in zip(batches, replies):
-            if isinstance(reply, BaseException):
+            if isinstance(reply, Exception):
                 failed += len(batch)
                 reply = [True] * len(batch)
             verdicts.extend(reply)
