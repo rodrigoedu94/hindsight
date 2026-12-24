@@ -19680,8 +19680,8 @@ class MemoryEngine(MemoryEngineInterface):
 
         None when the gate does not apply (the bank opted out, no decision model, a store
         that cannot list, more memories than HINDSIGHT_API_MENTAL_MODEL_DELTA_GATE_MAX_MEMORIES)
-        or a question failed before any answered: the refresh then runs reflect as it always
-        has. A request failing after that keeps its memories.
+        or none of the first requests was answered: the refresh then runs reflect as it always
+        has. Otherwise a request that fails keeps its memories.
 
         Sibling pages are not offered, as reflect would: a sibling changes only when its
         own memories do, and the memories in this page's scope are already here.
@@ -19712,46 +19712,38 @@ class MemoryEngine(MemoryEngineInterface):
         if memories is None or len(memories) > max_memories:
             return None
         slots = asyncio.Semaphore(_DELTA_GATE_MAX_CONCURRENT)
-        answered = False
-        failed = 0
 
         async def ask(texts: list[str]) -> list[bool]:
-            nonlocal answered, failed
             async with slots:
-                try:
-                    if len(texts) == 1:
-                        answers = [await decision_model.could_change_page(source_query, current_content, texts[0])]
-                    else:
-                        answers = await decision_model.could_change_page_batch(
-                            source_query, current_content, texts, get_config().mental_model_delta_gate_batch_drop_above
-                        )
-                except Exception:
-                    # Nothing answered yet reads as the model being down: cancel the rest
-                    # and search. Once it has answered, a question that ran out of retries
-                    # is a "yes", as a doubt is: the memory goes to the LLM, the other
-                    # verdicts are kept.
-                    if not answered:
-                        raise
-                    failed += len(texts)
-                    return [True] * len(texts)
-            answered = True
-            return answers
+                if len(texts) == 1:
+                    return [await decision_model.could_change_page(source_query, current_content, texts[0])]
+                return await decision_model.could_change_page_batch(
+                    source_query, current_content, texts, get_config().mental_model_delta_gate_batch_drop_above
+                )
 
         texts = [m.text for m in memories]
         batch_size = get_config().mental_model_delta_gate_batch_size
-        try:
-            # ponytail: these calls are not added to the refresh's usage or llm_calls, like
-            # every other decision-model call; count them there if their cost needs watching.
-            async with asyncio.TaskGroup() as group:
-                requests = [
-                    group.create_task(ask(texts[start : start + batch_size]))
-                    for start in range(0, len(texts), batch_size)
-                ]
-            verdicts = [verdict for request in requests for verdict in request.result()]
-        except Exception as exc:
-            cause = exc.exceptions[0] if isinstance(exc, ExceptionGroup) else exc
-            logger.warning(f"[MENTAL_MODELS] Delta gate failed ({cause!r}); searching instead")
+        batches = [texts[start : start + batch_size] for start in range(0, len(texts), batch_size)]
+        # ponytail: these calls are not added to the refresh's usage or llm_calls, like
+        # every other decision-model call; count them there if their cost needs watching.
+        #
+        # The requests that start together all end before their failures are read, so which one
+        # ends first decides nothing. None answered reads as the model being down: ask no more
+        # and search. Otherwise a request that ran out of retries is a "yes", as a doubt is: its
+        # memories go to the LLM, the other verdicts are kept.
+        first, rest = batches[:_DELTA_GATE_MAX_CONCURRENT], batches[_DELTA_GATE_MAX_CONCURRENT:]
+        replies = await asyncio.gather(*map(ask, first), return_exceptions=True)
+        if replies and all(isinstance(reply, BaseException) for reply in replies):
+            logger.warning(f"[MENTAL_MODELS] Delta gate failed ({replies[0]!r}); searching instead")
             return None
+        replies += await asyncio.gather(*map(ask, rest), return_exceptions=True)
+        verdicts: list[bool] = []
+        failed = 0
+        for batch, reply in zip(batches, replies):
+            if isinstance(reply, BaseException):
+                failed += len(batch)
+                reply = [True] * len(batch)
+            verdicts.extend(reply)
         if failed:
             logger.warning(
                 f"[MENTAL_MODELS] Delta gate: {failed} of {len(memories)} questions failed; kept their memories"
