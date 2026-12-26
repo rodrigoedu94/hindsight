@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:09 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:16 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -10,7 +10,9 @@ from typer.testing import CliRunner
 from hindsight_api.admin import cli as admin_cli
 from hindsight_api.admin import rename_oracle
 from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankError, rename_bank_oracle
+from hindsight_api.engine.db import oracle as oracle_db
 from hindsight_api.schema_context import _current_schema, get_current_schema
+from tests.test_oracle_26ai_pool_and_fetch_tuning import _DrcpReattachedConnection
 from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
 
 
@@ -121,7 +123,47 @@ async def test_restore_refuses_unconfirmed_owner_before_ddl(identity):
     assert all(call.args[0].startswith("ALTER SESSION") for call in clean.execute.await_args_list)
 
 
-@pytest.mark.parametrize("target", ["db.invalid:1521/TEST", "/?dsn=TEST_ATP"])
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirm", [True, False])
+async def test_native_storage_verifies_the_server_schema_on_each_acquire(monkeypatch, confirm):
+    raw = _DrcpReattachedConnection("TENANT_B")
+    observed = []
+
+    async def execute(sql, *args):
+        if sql == 'ALTER SESSION SET CURRENT_SCHEMA = "OWNER"' and confirm:
+            raw.server_schema = "OWNER"
+        if sql.startswith("DELETE"):
+            observed.append(raw.server_schema)
+
+    cursor = SimpleNamespace(
+        execute=execute,
+        rowcount=1,
+        fetchone=AsyncMock(return_value=("OWNER" if confirm else "TENANT_B",)),
+        close=lambda: None,
+    )
+    raw.cursor = lambda: cursor
+    raw.rollback = AsyncMock()
+    backend = oracle_db.OracleBackend()
+    backend._default_schema = "OWNER"
+    backend._pool = SimpleNamespace(acquire=AsyncMock(return_value=raw), release=AsyncMock())
+    monkeypatch.setattr(backend, "initialize", AsyncMock())
+    monkeypatch.setattr(backend, "shutdown", AsyncMock())
+    monkeypatch.setattr(rename_oracle, "OracleBackend", lambda: backend)
+    monkeypatch.setattr(
+        rename_oracle, "sql_memories", lambda: SimpleNamespace(admin_bank_file_keys=AsyncMock(return_value=[]))
+    )
+    monkeypatch.setenv("HINDSIGHT_API_FILE_STORAGE_TYPE", "native")
+    monkeypatch.setattr("hindsight_api.engine.storage._load_file_storage_extension", lambda: None)
+    monkeypatch.setattr("hindsight_api.engine.schema._is_oracle", lambda: True)
+    spec = rename_oracle.OracleFileMoveSpec("oracle://owner@db.invalid/TEST", "OWNER", "OWNER", "old", "new")
+    for _ in range(2):
+        raw.server_schema = "TENANT_B"
+        await rename_oracle.move_bank_files_oracle(AsyncMock(), AsyncMock(), spec)
+    assert observed == (["OWNER", "OWNER"] if confirm else [])
+    assert raw.rollback.await_count == (0 if confirm else 2)
+
+
+@pytest.mark.parametrize("target", ["db.invalid:1521/TEST", "/?dsn=TEST_ATP", "db.invalid:1521/TEST?dsn="])
 @pytest.mark.parametrize("rename_case", [(["--dry-run"], (1, 0)), ([], (0, 1))])
 def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, rename_case, target):
     flags, transactions = rename_case
@@ -142,6 +184,7 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, renam
     monkeypatch.setattr(admin_cli, "run_rename_bank_oracle", _run_in_memory)
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", f"oracle://runtime:runtime-sample@{target}")
     monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", migration)
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "HINDSIGHT")
     args = ["rename-bank", "--from", UUID_BANK_A, "--to", UUID_BANK_B]
     result = CliRunner().invoke(admin_cli.app, args + flags)
 
@@ -201,6 +244,38 @@ def test_cli_rename_preserves_runtime_backend(monkeypatch, capsys, connection_ca
     assert "db.invalid" not in output
 
 
+@pytest.mark.parametrize(
+    "login_case",
+    [
+        ("app", "owner", [], False),
+        ("app", "owner", ["--schema", "public"], False),
+        ("app", "owner", ["--schema", "TENANT_A"], True),
+        ("app", "APP", [], True),
+        ("app", "%22App%22", [], False),
+        ("app", "%22APP%22", [], True),
+        ("stra%C3%9Fe", "STRASSE", [], False),
+        ("app", "app", [], True),
+        ("app", "", [], False),
+    ],
+)
+def test_oracle_rename_requires_a_target_when_switching_users(monkeypatch, capsys, login_case):
+    runtime, owner, flags, accepted = login_case
+    migration = f"oracle://{owner}@db.invalid/TEST"
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", f"oracle://{runtime}@db.invalid/TEST")
+    monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", migration)
+    monkeypatch.delenv("HINDSIGHT_API_DATABASE_SCHEMA", raising=False)
+    dispatch = AsyncMock(return_value={})
+    monkeypatch.setattr(admin_cli, "_run_rename_bank", dispatch)
+    result = CliRunner().invoke(admin_cli.app, ["rename-bank", "--from", "old", "--to", "new", *flags])
+    if accepted:
+        assert result.exit_code == 0, result.output
+        assert dispatch.await_args.args[:2] == (migration, flags[-1] if flags else "public")
+    else:
+        captured = capsys.readouterr()
+        assert result.exit_code == 1 and "--schema" in (result.output + captured.err + captured.out)
+        dispatch.assert_not_awaited()
+
+
 def test_oracle_rename_connection_error_keeps_credentials_out_of_the_cli_traceback(monkeypatch, capsys):
     async def fail_connect(**kwargs):
         raise RuntimeError("Database is offline")
@@ -208,6 +283,7 @@ def test_oracle_rename_connection_error_keeps_credentials_out_of_the_cli_traceba
     secret = "fixture-" + "owner-547"
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", "oracle://app@db.invalid/TEST")
     monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", f"oracle://owner:{secret}@db.invalid/TEST")
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "OWNER")
     monkeypatch.setattr(admin_cli, "load_dotenv_for_entrypoint", lambda: None)
     monkeypatch.setattr(admin_cli, "configure_stdio", lambda: None)
     monkeypatch.setattr(admin_cli, "bank_indexes_are_store_owned", lambda _bid: False)

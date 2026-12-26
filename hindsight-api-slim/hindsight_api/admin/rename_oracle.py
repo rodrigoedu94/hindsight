@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 21:10 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:17 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -25,15 +25,14 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import parse_qs, urlsplit
 
 import typer
 
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
-from ..db_url import is_oracle_url
 from ..engine.db._oracle_helpers import is_conn_cancelled
 from ..engine.db.oracle import (
     OracleBackend,
@@ -46,6 +45,7 @@ from ..engine.db.oracle import (
 from ..engine.memories import sql_memories
 from ..engine.storage import bank_storage_prefix, create_file_storage
 from ..schema_context import _current_schema
+from .rename import RenameBankError
 
 _DDL_LOCK_TIMEOUT_SECONDS = 5
 _ORACLE_LOCK_TIMEOUT_CODES = ("ORA-00054", "ORA-30006")
@@ -56,42 +56,6 @@ _SUPPORTED_FK_STATES: dict[str, tuple[str, ...]] = {
     "validated": ("VALIDATED", "NOT VALIDATED"),
     "rely": ("RELY", ""),
 }
-
-
-class RenameBankError(Exception):
-    """A rename-bank precondition failed; nothing was changed."""
-
-
-def _oracle_destination(value: str) -> str:
-    """Match the driver's dsn precedence without its implicit localhost fallback."""
-    url = urlsplit(value)
-    if url.port == 0:  # The driver would silently use 1521.
-        raise ValueError
-    params = parse_qs(url.query, keep_blank_values=True)
-    return params.get("dsn", [url.hostname or ""])[0].strip()
-
-
-def _validate_oracle_url(value: str, variable: str) -> None:
-    if not value.lower().startswith(("oracle://", "oracle+oracledb://")):
-        raise RenameBankError(f"{variable} must point to Oracle.")
-    try:
-        destination = _oracle_destination(value)
-    except ValueError:
-        raise RenameBankError(f"Invalid {variable}.") from None
-    if not destination:
-        raise RenameBankError(f"{variable} requires an explicit Oracle host or dsn.")
-
-
-def rename_database_url(config: HindsightConfig) -> str:
-    """Use the Oracle schema owner for rename DDL, preserving the PostgreSQL connection."""
-    try:
-        if not config.migration_database_url or not is_oracle_url(config.database_url):
-            return config.database_url
-    except ValueError:
-        raise RenameBankError("Invalid HINDSIGHT_API_DATABASE_URL.") from None
-    _validate_oracle_url(config.database_url, "HINDSIGHT_API_DATABASE_URL")
-    _validate_oracle_url(config.migration_database_url, "HINDSIGHT_API_MIGRATION_DATABASE_URL")
-    return config.migration_database_url
 
 
 class OracleSessionTaintedError(RuntimeError):
@@ -754,6 +718,21 @@ async def rename_bank_oracle(conn: Any, ctx: OracleRenameContext) -> dict[str, i
         await _run_to_completion(_restore_schema(conn, ctx, plan))
 
 
+@dataclass(frozen=True, slots=True)
+class _RenameFilePool:
+    """Select the rename tenant for each file operation, including pooled sessions with a different logon schema."""
+
+    backend: OracleBackend
+    schema: str
+    _wraps_backend = True
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[OracleConnection]:
+        async with self.backend.acquire() as conn:
+            await _select_rename_schema(conn, self.schema)
+            yield conn
+
+
 async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveSpec) -> int:
     """Re-key stored files for a renamed bank on Oracle, committing each repoint before prefix deletion."""
     old_prefix = bank_storage_prefix(spec.old_id, spec.schema)
@@ -762,9 +741,10 @@ async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveS
     await backend.initialize(spec.db_url, min_size=1, max_size=2)
     token = _current_schema.set(spec.oracle_schema) if spec.oracle_schema is not None else None
     try:
+        pool = _RenameFilePool(backend, spec.oracle_schema) if spec.oracle_schema is not None else backend
         storage = create_file_storage(
             storage_type=HindsightConfig.from_env().file_storage_type,
-            pool_getter=lambda: backend,
+            pool_getter=lambda: pool,
             schema=spec.oracle_schema or spec.schema,
         )
         pg_store = sql_memories()
