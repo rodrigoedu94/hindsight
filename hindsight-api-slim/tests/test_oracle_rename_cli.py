@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:32 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:36 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -26,7 +26,7 @@ async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, 
     resolved = await rename_oracle._configure_oracle_session(conn, object(), schema)
     assert resolved.owner == expected
     assert resolved.label == target
-    conn.set_current_schema.assert_awaited_once_with(target)
+    conn.execute_ddl.assert_awaited_once_with(f'ALTER SESSION SET CURRENT_SCHEMA = "{target}"')
 
 
 @pytest.mark.asyncio
@@ -57,13 +57,51 @@ async def test_login_and_schema_are_literal_in_the_real_oracle_adapter(monkeypat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner", ["TENANT::text", "TEAM LIMIT 1"])
+async def test_qualified_ddl_keeps_literal_owners_during_prepare_and_restore(monkeypatch, owner):
+    statements = []
+
+    async def execute(sql, *args):
+        statements.append(sql)
+
+    cursor = SimpleNamespace(execute=execute, rowcount=0, close=lambda: None)
+    conn = oracle_db.OracleConnection(SimpleNamespace(cursor=lambda: cursor))
+    table = rename_oracle.OracleBankTable("MEMORY_UNITS", True, False, owner)
+    fk = rename_oracle.OracleForeignKey(
+        table_name="MEMORY_UNITS",
+        constraint_name="FK_BANK",
+        columns=("BANK_ID",),
+        r_owner="PARENT::text",
+        r_table_name="BANKS",
+        r_columns=("BANK_ID",),
+        delete_rule="NO ACTION",
+        status="ENABLED",
+        owner=owner,
+    )
+    plan = rename_oracle._SchemaRestorePlan(owner=owner)
+    await rename_oracle._enable_row_movement(conn, [table], plan.row_movement)
+    await rename_oracle._prepare_oracle_fks(conn, [fk], plan.fks)
+    monkeypatch.setattr(rename_oracle, "_current_bank_id_fks", AsyncMock(return_value={fk.key: object()}))
+    assert await rename_oracle._undo_schema_changes(conn, plan) == {}
+    assert statements == [
+        f'ALTER TABLE "{owner}"."MEMORY_UNITS" ENABLE ROW MOVEMENT',
+        fk.drop_constraint_sql(),
+        fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"),
+        fk.drop_constraint_sql(),
+        fk.add_constraint_sql("NOT DEFERRABLE"),
+        f'ALTER TABLE "{owner}"."MEMORY_UNITS" DISABLE ROW MOVEMENT',
+    ]
+    assert all('REFERENCES "PARENT::text"."BANKS"' in sql for sql in statements if "ADD CONSTRAINT" in sql)
+
+
+@pytest.mark.asyncio
 async def test_missing_session_user_prevents_rename(monkeypatch):
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
     conn.fetchrow.return_value = None
     with pytest.raises(RenameBankError, match="SESSION_USER"):
         await rename_oracle._configure_oracle_session(conn, object(), "public")
-    conn.set_current_schema.assert_not_awaited()
+    conn.execute_ddl.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -148,6 +186,7 @@ async def test_restore_refuses_unconfirmed_owner_before_ddl(identity):
         await rename_oracle._open_restore_session(sessions, plan, "OWNER")
     sessions.close.assert_awaited_once_with(clean)
     assert all(call.args[0].startswith("ALTER SESSION") for call in clean.execute.await_args_list)
+    assert all(call.args[0].startswith("ALTER SESSION") for call in clean.execute_ddl.await_args_list)
 
 
 @pytest.mark.asyncio

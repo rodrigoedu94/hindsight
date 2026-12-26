@@ -12,7 +12,7 @@ Requires: python-oracledb (thin mode — pure Python, no Oracle client needed).
 
 Supports multi-tenant schema isolation via ALTER SESSION SET CURRENT_SCHEMA.
 
-Updated 2026-12-26 21:32 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:36 UTC by Codex (LIN-547).
 """
 
 import array
@@ -996,11 +996,6 @@ def _flush_statement_cache(conn: Any) -> None:
         conn.stmtcachesize = cache_size
 
 
-async def _alter_session_schema(cursor: Any, schema: str) -> None:
-    safe_schema = schema.replace('"', '""')
-    await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
-
-
 async def _disable_parallel_dml(conn: Any, _requested_tag: str | None) -> None:
     """Run once per new pooled session.
 
@@ -1079,13 +1074,13 @@ class OracleConnection(DatabaseConnection):
         # the acquire()/transaction() block that made this wrapper closes.
         return True
 
-    async def set_current_schema(self, schema: str) -> None:
-        """Set the Oracle identifier literally, outside PostgreSQL query rewriting."""
+    async def execute_ddl(self, sql: str) -> None:
+        """Execute native Oracle DDL without translating quoted identifiers as PostgreSQL expressions."""
         async with self._call_scope():
             _flush_statement_cache(self._conn)
             cursor = self._conn.cursor()
             try:
-                await _alter_session_schema(cursor, schema)
+                await cursor.execute(sql)
             finally:
                 close_cursor_safely(self, cursor)
 
@@ -2096,7 +2091,8 @@ class OracleBackend(DatabaseBackend):
             _flush_statement_cache(conn)
         if cursor is None:
             cursor = conn.cursor()
-        await _alter_session_schema(cursor, target_schema)
+        safe_schema = target_schema.replace('"', '""')
+        await cursor.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
         try:
             conn._hindsight_current_schema = target_schema
         except Exception:

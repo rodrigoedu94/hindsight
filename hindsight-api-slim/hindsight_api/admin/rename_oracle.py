@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 21:32 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:36 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -437,8 +437,8 @@ async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], touched:
     for fk in rigid:
         touched.append(fk)
         try:
-            await conn.execute(fk.drop_constraint_sql())
-            await conn.execute(fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"))
+            await conn.execute_ddl(fk.drop_constraint_sql())
+            await conn.execute_ddl(fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"))
         except Exception as exc:
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
@@ -454,8 +454,8 @@ async def _converge_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> No
     if current == fk:
         return
     if current is not None:
-        await conn.execute(fk.drop_constraint_sql())
-    await conn.execute(fk.add_constraint_sql("NOT DEFERRABLE"))
+        await conn.execute_ddl(fk.drop_constraint_sql())
+    await conn.execute_ddl(fk.add_constraint_sql("NOT DEFERRABLE"))
 
 
 async def _retry_restore(step: Callable[[], Awaitable[Any]]) -> str | None:
@@ -476,7 +476,7 @@ def _undo_steps(conn: Any, plan: _SchemaRestorePlan) -> dict[str, Callable[[], A
         fk.label: functools.partial(_converge_fk, conn, fk, plan.owner) for fk in reversed(plan.fks)
     }
     for tbl in reversed(plan.row_movement):
-        steps[tbl.row_movement_label] = functools.partial(conn.execute, tbl.disable_row_movement_sql())
+        steps[tbl.row_movement_label] = functools.partial(conn.execute_ddl, tbl.disable_row_movement_sql())
     return steps
 
 
@@ -519,7 +519,7 @@ async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled
             continue
         enabled.append(tbl)  # before the DDL: DISABLE on a table that never enabled it is a no-op
         try:
-            await conn.execute(f"ALTER TABLE {tbl.table_ref()} ENABLE ROW MOVEMENT")
+            await conn.execute_ddl(f"ALTER TABLE {tbl.table_ref()} ENABLE ROW MOVEMENT")
         except Exception as exc:
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
@@ -557,7 +557,7 @@ async def _close_quietly(sessions: OracleAdminSessions, raw_conn: Any, what: str
 
 async def _select_rename_schema(conn: OracleConnection, schema: str) -> None:
     """Pin unqualified SQL to the requested tenant, even if a logon trigger selected another schema."""
-    await conn.set_current_schema(schema)
+    await conn.execute_ddl(f"ALTER SESSION SET CURRENT_SCHEMA = {_quote_oracle_ident(schema)}")
     row = await conn.fetchrow("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM DUAL")
     if not row or row["schema_name"] != schema:
         raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
