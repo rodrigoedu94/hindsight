@@ -1,5 +1,7 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
+Updated 2026-12-26 20:34 UTC by Codex (LIN-547).
+
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
 updates unless ``ROW MOVEMENT`` is enabled. This module discovers every ``BANK_ID``
@@ -26,10 +28,12 @@ import functools
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Protocol
+from urllib.parse import urlsplit
 
 import typer
 
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
+from ..db_url import is_oracle_url
 from ..engine.db._oracle_helpers import is_conn_cancelled
 from ..engine.db.oracle import (
     OracleBackend,
@@ -56,6 +60,20 @@ _SUPPORTED_FK_STATES: dict[str, tuple[str, ...]] = {
 
 class RenameBankError(Exception):
     """A rename-bank precondition failed; nothing was changed."""
+
+
+def rename_database_url(config: HindsightConfig) -> str:
+    """Use the Oracle schema owner for rename DDL, preserving the PostgreSQL connection."""
+    if not is_oracle_url(config.database_url) or not config.migration_database_url:
+        return config.database_url
+    try:
+        url = urlsplit(config.migration_database_url)
+        _ = url.port  # urlsplit defers malformed port errors until access.
+    except ValueError:
+        raise RenameBankError("Invalid HINDSIGHT_API_MIGRATION_DATABASE_URL.") from None
+    if url.scheme not in {"oracle", "oracle+oracledb"} or "://" not in config.migration_database_url:
+        raise RenameBankError("HINDSIGHT_API_MIGRATION_DATABASE_URL must point to Oracle.")
+    return config.migration_database_url
 
 
 class OracleSessionTaintedError(RuntimeError):

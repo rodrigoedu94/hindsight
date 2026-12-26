@@ -1,0 +1,68 @@
+"""Oracle rename-bank connection selection. Created 2026-12-26 20:34 UTC by Codex (LIN-547)."""
+
+import pytest
+from typer.testing import CliRunner
+
+from hindsight_api.admin import cli as admin_cli
+from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankError, rename_bank_oracle
+from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
+
+
+@pytest.mark.parametrize(("flags", "transactions"), [(["--dry-run"], (1, 0)), ([], (0, 1))])
+def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transactions):
+    harness = _make_rename_harness()
+    original_fks = {key: dict(value) for key, value in harness.fks.items()}
+    migration = "oracle+oracledb://owner:migration-sample@db.invalid:1521/TEST"
+    opened = []
+
+    async def _run_in_memory(request: OracleRenameRequest) -> dict[str, int]:
+        opened.append(request.db_url)
+        if request.db_url != migration:
+            raise RenameBankError("The runtime user cannot alter tables")
+        return await rename_bank_oracle(
+            harness, _ctx(harness, request.old_bank_id, request.new_bank_id, dry_run=request.dry_run)
+        )
+
+    monkeypatch.setattr(admin_cli, "bank_indexes_are_store_owned", lambda _bid: False)
+    monkeypatch.setattr(admin_cli, "run_rename_bank_oracle", _run_in_memory)
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", "oracle://runtime:runtime-sample@db.invalid:1521/TEST")
+    monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", migration)
+    args = ["rename-bank", "--from", UUID_BANK_A, "--to", UUID_BANK_B]
+    result = CliRunner().invoke(admin_cli.app, args + flags)
+
+    assert result.exit_code == 0, result.output
+    assert opened == [migration]
+    assert "migration-sample" not in result.output and "runtime-sample" not in result.output
+    assert (harness.rollbacks, harness.commits) == transactions
+    assert any("ENABLE ROW MOVEMENT" in sql for sql in harness.executed)
+    assert any("DROP CONSTRAINT" in sql for sql in harness.executed)
+    assert any("DEFERRABLE INITIALLY IMMEDIATE" in sql for sql in harness.executed)
+    assert harness.fks == original_fks
+    assert harness.tables["MEMORY_UNITS"]["row_movement"] is False
+
+
+@pytest.mark.parametrize(
+    ("runtime", "migration", "status"),
+    [
+        ("oracle://app@db.invalid/TEST", "", 0),
+        ("oracle://app@db.invalid/TEST", "postgresql://owner@db.invalid/test", 1),
+        ("oracle://app@db.invalid/TEST", "oracle-typo://owner@db.invalid/TEST", 1),
+        ("oracle://app@db.invalid/TEST", "oracle://owner@db.invalid:invalid/TEST", 1),
+        ("postgresql://app@db.invalid/test", "postgresql://owner@db.invalid/test", 0),
+        ("postgresql://app@db.invalid/test", "oracle://owner@db.invalid/TEST", 0),
+    ],
+)
+def test_cli_rename_preserves_runtime_backend(monkeypatch, runtime, migration, status):
+    dispatched = []
+
+    async def _record(db_url, *_args, **_kwargs):
+        dispatched.append(db_url)
+        return {}
+
+    monkeypatch.setattr(admin_cli, "_run_rename_bank", _record)
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", runtime)
+    monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", migration)
+    result = CliRunner().invoke(admin_cli.app, ["rename-bank", "--from", "old", "--to", "new", "--dry-run"])
+    assert result.exit_code == status, result.output
+    assert dispatched == ([] if status else [runtime])
+    assert "db.invalid" not in result.output
