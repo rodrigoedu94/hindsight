@@ -453,7 +453,7 @@ class TestOracleVectorOps:
 
                 keys = [str(unit_id) for unit_id in unit_ids]
                 stored = await unit_embeddings(conn=conn, fq_table=lambda name: name, bank_id=bank_id, unit_ids=keys)
-                by_id = {item["id"]: item["embedding"] for item in stored}
+                by_id = {item.unit_id: item.embedding for item in stored}
                 assert set(by_id) == set(keys)
                 assert by_id[keys[0]] == to_vector32(query_vec)
 

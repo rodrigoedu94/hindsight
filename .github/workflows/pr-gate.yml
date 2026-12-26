@@ -224,7 +224,7 @@ jobs:
         env:
           ORACLE_TEST_DSN: ""
         run: |
-          uv run --extra oracle pytest tests/test_db_abstraction.py tests/test_oracle_*.py -m "not oracle" -q
+          uv run --extra oracle pytest tests/test_db_abstraction.py tests/test_oracle_*.py tests/test_stored_embedding_vector.py -m "not oracle" -q
 
       - name: Require the ATP verdict
         env:

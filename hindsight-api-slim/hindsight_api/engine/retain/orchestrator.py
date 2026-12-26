@@ -631,7 +631,6 @@ from .types import (
     CausalRelation,
     ChunkMetadata,
     ConcurrentAppendConflict,
-    EmbeddingLike,
     EntityResolutionResult,
     ExtractedFact,
     Phase1Result,
@@ -2492,19 +2491,18 @@ async def _run_final_semantic_ann(
         log_buffer.append("[streaming] Final ANN: no units found in DB (unexpected)")
         return
 
-    unit_map: dict[str, tuple[EmbeddingLike, str]] = {
-        row["id"]: (row["embedding"], row["fact_type"]) for row in rows if row["embedding"] is not None
-    }
+    unit_map = {row.unit_id: row for row in rows}
 
     # Filter to units that have embeddings
     ann_unit_ids = []
     ann_embeddings = []
     ann_fact_types = []
     for uid in unit_ids:
-        if uid in unit_map:
+        unit = unit_map.get(uid)
+        if unit is not None and unit.embedding is not None:
             ann_unit_ids.append(uid)
-            ann_embeddings.append(unit_map[uid][0])
-            ann_fact_types.append(unit_map[uid][1])
+            ann_embeddings.append(unit.embedding)
+            ann_fact_types.append(unit.fact_type)
 
     log_buffer.append(
         f"[streaming] Final ANN: loaded {len(ann_unit_ids)} units with embeddings in {time.perf_counter() - load_start:.3f}s"

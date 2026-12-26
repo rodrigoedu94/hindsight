@@ -19,8 +19,7 @@ from datetime import datetime
 from typing import Any
 
 from ...db_utils import text_param
-from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult
-from ..ora import is_oracle_conn
+from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult, StoredUnitEmbedding
 from . import writes
 
 
@@ -552,7 +551,9 @@ async def upsert_chunks(
     )
 
 
-async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str, unit_ids: list[str]) -> list:
+async def unit_embeddings(
+    *, conn, fq_table: Callable[[str], str], bank_id: str, unit_ids: list[str]
+) -> list[StoredUnitEmbedding]:
     """Return text IDs and the stored vectors for recall dedup and final semantic links."""
     rows = await conn.fetch(
         f"""
@@ -564,7 +565,8 @@ async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str,
         text_param(conn, bank_id),
         unit_ids,
     )
-    if is_oracle_conn(conn):
-        # Oracle drops the ::text casts. Only the UUID needs conversion for lookup by the caller's string key.
-        return [{**row, "id": str(row["id"])} for row in rows]
-    return rows
+    # Oracle drops the ::text casts. Normalize the UUID but preserve the native vector.
+    return [
+        StoredUnitEmbedding(unit_id=str(row["id"]), embedding=row["embedding"], fact_type=row["fact_type"])
+        for row in rows
+    ]

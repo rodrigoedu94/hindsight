@@ -8,6 +8,7 @@ pre-filter was silently off on Oracle.
 import array
 import asyncio
 import uuid
+from dataclasses import dataclass
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -42,7 +43,13 @@ def test_stored_embedding_vector_reads_every_backend_shape(stored):
     np.testing.assert_allclose(vector, EXPECTED)
 
 
-def _oracle_rows(monkeypatch, *vectors):
+@dataclass
+class OracleRows:
+    backend: MagicMock
+    unit_ids: list[str]
+
+
+def _oracle_rows(monkeypatch, *vectors) -> OracleRows:
     # The row conversion runs in the adapter. Only its optional driver is a test double.
     monkeypatch.setattr(oracle, "_import_oracledb", MagicMock())
     ids = [uuid.uuid4() for _ in vectors]
@@ -60,22 +67,35 @@ def _oracle_rows(monkeypatch, *vectors):
     cursor.execute = AsyncMock(side_effect=execute)
     backend = MagicMock(_wraps_backend=True)
     backend.acquire.return_value.__aenter__.return_value = OracleConnection(driver)
-    return backend, [str(key) for key in ids]
+    return OracleRows(backend=backend, unit_ids=[str(key) for key in ids])
 
 
 @pytest.fixture
-def oracle_vectors(monkeypatch):
+def oracle_vectors(monkeypatch) -> OracleRows:
     return _oracle_rows(monkeypatch, array.array("f", EXPECTED), None)
+
+
+@pytest.mark.asyncio
+async def test_oracle_embedding_rows_keep_text_keys_native_vectors_and_nulls(oracle_vectors: OracleRows):
+    async with oracle_vectors.backend.acquire() as conn:
+        rows = await get_memories().unit_embeddings(
+            conn=conn, fq_table=str, bank_id="bank-1", unit_ids=oracle_vectors.unit_ids
+        )
+    assert [row.unit_id for row in rows] == oracle_vectors.unit_ids
+    assert rows[0].fact_type == "world"
+    assert isinstance(rows[0].embedding, array.array)
+    np.testing.assert_allclose(rows[0].embedding, EXPECTED)
+    assert rows[1].embedding is None
 
 
 @pytest.mark.asyncio
 async def test_recall_finds_only_the_alike_pair_in_reranked_oracle_rows(monkeypatch):
     near = array.array("f", [1, 0])
-    backend, ids = _oracle_rows(monkeypatch, near, array.array("f", [0, 1]), near, None)
+    rows = _oracle_rows(monkeypatch, near, array.array("f", [0, 1]), near, None)
     engine = MagicMock()
-    engine._get_backend = AsyncMock(return_value=backend)
-    vectors = asyncio.create_task(memory_engine.MemoryEngine._candidate_embeddings(engine, "bank-1", ids))
-    options = DecisionRerankOptions(ids=ids, embeddings=vectors)
+    engine._get_backend = AsyncMock(return_value=rows.backend)
+    vectors = asyncio.create_task(memory_engine.MemoryEngine._candidate_embeddings(engine, "bank-1", rows.unit_ids))
+    options = DecisionRerankOptions(ids=rows.unit_ids, embeddings=vectors)
 
     pairs = await DecisionModelReranker._alike(options, [1, 2, 3, 0], [1.0, 0.9, 0.8, 0.7])
 
@@ -83,10 +103,10 @@ async def test_recall_finds_only_the_alike_pair_in_reranked_oracle_rows(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_candidate_embeddings_returns_vectors_for_oracle_rows(oracle_vectors):
-    backend, unit_ids = oracle_vectors
+async def test_candidate_embeddings_returns_vectors_for_oracle_rows(oracle_vectors: OracleRows):
+    unit_ids = oracle_vectors.unit_ids
     engine = MagicMock()
-    engine._get_backend = AsyncMock(return_value=backend)
+    engine._get_backend = AsyncMock(return_value=oracle_vectors.backend)
 
     vectors = await memory_engine.MemoryEngine._candidate_embeddings(engine, "bank-1", unit_ids)
 
@@ -96,8 +116,9 @@ async def test_candidate_embeddings_returns_vectors_for_oracle_rows(oracle_vecto
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("resume", [False, True], ids=["streaming", "facts-committed"])
-async def test_final_semantic_search_receives_the_stored_oracle_vector(monkeypatch, oracle_vectors, resume):
-    backend, unit_ids = oracle_vectors
+async def test_final_semantic_search_receives_the_stored_oracle_vector(monkeypatch, oracle_vectors: OracleRows, resume):
+    backend = oracle_vectors.backend
+    unit_ids = oracle_vectors.unit_ids
     seeds = unit_ids
     if resume:
         async with backend.acquire() as conn:
@@ -117,8 +138,8 @@ async def test_final_semantic_search_receives_the_stored_oracle_vector(monkeypat
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("count", [0, 1, 20, 21])
-async def test_final_semantic_pass_keeps_the_best_other_units(monkeypatch, oracle_vectors, count):
-    backend, (seed, _) = oracle_vectors
+async def test_final_semantic_pass_keeps_the_best_other_units(monkeypatch, oracle_vectors: OracleRows, count):
+    seed = oracle_vectors.unit_ids[0]
     neighbors = [(seed, str(uuid.uuid4()), "semantic", 0.81 + i / 200, None) for i in range(count)]
     # The probe may omit its own seed, or include it at any position.
     hits = neighbors if count == 21 else [*neighbors, (seed, seed, "semantic", 1.0, None)]
@@ -128,7 +149,7 @@ async def test_final_semantic_pass_keeps_the_best_other_units(monkeypatch, oracl
     monkeypatch.setattr(get_memories(), "insert_links", insert)
 
     logs = []
-    await _run_final_semantic_ann(backend, "bank-1", [seed], threshold=0.8, log_buffer=logs)
+    await _run_final_semantic_ann(oracle_vectors.backend, "bank-1", [seed], threshold=0.8, log_buffer=logs)
 
     expected = neighbors[-20:]
     if expected:
