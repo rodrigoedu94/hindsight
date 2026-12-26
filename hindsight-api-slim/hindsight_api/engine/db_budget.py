@@ -9,12 +9,20 @@ exhausting the connection pool.
 import asyncio
 import logging
 import threading
+import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 logger = logging.getLogger(__name__)
+
+
+def _record_budget_wait(wait_seconds: float) -> None:
+    with suppress(Exception):
+        from ..metrics import get_metrics_collector
+
+        get_metrics_collector().record_db_budget_wait(wait_seconds)
 
 
 @dataclass
@@ -139,7 +147,10 @@ class BudgetedOperation:
             Database connection
         """
         budget = self.budget
+        started = time.monotonic() if budget.semaphore.locked() else None
         async with budget.semaphore:
+            if started is not None:
+                _record_budget_wait(time.monotonic() - started)
             budget.active_count += 1
             try:
                 from .db.base import DatabaseBackend
@@ -239,33 +250,13 @@ class BudgetedPool:
         self._pool = pool
         self._operation = operation
 
-    @asynccontextmanager
-    async def acquire(self) -> AsyncIterator[Any]:
+    def acquire(self) -> AbstractAsyncContextManager[Any]:
         """
         Acquire a connection within the budget as an async context manager.
 
         The connection is automatically released when the context exits.
         """
-        budget = self._operation.budget
-        await budget.semaphore.acquire()
-        budget.active_count += 1
-        try:
-            from .db.base import DatabaseBackend
-
-            if isinstance(self._pool, DatabaseBackend):
-                async with self._pool.acquire() as conn:
-                    yield conn
-            else:
-                conn = await self._pool.acquire()
-                try:
-                    yield conn
-                finally:
-                    await self._pool.release(conn)
-        except Exception:
-            raise
-        finally:
-            budget.active_count -= 1
-            budget.semaphore.release()
+        return self._operation.acquire(self._pool)
 
     async def release(self, conn: Any) -> None:
         """Release a connection back to the pool (legacy path only)."""

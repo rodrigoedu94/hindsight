@@ -20,7 +20,7 @@ import random
 _resource_mod = importlib.import_module("resource") if importlib.util.find_spec("resource") else None
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from enum import StrEnum
 from typing import TYPE_CHECKING, Callable, NamedTuple
@@ -36,6 +36,9 @@ from hindsight_api.schema_context import _current_schema, get_current_schema
 
 if TYPE_CHECKING:
     import asyncpg
+    import oracledb
+
+    _DatabasePool = asyncpg.Pool | oracledb.AsyncConnectionPool
 
 
 def _get_tenant() -> str:
@@ -204,6 +207,24 @@ LOOP_LAG_BUCKETS = (0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2
 # Phase buckets in SECONDS, sized for phases that take milliseconds (recall and knowledge search).
 PHASE_BUCKETS = (0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 10.0)
 
+# Keep the original OpenTelemetry buckets for dashboards that select a specific upper bound.
+DB_ACQUIRE_BUCKETS = (
+    0.0,
+    *PHASE_BUCKETS,
+    25.0,
+    50.0,
+    75.0,
+    100.0,
+    250.0,
+    500.0,
+    750.0,
+    1000.0,
+    2500.0,
+    5000.0,
+    7500.0,
+    10000.0,
+)
+
 
 def initialize_metrics(service_name: str = "hindsight-api", service_version: str = "1.0.0"):
     """
@@ -350,6 +371,10 @@ class MetricsCollectorBase:
         """Record how long a caller waited to acquire a pooled DB connection."""
         raise NotImplementedError
 
+    def record_db_budget_wait(self, wait_seconds: float):
+        """Record a contended wait for a slot in the operation's connection budget."""
+        raise NotImplementedError
+
     def record_retain_phase(self, phase: str, seconds: float, calls: int = 1, store: str = ""):
         """Record one phase of a retain."""
         raise NotImplementedError
@@ -396,7 +421,7 @@ class MetricsCollectorBase:
         """
         raise NotImplementedError
 
-    def set_db_pool(self, pool: "asyncpg.Pool"):
+    def set_db_pool(self, pool: "_DatabasePool"):
         """Set the database pool for metrics collection."""
         pass
 
@@ -456,6 +481,9 @@ class NoOpMetricsCollector(MetricsCollectorBase):
 
     def record_db_acquire_wait(self, wait_seconds: float):
         """No-op DB acquire-wait recording."""
+        pass
+
+    def record_db_budget_wait(self, wait_seconds: float):
         pass
 
     def record_retain_phase(self, phase: str, seconds: float, calls: int = 1, store: str = ""):
@@ -585,11 +613,7 @@ class MetricsCollector(MetricsCollectorBase):
         # Runtime-stall observability: how long callers wait for a pooled DB
         # connection (pool-exhaustion signal) and detected event-loop stalls
         # (blocked-loop signal). See loop_watchdog.py and db/pool_instrumentation.py.
-        self.db_acquire_wait = self.meter.create_histogram(
-            name="hindsight.db.pool.acquire_wait",
-            description="Time spent waiting to acquire a pooled database connection",
-            unit="s",
-        )
+        self._setup_db_wait_metrics()
         # Where a retain's wall time goes, per phase. Retain crosses four subsystems -- chunking,
         # the embedder, the memories store and Postgres -- and until this existed a slow retain in
         # production could only be attributed by reasoning about which of them was likely, which
@@ -698,7 +722,7 @@ class MetricsCollector(MetricsCollectorBase):
         self._setup_process_metrics()
 
         # DB pool metrics holder (set via set_db_pool)
-        self._db_pool: "asyncpg.Pool | None" = None
+        self._db_pool: "_DatabasePool | None" = None
 
         # Backlog / queue-depth gauge caches, refreshed by a background task
         # (see _setup_backlog_metrics) so the scrape path stays synchronous.
@@ -944,6 +968,9 @@ class MetricsCollector(MetricsCollectorBase):
         """Record how long a caller waited to acquire a pooled DB connection."""
         self.db_acquire_wait.record(wait_seconds)
 
+    def record_db_budget_wait(self, wait_seconds: float):
+        self.db_budget_wait.record(wait_seconds)
+
     def record_retain_phase(self, phase: str, seconds: float, calls: int = 1, store: str = ""):
         """Record one phase of a retain. `store` labels which memories backend served it, so a
         store-owned bank's profile is separable from a Postgres one on the same deployment."""
@@ -1102,12 +1129,12 @@ class MetricsCollector(MetricsCollectorBase):
             unit="{threads}",
         )
 
-    def set_db_pool(self, pool: "asyncpg.Pool"):
+    def set_db_pool(self, pool: "_DatabasePool"):
         """
         Set the database pool for metrics collection.
 
         Args:
-            pool: asyncpg connection pool instance
+            pool: asyncpg or python-oracledb connection pool
         """
         self._db_pool = pool
         self._setup_db_pool_metrics()
@@ -1116,40 +1143,33 @@ class MetricsCollector(MetricsCollectorBase):
         if get_config().metrics_backlog_enabled:
             self._setup_backlog_metrics()
 
+    def _setup_db_wait_metrics(self):
+        self.db_acquire_wait = self.meter.create_histogram(
+            name="hindsight.db.pool.acquire_wait",
+            description="Time spent waiting to acquire a pooled database connection",
+            unit="s",
+            explicit_bucket_boundaries_advisory=DB_ACQUIRE_BUCKETS,
+        )
+        self.db_budget_wait = self.meter.create_histogram(
+            name="hindsight.db.budget.wait",
+            description="Time blocked by the per-operation connection limit before entering the pool",
+            unit="s",
+            explicit_bucket_boundaries_advisory=PHASE_BUCKETS,
+        )
+
     def _setup_db_pool_metrics(self):
         """Set up observable gauges for database pool metrics."""
 
-        def get_pool_size(_options):
-            """Get current pool size."""
-            if self._db_pool is not None:
-                try:
-                    yield metrics.Observation(self._db_pool.get_size())
-                except Exception:
-                    pass
+        def observe(method, oracle_value):
+            def read(_options):
+                pool = self._db_pool
+                if pool is not None:
+                    with suppress(Exception):
+                        getter = getattr(pool, method, None)
+                        value = getter() if callable(getter) else oracle_value(pool)
+                        yield metrics.Observation(value)
 
-        def get_pool_free_size(_options):
-            """Get number of free connections in pool."""
-            if self._db_pool is not None:
-                try:
-                    yield metrics.Observation(self._db_pool.get_idle_size())
-                except Exception:
-                    pass
-
-        def get_pool_min_size(_options):
-            """Get pool minimum size."""
-            if self._db_pool is not None:
-                try:
-                    yield metrics.Observation(self._db_pool.get_min_size())
-                except Exception:
-                    pass
-
-        def get_pool_max_size(_options):
-            """Get pool maximum size."""
-            if self._db_pool is not None:
-                try:
-                    yield metrics.Observation(self._db_pool.get_max_size())
-                except Exception:
-                    pass
+            return read
 
         def get_pool_waiting(_options):
             """Number of callers currently blocked waiting to acquire a connection.
@@ -1168,28 +1188,28 @@ class MetricsCollector(MetricsCollectorBase):
         # Create observable gauges for pool metrics
         self.meter.create_observable_gauge(
             name="hindsight.db.pool.size",
-            callbacks=[get_pool_size],
+            callbacks=[observe("get_size", lambda pool: pool.opened)],
             description="Current number of connections in the pool",
             unit="{connections}",
         )
 
         self.meter.create_observable_gauge(
             name="hindsight.db.pool.idle",
-            callbacks=[get_pool_free_size],
+            callbacks=[observe("get_idle_size", lambda pool: max(0, pool.opened - pool.busy))],
             description="Number of idle connections in the pool",
             unit="{connections}",
         )
 
         self.meter.create_observable_gauge(
             name="hindsight.db.pool.min",
-            callbacks=[get_pool_min_size],
+            callbacks=[observe("get_min_size", lambda pool: pool.min)],
             description="Minimum pool size",
             unit="{connections}",
         )
 
         self.meter.create_observable_gauge(
             name="hindsight.db.pool.max",
-            callbacks=[get_pool_max_size],
+            callbacks=[observe("get_max_size", lambda pool: pool.max)],
             description="Maximum pool size",
             unit="{connections}",
         )
