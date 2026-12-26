@@ -1,6 +1,6 @@
 """Regression tests for the Oracle rename-bank schema restore: cancelled sessions, ROW MOVEMENT, clean sessions.
 
-Updated 2026-12-26 21:28 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:42 UTC by Codex (LIN-547).
 """
 
 from __future__ import annotations
@@ -68,7 +68,8 @@ class _HarnessRawCursor:
         return self._rows[0] if self._rows else None
 
     def close(self) -> None:
-        pass
+        if self._raw.disconnected:
+            raise ConnectionError("connection lost during cursor close")
 
 
 @dataclass
@@ -78,8 +79,11 @@ class _HarnessRawConn:
     harness: _StatefulOracleRenameHarness
     sql: list[str] = field(default_factory=list)
     version: str = "23.26.4.1.0"
+    disconnected: bool = False
 
     def cursor(self) -> _HarnessRawCursor:
+        if self.disconnected:
+            raise ConnectionError("cannot reuse disconnected session")
         return _HarnessRawCursor(self)
 
     async def commit(self) -> None:
@@ -112,7 +116,8 @@ class _FakeOracledb:
 
 
 @pytest.mark.asyncio
-async def test_cancel_after_fk_drop_invalidates_real_connection_and_restores_on_clean_session(monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_cancel_after_fk_drop_invalidates_real_connection_and_restores_on_clean_session(monkeypatch, disconnect):
     source = _make_rename_harness()
     source.fks[_FK_DOCS]["r_owner"] = "OTHER$1"
     fks_before = copy.deepcopy(source.fks)
@@ -121,7 +126,10 @@ async def test_cancel_after_fk_drop_invalidates_real_connection_and_restores_on_
     async def _hold_deferrable_add(upper: str) -> None:
         if re.search(_ADD_DOCS_DEFERRABLE, upper):
             entered.set()
-            await asyncio.Event().wait()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                fake_oracledb.opened[0].disconnected = disconnect
 
     source.before_execute = _hold_deferrable_add
     fake_oracledb = _FakeOracledb(source)

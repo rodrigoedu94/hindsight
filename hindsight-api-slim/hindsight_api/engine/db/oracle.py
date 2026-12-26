@@ -12,7 +12,7 @@ Requires: python-oracledb (thin mode — pure Python, no Oracle client needed).
 
 Supports multi-tenant schema isolation via ALTER SESSION SET CURRENT_SCHEMA.
 
-Updated 2026-12-26 21:36 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:42 UTC by Codex (LIN-547).
 """
 
 import array
@@ -1076,12 +1076,14 @@ class OracleConnection(DatabaseConnection):
 
     async def execute_ddl(self, sql: str) -> None:
         """Execute native Oracle DDL without translating quoted identifiers as PostgreSQL expressions."""
-        async with self._call_scope():
-            _flush_statement_cache(self._conn)
-            cursor = self._conn.cursor()
-            try:
+        cursor = None
+        try:
+            async with self._call_scope():
+                _flush_statement_cache(self._conn)
+                cursor = self._conn.cursor()
                 await cursor.execute(sql)
-            finally:
+        finally:
+            if cursor is not None:
                 close_cursor_safely(self, cursor)
 
     # -- helpers ----------------------------------------------------------
