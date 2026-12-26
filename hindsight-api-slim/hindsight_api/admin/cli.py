@@ -1,4 +1,4 @@
-"""Database administration utilities. Updated 2026-12-26 20:33 UTC by Codex (LIN-547).
+"""Database administration utilities. Updated 2026-12-26 20:47 UTC by Codex (LIN-547).
 
 Backup and restore use PostgreSQL-specific binary COPY and TRUNCATE CASCADE.
 The rename-bank command also supports Oracle.
@@ -54,7 +54,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-app = typer.Typer(name="hindsight-admin", help="Hindsight administrative commands")
+app = typer.Typer(name="hindsight-admin", help="Hindsight administrative commands", pretty_exceptions_show_locals=False)
 
 # Tables to backup/restore in foreign-key dependency order (parents first).
 # Restore COPYs in this order and TRUNCATEs in reverse, so every child must

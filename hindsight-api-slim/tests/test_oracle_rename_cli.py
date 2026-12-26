@@ -1,9 +1,13 @@
-"""Oracle rename-bank connection selection. Created 2026-12-26 20:34 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 20:46 UTC by Codex (LIN-547)."""
+
+import sys
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from hindsight_api.admin import cli as admin_cli
+from hindsight_api.admin import rename_oracle
 from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankError, rename_bank_oracle
 from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
 
@@ -48,6 +52,8 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transa
         ("oracle://app@db.invalid/TEST", "postgresql://owner@db.invalid/test", 1),
         ("oracle://app@db.invalid/TEST", "oracle-typo://owner@db.invalid/TEST", 1),
         ("oracle://app@db.invalid/TEST", "oracle://owner@db.invalid:invalid/TEST", 1),
+        ("oracle-typo://app@db.invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
+        ("oracle://app@db.invalid:invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
         ("postgresql://app@db.invalid/test", "postgresql://owner@db.invalid/test", 0),
         ("postgresql://app@db.invalid/test", "oracle://owner@db.invalid/TEST", 0),
     ],
@@ -66,3 +72,24 @@ def test_cli_rename_preserves_runtime_backend(monkeypatch, runtime, migration, s
     assert result.exit_code == status, result.output
     assert dispatched == ([] if status else [runtime])
     assert "db.invalid" not in result.output
+
+
+def test_oracle_rename_connection_error_keeps_credentials_out_of_the_cli_traceback(monkeypatch, capsys):
+    async def fail_connect(**kwargs):
+        raise RuntimeError("Database is offline")
+
+    secret = "fixture-" + "owner-547"
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", "oracle://app@db.invalid/TEST")
+    monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", f"oracle://owner:{secret}@db.invalid/TEST")
+    monkeypatch.setattr(admin_cli, "load_dotenv_for_entrypoint", lambda: None)
+    monkeypatch.setattr(admin_cli, "configure_stdio", lambda: None)
+    monkeypatch.setattr(admin_cli, "bank_indexes_are_store_owned", lambda _bid: False)
+    monkeypatch.setattr(rename_oracle, "_import_oracledb", lambda: SimpleNamespace(connect_async=fail_connect))
+    monkeypatch.setattr(sys, "argv", ["hindsight-admin", "rename-bank", "--from", "old", "--to", "new"])
+    monkeypatch.setattr(sys, "excepthook", sys.__excepthook__)
+    with pytest.raises(RuntimeError, match="Database is offline") as error:
+        admin_cli.main()
+    sys.excepthook(error.type, error.value, error.tb)
+    output = capsys.readouterr()
+    assert "Database is offline" in output.err
+    assert secret not in output.err + output.out
