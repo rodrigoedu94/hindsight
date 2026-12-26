@@ -1,6 +1,6 @@
 """Tests for Oracle 26ai compatibility of hindsight-admin rename-bank and pg/admin helpers.
 
-Updated 2026-12-26 21:09 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:28 UTC by Codex (LIN-547).
 """
 
 from __future__ import annotations
@@ -262,13 +262,15 @@ class _StatefulOracleRenameHarness:
             if r["bank_id"] == bank_id and r["status"] in ("pending", "processing")
         )
 
+    async def fetchrow(self, query: str) -> dict[str, str]:
+        schemas = {
+            "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') AS schema_name FROM DUAL": "HINDSIGHT",
+            "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM DUAL": self.current_schema,
+        }
+        return {"schema_name": schemas[query]}
+
     async def fetchval(self, query: str, *args: Any) -> Any:
         upper = " ".join(query.split()).upper()
-        if not args:
-            return {
-                "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL": "HINDSIGHT",
-                "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL": self.current_schema,
-            }[upper]
         key = args[0]
         assert isinstance(key, OracleLiteralStr)
         if "SELECT 1 FROM BANKS WHERE BANK_ID = $1" in upper:
@@ -595,6 +597,7 @@ async def test_run_rename_bank_oracle_disables_parallel_dml_and_skips_pg_vector_
 
     class _FakeRawCursor:
         rowcount = 0
+        description = [("SCHEMA_NAME",)]
 
         async def execute(self, sql: str, _params: Any = None) -> None:
             executed_raw.append(sql)

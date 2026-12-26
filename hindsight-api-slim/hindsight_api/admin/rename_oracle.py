@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 21:17 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:28 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -558,16 +558,16 @@ async def _close_quietly(sessions: OracleAdminSessions, raw_conn: Any, what: str
 async def _select_rename_schema(conn: OracleConnection, schema: str) -> None:
     """Pin unqualified SQL to the requested tenant, even if a logon trigger selected another schema."""
     await conn.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {_quote_oracle_ident(schema)}")
-    active_schema = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
-    if active_schema != schema:
+    row = await conn.fetchrow("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM DUAL")
+    if not row or row["schema_name"] != schema:
         raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
 
 
 async def _session_user(conn: OracleConnection) -> str:
-    session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
-    if not session_user:
+    row = await conn.fetchrow("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') AS schema_name FROM DUAL")
+    if not row or not row["schema_name"]:
         raise RenameBankError("Oracle did not confirm SESSION_USER for the rename.")
-    return session_user
+    return row["schema_name"]
 
 
 async def _open_restore_session(

@@ -1,4 +1,7 @@
-"""Regression tests for the Oracle rename-bank schema restore: cancelled sessions, ROW MOVEMENT, clean sessions."""
+"""Regression tests for the Oracle rename-bank schema restore: cancelled sessions, ROW MOVEMENT, clean sessions.
+
+Updated 2026-12-26 21:28 UTC by Codex (LIN-547).
+"""
 
 from __future__ import annotations
 
@@ -48,6 +51,7 @@ class _HarnessRawCursor:
         self._raw.sql.append(sql)
         upper = " ".join(sql.split()).upper()
         if "SYS_CONTEXT" in upper:
+            self.description = [("SCHEMA_NAME",)]
             self._rows = [("HINDSIGHT",)]
         elif upper.startswith("SELECT"):
             rows = await self._raw.harness.fetch(sql)

@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:24 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:28 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -22,7 +22,7 @@ async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, 
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
     target = expected or "OWNER"
-    conn.fetchval.side_effect = ["OWNER", target]
+    conn.fetchrow.side_effect = [{"schema_name": "OWNER"}, {"schema_name": target}]
     resolved = await rename_oracle._configure_oracle_session(conn, object(), schema)
     assert resolved.owner == expected
     assert resolved.label == target
@@ -30,10 +30,36 @@ async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("schema", ["public", "ABCDEF0123456789ABCDEF0123456789", "Tenant"])
+async def test_hex_owner_is_preserved_by_the_real_oracle_adapter(monkeypatch, schema):
+    login = "ABCDEF0123456789ABCDEF0123456789"
+    statements = []
+    current = "TENANT_B"
+
+    async def execute(sql, *args):
+        nonlocal current
+        statements.append(sql)
+        if sql.startswith("ALTER SESSION"):
+            current = sql.split('"')[1]
+
+    async def fetchone():
+        return (login if "SESSION_USER" in statements[-1] else current,)
+
+    cursor = SimpleNamespace(
+        execute=execute, rowcount=0, description=[("SCHEMA_NAME",)], fetchone=fetchone, close=lambda: None
+    )
+    raw = SimpleNamespace(cursor=lambda: cursor)
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    resolved = await rename_oracle._configure_oracle_session(oracle_db.OracleConnection(raw), raw, schema)
+    assert current == resolved.label == (login if schema == "public" else schema)
+    assert resolved.owner == ("Tenant" if schema == "Tenant" else None)
+
+
+@pytest.mark.asyncio
 async def test_missing_session_user_prevents_rename(monkeypatch):
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
-    conn.fetchval.return_value = None
+    conn.fetchrow.return_value = None
     with pytest.raises(RenameBankError, match="SESSION_USER"):
         await rename_oracle._configure_oracle_session(conn, object(), "public")
     conn.execute.assert_not_awaited()
@@ -43,7 +69,7 @@ async def test_missing_session_user_prevents_rename(monkeypatch):
 @pytest.mark.parametrize("schema", ["OWNER", "public", "Owner"])
 async def test_native_files_use_the_resolved_tenant_even_for_the_connected_owner(monkeypatch, schema):
     conn = AsyncMock()
-    conn.fetchval.side_effect = ["OWNER", "Owner" if schema == "Owner" else "OWNER"]
+    conn.fetchrow.side_effect = [{"schema_name": "OWNER"}, {"schema_name": "Owner" if schema == "Owner" else "OWNER"}]
     session = rename_oracle.OracleAdminSession(conn=conn, raw_conn=AsyncMock())
     monkeypatch.setattr(rename_oracle._OwnedOracleSessions, "open", AsyncMock(return_value=session))
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
@@ -79,7 +105,7 @@ async def test_native_files_use_the_resolved_tenant_even_for_the_connected_owner
 async def test_migration_session_refuses_an_unconfirmed_tenant(monkeypatch, schema, active):
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
-    conn.fetchval.side_effect = ["OWNER", active]
+    conn.fetchrow.side_effect = [{"schema_name": "OWNER"}, {"schema_name": active}]
     with pytest.raises(RenameBankError, match="CURRENT_SCHEMA"):
         await rename_oracle._configure_oracle_session(conn, object(), schema)
 
@@ -113,7 +139,7 @@ async def test_restore_after_rollback_failure_reselects_the_original_owner(monke
 @pytest.mark.parametrize("identity", [["TENANT_B"], ["OWNER", "TENANT_B"]])
 async def test_restore_refuses_unconfirmed_owner_before_ddl(identity):
     clean = AsyncMock()
-    clean.fetchval.side_effect = identity
+    clean.fetchrow.side_effect = [{"schema_name": value} for value in identity]
     sessions = AsyncMock()
     sessions.open.return_value = rename_oracle.OracleAdminSession(conn=clean, raw_conn=clean)
     plan = rename_oracle._SchemaRestorePlan(owner=None)
@@ -138,6 +164,7 @@ async def test_native_storage_verifies_the_server_schema_on_each_acquire(monkeyp
     cursor = SimpleNamespace(
         execute=execute,
         rowcount=1,
+        description=[("SCHEMA_NAME",)],
         fetchone=AsyncMock(return_value=("OWNER" if confirm else "TENANT_B",)),
         close=lambda: None,
     )
