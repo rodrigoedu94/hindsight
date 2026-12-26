@@ -54,8 +54,14 @@ async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
 
     conn.fetchrow.assert_not_awaited()
     conn.fetch.assert_not_awaited()
+    conn.execute.assert_not_awaited()
+    conn.executemany.assert_awaited_once()
     block, rows = conn.executemany.await_args.args
-    assert block.index("FOR UPDATE") < block.index("INSERT INTO")
+    lock = "WHERE id = $1 FOR UPDATE"
+    initial, conflict = " ".join(block.split()).split("WHEN DUP_VAL_ON_INDEX THEN")
+    assert initial.index(lock) < initial.index("WHEN NO_DATA_FOUND THEN") < initial.index("INSERT INTO")
+    assert "VALUES ($1, $2, $3, $4)" in initial
+    assert lock in conflict
     assert rows == [(_ID_A, "bank-1", "Alice", "regular"), (_ID_B, "bank-1", "Bob", "label")]
 
 

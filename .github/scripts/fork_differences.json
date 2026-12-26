@@ -1,30 +1,165 @@
 {
-  "The fork runs observation deduplication on Oracle; its test asserts the opposite (test_dedup_active_enabled_on_oracle).": [
-    "tests.test_consolidation_dedup::test_dedup_active_skipped_on_oracle"
-  ],
-  "The fork runs the maintenance loop on Oracle (test_oracle_loop_runs_only_mm_refresh_when_enabled).": [
-    "tests.test_maintenance_loop::test_start_is_noop_on_oracle"
-  ],
-  "The fork escapes special characters in Oracle Text queries instead of dropping the word (test_prepare_bm25_text_escapes_reserved_words_and_operators).": [
-    "tests.test_db_abstraction.TestOracleDialect::test_prepare_bm25_text_special_chars_filtered"
-  ],
-  "The recovery of orphaned batches also closes one with a cancelled child, as the normal flow already does. This applies to PostgreSQL too.": [
-    "tests.test_worker.TestBatchParentRecoveryCandidates::test_unfinished_children_do_not_open_parent_transactions[cancelled]"
-  ],
-  "Same test under the same name without parameters, because the fork's Oracle query has another shape.": [
-    "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
-    "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]",
-    "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
-    "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]"
-  ],
-  "Same test with more parameters, so the ids changed.": [
-    "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[False]",
-    "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[True]",
-    "tests.test_sessions::test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again"
-  ],
-  "Renamed to test_gate_limits_must_be_positive_integers, which covers this setting and the batch size.": [
-    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[-1]",
-    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[0]",
-    "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[lots]"
+  "missing": {
+    "The fork runs observation deduplication on Oracle; its test asserts the opposite (test_dedup_active_enabled_on_oracle).": [
+      "tests.test_consolidation_dedup::test_dedup_active_skipped_on_oracle"
+    ],
+    "The fork runs the maintenance loop on Oracle (test_oracle_loop_runs_only_mm_refresh_when_enabled).": [
+      "tests.test_maintenance_loop::test_start_is_noop_on_oracle"
+    ],
+    "The fork escapes special characters in Oracle Text queries instead of dropping the word (test_prepare_bm25_text_escapes_reserved_words_and_operators).": [
+      "tests.test_db_abstraction.TestOracleDialect::test_prepare_bm25_text_special_chars_filtered"
+    ],
+    "The recovery of orphaned batches also closes one with a cancelled child, as the normal flow already does. This applies to PostgreSQL too.": [
+      "tests.test_worker.TestBatchParentRecoveryCandidates::test_unfinished_children_do_not_open_parent_transactions[cancelled]"
+    ],
+    "Same test under the same name without parameters, because the fork's Oracle query has another shape.": [
+      "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
+      "tests.test_db_abstraction::test_entity_expansion_applies_updated_window_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]",
+      "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_oracle-OracleOps-FETCH FIRST 7 ROWS ONLY]",
+      "tests.test_db_abstraction::test_entity_expansion_filters_fact_type_before_per_entity_cap[hindsight_api.engine.db.ops_postgresql-PostgreSQLOps-LIMIT 7]"
+    ],
+    "Same test with more parameters, so the ids changed.": [
+      "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[False]",
+      "tests.test_mcp_routing::test_global_mcp_enabled_tools_with_no_built_in_registers_no_built_in[True]",
+      "tests.test_sessions::test_a_batch_resent_after_its_turns_were_saved_and_dropped_is_not_stored_again"
+    ],
+    "Renamed to test_gate_limits_must_be_positive_integers, which covers this setting and the batch size.": [
+      "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[-1]",
+      "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[0]",
+      "tests.test_mental_model_delta_gate::test_gate_cap_must_be_a_positive_integer[lots]"
+    ]
+  },
+  "moves": [
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_append_and_api",
+      "tests": [
+        "test_a_first_append_that_loses_a_deadlock_creating_its_bank_is_retried",
+        "test_a_message_carrying_a_nul_is_stored_without_it",
+        "test_a_session_cannot_be_named_search_since_that_path_is_the_search_route",
+        "test_a_turn_is_open_until_its_turn_end",
+        "test_a_turn_keeps_the_time_the_client_says_it_was_said",
+        "test_an_append_sent_again_stores_nothing_twice_and_leaves_the_watcher_state_alone",
+        "test_an_assistant_turn_keeps_the_model_call_that_wrote_it",
+        "test_delete_removes_the_session",
+        "test_every_session_endpoint_is_validated_and_a_tag_scoped_caller_is_refused",
+        "test_flags_come_from_the_bank_and_change_with_patch",
+        "test_mcp_session_tools_list_search_and_read_within_hatchery_limits[False]",
+        "test_mcp_session_tools_list_search_and_read_within_hatchery_limits[True]",
+        "test_openai_style_messages_are_stored_as_typed_turns_and_a_turn_end_counts_once",
+        "test_sessions_are_on_by_default",
+        "test_sessions_turned_off_routes_answer_404_and_mcp_tools_refuse",
+        "test_the_files_the_client_sends_are_kept_and_shown"
+      ]
+    },
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_metering_and_activity",
+      "tests": [
+        "test_a_bank_keeps_its_sessions_for_its_own_retention",
+        "test_a_check_is_its_own_operation_to_the_validator",
+        "test_a_check_start_read_back_without_a_timezone_is_utc",
+        "test_a_check_the_validator_refuses_is_skipped_not_failed",
+        "test_a_failing_append_hook_does_not_fail_the_append",
+        "test_a_negative_bank_retention_is_refused",
+        "test_a_new_session_with_the_same_request_still_hears_what_an_earlier_one_set_aside",
+        "test_a_store_that_keeps_turns_gets_each_banks_own_cutoff",
+        "test_a_trace_step_carries_tokens_only_for_an_llm_call_reflect_billed",
+        "test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session",
+        "test_bank_retention_applies_when_the_server_keeps_sessions_forever",
+        "test_retention_asks_a_store_that_keeps_turns_for_what_the_sql_would_delete",
+        "test_the_validator_is_told_a_session_search_ran",
+        "test_the_validator_is_told_what_appended_turns_weigh"
+      ]
+    },
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_notes_and_feedback",
+      "tests": [
+        "test_a_note_is_quoted_from_the_chunk_that_states_its_rule",
+        "test_a_note_is_sourced_from_the_memory_that_states_it_not_the_first_used",
+        "test_a_note_whose_chunks_state_nothing_names_its_document_without_a_quote",
+        "test_a_sent_note_carries_its_quoted_source",
+        "test_a_sentence_sharing_a_word_or_two_with_the_note_is_not_quoted",
+        "test_a_sentence_the_agent_already_sees_is_not_the_quote",
+        "test_a_thought_named_inside_a_sentence_is_not_a_verdict",
+        "test_a_wrong_verdict_mutes_the_note_and_a_later_credit_wins",
+        "test_the_agent_telling_the_user_about_notes_is_counted_once",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[- Hindsight thought #7 \\u2014 K is 1024; all clear: done.-all_clear-done.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> **Thanks to Hindsight thought #7**, I kept K at 1024.-used-I kept K at 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> 1. Hindsight thought #7 \\u2014 K is 1000; outdated: it is 1024.-outdated-it is 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> Hindsight thought #7 \\u2014 K is 1024; all clear: this change does not touch K.-all_clear-this change does not touch K.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 **Thanks to Hindsight thought #7**, I kept K at 1024.-used-I kept K at 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1000; outdated: the commit it cites sets 1024.-outdated-the commit it cites sets 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1000; wrong: the commit it cites sets 1024.-outdated-the commit it cites sets 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1024-all_clear-K is 1024]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1024; all clear: this change does not touch K.-all_clear-this change does not touch K.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1024; already had it: the fix uses 1024 since the first edit.-known-the fix uses 1024 since the first edit.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7 \\u2014 K is 1024; no change: I already used 1024.-all_clear-I already used 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thought #7: K is 1024. No change: the fix already uses it.-all_clear-the fix already uses it.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[> \\U0001f9e0 Hindsight thoughts #7, #9 \\u2014 two ports notes; no change: other task.-all_clear-other task.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[\\U0001f9e0 Hindsight thought #7 said K is 1000. Wrong: the commit it cites sets 1024.-outdated-the commit it cites sets 1024.]",
+        "test_the_line_an_agent_writes_about_a_note_gives_its_verdict[\\U0001f9e0 Hindsight thought #7 said K is 1024. No change: I already used it.-all_clear-I already used it.]",
+        "test_thought_lines_give_each_note_its_verdict_and_set_aside_what_was_all_clear",
+        "test_thoughts_that_changed_nothing_can_share_one_line",
+        "test_used_wins_when_a_message_names_a_note_twice"
+      ]
+    },
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_saving_and_retention",
+      "tests": [
+        "test_a_due_save_moves_the_waiting_sync_to_now",
+        "test_a_long_turn_is_saved_without_waiting_for_its_end",
+        "test_a_save_is_dated_by_its_first_turn_not_by_when_the_session_was_created",
+        "test_a_save_is_queued_only_every_n_turns",
+        "test_drop_saved_turns_deletes_them_once_saved",
+        "test_one_sync_checks_first_saves_even_when_the_check_breaks_and_parks_until_the_earliest_wait",
+        "test_retention_removes_old_moments_and_saved_turns_never_an_unsaved_one",
+        "test_retention_removes_old_turns_of_a_session_that_does_not_save",
+        "test_the_summary_counts_saved_and_waiting_turns_by_seq"
+      ]
+    },
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_search_and_index",
+      "tests": [
+        "test_a_long_multibyte_turn_is_stored_and_found",
+        "test_a_long_turn_is_indexed_by_its_first_and_last_4kb",
+        "test_a_rare_word_ranks_above_a_common_one",
+        "test_a_tool_output_kept_without_index_is_read_but_not_searched",
+        "test_native_search_ranks_the_newest_matches_only",
+        "test_session_search_treats_like_wildcards_as_text",
+        "test_session_search_uses_each_backends_bm25_over_the_text_column[native-AND t.search_vector @@ to_tsquery('simple', $2)-ts_rank_cd(t.search_vector, to_tsquery('simple', $2)) DESC]",
+        "test_session_search_uses_each_backends_bm25_over_the_text_column[pg_search-AND t.search_vector @@@ paradedb.boolean(-paradedb.score(t.search_vector) DESC]",
+        "test_session_search_uses_each_backends_bm25_over_the_text_column[pg_textsearch-AND t.text <@> to_bm25query($2, 'idx_session_turns_text_search') < 0-t.text <@> to_bm25query($2, 'idx_session_turns_text_search') ASC]",
+        "test_session_search_uses_each_backends_bm25_over_the_text_column[pgroonga-AND t.text &@~ -pgroonga_score(t.tableoid, t.ctid) DESC, t.session_id, t.seq]",
+        "test_session_search_uses_each_backends_bm25_over_the_text_column[vchord-to_bm25query('idx_session_turns_text_search', tokenize($2, 'llmlingua2'))-DESC]",
+        "test_the_indexed_text_is_cut_by_character_in_python",
+        "test_the_native_turn_index_is_bank_scoped_with_no_pending_list"
+      ]
+    },
+    {
+      "source": "tests.test_sessions",
+      "target": "tests.test_sessions_watcher_checks",
+      "tests": [
+        "test_a_check_that_runs_too_long_gives_up_and_the_session_goes_on",
+        "test_a_client_that_lost_its_ack_is_not_handed_old_notes_again",
+        "test_a_failed_check_is_counted_and_the_session_goes_on",
+        "test_a_moment_set_aside_before_any_check_is_kept_with_why",
+        "test_a_note_already_sent_word_for_word_is_a_repeat",
+        "test_a_note_keeps_every_step_that_made_it_and_each_check_leaves_a_short_record",
+        "test_a_note_resting_on_this_sessions_own_turns_is_not_sent[sources0-False]",
+        "test_a_note_resting_on_this_sessions_own_turns_is_not_sent[sources1-True]",
+        "test_a_note_resting_on_this_sessions_own_turns_is_not_sent[sources2-True]",
+        "test_a_second_rewording_of_a_thought_sent_minutes_ago_is_held_back",
+        "test_an_abstained_check_is_counted_silent",
+        "test_the_clients_thought_query_is_added_to_every_check_until_cleared",
+        "test_the_file_a_request_points_to_has_its_own_column_and_is_not_rewritten_with_the_state",
+        "test_thought_numbers_in_the_session_keep_counting_after_old_rows_are_gone",
+        "test_thoughts_work_without_a_document",
+        "test_without_live_no_check_runs"
+      ]
+    }
   ]
 }

@@ -1,74 +1,173 @@
-"""Fail when a test that passes on a reference does not pass on this branch.
+"""Compare PostgreSQL reports from the fork base, the official release and the branch.
 
     compare_junit.py <directory> <parts>
 
-Reads ``<directory>/postgresql-{base,official,branch}-<part>/junit.xml``. ``base`` is the fork's
-default branch; ``official`` is the upstream release the fork is built on, so a regression the
-fork already carries still counts. A file pytest could not collect is refused on every side: its
-tests are absent, so they would not count as lost.
-
-``fork_differences.json`` maps a reason to the official tests the fork fails or drops on purpose.
+Each part is postgresql-{base,official,branch}-<part>/junit.xml. The manifest
+records exact outcomes by reason and one-to-one moves between test modules.
 """
 
 import json
 import sys
 import xml.etree.ElementTree as ET
 from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
 DIFFERENCES = Path(__file__).with_name("fork_differences.json")
+Results = dict[str, str]
 
 
-def outcomes(directory, code, parts):
-    results = {}
+def unique_ids(tests: list[str]) -> set[str]:
+    if not isinstance(tests, list) or not tests:
+        raise SystemExit("Expected a nonempty list of test IDs")
+    ids = set(tests)
+    if len(ids) != len(tests):
+        raise SystemExit("Repeated exception or move")
+    return ids
+
+
+def outcome(case: ET.Element) -> str:
+    tags = {child.tag for child in case}
+    if tags & {"failure", "error"}:
+        return "failed"
+    return "skipped" if "skipped" in tags else "passed"
+
+
+def test_id(case: ET.Element, report: Path) -> str:
+    if case.find("./*[@message='collection failure']") is not None:
+        raise SystemExit(f"{report.name} did not collect {case.get('name')}")
+    return f"{case.attrib['classname']}::{case.attrib['name']}"
+
+
+def report_cases(report: Path) -> Iterator[ET.Element]:
+    cases = ET.parse(report / "junit.xml").findall(".//testcase")
+    if not cases:
+        raise SystemExit(f"{report.name} has no test cases")
+    yield from cases
+
+
+def outcomes(directory: Path, code: str, parts: int) -> Results:
+    results: Results = {}
     for part in range(1, parts + 1):
-        # A part without a report is an error, never an empty result.
-        for case in ET.parse(directory / f"postgresql-{code}-{part}" / "junit.xml").iter("testcase"):
-            if any(child.get("message") == "collection failure" for child in case):
-                raise SystemExit(f"postgresql-{code}-{part} did not collect {case.get('name')}")
-            tags = {child.tag for child in case}
-            outcome = "failed" if tags & {"failure", "error"} else "skipped" if "skipped" in tags else "passed"
-            results[f"{case.get('classname')}::{case.get('name')}"] = outcome
+        report = directory / f"postgresql-{code}-{part}"
+        for case in report_cases(report):
+            test = test_id(case, report)
+            result = outcome(case)
+            if results.setdefault(test, result) != result:
+                raise SystemExit(f"{report.name} has conflicting results for {test}")
     return results
 
 
-def outcome_on(branch, test, reference):
-    """The outcome of a test, also when the fork split its module (test_x into test_x_*).
-
-    A test the reference already has elsewhere is not the moved one.
-    """
-    if test in branch:
-        return branch[test]
-    module, name = test.split("::", 1)
-    added = branch.keys() - reference.keys()
-    moved = {branch[other] for other in added if other.startswith(f"{module}_") and other.endswith(f"::{name}")}
-    return "missing" if not moved else "passed" if moved == {"passed"} else "failed"
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise SystemExit("Duplicate field in fork differences")
+    return fields
 
 
-def lost(reference, branch):
-    outcomes = {test: outcome_on(branch, test, reference) for test, outcome in reference.items() if outcome == "passed"}
-    return {test: outcome for test, outcome in outcomes.items() if outcome != "passed"}
+@dataclass
+class Policy:
+    expected: Results = field(default_factory=dict)
+    moves: dict[str, str] = field(default_factory=dict)
+
+    def add_move(self, source: str, target: str, tests: list[str]) -> None:
+        if source == target:
+            raise SystemExit(f"Invalid move: {source} -> {target}")
+        for name in unique_ids(tests):
+            old, new = f"{source}::{name}", f"{target}::{name}"
+            if old in self.moves or new in self.moves.values():
+                raise SystemExit(f"Ambiguous move: {old} -> {new}")
+            self.moves[old] = new
+
+    def accept(self, status: str, reason: str, tests: list[str]) -> None:
+        if status not in {"missing", "failed", "skipped"}:
+            raise SystemExit(f"Unknown difference: {status}")
+        if not reason.strip():
+            raise SystemExit("A difference needs a reason")
+        ids = unique_ids(tests)
+        if self.expected.keys() & ids:
+            raise SystemExit(f"Repeated exception: {reason}")
+        self.expected.update(dict.fromkeys(ids, status))
+
+    def adjust_base(self, base: Results, branch: Results) -> Results:
+        # A test that was already on the base under both names is not a move there.
+        moved = {old: branch[new] for old, new in self.moves.items() if old in base and new not in base}
+        return branch | moved
 
 
-def official_problems(official, branch, accepted):
-    different = lost(official, branch)
-    unexplained = [f"{different[test]}, passes on official: {test}" for test in different.keys() - accepted]
-    stale = [f"no longer a difference, remove it from the list: {test}" for test in accepted - different.keys()]
-    return unexplained + stale
+def policy_from(path: Path) -> Policy:
+    config = json.loads(path.read_text(), object_pairs_hook=unique_fields)
+    moves = config.pop("moves")
+    policy = Policy()
+    for status, groups in config.items():
+        for reason, tests in groups.items():
+            policy.accept(status, reason, tests)
+    for move in moves:
+        policy.add_move(**move)
+    if policy.moves.keys() & policy.expected.keys():
+        raise SystemExit("Ambiguous move and exception for the same test")
+    return policy
 
 
-def base_problems(base, branch):
-    failed = {test for test, outcome in branch.items() if outcome == "failed"}
-    new = [f"failed, new: {test}" for test in failed - base.keys()]
-    return new + [f"{outcome}, passes on base: {test}" for test, outcome in lost(base, branch).items()]
+def regressed(before: str, after: str) -> bool:
+    if before == "skipped":
+        return after == "failed"
+    return before == "passed" and after != "passed"
 
 
-def main(directory, parts, differences=DIFFERENCES):
-    base, official, branch = (outcomes(Path(directory), code, int(parts)) for code in ("base", "official", "branch"))
-    for code, results in (("base", base), ("official", official), ("branch", branch)):
-        print(f"{code:8}", dict(Counter(results.values())))
-    accepted = {test for tests in json.loads(Path(differences).read_text()).values() for test in tests}
-    problems = base_problems(base, branch) + official_problems(official, branch, accepted)
+def regressions(reference: Results, branch: Results) -> Results:
+    problems = {}
+    for test, before in reference.items():
+        after = branch.get(test, "missing")
+        if regressed(before, after):
+            problems[test] = after
+    return problems
+
+
+def align_moves(official: Results, branch: Results, moves: dict[str, str]) -> Results:
+    aligned = branch.copy()
+    for old, new in moves.items():
+        source_valid = official.get(old) == "passed" and old not in branch
+        target_valid = new not in official and new in branch
+        if not (source_valid and target_valid):
+            raise SystemExit(f"Invalid or stale move: {old} -> {new}")
+        aligned[old] = branch[new]
+    return aligned
+
+
+def official_problems(official: Results, aligned: Results, policy: Policy) -> list[str]:
+    different = regressions(official, aligned)
+    problems = []
+    for test, expected in policy.expected.items():
+        if official.get(test) != "passed" or different.pop(test, None) != expected:
+            problems.append(f"stale or changed difference, expected {expected}: {test}")
+    return problems + describe(different, "official")
+
+
+def describe(changes: Results, reference: str) -> list[str]:
+    return [f"{result}, regression against {reference}: {test}" for test, result in changes.items()]
+
+
+def base_problems(base: Results, branch: Results) -> list[str]:
+    new = [f"failed, new: {test}" for test in branch.keys() - base.keys() if branch[test] == "failed"]
+    return new + describe(regressions(base, branch), "base")
+
+
+def read_side(directory: str, code: str, parts: str) -> Results:
+    results = outcomes(Path(directory), code, int(parts))
+    print(f"{code:8}", dict(Counter(results.values())))
+    return results
+
+
+def main(directory: str, parts: str, differences: Path = DIFFERENCES) -> int:
+    base = read_side(directory, "base", parts)
+    official = read_side(directory, "official", parts)
+    branch = read_side(directory, "branch", parts)
+    policy = policy_from(Path(differences))
+    aligned = align_moves(official, branch, policy.moves)
+    problems = base_problems(base, policy.adjust_base(base, branch))
+    problems.extend(official_problems(official, aligned, policy))
     print(*sorted(problems), sep="\n")
     return 1 if problems or not all("passed" in results.values() for results in (base, official)) else 0
 
