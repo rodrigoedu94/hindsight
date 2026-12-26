@@ -12,7 +12,7 @@ This module provides metrics for:
 """
 
 import asyncio
-import importlib
+import importlib.util
 import logging
 import os
 import random

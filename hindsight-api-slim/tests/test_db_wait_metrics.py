@@ -1,13 +1,43 @@
 import asyncio
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+from prometheus_client.parser import text_string_to_metric_families
 
 from hindsight_api import metrics
 from hindsight_api.engine.db_budget import ConnectionBudgetManager
+
+
+def test_cold_process_exports_both_wait_histograms():
+    # Skip site startup so a plugin cannot preload dependencies on our behalf.
+    probe = """
+from hindsight_api import metrics
+from prometheus_client import generate_latest
+
+metrics.initialize_metrics()
+collector = metrics.create_metrics_collector()
+collector.record_db_acquire_wait(0.2)
+collector.record_db_budget_wait(0.01)
+print(generate_latest().decode())
+"""
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path), "HINDSIGHT_API_METRICS_BACKLOG_ENABLED": "false"}
+    result = subprocess.run([sys.executable, "-S", "-c", probe], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    samples = {
+        (sample.name, sample.labels.get("le")): sample.value
+        for family in text_string_to_metric_families(result.stdout)
+        for sample in family.samples
+    }
+    assert samples["hindsight_db_pool_acquire_wait_seconds_bucket", "0.05"] == 0
+    assert samples["hindsight_db_budget_wait_seconds_bucket", "0.05"] == 1
+    assert samples["hindsight_db_pool_acquire_wait_seconds_sum", None] == pytest.approx(0.2)
+    assert samples["hindsight_db_budget_wait_seconds_sum", None] == pytest.approx(0.01)
 
 
 @pytest.fixture
