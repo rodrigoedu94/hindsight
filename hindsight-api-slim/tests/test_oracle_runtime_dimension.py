@@ -24,6 +24,7 @@ class _PoolExposed(Exception):
 @pytest.fixture(autouse=True)
 def _oracle_config(monkeypatch):
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
+    monkeypatch.setenv("HINDSIGHT_API_WORKER_ENABLED", "false")
     monkeypatch.delenv("HINDSIGHT_API_MCP_AUTH_TOKEN", raising=False)
     clear_config_cache()
     yield
@@ -173,12 +174,12 @@ async def test_runtime_checks_the_schemas_used_by_each_process(monkeypatch, mode
     [
         ("api", "static", True),
         ("embedded", "static", True),
-        ("worker", "static", False),
+        ("worker", "static", True),
         ("api", "disabled", False),
         ("api", "tenant", False),
     ],
 )
-async def test_only_legacy_mcp_needs_the_default_outside_listed_tenants(monkeypatch, mode, auth, needs_default):
+async def test_workers_and_legacy_mcp_need_the_default_outside_listed_tenants(monkeypatch, mode, auth, needs_default):
     monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "APP_DATA")
     monkeypatch.setenv("HINDSIGHT_API_WORKER_ENABLED", str(mode == "embedded"))
     monkeypatch.setenv("HINDSIGHT_API_MCP_ENABLED", str(auth != "disabled"))
@@ -513,6 +514,140 @@ async def test_mcp_schema_is_checked_before_best_effort_alias_lookup(monkeypatch
     assert get_current_schema() == original
     lookup.assert_not_awaited()
     OracleBackend.shutdown.assert_not_awaited()
+
+
+@pytest.mark.parametrize("worker_only", [False, True], ids=["embedded", "standalone"])
+async def test_worker_checks_queue_schema_even_when_only_named_tenants_are_listed(monkeypatch, worker_only):
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "APP_DATA")
+    monkeypatch.setenv("HINDSIGHT_API_WORKER_ENABLED", str(not worker_only))
+    clear_config_cache()
+    conn = AsyncMock()
+    engine = _runtime_engine(monkeypatch, conn, task_backend=WorkerTaskBackend() if worker_only else None)
+    monkeypatch.setattr(engine, "_tenant_extension", DefaultTenantExtension({"schema": "TENANT_X"}))
+
+    async def fetchval(sql, table):
+        assert sql.lstrip().upper().startswith("SELECT ")
+        return "VECTOR(1024,FLOAT32,DENSE)" if get_current_schema() == "APP_DATA" else "VECTOR(384,FLOAT32,DENSE)"
+
+    conn.fetchval.side_effect = fetchval
+    with pytest.raises(RuntimeError, match="memory_units.*1024.*384"):
+        await engine.initialize()
+    conn.execute.assert_not_called()
+    OracleBackend.shutdown.assert_awaited_once()
+
+
+async def test_new_worker_tenant_is_checked_before_dispatch_and_can_retry(monkeypatch):
+    conn = AsyncMock()
+    engine = _runtime_engine(monkeypatch, conn, task_backend=WorkerTaskBackend())
+    _simulate_startup(monkeypatch, engine)
+    dispatch = AsyncMock()
+    monkeypatch.setattr(engine, "_run_task", dispatch)
+    conn.fetchval.return_value = "VECTOR(384,FLOAT32,DENSE)"
+    await engine.initialize()
+    conn.fetchval.reset_mock()
+    conn.fetchval.side_effect = ["VECTOR(*,*,DENSE)", 1024]
+    task = {"type": "consolidation", "_schema": "LATE", "bank_id": "fixture"}
+    original = _current_schema.set("OUTER")
+    try:
+        with pytest.raises(RuntimeError, match="memory_units.*1024.*384"):
+            await engine.execute_task(task)
+        dispatch.assert_not_awaited()
+        assert get_current_schema() == "OUTER"
+        assert task["_schema"] == "LATE"
+        conn.fetchval.side_effect = None
+        await engine.execute_task(task)
+        assert get_current_schema() == "OUTER"
+        assert dispatch.await_args.args[-1] == "LATE"
+        dispatch.assert_awaited_once()
+        assert conn.fetchval.await_count == 4
+    finally:
+        _current_schema.reset(original)
+
+
+@pytest.mark.parametrize("tenant", ["", None], ids=["empty-tenant", "legacy"])
+async def test_mcp_activates_the_same_schema_as_startup_even_with_an_ambient_tenant(monkeypatch, tenant):
+    from hindsight_api.api import mcp
+
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_SCHEMA", "APP_DATA")
+    clear_config_cache()
+    conn = AsyncMock()
+    engine = _runtime_engine(monkeypatch, conn)
+    expected = "APP_DATA" if tenant is None else tenant
+    monkeypatch.setattr(
+        engine, "_tenant_extension", DefaultTenantExtension({"schema": "TENANT_X" if tenant is None else tenant})
+    )
+    engine._register_api_mount("static_mcp" if tenant is None else "tenant_mcp")
+    _simulate_startup(monkeypatch, engine)
+    conn.fetchval.return_value = "VECTOR(384,FLOAT32,DENSE)"
+    await engine.initialize()
+    conn.fetchval.side_effect = AssertionError("unexpected scan of an unrelated tenant")
+    middleware = mcp.MCPMiddleware.__new__(mcp.MCPMiddleware)
+    middleware.memory = engine
+    previous = _current_schema.set("OUTER")
+    try:
+        token = await middleware._activate_schema(tenant)
+        assert token is not None
+        try:
+            assert get_current_schema() == expected
+        finally:
+            _current_schema.reset(token)
+        assert get_current_schema() == "OUTER"
+    finally:
+        _current_schema.reset(previous)
+
+
+@pytest.mark.parametrize("with_http", [False, True], ids=["two-mcp", "http-and-mcp"])
+@pytest.mark.parametrize("close_first", [0, 1])
+async def test_shared_api_lifespans_start_once_and_close_after_the_last_user(monkeypatch, with_http, close_first):
+    from fastapi import FastAPI
+
+    from hindsight_api.api import create_app, mcp
+
+    monkeypatch.setattr("gc.freeze", Mock())
+    monkeypatch.setattr("hindsight_api.loop_watchdog.start_loop_watchdog", Mock(return_value=None))
+    monkeypatch.setattr("hindsight_api.loop_lag.install", Mock())
+    monkeypatch.setenv("HINDSIGHT_API_WORKER_ENABLED", "false")
+    clear_config_cache()
+    conn = AsyncMock()
+    engine = _runtime_engine(monkeypatch, conn)
+    start = _simulate_startup(monkeypatch, engine)
+    close = AsyncMock()
+    monkeypatch.setattr(engine, "close", close)
+    servers = Mock(multi_bank_app=FastAPI(), single_bank_app=FastAPI(), knowledge_bank_app=FastAPI())
+    monkeypatch.setattr(mcp, "create_mcp_servers", Mock(return_value=servers))
+    apps = [
+        create_app(engine, http_api_enabled=with_http, mcp_api_enabled=not with_http),
+        create_app(engine, http_api_enabled=False, mcp_api_enabled=True),
+    ]
+
+    async def fetchval(sql, table):
+        await asyncio.sleep(0)
+        return "VECTOR(384,FLOAT32,DENSE)"
+
+    conn.fetchval.side_effect = fetchval
+    ready = [asyncio.Event(), asyncio.Event()]
+    done = [asyncio.Event(), asyncio.Event()]
+
+    async def serve(index):
+        app = apps[index]
+        async with app.router.lifespan_context(app):
+            ready[index].set()
+            await done[index].wait()
+
+    tasks = [asyncio.create_task(serve(i)) for i in range(2)]
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in ready)), timeout=5)
+        start.assert_awaited_once()
+        done[close_first].set()
+        await tasks[close_first]
+        close.assert_not_awaited()
+        await engine._check_authenticated_schema()
+        assert conn.fetchval.await_count == 2
+    finally:
+        for event in done:
+            event.set()
+        await asyncio.gather(*tasks)
+    close.assert_awaited_once()
 
 
 async def test_failed_read_closes_the_runtime_pool(monkeypatch):

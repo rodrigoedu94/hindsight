@@ -38,10 +38,18 @@ def _prepare_mcp(memory: MemoryEngine, enabled: bool) -> "MCPServers | None":
     return servers
 
 
-async def _start_standalone_memory(memory: MemoryEngine, stack: AsyncExitStack) -> None:
-    """A standalone MCP app has no HTTP lifespan to start or close its Oracle runtime."""
-    if isinstance(memory, MemoryEngine) and await memory._start_oracle_runtime():
-        stack.push_async_callback(memory.close)
+@asynccontextmanager
+async def _memory_lifespan(memory: MemoryEngine, *, initialize: bool, http: bool):
+    """A combined app uses the HTTP lifespan. Standalone MCP shares the same Oracle engine."""
+    if isinstance(memory, MemoryEngine) and memory._oracle_start_lock is not None:
+        async with memory._oracle_api_lifespan(initialize=initialize):
+            yield
+        return
+    if http and initialize:
+        await memory.initialize()
+    yield
+    if http:
+        await memory.close()
 
 
 def create_app(
@@ -99,8 +107,8 @@ def create_app(
         async def chained_lifespan(app_instance: FastAPI):
             """Validate standalone Oracle before any MCP server reports readiness."""
             async with AsyncExitStack() as stack:
-                if not http_api_enabled and initialize_memory:
-                    await _start_standalone_memory(memory, stack)
+                if not http_api_enabled:
+                    await stack.enter_async_context(_memory_lifespan(memory, initialize=initialize_memory, http=False))
                 for server in (mcp_servers.multi_bank_app, mcp_servers.single_bank_app, mcp_servers.knowledge_bank_app):
                     await stack.enter_async_context(server.router.lifespan_context(server))
                 await stack.enter_async_context(original_lifespan(app_instance))

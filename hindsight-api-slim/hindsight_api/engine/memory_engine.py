@@ -3466,6 +3466,8 @@ class MemoryEngine(MemoryEngineInterface):
         self._run_migrations = run_migrations
         if self._database_backend_type == "oracle" and not run_migrations:
             self._oracle_start_lock = asyncio.Lock()
+            self._oracle_api_users = 0
+            self._oracle_api_owned = False
         self._api_mounts: frozenset[str] | None = None
         self._checked_mounts: frozenset[str] | None = None
         self._retain_entity_lookup = config.retain_entity_lookup
@@ -4480,7 +4482,7 @@ class MemoryEngine(MemoryEngineInterface):
     async def _check_authenticated_schema(self) -> None:
         # A lazy first request can authenticate a tenant absent from list_tenants().
         if self._oracle_start_lock is not None and not self._initialized:
-            await self._start_oracle_runtime()
+            await self.initialize()
         if self._oracle_dimensions is not None:
             await self._oracle_dimensions.check_current_schema()
 
@@ -5715,13 +5717,21 @@ class MemoryEngine(MemoryEngineInterface):
 
     async def _execute_task(self, task_dict: dict[str, Any]) -> None:
         """Route a task to its handler. See :meth:`execute_task`."""
+        schema = task_dict.get("_schema")
+        token = _current_schema.set(schema) if schema else None
+        try:
+            # Tenants may appear after startup. Reject a bad dimension before any
+            # operation lookup or dispatch, retaining the schema for a retry.
+            await self._check_authenticated_schema()
+            await self._execute_in_schema(task_dict)
+        finally:
+            if token is not None:
+                _current_schema.reset(token)
+
+    async def _execute_in_schema(self, task_dict: dict[str, Any]) -> None:
         task_type = task_dict.get("type")
         operation_id = task_dict.get("operation_id")
-
-        # Set schema context for multi-tenant task execution
         schema = task_dict.pop("_schema", None)
-        if schema:
-            _current_schema.set(schema)
 
         # Check if operation was cancelled (only for tasks with operation_id)
         if operation_id:
@@ -6630,6 +6640,10 @@ class MemoryEngine(MemoryEngineInterface):
         reaches close(), and the atexit hook is too late to stop it cleanly
         (issue #7031). A pg0 that was already running is left alone.
         """
+        async with self._oracle_start_lock or nullcontext():
+            await self._initialize_once()
+
+    async def _initialize_once(self) -> None:
         if self._initialized:
             if self._oracle_dimensions is not None and self._checked_mounts != self._api_mounts:
                 await self._check_runtime_dimensions()
@@ -6651,14 +6665,26 @@ class MemoryEngine(MemoryEngineInterface):
         finally:
             self._pg0_starting = None
 
-    async def _start_oracle_runtime(self) -> bool:
-        """Only the caller that starts a migration-free Oracle engine owns its shutdown."""
-        if self._oracle_start_lock is None:
-            return False
-        async with self._oracle_start_lock:
-            starting = not self._initialized
-            await self.initialize()
-            return starting
+    @asynccontextmanager
+    async def _oracle_api_lifespan(self, *, initialize: bool) -> AsyncIterator[None]:
+        """Share one runtime across HTTP and MCP. Leave a caller's warm engine open."""
+        lock = self._oracle_start_lock
+        assert lock is not None
+        async with lock:
+            if initialize:
+                starting = not self._initialized
+                await self._initialize_once()
+                if starting:
+                    self._oracle_api_owned = True
+            self._oracle_api_users += 1
+        try:
+            yield
+        finally:
+            async with lock:
+                self._oracle_api_users -= 1
+                if self._oracle_api_users == 0 and self._oracle_api_owned:
+                    self._oracle_api_owned = False
+                    await self.close()
 
     def _register_api_mount(self, *mounts: Literal["http", "static_mcp", "tenant_mcp"]) -> None:
         """An engine can serve several apps, including an MCP-only app with no HTTP poller."""
@@ -6686,8 +6712,9 @@ class MemoryEngine(MemoryEngineInterface):
                 schemas.append(tenant.schema)
             if poller:
                 schemas.append(backend.normalize_schema(tenant.schema) or config.database_schema)
-        # Static MCP authentication bypasses tenant resolution and leaves the schema unset.
-        if not worker_only and "static_mcp" in mounts:
+        # Oracle queue SQL uses unqualified names on the poller's connection.
+        # Static MCP authentication also runs in the configured default.
+        if poller or "static_mcp" in mounts:
             schemas.append(config.database_schema)
         return list(dict.fromkeys(schemas)) or [None]
 
