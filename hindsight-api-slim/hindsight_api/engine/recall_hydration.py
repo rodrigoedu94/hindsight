@@ -50,7 +50,6 @@ class RecallHydrationDeps:
     """Runtime callbacks and store handles for post-recall enrichment hydration."""
 
     backend: Any
-    ops: Any
     store_read_conn: Callable[[str], Any]
     count_tokens: Callable[[str], int]
     truncate_to_tokens: Callable[[str, int], Any]
@@ -156,7 +155,7 @@ async def _resolve_observation_chunk_ids(
         return {}
     obs_chunks = await get_memories().recall_observation_chunk_ids(
         backend=deps.backend,
-        ops=deps.ops,
+        ops=deps.backend.ops,
         fq_table=fq_table,
         bank_id=request.bank_id,
         observation_ids=plan.observation_ids,
@@ -279,7 +278,7 @@ def _order_unique_source_ids(obs_sources: Mapping[str, Any]) -> tuple[dict[str, 
 
 
 def _can_use_fused_source_facts(deps: RecallHydrationDeps, store: Any, all_carried: bool) -> bool:
-    if all_carried or not getattr(deps.ops, "uses_observation_sources_table", False):
+    if all_carried or not getattr(deps.backend.ops, "uses_observation_sources_table", False):
         return False
     return callable(getattr(store, "recall_observation_source_facts", None))
 

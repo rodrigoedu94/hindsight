@@ -37,11 +37,10 @@ _ID_B = "00000000-0000-0000-0000-000000000002"
 
 @pytest.mark.asyncio
 async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
-    """Oracle adapter: lock every parent in deterministic ORDER BY id FOR UPDATE order,
-    then idempotently re-insert any vanished rows in that order."""
+    """Oracle adapter: one lock-or-insert block per parent, sent in id order. A multi-row
+    ``FOR UPDATE`` locks in scan order, whatever its ORDER BY says."""
     resolver = EntityResolver(pool=SimpleNamespace(ops=OracleOps()))
     conn = AsyncMock()
-    conn.fetch.return_value = []
     # Deliberately out of order and duplicated on the way in. Bob is a label
     # entity: the re-insert must carry each parent's entity_kind, or a pruned
     # label row would resurrect as 'regular' and re-enter fuzzy matching.
@@ -54,13 +53,15 @@ async def test_oracle_reassert_locks_in_stable_order_then_reinserts():
     await resolver.reassert_entities_batch("bank-1", resolved_entities, conn)
 
     conn.fetchrow.assert_not_awaited()
-    conn.fetch.assert_awaited_once()
-    lock_sql, lock_ids = conn.fetch.await_args.args
-    assert "ORDER BY id FOR UPDATE" in lock_sql
-    assert lock_ids == [_ID_A, _ID_B], "parents must be locked once each, in stable id order"
-
-    insert_sql, rows = conn.executemany.await_args.args
-    assert "ON CONFLICT DO NOTHING" in insert_sql
+    conn.fetch.assert_not_awaited()
+    conn.execute.assert_not_awaited()
+    conn.executemany.assert_awaited_once()
+    block, rows = conn.executemany.await_args.args
+    lock = "WHERE id = $1 FOR UPDATE"
+    initial, conflict = " ".join(block.split()).split("WHEN DUP_VAL_ON_INDEX THEN")
+    assert initial.index(lock) < initial.index("WHEN NO_DATA_FOUND THEN") < initial.index("INSERT INTO")
+    assert "VALUES ($1, $2, $3, $4)" in initial
+    assert lock in conflict
     assert rows == [(_ID_A, "bank-1", "Alice", "regular"), (_ID_B, "bank-1", "Bob", "label")]
 
 

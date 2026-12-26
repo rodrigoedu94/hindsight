@@ -253,6 +253,8 @@ class _ConcurrentFakeSqlStore(PostgresMemories):
 
 
 class _DummyBackend:
+    ops = SimpleNamespace(uses_observation_sources_table=True)
+
     async def acquire(self) -> Any:
         return MagicMock()
 
@@ -558,7 +560,6 @@ class TestOracleWave2RetrievalOptimizations:
         )
         deps = RecallHydrationDeps(
             backend=_DummyBackend(),
-            ops=SimpleNamespace(uses_observation_sources_table=True),
             store_read_conn=_dummy_read_conn,
             count_tokens=lambda s: len(s.split()),
             truncate_to_tokens=lambda s, _n: SimpleNamespace(text=s),
