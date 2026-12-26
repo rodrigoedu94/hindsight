@@ -663,6 +663,14 @@ async def _provision_extra_bank_tables(
     migration command (and names the offending schema) rather than being
     swallowed — provisioning is idempotent, so the operator can fix and re-run.
     """
+    # The inherited hook does no work. Opening a PostgreSQL connection for it rejects
+    # a valid Oracle URL after the core migrations have already succeeded.
+    if (
+        is_oracle_url(resolved_url)
+        and getattr(tenant_extension.provision_bank_tables, "__func__", None) is TenantExtension.provision_bank_tables
+    ):
+        return
+
     for schema in schemas:
         conn = await asyncpg.connect(resolved_url)
         try:

@@ -4817,6 +4817,8 @@ def create_app(
     from hindsight_api.profiling import install as _install_profiling
 
     _install_profiling()
+    if isinstance(memory, MemoryEngine):
+        memory._register_api_mount("http")
     # Load HTTP extension from environment if not provided
     if http_extension is None:
         http_extension = load_extension("HTTP", HttpExtension)

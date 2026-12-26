@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 from fastmcp import FastMCP
@@ -448,6 +448,18 @@ class MCPMiddleware:
         """
         return collect_passthrough_headers(scope.get("headers", []), _get_raw_config().extension_passthrough_headers)
 
+    async def _activate_schema(self, schema: str | None) -> Token[str | None] | None:
+        """Validate before alias lookup, which is best-effort and may swallow errors."""
+        token = _current_schema.set(schema) if schema else None
+        try:
+            if isinstance(self.memory, MemoryEngine):
+                await self.memory._check_authenticated_schema()
+            return token
+        except BaseException:
+            if token is not None:
+                _current_schema.reset(token)
+            raise
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -527,9 +539,7 @@ class MCPMiddleware:
                 return
 
         # Set schema from tenant context so downstream DB queries use the correct schema
-        schema_token = (
-            _current_schema.set(tenant_context.schema_name) if tenant_context and tenant_context.schema_name else None
-        )
+        schema_token = await self._activate_schema(tenant_context.schema_name if tenant_context else None)
 
         # Resolve bank_id: path takes priority over header.
         # Path = user's explicit connection endpoint (e.g., /mcp/my-bank/).

@@ -772,6 +772,7 @@ if TYPE_CHECKING:
     from ..webhooks.url_guard import GuardedWebhookClient
     from . import bank_aliases as bank_aliases_mod
     from .audit import AuditLogEntry, AuditLogListResponse, AuditLogStatsResponse, AuditLogSummary
+    from .db.oracle_migrations import OracleRuntimeDimensions
     from .memories import MemoriesExtension, MemoryScopeWatermark, ReflectFreshness
     from .memories.base import AttachmentRef, EntityResolverHandle, StoredMemory
     from .observation_tree import TreeFolder
@@ -3463,6 +3464,10 @@ class MemoryEngine(MemoryEngineInterface):
         self._entity_trgm_probe_threshold = config.entity_trgm_probe_threshold
         self._entity_merge_min_similarity = config.entity_merge_min_similarity
         self._run_migrations = run_migrations
+        if self._database_backend_type == "oracle" and not run_migrations:
+            self._oracle_start_lock = asyncio.Lock()
+        self._api_mounts: frozenset[str] | None = None
+        self._checked_mounts: frozenset[str] | None = None
         self._retain_entity_lookup = config.retain_entity_lookup
         self._retain_entity_resolution_batch_size = config.retain_entity_resolution_batch_size
         self._entity_intrabatch_merge_similarity = config.entity_intrabatch_merge_similarity
@@ -4463,7 +4468,23 @@ class MemoryEngine(MemoryEngineInterface):
         self._refuse_unwritable(row["tags"], write_scope, f"directive '{directive_id}'")
         return True
 
+    # Engines built without __init__ have no Oracle runtime to check on authentication.
+    _oracle_dimensions: "OracleRuntimeDimensions | None" = None
+    _oracle_start_lock: asyncio.Lock | None = None
+
     async def _authenticate_tenant(self, request_context: "RequestContext | None") -> str:
+        schema = await self._resolve_tenant_schema(request_context)
+        await self._check_authenticated_schema()
+        return schema
+
+    async def _check_authenticated_schema(self) -> None:
+        # A lazy first request can authenticate a tenant absent from list_tenants().
+        if self._oracle_start_lock is not None and not self._initialized:
+            await self._start_oracle_runtime()
+        if self._oracle_dimensions is not None:
+            await self._oracle_dimensions.check_current_schema()
+
+    async def _resolve_tenant_schema(self, request_context: "RequestContext | None") -> str:
         """
         Authenticate tenant and set schema in context variable.
 
@@ -6610,6 +6631,8 @@ class MemoryEngine(MemoryEngineInterface):
         (issue #7031). A pg0 that was already running is left alone.
         """
         if self._initialized:
+            if self._oracle_dimensions is not None and self._checked_mounts != self._api_mounts:
+                await self._check_runtime_dimensions()
             return
         try:
             await self._initialize()
@@ -6627,6 +6650,79 @@ class MemoryEngine(MemoryEngineInterface):
             raise
         finally:
             self._pg0_starting = None
+
+    async def _start_oracle_runtime(self) -> bool:
+        """Only the caller that starts a migration-free Oracle engine owns its shutdown."""
+        if self._oracle_start_lock is None:
+            return False
+        async with self._oracle_start_lock:
+            starting = not self._initialized
+            await self.initialize()
+            return starting
+
+    def _register_api_mount(self, *mounts: Literal["http", "static_mcp", "tenant_mcp"]) -> None:
+        """An engine can serve several apps, including an MCP-only app with no HTTP poller."""
+        self._api_mounts = (self._api_mounts or frozenset()).union(mounts)
+
+    async def _oracle_runtime_schemas(self) -> list[str | None]:
+        from .task_backend import WorkerTaskBackend
+
+        config = get_config()
+        backend = self._require_backend()
+        worker_only = isinstance(self._task_backend, WorkerTaskBackend)
+        mounts = self._api_mounts
+        if mounts is None:
+            legacy = config.mcp_enabled and bool(config.mcp_auth_token)
+            mounts = frozenset({"http", "static_mcp"} if legacy else {"http"})
+        if not worker_only and mounts == {"static_mcp"}:
+            return [config.database_schema]
+
+        poller = worker_only or ("http" in mounts and config.worker_enabled)
+        schemas: list[str | None] = []
+        for tenant in await self._tenant_extension.list_tenants():
+            # Authentication preserves the tenant. The poller drops both "public" and
+            # empty schemas, so those tasks run against the configured default.
+            if not worker_only:
+                schemas.append(tenant.schema)
+            if poller:
+                schemas.append(backend.normalize_schema(tenant.schema) or config.database_schema)
+        # Static MCP authentication bypasses tenant resolution and leaves the schema unset.
+        if not worker_only and "static_mcp" in mounts:
+            schemas.append(config.database_schema)
+        return list(dict.fromkeys(schemas)) or [None]
+
+    async def _check_runtime_dimensions(self) -> None:
+        if self._oracle_start_lock is None:
+            return
+
+        from .db.oracle_migrations import OracleRuntimeDimensions
+        from .memories import get_memories
+
+        backend = self._require_backend()
+        started = time.monotonic()
+        mounts = self._api_mounts
+        try:
+            dimensions = self._oracle_dimensions or OracleRuntimeDimensions(
+                backend, self.embeddings.dimension, store_owned_memories=get_memories().store_owned
+            )
+            schemas = await self._oracle_runtime_schemas()
+            for schema in schemas:
+                token = _current_schema.set(schema)
+                try:
+                    await dimensions.check_current_schema()
+                finally:
+                    _current_schema.reset(token)
+            self._oracle_dimensions = dimensions
+            self._checked_mounts = mounts
+            logger.info(
+                "Checked Oracle embedding dimensions for %d schema(s) in %.3fs",
+                len(schemas),
+                time.monotonic() - started,
+            )
+        except BaseException:
+            if not self._initialized:
+                await backend.shutdown()
+            raise
 
     async def _initialize(self) -> None:
         self._ensure_model_providers_registered()
@@ -6947,6 +7043,7 @@ class MemoryEngine(MemoryEngineInterface):
             statement_cache_size=0,
             init_callback=_init_connection,
         )
+        await self._check_runtime_dimensions()
 
         # Expose raw pool for backward compatibility with consumers that
         # still use pool.acquire() / acquire_with_retry(pool) directly.
@@ -7272,6 +7369,7 @@ class MemoryEngine(MemoryEngineInterface):
         self._read_backend = None
 
         # Close primary database backend (shuts down pool)
+        self._oracle_dimensions = None
         if self._backend is not None:
             await self._backend.shutdown()
             self._backend = None
