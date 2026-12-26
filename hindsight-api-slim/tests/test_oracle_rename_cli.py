@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:28 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:32 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -26,13 +26,14 @@ async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, 
     resolved = await rename_oracle._configure_oracle_session(conn, object(), schema)
     assert resolved.owner == expected
     assert resolved.label == target
-    conn.execute.assert_awaited_once_with(f'ALTER SESSION SET CURRENT_SCHEMA = "{target}"')
+    conn.set_current_schema.assert_awaited_once_with(target)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("schema", ["public", "ABCDEF0123456789ABCDEF0123456789", "Tenant"])
-async def test_hex_owner_is_preserved_by_the_real_oracle_adapter(monkeypatch, schema):
-    login = "ABCDEF0123456789ABCDEF0123456789"
+@pytest.mark.parametrize("login", ["ABCDEF0123456789ABCDEF0123456789", "tenant::internal", "TEAM LIMIT 1"])
+@pytest.mark.parametrize("kind", ["default", "owner", "tenant"])
+async def test_login_and_schema_are_literal_in_the_real_oracle_adapter(monkeypatch, login, kind):
+    schema = {"default": "public", "owner": login, "tenant": "Tenant"}[kind]
     statements = []
     current = "TENANT_B"
 
@@ -62,7 +63,7 @@ async def test_missing_session_user_prevents_rename(monkeypatch):
     conn.fetchrow.return_value = None
     with pytest.raises(RenameBankError, match="SESSION_USER"):
         await rename_oracle._configure_oracle_session(conn, object(), "public")
-    conn.execute.assert_not_awaited()
+    conn.set_current_schema.assert_not_awaited()
 
 
 @pytest.mark.asyncio

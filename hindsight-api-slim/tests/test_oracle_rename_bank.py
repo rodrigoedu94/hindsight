@@ -1,6 +1,6 @@
 """Tests for Oracle 26ai compatibility of hindsight-admin rename-bank and pg/admin helpers.
 
-Updated 2026-12-26 21:28 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:32 UTC by Codex (LIN-547).
 """
 
 from __future__ import annotations
@@ -261,6 +261,9 @@ class _StatefulOracleRenameHarness:
             for r in self.rows["ASYNC_OPERATIONS"]
             if r["bank_id"] == bank_id and r["status"] in ("pending", "processing")
         )
+
+    async def set_current_schema(self, schema: str) -> None:
+        self.current_schema = schema
 
     async def fetchrow(self, query: str) -> dict[str, str]:
         schemas = {
