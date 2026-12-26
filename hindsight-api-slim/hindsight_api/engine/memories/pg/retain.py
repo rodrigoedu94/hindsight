@@ -20,6 +20,7 @@ from typing import Any
 
 from ...db_utils import text_param
 from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult
+from ..ora import is_oracle_conn
 from . import writes
 
 
@@ -223,7 +224,7 @@ async def document_unit_ids(*, conn, fq_table: Callable[[str], str], bank_id: st
         text_param(conn, bank_id),
         text_param(conn, document_id),
     )
-    return [row["id"] for row in rows]
+    return [str(row["id"]) for row in rows]
 
 
 async def delete_document_for_replace(
@@ -552,8 +553,8 @@ async def upsert_chunks(
 
 
 async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str, unit_ids: list[str]) -> list:
-    """``(id, embedding, fact_type)`` rows for the given memories, embedding as pgvector text."""
-    return await conn.fetch(
+    """Return text IDs and the stored vectors for recall dedup and final semantic links."""
+    rows = await conn.fetch(
         f"""
         SELECT id::text, embedding::text, fact_type
         FROM {fq_table("memory_units")}
@@ -563,3 +564,7 @@ async def unit_embeddings(*, conn, fq_table: Callable[[str], str], bank_id: str,
         text_param(conn, bank_id),
         unit_ids,
     )
+    if is_oracle_conn(conn):
+        # Oracle drops the ::text casts. Only the UUID needs conversion for lookup by the caller's string key.
+        return [{**row, "id": str(row["id"])} for row in rows]
+    return rows

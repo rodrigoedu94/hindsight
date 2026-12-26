@@ -4295,7 +4295,7 @@ class MemoriesExtension(Extension, ABC):
         the document record (:meth:`put_document`), and there are no SQL chunk rows."""
 
     async def unit_embeddings(self, *, conn, fq_table, bank_id: str, unit_ids: list[str]) -> list:
-        """``(id, embedding, fact_type)`` rows, embedding as pgvector text, for the end-of-retain
+        """``(id, embedding, fact_type)`` rows with text IDs and pgvector text or native vectors for the end-of-retain
         semantic-link pass and recall's dedup. Empty here, so the pass links nothing: that pass
         writes SQL links, and a store that owns its memories derives its own (and sets
         :attr:`derives_semantic_links_internally`, which skips the pass altogether). Recall's

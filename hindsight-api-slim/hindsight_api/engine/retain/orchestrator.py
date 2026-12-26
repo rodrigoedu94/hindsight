@@ -11,7 +11,7 @@ import json
 import logging
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
@@ -631,6 +631,7 @@ from .types import (
     CausalRelation,
     ChunkMetadata,
     ConcurrentAppendConflict,
+    EmbeddingLike,
     EntityResolutionResult,
     ExtractedFact,
     Phase1Result,
@@ -2443,6 +2444,21 @@ async def retain_batch(
 
 _ANN_CHUNK_SIZE = 1000  # Max seeds per ANN query — smaller chunks avoid timeouts
 _ANN_PARALLELISM = 4  # Max concurrent ANN chunks to avoid pool saturation
+_FINAL_NEIGHBORS = 20  # Recall uses at most 20 neighbors per seed.
+
+
+def _final_semantic_neighbors(candidates: list[tuple]) -> list[tuple]:
+    """A committed seed can match itself. Keep its best other neighbors even if the probe omits it."""
+    by_seed: dict[str, list[tuple]] = defaultdict(list)
+    for link in candidates:
+        if link[0] != link[1]:
+            by_seed[link[0]].append(link)
+
+    neighbors = []
+    for links in by_seed.values():
+        links.sort(key=lambda link: link[3], reverse=True)
+        neighbors.extend(links[:_FINAL_NEIGHBORS])
+    return neighbors
 
 
 async def _run_final_semantic_ann(
@@ -2476,19 +2492,18 @@ async def _run_final_semantic_ann(
         log_buffer.append("[streaming] Final ANN: no units found in DB (unexpected)")
         return
 
-    # Build lookup: unit_id -> (embedding_text, fact_type)
-    unit_map: dict[str, tuple[str, str]] = {}
-    for row in rows:
-        unit_map[row["id"]] = (row["embedding"], row["fact_type"])
+    unit_map: dict[str, tuple[EmbeddingLike, str]] = {
+        row["id"]: (row["embedding"], row["fact_type"]) for row in rows if row["embedding"] is not None
+    }
 
     # Filter to units that have embeddings
     ann_unit_ids = []
     ann_embeddings = []
     ann_fact_types = []
     for uid in unit_ids:
-        if uid in unit_map and unit_map[uid][0] is not None:
+        if uid in unit_map:
             ann_unit_ids.append(uid)
-            ann_embeddings.append(unit_map[uid][0])  # embedding as text (for temp table)
+            ann_embeddings.append(unit_map[uid][0])
             ann_fact_types.append(unit_map[uid][1])
 
     log_buffer.append(
@@ -2514,16 +2529,17 @@ async def _run_final_semantic_ann(
         async with ann_semaphore:
             t0 = time.perf_counter()
             async with acquire_with_retry(pool) as conn:
-                ann_links = await store.compute_semantic_links_ann(
+                candidates = await store.compute_semantic_links_ann(
                     conn=conn,
                     bank_id=bank_id,
                     unit_ids=chunk_ids,
                     embeddings=chunk_embs,
                     fact_types=chunk_ftypes,
-                    top_k=20,  # Recall uses at most 20 neighbors
+                    top_k=_FINAL_NEIGHBORS + 1,
                     threshold=threshold,
                     log_buffer=log_buffer,
                 )
+                ann_links = _final_semantic_neighbors(candidates)
                 if ann_links:
                     await store.insert_links(conn=conn, ops=pool.ops, bank_id=bank_id, links=ann_links)
                 chunk_link_counts[chunk_idx] = len(ann_links)
