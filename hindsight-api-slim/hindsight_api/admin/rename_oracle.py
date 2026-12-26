@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 20:47 UTC by Codex (LIN-547).
+Updated 2026-12-26 20:50 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 import typer
 
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
+from ..db_url import is_oracle_url
 from ..engine.db._oracle_helpers import is_conn_cancelled
 from ..engine.db.oracle import (
     OracleBackend,
@@ -73,8 +74,11 @@ def _validate_oracle_url(value: str, variable: str) -> None:
 
 def rename_database_url(config: HindsightConfig) -> str:
     """Use the Oracle schema owner for rename DDL, preserving the PostgreSQL connection."""
-    if not config.migration_database_url or not config.database_url.lower().startswith("oracle"):
-        return config.database_url
+    try:
+        if not config.migration_database_url or not is_oracle_url(config.database_url):
+            return config.database_url
+    except ValueError:
+        raise RenameBankError("Invalid HINDSIGHT_API_DATABASE_URL.") from None
     _validate_oracle_url(config.database_url, "HINDSIGHT_API_DATABASE_URL")
     _validate_oracle_url(config.migration_database_url, "HINDSIGHT_API_MIGRATION_DATABASE_URL")
     return config.migration_database_url

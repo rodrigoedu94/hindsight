@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 20:46 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 20:50 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_
 
 
 @pytest.mark.parametrize(("flags", "transactions"), [(["--dry-run"], (1, 0)), ([], (0, 1))])
-def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transactions):
+def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, flags, transactions):
     harness = _make_rename_harness()
     original_fks = {key: dict(value) for key, value in harness.fks.items()}
     migration = "oracle+oracledb://owner:migration-sample@db.invalid:1521/TEST"
@@ -36,7 +36,9 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transa
 
     assert result.exit_code == 0, result.output
     assert opened == [migration]
-    assert "migration-sample" not in result.output and "runtime-sample" not in result.output
+    captured = capsys.readouterr()
+    output = result.output + captured.out + captured.err
+    assert "migration-sample" not in output and "runtime-sample" not in output
     assert (harness.rollbacks, harness.commits) == transactions
     assert any("ENABLE ROW MOVEMENT" in sql for sql in harness.executed)
     assert any("DROP CONSTRAINT" in sql for sql in harness.executed)
@@ -46,7 +48,7 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transa
 
 
 @pytest.mark.parametrize(
-    ("runtime", "migration", "status"),
+    "connection_case",
     [
         ("oracle://app@db.invalid/TEST", "", 0),
         ("oracle://app@db.invalid/TEST", "postgresql://owner@db.invalid/test", 1),
@@ -54,11 +56,16 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, flags, transa
         ("oracle://app@db.invalid/TEST", "oracle://owner@db.invalid:invalid/TEST", 1),
         ("oracle-typo://app@db.invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
         ("oracle://app@db.invalid:invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
+        (" oracle://app@db.invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
+        ("ora\tcle://app@db.invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
+        ("oracle://app@[invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
+        ("oracle://app@db.invalid/TEST", " oracle://owner@db.invalid/TEST", 1),
         ("postgresql://app@db.invalid/test", "postgresql://owner@db.invalid/test", 0),
         ("postgresql://app@db.invalid/test", "oracle://owner@db.invalid/TEST", 0),
     ],
 )
-def test_cli_rename_preserves_runtime_backend(monkeypatch, runtime, migration, status):
+def test_cli_rename_preserves_runtime_backend(monkeypatch, capsys, connection_case):
+    runtime, migration, status = connection_case
     dispatched = []
 
     async def _record(db_url, *_args, **_kwargs):
@@ -71,7 +78,11 @@ def test_cli_rename_preserves_runtime_backend(monkeypatch, runtime, migration, s
     result = CliRunner().invoke(admin_cli.app, ["rename-bank", "--from", "old", "--to", "new", "--dry-run"])
     assert result.exit_code == status, result.output
     assert dispatched == ([] if status else [runtime])
-    assert "db.invalid" not in result.output
+    captured = capsys.readouterr()
+    output = result.output + captured.out + captured.err
+    if status:
+        assert "Error:" in output
+    assert "db.invalid" not in output
 
 
 def test_oracle_rename_connection_error_keeps_credentials_out_of_the_cli_traceback(monkeypatch, capsys):
