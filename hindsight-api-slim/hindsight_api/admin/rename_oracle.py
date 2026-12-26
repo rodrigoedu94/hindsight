@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 20:55 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:00 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -144,7 +144,8 @@ def _is_default_oracle_schema(schema: str, session_user: str) -> bool:
     """Return True when ``schema`` maps to the connected Oracle user's own schema."""
     if not schema or schema == DEFAULT_DATABASE_SCHEMA:
         return True
-    return bool(session_user and schema.upper() == session_user.upper())
+    # Explicit tenants are quoted below. A mixed-case tenant may coexist with the owner.
+    return schema == session_user
 
 
 @dataclass(frozen=True, slots=True)
@@ -790,8 +791,10 @@ async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schem
         return _OracleSessionSchema(owner=None, label=session_user or schema)
     safe_schema = schema.replace('"', '""')
     await conn.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
-    active_schema = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL") or schema)
-    return _OracleSessionSchema(owner=active_schema, label=active_schema)
+    active_schema = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
+    if active_schema != schema:
+        raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
+    return _OracleSessionSchema(owner=schema, label=schema)
 
 
 class _OwnedOracleSessions:

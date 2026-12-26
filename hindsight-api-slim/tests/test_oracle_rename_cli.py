@@ -1,7 +1,8 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 20:54 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:00 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from typer.testing import CliRunner
@@ -10,6 +11,30 @@ from hindsight_api.admin import cli as admin_cli
 from hindsight_api.admin import rename_oracle
 from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankError, rename_bank_oracle
 from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("schema", "expected"), [("Owner", "Owner"), ("OWNER", None), ("public", None)])
+async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, schema, expected):
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    conn = AsyncMock()
+    conn.fetchval.side_effect = ["OWNER", schema]
+    resolved = await rename_oracle._configure_oracle_session(conn, object(), schema)
+    assert resolved.owner == expected
+    if expected is None:
+        conn.execute.assert_not_awaited()
+    else:
+        conn.execute.assert_awaited_once_with('ALTER SESSION SET CURRENT_SCHEMA = "Owner"')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("active", ["OWNER", None])
+async def test_migration_session_refuses_an_unconfirmed_tenant(monkeypatch, active):
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    conn = AsyncMock()
+    conn.fetchval.side_effect = ["OWNER", active]
+    with pytest.raises(RenameBankError, match="CURRENT_SCHEMA"):
+        await rename_oracle._configure_oracle_session(conn, object(), "Owner")
 
 
 @pytest.mark.parametrize("target", ["db.invalid:1521/TEST", "/?dsn=TEST_ATP"])
