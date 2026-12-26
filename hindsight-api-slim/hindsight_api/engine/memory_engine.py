@@ -6688,6 +6688,8 @@ class MemoryEngine(MemoryEngineInterface):
 
     def _register_api_mount(self, *mounts: Literal["http", "static_mcp", "tenant_mcp"]) -> None:
         """An engine can serve several apps, including an MCP-only app with no HTTP poller."""
+        if self._oracle_start_lock is None:
+            return
         self._api_mounts = (self._api_mounts or frozenset()).union(mounts)
 
     async def _oracle_runtime_schemas(self) -> list[str | None]:
