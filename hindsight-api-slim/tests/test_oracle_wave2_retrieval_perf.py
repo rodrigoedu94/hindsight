@@ -164,7 +164,7 @@ class _ParallelKbConn:
         static_dispatch = (
             ("term_idx", [{"term_idx": 0, "df": 5}, {"term_idx": 1, "df": 10}]),
             ("CONTAINS(x.text", [{"document_id": "doc-1", "idx": 0, "arm_score": 45.0}]),
-            ("kb_passages p JOIN", _sample_kb_hydrated_rows()),
+            ("kb_passages p ", _sample_kb_hydrated_rows()),
             (
                 "kb_passage_vectors v",
                 [
@@ -486,8 +486,11 @@ class TestOracleWave2RetrievalOptimizations:
         joined_sql = "\n".join(q for c in pool.conns for q in c.queries)
         assert "AS found_bank" in joined_sql and "AS total_n" in joined_sql
         assert "FIRST_ROWS(" in joined_sql and "DOMAIN_INDEX_SORT" in joined_sql
-        assert "/*+ LEADING(k) USE_NL(p d) */" in joined_sql
-        assert "/*+ LEADING(k) USE_NL(v) */" in joined_sql
+        assert "FROM JSON_TABLE($3" in joined_sql
+        assert (
+            "/*+ ORDERED USE_NL(p d) INDEX(p (bank_id document_id idx)) INDEX(d (bank_id document_id)) */" in joined_sql
+        )
+        assert "/*+ ORDERED USE_NL(v) INDEX(v (bank_id document_id idx role n)) */" in joined_sql
         assert "GROUP BY v.document_id, v.idx" not in joined_sql
 
         missing_pool = _ParallelKbPool(bank_exists=False, slow_vector=True)

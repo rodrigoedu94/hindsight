@@ -1116,28 +1116,27 @@ class OracleKnowledgeStore(KnowledgeStore):
         pool = await self._pool()
         use_parallel = bool(getattr(pool, "supports_parallel_queries", False))
 
-        keys_join = (
-            "JOIN JSON_TABLE($3, '$[*]' COLUMNS ("
-            "document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx'"
-            ")) k ON k.document_id = {alias}.document_id AND k.idx = {alias}.idx"
+        # With empty-table statistics, LEADING(k) allowed a Cartesian join of documents and keys (LIN-865).
+        keys = (
+            "JSON_TABLE($3, '$[*]' COLUMNS ("
+            "document_id VARCHAR2(512) PATH '$.document_id', idx NUMBER(10) PATH '$.idx')) k"
         )
         doc_cols = ", ".join(f"d.{col.strip()}" for col in _DOC_COLUMNS.split(",") if col.strip() != "document_id")
         passage_cols = ", ".join(f"p.{col.strip()}" for col in _PASSAGE_COLUMNS.split(","))
         hyd_sql = (
-            f"SELECT /*+ LEADING(k) USE_NL(p d) */ {passage_cols}, {doc_cols}, p.document_id, "
+            "SELECT /*+ ORDERED USE_NL(p d) INDEX(p (bank_id document_id idx)) INDEX(d (bank_id document_id)) */ "
+            f"{passage_cols}, {doc_cols}, p.document_id, "
             f"1 - VECTOR_DISTANCE(p.embedding, $1, COSINE) AS score "
-            f"FROM {ctx.passages_table} p "
+            f"FROM {keys} JOIN {ctx.passages_table} p ON k.document_id = p.document_id AND k.idx = p.idx "
             f"JOIN {ctx.docs_table} d ON d.bank_id = p.bank_id AND d.document_id = p.document_id "
-            f"{keys_join.format(alias='p')} "
             f"WHERE p.bank_id = $2"
         )
         # Fetch candidate + rescore-only (sentence) roles in one Stage 2 pass, eliminating
         # Stage 3's separate DB round-trip while applying sentence scores only to top_indices.
         extra_roles_sql = (
-            f"SELECT /*+ LEADING(k) USE_NL(v) */ v.document_id, v.idx, v.role, "
+            "SELECT /*+ ORDERED USE_NL(v) INDEX(v (bank_id document_id idx role n)) */ v.document_id, v.idx, v.role, "
             f"1 - VECTOR_DISTANCE(v.embedding, $1, COSINE) AS sim "
-            f"FROM {ctx.vectors_table} v "
-            f"{keys_join.format(alias='v')} "
+            f"FROM {keys} JOIN {ctx.vectors_table} v ON k.document_id = v.document_id AND k.idx = v.idx "
             f"WHERE v.bank_id = $2 AND {_all_vector_roles_filter()}"
         )
 
