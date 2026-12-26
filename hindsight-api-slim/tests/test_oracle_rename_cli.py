@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:16 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:24 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -254,6 +254,9 @@ def test_cli_rename_preserves_runtime_backend(monkeypatch, capsys, connection_ca
         ("app", "%22App%22", [], False),
         ("app", "%22APP%22", [], True),
         ("stra%C3%9Fe", "STRASSE", [], False),
+        ("proxy%5B%22Hindsight%22%5D", "proxy%5B%22HINDSIGHT%22%5D", [], False),
+        ("proxy%5BTENANT_A%5D", "proxy%5BTENANT_A%5D", [], False),
+        ("proxy%5BTENANT_A%5D", "owner", ["--schema", "TENANT_A"], True),
         ("app", "app", [], True),
         ("app", "", [], False),
     ],

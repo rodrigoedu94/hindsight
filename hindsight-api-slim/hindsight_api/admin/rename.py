@@ -1,5 +1,6 @@
-"""Connection selection for rename-bank. Updated 2026-12-26 21:19 UTC by Codex (LIN-547)."""
+"""Connection selection for rename-bank. Updated 2026-12-26 21:24 UTC by Codex (LIN-547)."""
 
+import re
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit
 
 from ..config import DEFAULT_DATABASE_SCHEMA, HindsightConfig
@@ -27,10 +28,15 @@ def _oracle_user(value: str, variable: str) -> str:
     destination = parse_qs(url.query).get("dsn", [url.hostname or ""])[0]
     if not destination.strip():
         raise RenameBankError(f"{variable} requires an explicit Oracle host or dsn.")
-    user = unquote(url.username or "")
-    if user.startswith('"') and user.endswith('"'):
-        return user[1:-1]
-    return user.upper() if user.isascii() else ""
+    return _direct_login(unquote(url.username or ""))
+
+
+def _direct_login(user: str) -> str:
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]*", user):
+        return user.upper()
+    if quoted := re.fullmatch(r'"([A-Za-z][A-Za-z0-9_$#]*)"', user):
+        return quoted[1]
+    return ""
 
 
 def _check_oracle_target(runtime: str, migration: str, schema: str) -> None:
