@@ -1,0 +1,270 @@
+diff --git a/stacks/hindsight/decision_quota.py b/stacks/hindsight/decision_quota.py
+index 3a90245..5158a12 100644
+--- a/stacks/hindsight/decision_quota.py
++++ b/stacks/hindsight/decision_quota.py
+@@ -1,4 +1,4 @@
+-# Updated 2026-12-26 19:55 UTC by Codex (LIN-842).
++# Updated 2026-12-26 20:29 UTC by Codex (LIN-842).
+ import asyncio
+ import dataclasses
+ import fcntl
+@@ -10,9 +10,12 @@ import threading
+ import time
+ from contextlib import asynccontextmanager, closing, contextmanager
+ from contextvars import ContextVar
++from datetime import datetime, timezone
+ from email.utils import parsedate_to_datetime
+ from pathlib import Path
+ 
++from ..operation_runs import _task
++from ..worker.exceptions import DeferOperation
+ from ..worker.background import in_background_task
+ 
+ BUDGET = 40_000
+@@ -27,6 +30,111 @@ _lock = threading.Lock()
+ logger = logging.getLogger(__name__)
+ 
+ 
++# A turn schedules a page, never a provider call. Only _admit spends capacity.
++PAGE_LIFETIME = 3 * 60
++MAX_PAGE_DEFERS = 3
++
++
++class DeferPage(DeferOperation):
++    """A worker page with no decision or downstream write yet."""
++
++
++def _page_task(model, context):
++    if not in_background_task() or not routed(getattr(model, "provider", None), getattr(model, "model", None)):
++        return None
++    task = _task.get()
++    if task is None or task.id != context.operation_id:
++        return None
++    return task
++
++
++async def page_ready(model, context, batches):
++    if not batches:
++        return True
++    task = _page_task(model, context)
++    if task is None or task.queued_at is None:
++        return True
++    deadline = task.queued_at.timestamp() + PAGE_LIFETIME
++    try:
++        delay = await asyncio.to_thread(_page_turn, task.id, batches, deadline)
++    except (OSError, sqlite3.Error, ValueError) as error:
++        logger.warning("Decision page scheduling unavailable (%s)", type(error).__name__)
++        return False
++    return _defer_if_early(delay)
++
++
++def _defer_if_early(delay):
++    if delay is None:
++        return False
++    if delay > 0:
++        wake = datetime.fromtimestamp(time.time() + delay, timezone.utc)
++        raise DeferPage(wake, "Decision page waiting for capacity")
++    return True
++
++
++def _page_turn(op, batches, deadline):
++    with closing(sqlite3.connect(DATABASE, timeout=1.0)) as db, db:
++        db.execute("BEGIN IMMEDIATE")
++        now = time.monotonic()
++        remaining = deadline - time.time()
++        if not 0 < remaining <= PAGE_LIFETIME:
++            return None
++        db.execute("""CREATE TABLE IF NOT EXISTS page_turns (
++            ticket INTEGER PRIMARY KEY, op TEXT UNIQUE, boot TEXT, ready REAL, span REAL,
++            expires REAL, defers INTEGER, started INTEGER)""")
++        db.execute("DELETE FROM page_turns WHERE boot != ? OR expires <= ?", (BOOT_ID, now))
++        return _schedule_page(db, op, batches, now + remaining)
++
++
++def _schedule_page(db, op, batches, expires):
++    now = time.monotonic()
++    prior = db.execute("SELECT ready, defers, started, ticket FROM page_turns WHERE op=?", (op,)).fetchone()
++    if prior:
++        ready, defers, started, ticket = prior
++        if started:
++            return None
++        if ready > now:
++            return ready - now
++    else:
++        defers, ticket = 0, None
++    ready = _next_turn(db, now, ticket)
++    defers += int(ready > now)
++    if ready >= expires or defers > MAX_PAGE_DEFERS:
++        return None
++    db.execute(
++        """INSERT INTO page_turns(op, boot, ready, span, expires, defers, started)
++           VALUES (?, ?, ?, ?, ?, ?, ?)
++           ON CONFLICT(op) DO UPDATE SET ready=excluded.ready, span=excluded.span,
++               defers=excluded.defers, started=excluded.started""",
++        (op, BOOT_ID, ready, batches * BACKGROUND_GAP, expires, defers, ready == now),
++    )
++    return ready - now
++
++
++def _next_turn(db, now, ticket):
++    # On a second deferral, a later arrival cannot take an older page's place.
++    tail = db.execute(
++        "SELECT max(ready + span) FROM page_turns WHERE ? IS NULL OR ticket < ?", (ticket, ticket)
++    ).fetchone()[0]
++    return max(now + _page_wait(db, now), tail or now)
++
++
++def _usage(db, now):
++    db.execute("CREATE TABLE IF NOT EXISTS reservations (boot TEXT, expires REAL, tokens INTEGER)")
++    db.execute("DELETE FROM reservations WHERE boot != ? OR expires <= ?", (BOOT_ID, now))
++    return db.execute("SELECT coalesce(sum(tokens), 0), max(expires) FROM reservations").fetchone()
++
++
++def _page_wait(db, now):
++    # The exact request size is unknown until encoding. If even one token
++    # will not fit, release the worker before opening the gate's TaskGroup.
++    pause = _paused(now)
++    used, last = _usage(db, now)
++    if used >= BACKGROUND_LIMIT:
++        return max(pause, _wait_for_tokens(db, now, used - BACKGROUND_LIMIT + 1))
++    return max(pause, _pace_delay(last, now))
++
++
+ def _pause_lock():
+     return DATABASE.with_name(DATABASE.name + ".lock").open("a")
+ 
+@@ -128,9 +236,7 @@ def _reserve_locked(db, tokens, now, paced):
+         return None
+     if delay := _paused(now):
+         return delay
+-    db.execute("CREATE TABLE IF NOT EXISTS reservations (boot TEXT, expires REAL, tokens INTEGER)")
+-    db.execute("DELETE FROM reservations WHERE boot != ? OR expires <= ?", (BOOT_ID, now))
+-    used, last = db.execute("SELECT coalesce(sum(tokens), 0), max(expires) FROM reservations").fetchone()
++    used, last = _usage(db, now)
+     if used + tokens > limit:
+         return _wait_for_tokens(db, now, used + tokens - limit)
+     # Different pages can contain near-identical text. Pace the entire background
+@@ -218,7 +324,7 @@ def routed(provider, model):
+ 
+ 
+ @contextmanager
+-def request(provider, model, policy):
++def request(provider, model, policy, scope=None):
+     if not routed(provider, model):
+         yield policy
+         return
+@@ -228,6 +334,8 @@ def request(provider, model, policy):
+     if in_background_task():
+         policy = dataclasses.replace(policy, budget_seconds=BACKGROUND_WINDOW)
+         deadline = time.monotonic() + BACKGROUND_WINDOW
++        if scope == "decision_page_impact":
++            deadline = _page_deadline(deadline)
+     token = _window.set(_Window(deadline))
+     try:
+         yield policy
+@@ -235,6 +343,14 @@ def request(provider, model, policy):
+         _window.reset(token)
+ 
+ 
++def _page_deadline(deadline):
++    task = _task.get()
++    if task is None or task.queued_at is None:
++        return deadline
++    remaining = task.queued_at.timestamp() + PAGE_LIFETIME - time.time()
++    return min(deadline, time.monotonic() + remaining)
++
++
+ def _current_window():
+     window = _window.get()
+     if window is None:
+diff --git a/stacks/hindsight/install_quota.py b/stacks/hindsight/install_quota.py
+index 4b926aa..c3794f5 100644
+--- a/stacks/hindsight/install_quota.py
++++ b/stacks/hindsight/install_quota.py
+@@ -1,4 +1,4 @@
+-# Updated 2026-12-26 19:58 UTC by Codex (LIN-842).
++# Updated 2026-12-26 20:23 UTC by Codex (LIN-842).
+ import hashlib
+ from pathlib import Path
+ 
+@@ -13,6 +13,60 @@ def replace_once(code, before, after):
+     return code.replace(before, after, 1)
+ 
+ 
++def pinned(path, expected):
++    if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
++        raise RuntimeError(f"Review Decision scheduling for the new {path.name}")
++    return path.read_text()
++
++
++def patch_gate(text):
++    before = "        slots = asyncio.Semaphore(_DELTA_GATE_MAX_CONCURRENT)"
++    after = '''        from . import decision_quota
++
++        batch_size = get_config().mental_model_delta_gate_batch_size
++        batches = (len(memories) + batch_size - 1) // batch_size
++        if not await decision_quota.page_ready(decision_model, request_context, batches):
++            return None
++        slots = asyncio.Semaphore(_DELTA_GATE_MAX_CONCURRENT)'''
++    text = replace_once(text, "        batch_size = get_config().mental_model_delta_gate_batch_size\n", "")
++    return replace_once(text, before, after)
++
++
++def patch_worker(text):
++    # A late worker cannot reopen the row after cancellation, completion or a new claim.
++    imports = "        mark_background_task()"
++    text = replace_once(text, imports, imports + "\n        from ..engine.decision_quota import DeferPage")
++    before = "        except DeferOperation as e:"
++    after = '''        except DeferPage as e:
++            wake = e.exec_date
++            await self._write_terminal(task, "deferred", lambda: self._defer_page(task, wake))
++        except DeferOperation as e:'''
++    text = replace_once(text, before, after)
++    anchor = "    async def _defer_operation("
++    method = '''    async def _defer_page(self, task: ClaimedTask, exec_date: datetime) -> None:
++        table = fq_table("async_operations", task.schema)
++        async with self._backend.acquire() as conn:
++            await conn.execute(
++                f"""
++                UPDATE {table}
++                SET status = 'pending', next_retry_at = $2, worker_id = NULL, claimed_at = NULL, updated_at = now()
++                WHERE operation_id = $1 AND status = 'processing' AND worker_id = $3 AND claimed_at = $4
++                """,
++                task.operation_id,
++                exec_date,
++                OracleLiteralStr(self._worker_id),
++                self._expected_claim_for_task(task, task.operation_id),
++            )
++
++'''
++    return replace_once(text, anchor, method + anchor)
++
++
++gate = source.with_name("memory_engine.py")
++worker = source.parents[1] / "worker" / "poller.py"
++gate_code = patch_gate(pinned(gate, "072843ff6494ead442ccf8c03978a79301491a6d3bebffa31c0d392297e14fd1"))
++worker_code = patch_worker(pinned(worker, "99684779704d1d0cbea8dba779253f84515a387632ae7185c08470bb02fd5ade"))
++
+ code = replace_once(source.read_text(), "import time\n", "import time\nfrom . import decision_quota\n")
+ code = replace_once(code, '''            return await acall_with_retry(
+                 lambda: self._ask_guarded(state, questions, scope, assets),
+@@ -20,7 +74,7 @@ code = replace_once(code, '''            return await acall_with_retry(
+                 budget=self.retry_policy.new_budget(),
+                 provider=f"decision_model:{self.provider}",
+             )
+-        except _EndpointDown as e:''', '''            with decision_quota.request(self.provider, self.model, self.retry_policy) as policy:
++        except _EndpointDown as e:''', '''            with decision_quota.request(self.provider, self.model, self.retry_policy, scope) as policy:
+                 return await acall_with_retry(
+                     lambda: self._ask_guarded(state, questions, scope, assets),
+                     policy=policy,
+@@ -54,5 +108,8 @@ after = '''            limited = self.provider == "gemini" and self.model == "ge
+                     raise _EndpointDown("Gemini Decision 2 rate limited")
+                 await raise_for_status(response)'''
+ code = replace_once(code, before, after)
+-compile(code, str(source), "exec")
+-source.write_text(code)
++updates = [(source, code), (gate, gate_code), (worker, worker_code)]
++for path, content in updates:
++    compile(content, str(path), "exec")
++for path, content in updates:
++    path.write_text(content)
