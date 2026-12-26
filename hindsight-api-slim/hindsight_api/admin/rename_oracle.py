@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 20:50 UTC by Codex (LIN-547).
+Updated 2026-12-26 20:55 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -28,7 +28,7 @@ import functools
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from typing import Any, Protocol
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import typer
 
@@ -62,14 +62,24 @@ class RenameBankError(Exception):
     """A rename-bank precondition failed; nothing was changed."""
 
 
+def _oracle_destination(value: str) -> str:
+    """Match the driver's dsn precedence without its implicit localhost fallback."""
+    url = urlsplit(value)
+    if url.port == 0:  # The driver would silently use 1521.
+        raise ValueError
+    params = parse_qs(url.query, keep_blank_values=True)
+    return params.get("dsn", [url.hostname or ""])[0].strip()
+
+
 def _validate_oracle_url(value: str, variable: str) -> None:
+    if not value.lower().startswith(("oracle://", "oracle+oracledb://")):
+        raise RenameBankError(f"{variable} must point to Oracle.")
     try:
-        url = urlsplit(value)
-        _ = url.port  # urlsplit defers malformed port errors until access.
+        destination = _oracle_destination(value)
     except ValueError:
         raise RenameBankError(f"Invalid {variable}.") from None
-    if url.scheme not in {"oracle", "oracle+oracledb"} or not value.lower().startswith(f"{url.scheme}://"):
-        raise RenameBankError(f"{variable} must point to Oracle.")
+    if not destination:
+        raise RenameBankError(f"{variable} requires an explicit Oracle host or dsn.")
 
 
 def rename_database_url(config: HindsightConfig) -> str:

@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 20:50 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 20:54 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -12,11 +12,13 @@ from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankErr
 from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
 
 
-@pytest.mark.parametrize(("flags", "transactions"), [(["--dry-run"], (1, 0)), ([], (0, 1))])
-def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, flags, transactions):
+@pytest.mark.parametrize("target", ["db.invalid:1521/TEST", "/?dsn=TEST_ATP"])
+@pytest.mark.parametrize("rename_case", [(["--dry-run"], (1, 0)), ([], (0, 1))])
+def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, rename_case, target):
+    flags, transactions = rename_case
     harness = _make_rename_harness()
     original_fks = {key: dict(value) for key, value in harness.fks.items()}
-    migration = "oracle+oracledb://owner:migration-sample@db.invalid:1521/TEST"
+    migration = f"oracle+oracledb://owner:migration-sample@{target}"
     opened = []
 
     async def _run_in_memory(request: OracleRenameRequest) -> dict[str, int]:
@@ -29,7 +31,7 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, flags
 
     monkeypatch.setattr(admin_cli, "bank_indexes_are_store_owned", lambda _bid: False)
     monkeypatch.setattr(admin_cli, "run_rename_bank_oracle", _run_in_memory)
-    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", "oracle://runtime:runtime-sample@db.invalid:1521/TEST")
+    monkeypatch.setenv("HINDSIGHT_API_DATABASE_URL", f"oracle://runtime:runtime-sample@{target}")
     monkeypatch.setenv("HINDSIGHT_API_MIGRATION_DATABASE_URL", migration)
     args = ["rename-bank", "--from", UUID_BANK_A, "--to", UUID_BANK_B]
     result = CliRunner().invoke(admin_cli.app, args + flags)
@@ -60,6 +62,11 @@ def test_cli_oracle_rename_uses_migration_url_for_ddl(monkeypatch, capsys, flags
         ("ora\tcle://app@db.invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
         ("oracle://app@[invalid/TEST", "oracle://owner@db.invalid/TEST", 1),
         ("oracle://app@db.invalid/TEST", " oracle://owner@db.invalid/TEST", 1),
+        ("oracle://", "oracle://owner@db.invalid/TEST", 1),
+        ("oracle://app@db.invalid/TEST", "oracle://owner:fake@", 1),
+        ("oracle://app@/?dsn=", "oracle://owner@db.invalid/TEST", 1),
+        ("oracle://app@db.invalid/TEST", "oracle://owner@/?dsn=%20", 1),
+        ("oracle://app@db.invalid/TEST", "oracle://owner@db.invalid:0/TEST", 1),
         ("postgresql://app@db.invalid/test", "postgresql://owner@db.invalid/test", 0),
         ("postgresql://app@db.invalid/test", "oracle://owner@db.invalid/TEST", 0),
     ],
