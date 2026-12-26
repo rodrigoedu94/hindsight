@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:03 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:09 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -19,13 +19,12 @@ from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_
 async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, schema, expected):
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
-    conn.fetchval.side_effect = ["OWNER", schema]
+    target = expected or "OWNER"
+    conn.fetchval.side_effect = ["OWNER", target]
     resolved = await rename_oracle._configure_oracle_session(conn, object(), schema)
     assert resolved.owner == expected
-    if expected is None:
-        conn.execute.assert_not_awaited()
-    else:
-        conn.execute.assert_awaited_once_with('ALTER SESSION SET CURRENT_SCHEMA = "Owner"')
+    assert resolved.label == target
+    conn.execute.assert_awaited_once_with(f'ALTER SESSION SET CURRENT_SCHEMA = "{target}"')
 
 
 @pytest.mark.asyncio
@@ -42,7 +41,7 @@ async def test_missing_session_user_prevents_rename(monkeypatch):
 @pytest.mark.parametrize("schema", ["OWNER", "public", "Owner"])
 async def test_native_files_use_the_resolved_tenant_even_for_the_connected_owner(monkeypatch, schema):
     conn = AsyncMock()
-    conn.fetchval.side_effect = ["OWNER", schema]
+    conn.fetchval.side_effect = ["OWNER", "Owner" if schema == "Owner" else "OWNER"]
     session = rename_oracle.OracleAdminSession(conn=conn, raw_conn=AsyncMock())
     monkeypatch.setattr(rename_oracle._OwnedOracleSessions, "open", AsyncMock(return_value=session))
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
@@ -72,13 +71,54 @@ async def test_native_files_use_the_resolved_tenant_even_for_the_connected_owner
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("active", ["OWNER", None])
-async def test_migration_session_refuses_an_unconfirmed_tenant(monkeypatch, active):
+@pytest.mark.parametrize(
+    ("schema", "active"), [("Owner", "OWNER"), ("Owner", None), ("OWNER", "TENANT_B"), ("public", None)]
+)
+async def test_migration_session_refuses_an_unconfirmed_tenant(monkeypatch, schema, active):
     monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
     conn = AsyncMock()
     conn.fetchval.side_effect = ["OWNER", active]
     with pytest.raises(RenameBankError, match="CURRENT_SCHEMA"):
-        await rename_oracle._configure_oracle_session(conn, object(), "Owner")
+        await rename_oracle._configure_oracle_session(conn, object(), schema)
+
+
+@pytest.mark.asyncio
+async def test_restore_after_rollback_failure_reselects_the_original_owner(monkeypatch):
+    initial = _make_rename_harness()
+    initial.current_schema = "TENANT_B"
+    initial.fail_rollback = RuntimeError("lost connection")
+    clean = _make_rename_harness()
+    clean.fks, clean.tables, clean.current_schema = initial.fks, initial.tables, "TENANT_B"
+
+    async def check_target(sql):
+        if sql.startswith(("UPDATE", "ALTER TABLE")):
+            assert (clean if initial.closed else initial).current_schema == "HINDSIGHT"
+
+    initial.before_execute = clean.before_execute = check_target
+    driver = SimpleNamespace(connect_async=AsyncMock(side_effect=[initial, clean]))
+    monkeypatch.setattr(rename_oracle, "_import_oracledb", lambda: driver)
+    monkeypatch.setattr(rename_oracle, "OracleConnection", lambda raw: raw)
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    request = OracleRenameRequest("oracle://owner@db.invalid/TEST", "HINDSIGHT", UUID_BANK_A, UUID_BANK_B, True)
+    with pytest.raises(rename_oracle.OracleSessionTaintedError, match="rollback"):
+        await rename_oracle.run_rename_bank_oracle(request)
+    assert initial.closed and clean.closed
+    assert initial.tables["MEMORY_UNITS"]["row_movement"] is False
+    assert 'ALTER TABLE "MEMORY_UNITS" DISABLE ROW MOVEMENT' in clean.executed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("identity", [["TENANT_B"], ["OWNER", "TENANT_B"]])
+async def test_restore_refuses_unconfirmed_owner_before_ddl(identity):
+    clean = AsyncMock()
+    clean.fetchval.side_effect = identity
+    sessions = AsyncMock()
+    sessions.open.return_value = rename_oracle.OracleAdminSession(conn=clean, raw_conn=clean)
+    plan = rename_oracle._SchemaRestorePlan(owner=None)
+    with pytest.raises(rename_oracle.OracleSchemaRestoreError, match="CRITICAL"):
+        await rename_oracle._open_restore_session(sessions, plan, "OWNER")
+    sessions.close.assert_awaited_once_with(clean)
+    assert all(call.args[0].startswith("ALTER SESSION") for call in clean.execute.await_args_list)
 
 
 @pytest.mark.parametrize("target", ["db.invalid:1521/TEST", "/?dsn=TEST_ATP"])

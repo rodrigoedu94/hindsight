@@ -1,4 +1,7 @@
-"""Tests for Oracle 26ai compatibility of hindsight-admin rename-bank and pg/admin helpers."""
+"""Tests for Oracle 26ai compatibility of hindsight-admin rename-bank and pg/admin helpers.
+
+Updated 2026-12-26 21:09 UTC by Codex (LIN-547).
+"""
 
 from __future__ import annotations
 
@@ -172,6 +175,7 @@ class _StatefulOracleRenameHarness:
     executed: list[str] = field(default_factory=list)
     constraints_deferred: bool = False
     ddl_lock_timeout: int | None = None
+    current_schema: str = "HINDSIGHT"
     commits: int = 0
     rollbacks: int = 0
     implicit_commits: int = 0
@@ -260,6 +264,11 @@ class _StatefulOracleRenameHarness:
 
     async def fetchval(self, query: str, *args: Any) -> Any:
         upper = " ".join(query.split()).upper()
+        if not args:
+            return {
+                "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL": "HINDSIGHT",
+                "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL": self.current_schema,
+            }[upper]
         key = args[0]
         assert isinstance(key, OracleLiteralStr)
         if "SELECT 1 FROM BANKS WHERE BANK_ID = $1" in upper:
@@ -308,6 +317,9 @@ class _StatefulOracleRenameHarness:
         return f"UPDATE {count}"
 
     def _exec_ddl(self, upper: str) -> str | None:
+        if upper == 'ALTER SESSION SET CURRENT_SCHEMA = "HINDSIGHT"':
+            self.current_schema = "HINDSIGHT"
+            return "ALTER 0"
         if m_timeout := _RE_TIMEOUT.match(upper):
             self.ddl_lock_timeout = int(m_timeout.group(1))
             return "ALTER 0"
@@ -582,6 +594,8 @@ async def test_run_rename_bank_oracle_disables_parallel_dml_and_skips_pg_vector_
     executed_raw: list[str] = []
 
     class _FakeRawCursor:
+        rowcount = 0
+
         async def execute(self, sql: str, _params: Any = None) -> None:
             executed_raw.append(sql)
 
@@ -635,5 +649,6 @@ async def test_run_rename_bank_oracle_disables_parallel_dml_and_skips_pg_vector_
     )
     assert moved == {"banks": 1}
     assert "ALTER SESSION DISABLE PARALLEL DML" in executed_raw
+    assert 'ALTER SESSION SET CURRENT_SCHEMA = "HINDSIGHT_USER"' in executed_raw
     assert raw_conn.closed is True
     assert OracleBankTable("MEMORY_UNITS", partitioned=True, row_movement_enabled=False).needs_row_movement is True

@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 21:04 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:10 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -591,7 +591,24 @@ async def _close_quietly(sessions: OracleAdminSessions, raw_conn: Any, what: str
         typer.echo(f"Warning: closing {what} failed ({exc!r}).", err=True)
 
 
-async def _open_restore_session(sessions: OracleAdminSessions, plan: _SchemaRestorePlan) -> OracleAdminSession:
+async def _select_rename_schema(conn: OracleConnection, schema: str) -> None:
+    """Pin unqualified SQL to the requested tenant, even if a logon trigger selected another schema."""
+    await conn.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {_quote_oracle_ident(schema)}")
+    active_schema = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
+    if active_schema != schema:
+        raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
+
+
+async def _session_user(conn: OracleConnection) -> str:
+    session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
+    if not session_user:
+        raise RenameBankError("Oracle did not confirm SESSION_USER for the rename.")
+    return session_user
+
+
+async def _open_restore_session(
+    sessions: OracleAdminSessions, plan: _SchemaRestorePlan, schema: str
+) -> OracleAdminSession:
     """Open and configure a clean session for the restore; any failure is a critical restore error."""
     try:
         session = await sessions.open()
@@ -601,6 +618,9 @@ async def _open_restore_session(sessions: OracleAdminSessions, plan: _SchemaRest
         ) from exc
     try:
         await session.conn.execute(f"ALTER SESSION SET DDL_LOCK_TIMEOUT = {_DDL_LOCK_TIMEOUT_SECONDS}")
+        if plan.owner is None and await _session_user(session.conn) != schema:
+            raise RenameBankError("Oracle SESSION_USER changed before restoring the owner's schema.")
+        await _select_rename_schema(session.conn, schema)
     except Exception as exc:
         await _close_quietly(sessions, session.raw_conn, "the restore session")
         raise OracleSchemaRestoreError(
@@ -627,7 +647,7 @@ async def _restore_on_clean_session(ctx: OracleRenameContext, plan: _SchemaResto
             )
         )
     await _close_quietly(sessions, ctx.raw_conn, "the unusable rename session")
-    session = await _open_restore_session(sessions, plan)
+    session = await _open_restore_session(sessions, plan, ctx.schema_label)
     try:
         await _restore_schema_on(session.conn, plan)
     finally:
@@ -786,17 +806,11 @@ async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveS
 async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schema: str) -> _OracleSessionSchema:
     """Disable parallel DML and resolve optional tenant schema on the admin Oracle session."""
     await _disable_parallel_dml(raw_conn, None)
-    session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
-    if not session_user:
-        raise RenameBankError("Oracle did not confirm SESSION_USER for the rename.")
-    if _is_default_oracle_schema(schema, session_user):
-        return _OracleSessionSchema(owner=None, label=session_user)
-    safe_schema = schema.replace('"', '""')
-    await conn.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
-    active_schema = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
-    if active_schema != schema:
-        raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
-    return _OracleSessionSchema(owner=schema, label=schema)
+    session_user = await _session_user(conn)
+    owner = None if _is_default_oracle_schema(schema, session_user) else schema
+    target = owner or session_user
+    await _select_rename_schema(conn, target)
+    return _OracleSessionSchema(owner=owner, label=target)
 
 
 class _OwnedOracleSessions:
