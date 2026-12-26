@@ -1,6 +1,6 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
-Updated 2026-12-26 21:00 UTC by Codex (LIN-547).
+Updated 2026-12-26 21:04 UTC by Codex (LIN-547).
 
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
@@ -787,8 +787,10 @@ async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schem
     """Disable parallel DML and resolve optional tenant schema on the admin Oracle session."""
     await _disable_parallel_dml(raw_conn, None)
     session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
+    if not session_user:
+        raise RenameBankError("Oracle did not confirm SESSION_USER for the rename.")
     if _is_default_oracle_schema(schema, session_user):
-        return _OracleSessionSchema(owner=None, label=session_user or schema)
+        return _OracleSessionSchema(owner=None, label=session_user)
     safe_schema = schema.replace('"', '""')
     await conn.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
     active_schema = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL")
@@ -841,7 +843,7 @@ async def run_rename_bank_oracle(request: OracleRenameRequest) -> dict[str, int]
             spec = OracleFileMoveSpec(
                 db_url=request.db_url,
                 schema=request.schema,
-                oracle_schema=resolved.owner,
+                oracle_schema=resolved.label,
                 old_id=request.old_bank_id,
                 new_id=request.new_bank_id,
             )

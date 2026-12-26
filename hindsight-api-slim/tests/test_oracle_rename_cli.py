@@ -1,4 +1,4 @@
-"""Oracle rename-bank connection selection. Updated 2026-12-26 21:00 UTC by Codex (LIN-547)."""
+"""Oracle rename-bank connection selection. Updated 2026-12-26 21:03 UTC by Codex (LIN-547)."""
 
 import sys
 from types import SimpleNamespace
@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from hindsight_api.admin import cli as admin_cli
 from hindsight_api.admin import rename_oracle
 from hindsight_api.admin.rename_oracle import OracleRenameRequest, RenameBankError, rename_bank_oracle
+from hindsight_api.schema_context import _current_schema, get_current_schema
 from tests.test_oracle_rename_bank import UUID_BANK_A, UUID_BANK_B, _ctx, _make_rename_harness
 
 
@@ -25,6 +26,49 @@ async def test_migration_session_preserves_the_exact_tenant_schema(monkeypatch, 
         conn.execute.assert_not_awaited()
     else:
         conn.execute.assert_awaited_once_with('ALTER SESSION SET CURRENT_SCHEMA = "Owner"')
+
+
+@pytest.mark.asyncio
+async def test_missing_session_user_prevents_rename(monkeypatch):
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    conn = AsyncMock()
+    conn.fetchval.return_value = None
+    with pytest.raises(RenameBankError, match="SESSION_USER"):
+        await rename_oracle._configure_oracle_session(conn, object(), "public")
+    conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema", ["OWNER", "public", "Owner"])
+async def test_native_files_use_the_resolved_tenant_even_for_the_connected_owner(monkeypatch, schema):
+    conn = AsyncMock()
+    conn.fetchval.side_effect = ["OWNER", schema]
+    session = rename_oracle.OracleAdminSession(conn=conn, raw_conn=AsyncMock())
+    monkeypatch.setattr(rename_oracle._OwnedOracleSessions, "open", AsyncMock(return_value=session))
+    monkeypatch.setattr(rename_oracle, "_disable_parallel_dml", AsyncMock())
+    monkeypatch.setattr(rename_oracle, "rename_bank_oracle", AsyncMock(return_value={"banks": 1}))
+    monkeypatch.setattr(rename_oracle, "OracleBackend", AsyncMock)
+    keys = AsyncMock(return_value=[{"table_name": "attachments", "key": f"tenants/{schema}/banks/old/file"}])
+    catalog = SimpleNamespace(admin_bank_file_keys=keys, admin_repoint_file_key=AsyncMock())
+    monkeypatch.setattr(rename_oracle, "sql_memories", lambda: catalog)
+    seen = []
+
+    async def record_tenant(*args, **kwargs):
+        seen.append(get_current_schema())
+        return b"payload"
+
+    storage = SimpleNamespace(retrieve=record_tenant, store=record_tenant, delete_prefix=record_tenant)
+    monkeypatch.setattr(rename_oracle, "create_file_storage", lambda **kwargs: storage)
+    token = _current_schema.set("TENANT_B")
+    try:
+        request = OracleRenameRequest("oracle://owner@db.invalid/TEST", schema, "old", "new", False)
+        await rename_oracle.run_rename_bank_oracle(request)
+        assert get_current_schema() == "TENANT_B"
+        assert seen == ["Owner" if schema == "Owner" else "OWNER"] * 3
+        catalog.admin_repoint_file_key.assert_awaited_once()
+        session.raw_conn.commit.assert_awaited_once()
+    finally:
+        _current_schema.reset(token)
 
 
 @pytest.mark.asyncio
