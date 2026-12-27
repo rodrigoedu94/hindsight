@@ -377,7 +377,7 @@ async def test_notes_are_numbered_across_the_bank_and_found_by_number(memory, re
     first, second = sorted(numbers["s1"] + numbers["s2"])
     assert second == first + 1
     newest = "s1" if numbers["s1"] == [second] else "s2"
-    for q in (f"#{second}", str(second)):
+    for q in (f"#{second}", str(second), f"  #٠٠{second}  ", "0" * 4301 + str(second)):
         found = await s.list(bank, q=q, request_context=request_context)
         assert [x.session_id for x in found.items] == [newest], q
     assert (await s.list(bank, q="#999999", request_context=request_context)).items == []

@@ -1,21 +1,26 @@
 """CrewAI Storage backend powered by Hindsight.
 
-Implements CrewAI's Storage interface (save/search/reset) using
-Hindsight's retain/recall APIs for persistent agent memory.
+HindsightMemory uses save/search/reset to retain and recall text.
 """
 
 from __future__ import annotations
 
+import json
 import logging
-import threading
+from contextlib import closing
 from importlib import metadata
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable, Literal
 
-from crewai.memory.storage.interface import Storage
+from hindsight_client_api.exceptions import NotFoundException
+from pydantic import TypeAdapter
 
 from ._compat import call_sync
 from .config import DEFAULT_HINDSIGHT_API_URL, get_config
 from .errors import HindsightError
+
+if TYPE_CHECKING:
+    from hindsight_client import Hindsight
+    from hindsight_client_api.models.recall_result import RecallResult
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +29,34 @@ try:
 except metadata.PackageNotFoundError:
     _VERSION = "0.0.0"
 _USER_AGENT = f"hindsight-crewai/{_VERSION}"
+_TAGS_MATCH = TypeAdapter(Literal["any", "all", "any_strict", "all_strict", "exact"])
 
 
-class HindsightStorage(Storage):
+def _missing_bank(error: NotFoundException, bank_id: str) -> bool:
+    try:
+        return json.loads(error.body or "") == {"detail": f"Bank '{bank_id}' not found"}
+    except (TypeError, ValueError):
+        return False
+
+
+def _result_metadata(result: RecallResult) -> dict[str, Any]:
+    fields = {
+        "type": result.type,
+        "source_context": result.context,
+        "occurred_start": result.occurred_start,
+        "document_id": result.document_id,
+    }
+    data: dict[str, Any] = {key: value for key, value in fields.items() if value}
+    data.update(result.metadata or {})
+    if result.tags:
+        data["tags"] = result.tags
+    return data
+
+
+class HindsightStorage:
     """CrewAI Storage backend that persists memories to Hindsight.
 
-    Maps CrewAI's storage interface to Hindsight's memory API:
+    Maps text operations to Hindsight's memory API:
     - save(value, metadata, agent)  -> client.retain(bank_id, content)
     - search(query, limit)          -> client.recall(bank_id, query)
     - reset()                       -> client.delete_bank() + recreate
@@ -52,15 +79,14 @@ class HindsightStorage(Storage):
 
     Example::
 
-        from hindsight_crewai import configure, HindsightStorage
-        from crewai.memory.external.external_memory import ExternalMemory
+        from hindsight_crewai import configure, HindsightMemory, HindsightStorage
 
         configure(
             hindsight_api_url="https://api.hindsight.ai",
             api_key="hsk_...",
         )
         storage = HindsightStorage(bank_id="my-crew")
-        external_memory = ExternalMemory(storage=storage)
+        memory = HindsightMemory(backend=storage)
     """
 
     def __init__(
@@ -82,7 +108,6 @@ class HindsightStorage(Storage):
         self._per_agent_banks = per_agent_banks
         self._bank_resolver = bank_resolver
         self._mission = mission
-        self._local = threading.local()
         self._created_banks: set[str] = set()
 
         # Resolve settings: constructor args override global config
@@ -92,32 +117,26 @@ class HindsightStorage(Storage):
         self._budget = budget or (config.budget if config else "mid")
         self._max_tokens = max_tokens or (config.max_tokens if config else 4096)
         self._tags = tags or (config.tags if config else None)
-        self._recall_tags = recall_tags or (config.recall_tags if config else None)
         self._recall_tags_match = recall_tags_match or (config.recall_tags_match if config else "any")
+        self._recall_tags = recall_tags or (config.recall_tags if config else None)
+        if self._recall_tags_match == "exact" and recall_tags == []:
+            self._recall_tags = []
         self._verbose = verbose if verbose is not None else (config.verbose if config else False)
 
         # Eagerly create the default bank if mission is provided
         if mission:
             self._ensure_bank(self._bank_id)
 
-    def _get_client(self) -> Any:
-        """Get or create a thread-local Hindsight client.
+    def _get_client(self) -> Hindsight:
+        """Open and close each client on the same worker event loop."""
+        from hindsight_client import Hindsight
 
-        Each thread gets its own client so the underlying aiohttp
-        session stays bound to that thread's event loop.
-        """
-        client = getattr(self._local, "client", None)
-        if client is None:
-            from hindsight_client import Hindsight
-
-            client = Hindsight(
-                base_url=self._api_url,
-                api_key=self._api_key,
-                timeout=30.0,
-                user_agent=_USER_AGENT,
-            )
-            self._local.client = client
-        return client
+        return Hindsight(
+            base_url=self._api_url,
+            api_key=self._api_key,
+            timeout=30.0,
+            user_agent=_USER_AGENT,
+        )
 
     def _resolve_bank_id(self, agent: str | None = None) -> str:
         """Resolve the effective bank_id for this operation.
@@ -140,12 +159,12 @@ class HindsightStorage(Storage):
             return
 
         def _create() -> None:
-            client = self._get_client()
-            client.create_bank(
-                bank_id=bank_id,
-                name=bank_id,
-                mission=self._mission,
-            )
+            with closing(self._get_client()) as client:
+                client.create_bank(
+                    bank_id=bank_id,
+                    name=bank_id,
+                    mission=self._mission,
+                )
 
         try:
             call_sync(_create)
@@ -188,13 +207,14 @@ class HindsightStorage(Storage):
                 retain_metadata[k] = str(v)
 
         def _retain() -> None:
-            self._get_client().retain(
-                bank_id=bank_id,
-                content=value,
-                context=f"crewai:task_output:{agent or 'unknown'}",
-                metadata=retain_metadata,
-                tags=self._tags,
-            )
+            with closing(self._get_client()) as client:
+                client.retain(
+                    bank_id=bank_id,
+                    content=value,
+                    context=f"crewai:task_output:{agent or 'unknown'}",
+                    metadata=retain_metadata,
+                    tags=self._tags,
+                )
 
         try:
             call_sync(_retain)
@@ -209,6 +229,8 @@ class HindsightStorage(Storage):
         query: str,
         limit: int = 10,
         score_threshold: float = 0.5,
+        *,
+        missing_bank_ok: bool = False,
     ) -> list[dict[str, Any]]:
         """Search memories in Hindsight via recall.
 
@@ -218,34 +240,20 @@ class HindsightStorage(Storage):
             query: The search query (constructed by CrewAI from task description).
             limit: Maximum results to return.
             score_threshold: Minimum relevance score (0-1).
+            missing_bank_ok: Treat a missing bank as empty on the first CrewAI read.
 
         Returns:
-            List of dicts with keys: context, score, metadata.
+            List of dicts with keys: id, context, score, metadata.
 
         Raises:
             HindsightError: If the recall operation fails.
         """
         bank_id = self._resolve_bank_id(agent=None)
 
-        recall_kwargs: dict[str, Any] = {
-            "bank_id": bank_id,
-            "query": query,
-            "budget": self._budget,
-            "max_tokens": self._max_tokens,
-        }
-        if self._recall_tags:
-            recall_kwargs["tags"] = self._recall_tags
-            recall_kwargs["tags_match"] = self._recall_tags_match
-
-        def _recall() -> Any:
-            return self._get_client().recall(**recall_kwargs)
-
         try:
-            response = call_sync(_recall)
-
+            recall_results = self._recall_text(query, bank_id, missing_bank_ok)
             # Convert RecallResponse to CrewAI's expected list[dict] format.
             results: list[dict[str, Any]] = []
-            recall_results = response.results if hasattr(response, "results") else []
             total = max(len(recall_results), 1)
 
             for i, r in enumerate(recall_results[:limit]):
@@ -256,25 +264,12 @@ class HindsightStorage(Storage):
                 if score < score_threshold:
                     break
 
-                result_metadata: dict[str, Any] = {}
-                if r.type:
-                    result_metadata["type"] = r.type
-                if r.context:
-                    result_metadata["source_context"] = r.context
-                if r.occurred_start:
-                    result_metadata["occurred_start"] = r.occurred_start
-                if r.document_id:
-                    result_metadata["document_id"] = r.document_id
-                if r.metadata:
-                    result_metadata.update(r.metadata)
-                if r.tags:
-                    result_metadata["tags"] = r.tags
-
                 results.append(
                     {
+                        "id": r.id,
                         "context": r.text,
                         "score": round(score, 4),
-                        "metadata": result_metadata,
+                        "metadata": _result_metadata(r),
                     }
                 )
 
@@ -287,6 +282,38 @@ class HindsightStorage(Storage):
             logger.error(f"Failed to search memories: {e}")
             raise HindsightError(f"Failed to search memories: {e}") from e
 
+    def _recall_text(self, query: str, bank_id: str, missing_bank_ok: bool) -> list[RecallResult]:
+        def _recall() -> list[RecallResult]:
+            with closing(self._get_client()) as client:
+                response = client.recall(
+                    bank_id=bank_id,
+                    query=query,
+                    budget=self._budget,
+                    max_tokens=self._max_tokens,
+                    tags=self._recall_tags,
+                    tags_match=_TAGS_MATCH.validate_python(self._recall_tags_match),
+                )
+                return getattr(response, "results", [])
+
+        try:
+            return call_sync(_recall)
+        except NotFoundException as error:
+            if missing_bank_ok and _missing_bank(error, bank_id):
+                return []
+            raise
+
+    @property
+    def requires_agent(self) -> bool:
+        """Whether the CrewAI adapter needs an identity to route a write."""
+        return self._per_agent_banks or self._bank_resolver is not None
+
+    @property
+    def is_whole_bank(self) -> bool:
+        """Whether a CrewAI reset can target exactly this storage's data."""
+        if self._tags or self._recall_tags:
+            return False
+        return not self.requires_agent and self._recall_tags_match == "any"
+
     def reset(self) -> None:
         """Clear all memories by deleting and recreating the bank.
 
@@ -296,7 +323,8 @@ class HindsightStorage(Storage):
         """
 
         def _delete() -> None:
-            self._get_client().delete_bank(self._bank_id)
+            with closing(self._get_client()) as client:
+                client.delete_bank(self._bank_id)
 
         try:
             call_sync(_delete)

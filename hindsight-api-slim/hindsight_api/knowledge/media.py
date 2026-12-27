@@ -295,6 +295,14 @@ class _PdfText:
     #: Each page's own text layer, or None (a scan, or a page that cannot load).
     texts: list[str | None]
 
+    def pages_with_text(self) -> list[int]:
+        numbers = [n for n, text in enumerate(self.texts) if text]
+        if not numbers:
+            raise MediaError(
+                "PDF has no text to index and no searchable filename. Run OCR or use an image-capable embedding model."
+            )
+        return numbers
+
 
 @dataclass(frozen=True)
 class _RenderedPage:
@@ -418,16 +426,26 @@ def _pdf_render(data: Source, numbers: list[int], page_pixels: int, bands: bool)
         pdf.close()
 
 
-def split_pdf(data: Source, *, page_pixels: int, max_pages: int, bands: bool = False) -> Iterator[PassageDraft]:
+def split_pdf(
+    data: Source,
+    *,
+    page_pixels: int,
+    max_pages: int,
+    bands: bool = False,
+    require_text: bool = False,
+) -> Iterator[PassageDraft]:
     """One PNG per page, the longest side rendered at ``page_pixels``. pdfium runs in worker processes
-    (``_in_pdf_worker``), a few pages per call."""
+    (``_in_pdf_worker``), a few pages per call.
+
+    With ``require_text``, skip pages without text but keep the original page numbers."""
     info = _in_pdf_worker(_pdf_text, data, max_pages)
     # The pages' own text layers, when they have one (not OCR: a scan has none). A page is scored on it
     # too (whole page and 128-token units), and it is what a reader gets back.
+    page_numbers = info.pages_with_text() if require_text else list(range(info.page_count))
     embed_texts = strip_repeated_lines(info.texts)
     rendered = 0
-    for start in range(0, info.page_count, _PDF_CHUNK):
-        numbers = list(range(start, min(start + _PDF_CHUNK, info.page_count)))
+    for start in range(0, len(page_numbers), _PDF_CHUNK):
+        numbers = page_numbers[start : start + _PDF_CHUNK]
         for page in _in_pdf_worker(_pdf_render, data, numbers, page_pixels, bands):
             rendered += 1
             yield PassageDraft(

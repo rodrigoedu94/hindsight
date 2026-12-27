@@ -278,6 +278,60 @@ class _DualDialectObsConn:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_bank_filter_and_order_bind_text_while_unit_ids_stay_raw(monkeypatch, encoded):
+    monkeypatch.setattr("hindsight_api.engine.db.oracle._import_oracledb", _fake_oracledb_module)
+    raw = _SimulatedRawOracleConn(lambda *_: ([("ID",)], [], 0))
+    bank = _UUID_BANK.upper()
+    values = [bank, None]
+    binds = json.dumps(values) if encoded else values
+    await OracleConnection(raw).fetch(
+        "SELECT id FROM memory_units u WHERE u.bank_id = ANY($1::text[]) AND u.id = ANY($2::uuid[]) "
+        "ORDER BY array_position($1::text[], u.bank_id), array_position($2::uuid[], u.id)",
+        binds,
+        binds,
+    )
+    [(sql, params)] = raw.state["executed"]
+    assert "CASE u.bank_id" in sql and "CASE u.id" in sql
+    for prefix in ("any", "ap"):
+        assert params[f"{prefix}0_0"] == bank
+        assert params[f"{prefix}1_0"] == uuid.UUID(bank).bytes
+        assert params[f"{prefix}0_1"] is params[f"{prefix}1_1"] is None
+    assert "1" not in params and "2" not in params
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_one_list_may_order_facts_and_filter_banks_or_the_reverse(monkeypatch, encoded):
+    monkeypatch.setattr("hindsight_api.engine.db.oracle._import_oracledb", _fake_oracledb_module)
+    raw = _SimulatedRawOracleConn(lambda *_: ([("ID",)], [], 0))
+    value = [_UUID_BANK]
+    await OracleConnection(raw).fetch(
+        "SELECT id FROM memory_units u WHERE u.bank_id = ANY($1::text[]) AND u.id = ANY($1::uuid[]) "
+        "ORDER BY array_position($1::uuid[], u.id), array_position($1::text[], u.bank_id)",
+        json.dumps(value) if encoded else value,
+    )
+    [(_, params)] = raw.state["executed"]
+    assert params["any0_0"] == params["ap1_0"] == _UUID_BANK
+    assert params["any1_0"] == params["ap0_0"] == uuid.UUID(_UUID_BANK).bytes
+
+
+@pytest.mark.asyncio
+async def test_bank_order_without_a_filter_and_uuid_objects_use_column_types(monkeypatch):
+    monkeypatch.setattr("hindsight_api.engine.db.oracle._import_oracledb", _fake_oracledb_module)
+    raw = _SimulatedRawOracleConn(lambda *_: ([("ID",)], [], 0))
+    value = uuid.UUID(_UUID_BANK)
+    await OracleConnection(raw).fetch(
+        "SELECT id FROM memory_units WHERE bank_id = $1 AND id = $2 ORDER BY array_position($3, bank_id)",
+        value,
+        value,
+        [_UUID_BANK],
+    )
+    [(_, params)] = raw.state["executed"]
+    assert params == {"1": _UUID_BANK, "2": value.bytes, "ap0_0": _UUID_BANK}
+
+
 def test_stream_export_bank_binds_uuid_bank_id_as_varchar_on_oracle_adapter(monkeypatch):
     """Real OracleConnection must bind UUID bank_id as str in bank_exists_on_conn and _load_pages."""
     monkeypatch.setattr("hindsight_api.engine.db.oracle._import_oracledb", _fake_oracledb_module)

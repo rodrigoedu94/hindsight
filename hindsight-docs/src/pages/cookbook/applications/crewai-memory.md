@@ -2,6 +2,8 @@
 sidebar_position: 6
 ---
 
+Updated 2026-12-27 00:59 UTC by Codex Astra (LIN-663).
+
 # CrewAI + Hindsight Memory
 
 
@@ -67,8 +69,7 @@ Run 2: "Compare Rust with Go"
    pip install -r requirements.txt
    ```
 
-   > **Note:** `hindsight-crewai` is not on PyPI — it is installed directly from the
-   > [Hindsight repo](https://github.com/vectorize-io/hindsight/tree/main/hindsight-integrations/crewai) via git.
+   The cookbook above has its own requirements. For the `HindsightCrew` examples below, install the local adapter from the Hindsight repository root in a separate environment with `python -m pip install ./hindsight-integrations/crewai`.
 
 ## Quick Start
 
@@ -91,7 +92,7 @@ python research_crew.py --reset
 ### 1. Configure Hindsight
 
 ```python
-from hindsight_crewai import configure, HindsightStorage
+from hindsight_crewai import configure, HindsightCrew, HindsightMemory, HindsightStorage
 
 configure(hindsight_api_url="http://localhost:8888", verbose=True)
 
@@ -106,6 +107,7 @@ storage = HindsightStorage(
 The `HindsightReflectTool` lets agents explicitly query their memories with disposition-aware synthesis:
 
 ```python
+from crewai import Agent, Task
 from hindsight_crewai import HindsightReflectTool
 
 reflect_tool = HindsightReflectTool(bank_id="research-crew", budget="mid")
@@ -121,12 +123,14 @@ researcher = Agent(
 ### 3. Wire Up the Crew
 
 ```python
-from crewai.memory.external.external_memory import ExternalMemory
 
-crew = Crew(
+writer = Agent(role="Writer", goal="Summarize research", backstory="Technical editor")
+research_task = Task(description="Research Rust", expected_output="Findings", agent=researcher)
+summary_task = Task(description="Summarize the findings", expected_output="Summary", agent=writer)
+crew = HindsightCrew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
 )
 
 crew.kickoff()
@@ -147,7 +151,7 @@ CrewAI automatically:
 
 ### Per-Agent Memory Banks
 
-Give each agent isolated memory:
+Route writes by role. Automatic recall still reads the shared base bank. For isolated reads and writes, use one fixed bank per crew and create fresh agents for each crew.
 
 ```python
 storage = HindsightStorage(
@@ -175,7 +179,7 @@ storage = HindsightStorage(
 | `mission` | `None` | Guide how Hindsight organizes memories |
 | `budget` | `"mid"` | Recall budget: low/mid/high |
 | `max_tokens` | `4096` | Max tokens for recall results |
-| `per_agent_banks` | `False` | Isolate memory per agent |
+| `per_agent_banks` | `False` | Route writes by agent role |
 | `tags` | `None` | Tags applied when storing |
 | `verbose` | `False` | Enable logging |
 

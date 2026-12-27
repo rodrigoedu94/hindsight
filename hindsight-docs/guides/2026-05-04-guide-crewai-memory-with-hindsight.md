@@ -3,14 +3,16 @@ title: "Guide: Add CrewAI Persistent Memory with Hindsight"
 authors: [benfrank241]
 date: 2026-05-04T15:00:00Z
 tags: [how-to, crewai, multi-agent, memory]
-description: "Add CrewAI persistent memory with Hindsight using ExternalMemory, HindsightStorage, and optional per agent banks so repeated crew runs build on earlier work."
+description: "Add CrewAI persistent memory with Hindsight using HindsightCrew, HindsightMemory, and HindsightStorage so repeated crew runs build on earlier work."
 image: /img/guides/guide-crewai-memory-with-hindsight.png
 hide_table_of_contents: true
 ---
 
+Updated 2026-12-27 00:59 UTC by Codex Astra (LIN-663).
+
 ![Guide: Add CrewAI Persistent Memory with Hindsight](/img/guides/guide-crewai-memory-with-hindsight.png)
 
-If you want **CrewAI persistent memory with Hindsight**, the cleanest approach is to plug `HindsightStorage` into CrewAI's `ExternalMemory` interface and let CrewAI search memory before tasks while Hindsight stores task outputs after they complete. That gives recurring crews real continuity instead of treating every kickoff like a blank slate.
+To add **CrewAI persistent memory with Hindsight**, wrap `HindsightStorage` in `HindsightMemory` and pass it to `HindsightCrew`. Reuse the bank across runs and create fresh agents for every new crew.
 
 This is especially useful for research, planning, and operational crews that repeat the same job over time. Hindsight preserves facts, entities, and relationships from earlier runs, so later runs can build on what the crew already learned.
 
@@ -28,7 +30,7 @@ If you want the underlying reference open while you work, keep [the CrewAI integ
 
 ## Why this setup works
 
-CrewAI already exposes a storage boundary through `ExternalMemory`, so the integration is simple and predictable. `search()` maps to Hindsight recall, `save()` maps to retain, and optional per agent banks let you decide how much memory should be shared across the crew.
+Before a task, `HindsightMemory.recall()` searches the bank. After a task, `remember_many()` sends the output to Hindsight for extraction and storage.
 
 ## Prerequisites
 
@@ -38,8 +40,10 @@ CrewAI already exposes a storage boundary through `ExternalMemory`, so the integ
 
 ## Step 1: Install the integration
 
+Use a fresh Python environment for CrewAI. A self-hosted Hindsight server runs in its own environment and communicates with the adapter over HTTP. From the repository root, install the adapter in the CrewAI environment.
+
 ```bash
-pip install hindsight-crewai
+python -m pip install ./hindsight-integrations/crewai
 ```
 
 ## Step 2: Connect CrewAI to Hindsight
@@ -62,15 +66,15 @@ If you're self-hosting Hindsight locally instead, swap the API URL for `http://l
 ## Step 3: Wire memory into your runtime
 
 ```python
-from crewai.memory.external.external_memory import ExternalMemory
-from crewai import Agent, Crew, Task
-from hindsight_crewai import HindsightStorage
+from crewai import Agent, Task
+from hindsight_crewai import HindsightCrew, HindsightMemory, HindsightStorage
 
-crew = Crew(
-    agents=[Agent(role="Researcher", goal="Find information", backstory="...")],
-    tasks=[Task(description="Research AI trends", expected_output="Report")],
-    external_memory=ExternalMemory(
-        storage=HindsightStorage(bank_id="my-crew")
+researcher = Agent(role="Researcher", goal="Find information", backstory="Research assistant")
+crew = HindsightCrew(
+    agents=[researcher],
+    tasks=[Task(description="Research AI trends", expected_output="Report", agent=researcher)],
+    memory=HindsightMemory(
+        backend=HindsightStorage(bank_id="my-crew")
     ),
 )
 
@@ -102,11 +106,11 @@ If the second run can answer with details from the first run, your setup is work
 
 ### Can each CrewAI agent have its own bank?
 
-Yes. Set `per_agent_banks=True` or provide a custom `bank_resolver` if you want finer control.
+Use separate crews with fixed banks for full isolation. `per_agent_banks=True` routes writes by role, while automatic recall still reads the base bank.
 
 ### What does CrewAI store automatically?
 
-CrewAI calls `save()` after task completion, and the Hindsight integration retains that output for future recall.
+`HindsightMemory` passes task output to `HindsightStorage.save()` for retention and later recall.
 
 ### When should I add the reflect tool?
 

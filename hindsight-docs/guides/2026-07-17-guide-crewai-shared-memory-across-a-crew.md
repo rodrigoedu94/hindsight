@@ -8,11 +8,13 @@ image: /img/guides/guide-crewai-shared-memory-across-a-crew.svg
 hide_table_of_contents: true
 ---
 
+Updated 2026-12-27 00:59 UTC by Codex Astra (LIN-663).
+
 ![Guide: Shared Memory Across a CrewAI Crew](/img/guides/guide-crewai-shared-memory-across-a-crew.svg)
 
 If you run a multi-agent CrewAI crew, the real question is not whether to add memory but how to scope it. **Shared memory across a CrewAI crew** means every agent — the researcher, the analyst, the writer — reads and writes to one Hindsight bank, so a finding produced by one agent is visible to the next. The alternative is per-agent isolation, where each role keeps its own bank and specializes without cross-contamination.
 
-This is a strategy decision, not an install step. CrewAI already exposes a storage boundary through `ExternalMemory`, and Hindsight's `HindsightStorage` plugs into it: `search()` maps to recall at the start of each task, `save()` maps to retain after each task completes. What you choose for `bank_id` and `per_agent_banks` decides whether the crew behaves like one team with a shared notebook or a set of specialists with private files.
+Use `HindsightCrew` with `HindsightMemory` to recall context at the start of each task and retain outputs after it finishes. Give each crew fresh agents. The examples assume you have installed the adapter from this repository and configured your Hindsight endpoint.
 
 This guide covers when a shared crew bank helps, when per-agent isolation is better, how memory actually flows between agents during a kickoff, and a hybrid pattern that gives you both. If you have not wired up the integration yet, do that first with the [CrewAI setup guide](https://hindsight.ai/oss/guides/2026/05/04/guide-crewai-memory-with-hindsight), then come back here to choose a scoping strategy.
 
@@ -45,9 +47,20 @@ The choice comes down to whether your agents collaborate on one deliverable or s
 - Coordination matters more than specialization.
 
 ```python
+from crewai import Agent, Task
+from hindsight_crewai import HindsightCrew, HindsightMemory, HindsightStorage
+
 storage = HindsightStorage(bank_id="research-crew")
-crew = Crew(agents=[researcher, writer], tasks=[...],
-            external_memory=ExternalMemory(storage=storage))
+researcher = Agent(role="Researcher", goal="Find facts", backstory="Research assistant")
+writer = Agent(role="Writer", goal="Explain the findings", backstory="Editor")
+crew = HindsightCrew(
+    agents=[researcher, writer],
+    tasks=[
+        Task(description="Research Rust", expected_output="Findings", agent=researcher),
+        Task(description="Summarize the research", expected_output="Summary", agent=writer),
+    ],
+    memory=HindsightMemory(backend=storage),
+)
 ```
 
 **Use per-agent banks when:**
@@ -70,15 +83,15 @@ Shared memory is better for coordination; isolated memory is better for speciali
 
 Understanding the flow matters because CrewAI's automatic memory calls behave differently from what you might assume.
 
-During a kickoff, CrewAI calls `search()` at the start of each task and `save()` after each task completes. With a single shared bank, this is straightforward: every `save()` writes to `my-crew`, and every `search()` reads from `my-crew`. The researcher's retained findings are recalled when the writer's task begins, so memory flows forward through the crew automatically.
+At task start, `HindsightMemory.recall()` queries the bank. The adapter saves each completed task’s output through `HindsightStorage.save()`.
 
-There is one important subtlety with `per_agent_banks=True`. CrewAI's `search()` method does not receive the agent parameter, so the automatic task-start recall queries the **base bank**, not the per-agent bank — while `save()` still writes to the per-agent bank. In other words, per-agent mode isolates writes but not the automatic reads. If you genuinely need per-agent search isolation, create a separate `HindsightStorage` instance per agent rather than relying on `per_agent_banks`.
+With `per_agent_banks=True`, task outputs are routed by role, but automatic recall has no role and queries the **base bank**. For isolated reads and writes, use a separate fixed bank per crew.
 
 For explicit, agent-controlled memory flow, add the `HindsightReflectTool` to the agents that need it. Instead of raw recall snippets, an agent calling this tool gets a synthesized, disposition-aware answer over all relevant memories — useful when a researcher should check "what do we already know?" before starting, or a writer should recall prior conclusions before drafting. The reflect tool takes its own `bank_id`, so you can point one agent at the shared bank and another at a private one within the same crew.
 
 ## Connect CrewAI to Hindsight
 
-If you have not installed and wired up the integration, follow the dedicated setup guide — it covers `pip install hindsight-crewai`, `configure(...)` for Cloud or self-hosted, and wiring `HindsightStorage` into `ExternalMemory`:
+For installation and configuration, see the setup guide.
 
 - [Guide: Add CrewAI Persistent Memory with Hindsight](https://hindsight.ai/oss/guides/2026/05/04/guide-crewai-memory-with-hindsight)
 
@@ -91,20 +104,24 @@ You do not have to pick one extreme. A common pattern is a shared crew bank for 
 The shared bank holds the crew's institutional memory: findings, decisions, and conventions every role should see. Then, for an agent that generates a lot of intermediate reasoning you do not want polluting the shared store — say an analyst working through drafts — give that agent a second, private `HindsightStorage` (or a private-bank reflect tool) it writes to on its own.
 
 ```python
-# Shared crew memory: everyone coordinates through this bank
-shared = HindsightStorage(bank_id="research-crew",
-                          mission="Track research findings and crew decisions.")
+from crewai import Agent, Task
+from hindsight_crewai import HindsightCrew, HindsightMemory, HindsightReflectTool, HindsightStorage
 
-# Private scratch for the analyst, kept out of the shared bank
-analyst_scratch = HindsightReflectTool(bank_id="research-crew-analyst-scratch")
-analyst = Agent(role="Analyst", goal="...", backstory="...",
-                tools=[analyst_scratch])
-
-crew = Crew(agents=[researcher, analyst, writer], tasks=[...],
-            external_memory=ExternalMemory(storage=shared))
+shared = HindsightStorage(bank_id="research-crew", mission="Track research decisions.")
+analyst = Agent(
+    role="Analyst",
+    goal="Review the findings",
+    backstory="Use the scratch bank when needed.",
+    tools=[HindsightReflectTool(bank_id="research-crew-analyst-scratch")],
+)
+crew = HindsightCrew(
+    agents=[analyst],
+    tasks=[Task(description="Review the findings", expected_output="Public summary", agent=analyst)],
+    memory=HindsightMemory(backend=shared),
+)
 ```
 
-The crew coordinates through the shared bank via `ExternalMemory`, while the analyst reasons over its own private bank through the reflect tool. Setting a `mission` on the shared bank helps Hindsight organize what it retains around the crew's actual purpose.
+The reflect tool consults a separate bank. The final task output still goes to the shared bank, so keep private details out of the summary.
 
 ## Verify that shared memory is working
 
@@ -153,7 +170,7 @@ Through the shared bank. With a single `bank_id`, every agent's `save()` writes 
 
 ### Can I mix shared and isolated memory in one crew?
 
-Yes. Use a shared bank via `ExternalMemory` for coordination and give a specific agent a private `HindsightStorage` instance or a private-bank reflect tool as scratch.
+Yes. Use a shared bank via `HindsightMemory` for coordination and give a specific agent a private `HindsightStorage` instance or a private-bank reflect tool as scratch.
 
 ## Next Steps
 

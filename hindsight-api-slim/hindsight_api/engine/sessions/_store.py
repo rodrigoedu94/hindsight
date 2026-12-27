@@ -405,11 +405,25 @@ async def load_session_document_id(conn: Any, key: SessionKey) -> str | None:
     )
 
 
-def _append_query_filter(where: str, args: list[Any], q: str) -> str:
+def _searched_thought_number(q: str, *, oracle: bool) -> int | None:
+    match = NOTE_SEARCH_RE.fullmatch(q.strip())
+    if not match:
+        return None
+    # Oracle stores NUMBER(10), PostgreSQL stores INTEGER. Leading zeros can exceed Python's int-string limit.
+    maximum = 9_999_999_999 if oracle else 2_147_483_647
+    number = 0
+    for digit in match[1]:
+        number = number * 10 + int(digit)
+        if number > maximum:
+            return None
+    return number
+
+
+def _append_query_filter(where: str, args: list[Any], q: str, *, oracle: bool) -> str:
     args.append(f"%{escape_like(q.lower())}%")
     where += f" AND (LOWER(session_id) LIKE ${len(args)} ESCAPE '!'"
-    if number := NOTE_SEARCH_RE.fullmatch(q.strip()):
-        args.append(int(number.group(1)))
+    if (number := _searched_thought_number(q, oracle=oracle)) is not None:
+        args.append(number)
         where += (
             f" OR EXISTS (SELECT 1 FROM {fq_table('session_moments')} c WHERE c.bank_id = $1"
             f" AND c.session_id = {fq_table('sessions')}.session_id AND c.thought_number = ${len(args)})"
@@ -417,11 +431,11 @@ def _append_query_filter(where: str, args: list[Any], q: str) -> str:
     return where + ")"
 
 
-def build_list_where(bank_id: str, flt: SessionListQuery) -> tuple[str, list[Any]]:
+def build_list_where(bank_id: str, flt: SessionListQuery, *, oracle: bool = False) -> tuple[str, list[Any]]:
     where = "bank_id = $1"
     args: list[Any] = [bank_id]
     if flt.q:
-        where = _append_query_filter(where, args, flt.q)
+        where = _append_query_filter(where, args, flt.q, oracle=oracle)
     if flt.start is not None:
         args.append(flt.start)
         where += f" AND updated_at >= ${len(args)}"
@@ -432,7 +446,7 @@ def build_list_where(bank_id: str, flt: SessionListQuery) -> tuple[str, list[Any
 
 
 async def fetch_session_list(conn: Any, bank_id: str, flt: SessionListQuery) -> tuple[Any, list[Any]]:
-    where, args = build_list_where(bank_id, flt)
+    where, args = build_list_where(bank_id, flt, oracle=_oracle(conn))
     bind_args = [lit(conn, bank_id), *args[1:]]
     verdict_cols = ", ".join(f"{verdict_sum_sql(conn, v)} AS {v}" for v in VERDICTS)
     agg = await conn.fetchrow(

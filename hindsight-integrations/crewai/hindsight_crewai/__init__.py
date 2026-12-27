@@ -1,24 +1,21 @@
 """Hindsight-CrewAI: Persistent memory for AI agent crews.
 
-Provides a Hindsight-backed Storage implementation for CrewAI's
-ExternalMemory system, giving your crews long-term memory across runs.
+Use HindsightMemory for automatic recall and retention across crew runs.
 
 Basic usage::
 
-    from hindsight_crewai import configure, HindsightStorage
-    from crewai.memory.external.external_memory import ExternalMemory
-    from crewai import Crew
+    from hindsight_crewai import configure, HindsightCrew, HindsightMemory, HindsightStorage
 
     configure(
         hindsight_api_url="https://api.hindsight.ai",
         api_key="hsk_...",
     )
 
-    crew = Crew(
+    crew = HindsightCrew(
         agents=[...],
         tasks=[...],
-        external_memory=ExternalMemory(
-            storage=HindsightStorage(bank_id="my-crew")
+        memory=HindsightMemory(
+            backend=HindsightStorage(bank_id="my-crew")
         ),
     )
 
@@ -37,6 +34,7 @@ from .config import (
     reset_config,
 )
 from .errors import HindsightError
+from .memory import HindsightCrew, HindsightMemory
 from .storage import HindsightStorage
 from .tools import HindsightReflectTool
 
@@ -48,6 +46,8 @@ __all__ = [
     "reset_config",
     "HindsightCrewAIConfig",
     "HindsightStorage",
+    "HindsightCrew",
+    "HindsightMemory",
     "HindsightReflectTool",
     "HindsightError",
 ]

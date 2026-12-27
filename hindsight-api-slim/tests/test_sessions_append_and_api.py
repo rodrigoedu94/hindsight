@@ -3,6 +3,7 @@
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 import httpx
 import pytest
@@ -190,6 +191,22 @@ async def test_the_files_the_client_sends_are_kept_and_shown(memory, request_con
         bank, "s2", _req({"kind": "state", "data": {"files": files}}, document=False), request_context=request_context
     )
     assert (await s.get(bank, "s2", request_context=request_context)).files == []
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [("2147483648", ["order-#2147483648"]), ("#2147483648", ["order-#2147483648"]), ("9" * 4301, [])],
+    ids=["overflow", "hash", "long"],
+)
+async def test_large_numbers_still_search_session_ids(api_client, query, expected):
+    base = f"/v1/default/banks/{_bank()}/sessions"
+    message = _req({"id": "1", "role": "user", "text": "hi"}, document=False)
+    session = quote("order-#2147483648")
+    created = await api_client.post(f"{base}/{session}", json=message.model_dump(mode="json"))
+    assert created.status_code == 200
+    response = await api_client.get(base, params={"q": query})
+    assert response.status_code == 200
+    assert [row["session_id"] for row in response.json()["items"]] == expected
 
 
 async def test_delete_removes_the_session(memory, request_context, api_client):

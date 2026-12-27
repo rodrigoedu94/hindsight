@@ -1,6 +1,6 @@
 """CrewAI Tool for Hindsight reflect operations.
 
-Since CrewAI's Storage interface only has save/search/reset,
+In addition to automatic memory storage and recall,
 reflect is exposed as a Tool that agents can call explicitly.
 """
 

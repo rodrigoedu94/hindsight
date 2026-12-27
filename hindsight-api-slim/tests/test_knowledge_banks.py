@@ -101,17 +101,21 @@ def _pdf(*colors: tuple[int, int, int]) -> bytes:
     return out.getvalue()
 
 
-def _text_pdf(text: str) -> bytes:
-    """A one-page PDF with a real text layer (PIL-made PDFs are images only)."""
-    stream = f"BT /F1 24 Tf 40 700 Td ({text}) Tj ET".encode()
+def _text_pdf(*pages: str) -> bytes:
+    """PIL produces image-only PDFs, so write the text layer directly."""
+    kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(len(pages)))
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
-        b"/Resources << /Font << /F1 5 0 R >> >> >>",
-        b"<< /Length %d >>stream\n" % len(stream) + stream + b"\nendstream",
+        f"<< /Type /Pages /Kids [{kids}] /Count {len(pages)} >>".encode(),
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     ]
+    for i, text in enumerate(pages):
+        stream = f"BT /F1 24 Tf 40 700 Td ({text}) Tj ET".encode()
+        objects += [
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {5 + 2 * i} 0 R "
+            "/Resources << /Font << /F1 3 0 R >> >> >>".encode(),
+            b"<< /Length %d >>stream\n" % len(stream) + stream + b"\nendstream",
+        ]
     out, offsets = io.BytesIO(), []
     out.write(b"%PDF-1.4\n")
     for i, body in enumerate(objects, 1):
@@ -829,6 +833,49 @@ async def test_bad_writes_are_refused_or_reported_never_silently_dropped(api_cli
     r = await _upload(api_client, kb, [("p.png", _png((1, 2, 3)), "image/png")])
     assert r.status_code == 415 and "only embeds text" in r.text
     assert (await api_client.post(f"{KB}/{kb}/search", json={})).status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("filename", "expected_pages"), [("scan_003.pdf", [1, 3]), ("contract details.pdf", [1, 2, 3])]
+)
+async def test_text_only_pdf_keeps_searchable_pages_and_original_page_numbers(
+    api_client, kb, fake_embedder, filename, expected_pages
+):
+    fake_embedder.modalities = frozenset({"text"})
+    await _check_mixed_pdf(api_client, kb, filename, expected_pages)
+    assert all(((item.title or "") + (item.text or "")).strip() for call in fake_embedder.calls for item in call)
+
+
+async def _check_mixed_pdf(api_client, kb, filename, expected_pages):
+    pdf = _text_pdf("blue invoice", "   ", "red key")
+    r = await _upload(api_client, kb, [(filename, pdf, "application/pdf")], [{"document_id": "mixed"}])
+    assert r.status_code == 202, r.text
+    doc = (await api_client.get(f"{KB}/{kb}/documents/mixed")).json()
+    assert doc["status"] == "ready", doc["error"]
+    assert [p["page"] for p in doc["passages"]] == expected_pages
+    assert (await _search(api_client, kb, query="blue invoice"))[0]["page"] == 1
+    assert (await _search(api_client, kb, query="red key"))[0]["page"] == 3
+
+
+async def test_text_only_scan_needs_a_searchable_title(api_client, kb, fake_embedder):
+    fake_embedder.modalities = frozenset({"text"})
+    await _check_scanned_pdf(api_client, kb)
+
+
+async def _check_scanned_pdf(api_client, kb):
+    scan = _pdf((10, 20, 30))
+    r = await _upload(
+        api_client,
+        kb,
+        [("scan_003.pdf", scan, "application/pdf"), ("red key.pdf", scan, "application/pdf")],
+        [{"document_id": "untitled"}, {"document_id": "named"}],
+    )
+    assert r.status_code == 202, r.text
+    untitled = (await api_client.get(f"{KB}/{kb}/documents/untitled")).json()
+    assert untitled["status"] == "failed"
+    assert "no text" in untitled["error"]
+    named = (await api_client.get(f"{KB}/{kb}/documents/named")).json()
+    assert named["status"] == "ready", named["error"]
 
 
 async def test_audio_and_video_passages_carry_their_time_ranges_and_clips(api_client, kb):
@@ -2605,6 +2652,27 @@ async def _run_as_worker(memory, poller, child: dict, retry_count: int) -> dict:
     )
     meta = row["result_metadata"]
     return {**dict(row), "result_metadata": json.loads(meta) if isinstance(meta, str) else meta}
+
+
+@pytest.mark.xdist_group("worker_tests")
+async def test_text_only_scan_fails_without_a_worker_retry(api_client, memory, kb, fake_embedder, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.worker import WorkerPoller
+
+    fake_embedder.modalities = frozenset({"text"})
+    queued = AsyncMock(return_value=None)
+    monkeypatch.setattr(memory._task_backend, "submit_task", queued)
+    pdf = _pdf((10, 20, 30))
+    response = await _upload(api_client, kb, [("scan_003.pdf", pdf, "application/pdf")], [{"document_id": "scan"}])
+    assert response.status_code == 202, response.text
+    [child] = [call.args[0] for call in queued.await_args_list if call.args[0]["type"] == "knowledge_ingest"]
+    poller = WorkerPoller(backend=await memory._get_backend(), worker_id="kb-worker", executor=memory.execute_task)
+    row = await _run_as_worker(memory, poller, child, retry_count=0)
+    assert row["status"] == "failed" and not row["retry_count"], row
+    document = (await api_client.get(f"{KB}/{kb}/documents/scan")).json()
+    assert document["status"] == "failed" and "no text to index" in document["error"]
+    assert not fake_embedder.calls
 
 
 @pytest.mark.xdist_group("worker_tests")
