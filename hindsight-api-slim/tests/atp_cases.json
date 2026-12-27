@@ -39,6 +39,7 @@
   "storage": [
     "tests/test_oracle_foreign_keys_indexed.py::test_every_foreign_key_has_a_leading_index",
     "tests/test_oracle_knowledge_banks.py::test_oracle_small_bank_finds_its_passages_next_to_a_big_one",
+    "tests/test_oracle_kb_candidate_plans.py::test_oracle_search_reads_candidates_by_key_after_empty_table_statistics",
     "tests/test_oracle_knowledge_banks.py::test_oracle_knowledge_bank_operations_and_mcp_e2e",
     "tests/test_oracle_knowledge_banks.py::test_oracle_passage_views_round_trip",
     "tests/test_curation_archive_roundtrip.py::test_oracle_bulk_archive_round_trip_with_causal_link",

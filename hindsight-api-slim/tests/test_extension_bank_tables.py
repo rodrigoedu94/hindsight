@@ -11,6 +11,7 @@ delete_bank sweep runs against a real Postgres via the ``memory`` fixture.
 """
 
 import uuid
+from unittest.mock import AsyncMock, Mock, call
 
 import asyncpg
 import pytest
@@ -20,6 +21,7 @@ from hindsight_api.admin import cli as admin_cli
 from hindsight_api.admin.cli import BACKUP_TABLES, _effective_backup_tables, _provision_extra_bank_tables
 from hindsight_api.engine.memory_engine import MemoryEngine
 from hindsight_api.extensions.bank_tables import BankScopedTable
+from hindsight_api.extensions.builtin.tenant import DefaultTenantExtension
 from hindsight_api.extensions.tenant import Tenant, TenantContext, TenantExtension
 
 
@@ -162,8 +164,47 @@ async def test_delete_bank_sweeps_extension_tables(memory: MemoryEngine, request
 async def test_provision_bank_tables_default_is_noop():
     """The base provisioner does nothing (and never touches the connection)."""
     ext = _StubTenant([])
-    # A no-op must not touch conn — passing None proves it.
-    await ext.provision_bank_tables(None, "public")  # type: ignore[arg-type]
+    conn = AsyncMock(spec=asyncpg.Connection)
+    await ext.provision_bank_tables(conn, "public")
+    assert not conn.mock_calls
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheme", ["oracle", "oracle+oracledb"])
+@pytest.mark.parametrize("schema", [None, "TENANT_A"])
+async def test_cli_oracle_migration_with_inherited_provisioner_never_opens_postgres(monkeypatch, scheme, schema):
+    from hindsight_api import migrations
+
+    tenant = DefaultTenantExtension({"schema": "TENANT_B"})
+    monkeypatch.setattr(admin_cli, "load_extension", lambda *args: tenant)
+    migrate = Mock()
+    monkeypatch.setattr(migrations, "run_migrations_for_schemas", migrate)
+    postgres = AsyncMock(side_effect=AssertionError("Oracle URL reached asyncpg"))
+    monkeypatch.setattr(asyncpg, "connect", postgres)
+
+    url = f"{scheme}://app@db.invalid:1521/test"
+    schemas = await admin_cli._run_migration(url, schema=schema, base_schema="APP_DATA", embedding_dimension=384)
+
+    assert schemas == ([schema] if schema else ["APP_DATA", "TENANT_B"])
+    migrate.assert_called_once()
+    assert migrate.call_args.args == (url, schemas)
+    assert migrate.call_args.kwargs["embedding_dimension"] == 384
+    postgres.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cli_provisioner_runs_even_without_table_declarations_and_propagates_failure(monkeypatch):
+    conn = AsyncMock()
+    provision = AsyncMock(side_effect=[None, RuntimeError("failed second schema")])
+    tenant = _StubTenant([])
+    monkeypatch.setattr(tenant, "provision_bank_tables", provision)
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=conn))
+
+    with pytest.raises(RuntimeError, match="failed second schema"):
+        await _provision_extra_bank_tables("postgresql://db.invalid/test", ["a", "b"], tenant)
+
+    assert provision.await_args_list == [call(conn, "a"), call(conn, "b")]
+    assert conn.close.await_count == 2
 
 
 @pytest.mark.asyncio

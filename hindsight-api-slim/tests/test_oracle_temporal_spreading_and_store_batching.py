@@ -319,15 +319,15 @@ async def test_oracle_store_search_batches_candidates_and_rescore_with_json_tabl
     # Stage 3 sentence rescore is folded into Stage 2 extra vectors fetch (no separate GROUP BY query).
     assert not _executed_matching(conn, "GROUP BY v.document_id, v.idx")
 
-    passage_fetches = _executed_matching(conn, "kb_passages p JOIN ", "kb_documents d")
+    passage_fetches = _executed_matching(conn, "kb_passages p ON ", "kb_documents d")
     assert len(passage_fetches) == 1
     assert "JSON_TABLE($3" in passage_fetches[0][0]
     assert " OR " not in passage_fetches[0][0]
     assert len(json.loads(passage_fetches[0][1][2])) == n_candidates
 
-    extra_fetches = _executed_matching(conn, "kb_passage_vectors v JOIN JSON_TABLE($3", "v.role,")
+    extra_fetches = _executed_matching(conn, "FROM JSON_TABLE($3", "kb_passage_vectors v ON ", "v.role,")
     assert len(extra_fetches) == 1
     assert "'sentence'" in extra_fetches[0][0]
 
-    rescore_fetches = _executed_matching(conn, "kb_passage_vectors v JOIN JSON_TABLE($3", "GROUP BY")
+    rescore_fetches = _executed_matching(conn, "FROM JSON_TABLE($3", "kb_passage_vectors v ON ", "GROUP BY")
     assert len(rescore_fetches) == 0

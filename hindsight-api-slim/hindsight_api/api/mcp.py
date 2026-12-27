@@ -3,7 +3,7 @@
 import json
 import logging
 import os
-from contextvars import ContextVar
+from contextvars import ContextVar, Token
 from dataclasses import dataclass
 
 from fastmcp import FastMCP
@@ -448,6 +448,18 @@ class MCPMiddleware:
         """
         return collect_passthrough_headers(scope.get("headers", []), _get_raw_config().extension_passthrough_headers)
 
+    async def _activate_schema(self, schema: str | None) -> Token[str | None]:
+        """Validate before alias lookup, which is best-effort and may swallow errors."""
+        # An empty tenant selects the login schema. None selects the configured default.
+        token = _current_schema.set(schema)
+        try:
+            if isinstance(self.memory, MemoryEngine):
+                await self.memory._check_authenticated_schema()
+            return token
+        except BaseException:
+            _current_schema.reset(token)
+            raise
+
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
@@ -527,9 +539,7 @@ class MCPMiddleware:
                 return
 
         # Set schema from tenant context so downstream DB queries use the correct schema
-        schema_token = (
-            _current_schema.set(tenant_context.schema_name) if tenant_context and tenant_context.schema_name else None
-        )
+        schema_token = await self._activate_schema(tenant_context.schema_name if tenant_context else None)
 
         # Resolve bank_id: path takes priority over header.
         # Path = user's explicit connection endpoint (e.g., /mcp/my-bank/).
@@ -642,8 +652,7 @@ class MCPMiddleware:
                 _current_api_key_id.reset(api_key_id_token)
             _current_mcp_authenticated.reset(mcp_auth_token)
             _current_extra_headers.reset(extra_headers_token)
-            if schema_token is not None:
-                _current_schema.reset(schema_token)
+            _current_schema.reset(schema_token)
 
     async def _send_ok(self, send):
         """Send a 200 OK response with empty body (used for GET probes without session)."""
