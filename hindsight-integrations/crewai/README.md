@@ -12,7 +12,7 @@ Persistent memory for AI agent crews via Hindsight. Give your CrewAI crews long-
 
 ## Installation
 
-Run this command from the repository root to install the adapter used below.
+Use a fresh Python environment for CrewAI. A self-hosted Hindsight server runs in its own environment and communicates with the adapter over HTTP. From the repository root, install the adapter in the CrewAI environment.
 
 ```bash
 python -m pip install ./hindsight-integrations/crewai
