@@ -1252,7 +1252,7 @@ class WorkerPoller:
         error_message: str,
         schema: str | None,
         *,
-        expected_claimed_at: datetime | None = None,
+        expected_claimed_at: datetime | None,
     ):
         """Reset a still-claimed processing task to pending with a future retry timestamp.
 
@@ -1260,6 +1260,9 @@ class WorkerPoller:
         a late retry from a cancelled or superseded attempt must never reopen
         completed/cancelled/failed work or overwrite a row reclaimed by another attempt.
         """
+        if expected_claimed_at is None:
+            logger.warning("Skipping retry of task %s without a claim timestamp", operation_id)
+            return
         table = fq_table("async_operations", schema)
         error_message = error_message[:5000] if len(error_message) > 5000 else error_message
         params: list[Any] = [
@@ -1269,12 +1272,8 @@ class WorkerPoller:
             # Kept here because completion clears error_message (#4858).
             json.dumps({"last_retry_error": error_message}),
             OracleLiteralStr(self._worker_id),
+            expected_claimed_at,
         ]
-        clauses = ["operation_id = $1", "status = 'processing'", "worker_id = $5"]
-        if expected_claimed_at is not None:
-            params.append(expected_claimed_at)
-            clauses.append(f"claimed_at = ${len(params)}")
-        where_sql = " AND ".join(clauses)
         async with self._backend.acquire() as conn:
             result = await conn.execute(
                 f"""
@@ -1282,7 +1281,7 @@ class WorkerPoller:
                 SET status = 'pending', next_retry_at = $2, worker_id = NULL, claimed_at = NULL,
                     retry_count = retry_count + 1, error_message = $3, updated_at = now(),
                     result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $4::jsonb
-                WHERE {where_sql}
+                WHERE operation_id = $1 AND status = 'processing' AND worker_id = $5 AND claimed_at = $6
                 """,
                 *params,
             )

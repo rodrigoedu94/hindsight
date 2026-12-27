@@ -808,10 +808,10 @@ class TestWorkerPoller:
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "consolidation", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
             INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
-            VALUES ($1, $2, 'consolidation', 'processing', $3::jsonb, 'test-worker-1', now())
+            VALUES ($1, $2, 'consolidation', 'processing', $3::jsonb, 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
@@ -832,7 +832,7 @@ class TestWorkerPoller:
         )
 
         task_dict = json.loads(payload)
-        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None)
+        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None, claimed_at=claim)
         await poller.execute_task(claimed_task)
 
         completed = await poller.wait_for_active_tasks(timeout=5.0)
@@ -6011,20 +6011,20 @@ class TestCancelledStatusIsFinal:
     would put the cancelled work back on the queue to be re-claimed.
     """
 
-    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> uuid.UUID:
+    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> tuple[uuid.UUID, datetime]:
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         op_id = uuid.uuid4()
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, worker_id)
-            VALUES ($1, $2, $3, 'cancelled', 'test-worker-1')
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, worker_id, claimed_at)
+            VALUES ($1, $2, $3, 'cancelled', 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
             op_type,
         )
-        return op_id
+        return op_id, claim
 
     def _poller(self, backend):
         from hindsight_api.worker import WorkerPoller
@@ -6033,7 +6033,7 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_mark_failed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
-        op_id = await self._cancelled_op(pool)
+        op_id, _ = await self._cancelled_op(pool)
 
         await self._poller(backend)._mark_failed(str(op_id), "boom", None)
 
@@ -6044,10 +6044,10 @@ class TestCancelledStatusIsFinal:
     @pytest.mark.asyncio
     async def test_schedule_retry_does_not_requeue_cancelled(self, pool, backend, clean_operations):
         """The important one: without the guard the row goes back to 'pending' and is re-claimed."""
-        op_id = await self._cancelled_op(pool)
+        op_id, claim = await self._cancelled_op(pool)
 
         retry_at = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._schedule_retry(str(op_id), retry_at, "transient", None)
+        await self._poller(backend)._schedule_retry(str(op_id), retry_at, "transient", None, expected_claimed_at=claim)
 
         row = await pool.fetchrow(
             "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1", op_id
@@ -6058,12 +6058,10 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_defer_does_not_requeue_cancelled(self, pool, backend, clean_operations):
-        op_id = await self._cancelled_op(pool)
+        op_id, claim = await self._cancelled_op(pool)
 
         exec_date = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._defer_operation(
-            str(op_id), exec_date, "quota", None, expected_claimed_at=datetime.now(UTC)
-        )
+        await self._poller(backend)._defer_operation(str(op_id), exec_date, "quota", None, expected_claimed_at=claim)
 
         row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
         assert row["status"] == "cancelled"
@@ -6071,7 +6069,7 @@ class TestCancelledStatusIsFinal:
     @pytest.mark.asyncio
     async def test_mark_completed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
         """Already guarded on status='processing' — asserted here so it stays that way."""
-        op_id = await self._cancelled_op(pool)
+        op_id, _ = await self._cancelled_op(pool)
 
         await self._poller(backend)._mark_completed(str(op_id), None)
 
@@ -6130,10 +6128,10 @@ class TestCancelledStatusIsFinal:
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "batch_retain", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id)
-            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1')
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
+            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
@@ -6152,7 +6150,7 @@ class TestCancelledStatusIsFinal:
         collector = MagicMock()
         with patch("hindsight_api.worker.poller.get_metrics_collector", return_value=collector):
             await poller._execute_task_inner(
-                ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None)
+                ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None, claimed_at=claim)
             )
 
         row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)

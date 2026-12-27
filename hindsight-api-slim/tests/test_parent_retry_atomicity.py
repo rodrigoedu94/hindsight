@@ -119,7 +119,7 @@ async def test_parent_retry_rejects_a_still_active_cancelled_child(memory, reque
 
 async def test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work(memory, request_context):
     async with temp_bank(memory, request_context) as bank:
-        _, (done, newer, current) = await _seed_batch(bank, "pending", ["completed", "processing", "processing"])
+        _, (done, newer, unknown, current) = await _seed_batch(bank, "pending", ["completed", *["processing"] * 3])
         backend = await memory._get_backend()
         now = datetime.now(timezone.utc).replace(microsecond=0)
         worker = "retry-test-worker"
@@ -130,20 +130,24 @@ async def test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work(memor
                 now,
                 bank.bank_id,
             )
-        # One folded member has since been picked up again by the same worker.
+        # A later attempt on the same worker and a peer without a claim token must both survive.
+        before = await _retains(bank)
         task = ClaimedTask(
             done,
             {},
             None,
-            folded_operation_ids=[newer, current],
+            folded_operation_ids=[newer, unknown, current],
             claimed_at=now,
             member_claimed_at={newer: now - timedelta(seconds=1), current: now},
         )
         poller = WorkerPoller(backend=backend, worker_id=worker, executor=AsyncMock())
         await poller._schedule_retry_all(task, now + timedelta(minutes=1), "delayed retry")
         assert await _status(bank, done) == "completed"
-        assert await _status(bank, newer) == "processing"
-        assert await _status(bank, current) == "pending"
+        after = await _retains(bank)
+        assert after[newer] == before[newer]
+        assert after[unknown] == before[unknown]
+        assert after[current]["status"] == "pending"
+        assert after[current]["retry_count"] == (before[current]["retry_count"] or 0) + 1
 
 
 async def _retains(bank):
