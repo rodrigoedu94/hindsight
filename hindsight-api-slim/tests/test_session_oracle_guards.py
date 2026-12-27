@@ -18,13 +18,11 @@ from hindsight_api.engine.db.oracle import (
     _convert_arg,
     _rewrite_pg_to_oracle,
 )
-from hindsight_api.engine.sessions import watch as W
-from hindsight_api.engine.sessions._store import SessionKey
+from hindsight_api.engine.sessions._store import SessionKey, SessionListQuery, fetch_session_list
 from hindsight_api.engine.sessions.models import (
     SessionAppendRequest,
     SessionMessage,
     SessionOptions,
-    SessionSettings,
     SessionTurn,
     SessionUpdateRequest,
     ThoughtLog,
@@ -395,6 +393,21 @@ async def test_service_sql_wraps_uuid_identifiers_consistently(backend_type: str
         await _add_moments(conn, SessionKey(bank_id, session_id), [], None)
 
     _assert_service_sql_binds(conn, (bank_id, session_id), doc_id, msg_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("backend", "maximum"), [("postgresql", 2_147_483_647), ("oracle", 9_999_999_999)])
+async def test_session_search_respects_the_thought_column_range(backend, maximum):
+    conn = _RecordingConn(backend)
+    for number in (maximum, maximum + 1):
+        query = f"#{number}"
+        await fetch_session_list(conn, "bank", SessionListQuery(q=query))
+        totals, page = conn.calls[-2:]
+        expected = ("bank", f"%{query}%")
+        if number == maximum:
+            expected += (number,)
+        assert totals[2] == expected
+        assert page[2] == (*expected, 50, 0)
 
 
 @pytest.mark.asyncio
