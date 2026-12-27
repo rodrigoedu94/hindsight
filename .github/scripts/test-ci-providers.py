@@ -1,7 +1,8 @@
 # /// script
-# dependencies = ["pyyaml==6.0.3"]
+# requires-python = ">=3.11"
+# dependencies = ["pydantic==2.12.5", "pyyaml==6.0.3"]
 # ///
-"""Run the workflow preflight with synthetic presence flags (LIN-657, Codex Astra, 2026-12-27 01:02 UTC)."""
+"""Run the workflow preflight with synthetic presence flags (LIN-657, Codex Astra, updated 2026-12-27 01:40 UTC)."""
 
 import itertools
 import json
@@ -9,9 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
 
 import yaml
+from pydantic import BaseModel
 
 WORKFLOW = Path(__file__).parents[1] / "workflows" / "test.yml"
 PROVIDERS = {
@@ -24,7 +25,22 @@ PROVIDERS = {
 }
 
 
-def run_preflight(source: str, flags: dict[str, bool]) -> dict[str, Any]:
+class MatrixEntry(BaseModel, strict=True, extra="forbid"):
+    provider: str
+    model: str
+    api_key_secret: str | None = None
+
+
+class Preflight(BaseModel, strict=True, extra="forbid"):
+    inference: bool
+    vision: bool
+    core: bool
+    slim: bool
+    judge: bool
+    matrix: list[MatrixEntry]
+
+
+def run_preflight(source: str, names: list[str], available: set[str]) -> Preflight:
     with TemporaryDirectory() as directory:
         output = Path(directory) / "output"
         summary = Path(directory) / "summary"
@@ -32,7 +48,7 @@ def run_preflight(source: str, flags: dict[str, bool]) -> dict[str, Any]:
             [sys.executable, "-I", "-c", source],
             cwd=directory,
             env={
-                **{key: json.dumps(value) for key, value in flags.items()},
+                **{name: json.dumps(name in available) for name in names},
                 "GITHUB_OUTPUT": str(output),
                 "GITHUB_STEP_SUMMARY": str(summary),
             },
@@ -42,25 +58,24 @@ def run_preflight(source: str, flags: dict[str, bool]) -> dict[str, Any]:
             timeout=10,
         )
         pairs = (line.split("=", 1) for line in output.read_text().splitlines())
-        missing = {key for key, present in flags.items() if not present}
+        missing = set(names) - available
         if missing:
             assert "::warning::" in result.stdout
             assert all(key in summary.read_text() for key in missing)
-        return {name: json.loads(value) for name, value in pairs}
+        return Preflight.model_validate({name: json.loads(value) for name, value in pairs})
 
 
-def verify_preflight(source: str, flags: dict[str, bool]) -> None:
-    actual = run_preflight(source, flags)
-    inference = flags["INFERENCE"]
-    vision = inference and flags["VERTEXAI"]
-    judge = flags["GEMINI"]
-    assert actual["inference"] == inference
-    assert actual["vision"] == vision
-    assert actual["core"] == (vision and judge)
-    assert actual["slim"] == (inference and flags["COHERE"])
-    assert actual["judge"] == judge
-    expected = [name for name, key in PROVIDERS.items() if judge and flags[key]]
-    assert sorted(case["provider"] for case in actual["matrix"]) == sorted(expected)
+def verify_preflight(actual: Preflight, available: set[str]) -> None:
+    inference = "INFERENCE" in available
+    vision = inference and "VERTEXAI" in available
+    judge = "GEMINI" in available
+    assert actual.inference == inference
+    assert actual.vision == vision
+    assert actual.core == (vision and judge)
+    assert actual.slim == (inference and "COHERE" in available)
+    assert actual.judge == judge
+    expected = [name for name, key in PROVIDERS.items() if judge and key in available]
+    assert sorted(case.provider for case in actual.matrix) == sorted(expected)
 
 
 def main() -> None:
@@ -72,8 +87,10 @@ def main() -> None:
     assert "has_slim" in jobs["test-pip-slim"]["if"]
     assert "has_" not in jobs["test-system"]["if"]
     names = list(step["env"])
+    assert set(names) == {"INFERENCE", "COHERE", *PROVIDERS.values()}
     for values in itertools.product((False, True), repeat=len(names)):
-        verify_preflight(step["run"], dict(zip(names, values, strict=True)))
+        available = set(itertools.compress(names, values))
+        verify_preflight(run_preflight(step["run"], names, available), available)
     print(f"Validated {2 ** len(names)} provider combinations.")
 
 
