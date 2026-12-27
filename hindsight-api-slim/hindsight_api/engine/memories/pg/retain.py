@@ -19,7 +19,14 @@ from datetime import datetime
 from typing import Any
 
 from ...db_utils import text_param
-from ..base import DocumentBase, DocumentChunkState, ExistingChunk, RelabelResult, StoredUnitEmbedding
+from ..base import (
+    DocumentBase,
+    DocumentChunkState,
+    ExistingChunk,
+    RelabelResult,
+    StoredUnitEmbedding,
+    iter_stored_embeddings,
+)
 from . import writes
 
 
@@ -565,8 +572,4 @@ async def unit_embeddings(
         text_param(conn, bank_id),
         unit_ids,
     )
-    # Oracle drops the ::text casts. Normalize the UUID but preserve the native vector.
-    return [
-        StoredUnitEmbedding(unit_id=str(row["id"]), embedding=row["embedding"], fact_type=row["fact_type"])
-        for row in rows
-    ]
+    return list(iter_stored_embeddings(rows))

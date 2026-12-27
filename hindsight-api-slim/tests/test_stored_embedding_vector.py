@@ -8,7 +8,9 @@ pre-filter was silently off on Oracle.
 import array
 import asyncio
 import uuid
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from types import MappingProxyType
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -17,7 +19,9 @@ import pytest
 from hindsight_api.engine import memory_engine
 from hindsight_api.engine.db import oracle
 from hindsight_api.engine.db.oracle import OracleConnection
+from hindsight_api.engine.db.result import DictResultRow
 from hindsight_api.engine.memories import get_memories
+from hindsight_api.engine.memories.base import StoredUnitEmbedding, iter_stored_embeddings
 from hindsight_api.engine.memory_engine import _stored_embedding_vector
 from hindsight_api.engine.retain.orchestrator import _run_final_semantic_ann
 from hindsight_api.engine.search.decision_reranker import DecisionModelReranker, DecisionRerankOptions
@@ -112,6 +116,57 @@ async def test_candidate_embeddings_returns_vectors_for_oracle_rows(oracle_vecto
 
     assert vectors is not None and set(vectors) == {unit_ids[0]}
     np.testing.assert_allclose(vectors[unit_ids[0]], EXPECTED)
+
+
+@dataclass
+class _ExtensionRow:
+    """Record returned by stores that predate StoredUnitEmbedding."""
+
+    id: uuid.UUID | str
+    embedding: array.array | str
+    fact_type: str = "world"
+
+
+def test_read_only_extension_row_keeps_the_native_vector() -> None:
+    source = _ExtensionRow(uuid.uuid4(), array.array("f", EXPECTED))
+    record: Mapping[str, object] = MappingProxyType(vars(source))
+    (row,) = iter_stored_embeddings([record])
+    assert row.unit_id == str(source.id)
+    assert row.embedding is source.embedding
+    assert row.fact_type == source.fact_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("native", [False, True], ids=["pgvector", "oracle"])
+@pytest.mark.parametrize("driver_row", [False, True], ids=["mapping", "driver"])
+async def test_extension_rows_support_recall_and_final_links(
+    monkeypatch: pytest.MonkeyPatch, oracle_vectors: OracleRows, native: bool, driver_row: bool
+) -> None:
+    seed, empty = oracle_vectors.unit_ids
+    vector = array.array("f", EXPECTED) if native else "[0.25,-0.5,1]"
+    record = asdict(_ExtensionRow(uuid.UUID(seed) if native else seed, vector))
+    rows = [StoredUnitEmbedding(empty, None, "experience"), DictResultRow(record) if driver_row else record]
+    store = get_memories()
+    load = AsyncMock(return_value=rows)
+    search = AsyncMock(return_value=[])
+    monkeypatch.setattr(store, "unit_embeddings", load)
+    monkeypatch.setattr(store, "compute_semantic_links_ann", search)
+    engine = MagicMock()
+    engine._get_backend = AsyncMock(return_value=oracle_vectors.backend)
+
+    vectors = await memory_engine.MemoryEngine._candidate_embeddings(engine, "bank-1", oracle_vectors.unit_ids)
+    assert vectors is not None and set(vectors) == {seed}
+    np.testing.assert_allclose(vectors[seed], EXPECTED)
+
+    await _run_final_semantic_ann(
+        oracle_vectors.backend, "bank-1", oracle_vectors.unit_ids, threshold=0.8, log_buffer=[]
+    )
+    search.assert_awaited_once()
+    assert load.await_count == 2
+    assert all(call.kwargs["bank_id"] == "bank-1" for call in load.await_args_list)
+    assert search.await_args.kwargs["unit_ids"] == [seed]
+    assert search.await_args.kwargs["fact_types"] == ["world"]
+    assert search.await_args.kwargs["embeddings"] == [vector]
 
 
 @pytest.mark.asyncio

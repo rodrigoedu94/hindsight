@@ -756,7 +756,7 @@ from .embeddings import (
 )
 from .interface import BankConfigState, BankTemplateImportWrite, MemoryEngineInterface
 from .memories import sql_memories
-from .memories.base import DocumentSelector, DocumentsSourceUnits, StatsSummaryAggregates
+from .memories.base import DocumentSelector, DocumentsSourceUnits, StatsSummaryAggregates, iter_stored_embeddings
 from .memories.base import watermark_may_postdate as _may_need_refresh
 from .memories.ora import is_oracle_conn
 from .page_markdown import EMPTY_PAGE_NOTICE
@@ -10800,7 +10800,9 @@ class MemoryEngine(MemoryEngineInterface):
             # pgvector text on Postgres, a VECTOR array on Oracle. Parsed inside the try: a malformed
             # row must not fail the recall.
             vectors = {
-                row.unit_id: _stored_embedding_vector(row.embedding) for row in rows if row.embedding is not None
+                row.unit_id: _stored_embedding_vector(row.embedding)
+                for row in iter_stored_embeddings(rows)
+                if row.embedding is not None
             }
         except Exception:
             logger.warning("recall dedup: embeddings unavailable, asking every pair", exc_info=True)

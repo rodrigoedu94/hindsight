@@ -40,7 +40,7 @@ import json
 import logging
 import uuid
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Protocol, cast
@@ -59,6 +59,7 @@ from ..search.types import RetrievalResult
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..consolidation.consolidator import _TemporalBounds
+    from ..db.result import ResultRow
     from ..embeddings import Embeddings
     from ..response_models import MemoryFact, RecallResult
     from ..retain.types import CausalRelation, EmbeddingLike, EntityResolutionResult, ProcessedFact
@@ -1189,6 +1190,17 @@ class StoredUnitEmbedding:
     unit_id: str
     embedding: EmbeddingLike | None
     fact_type: str
+
+
+def iter_stored_embeddings(
+    rows: Iterable[StoredUnitEmbedding | ResultRow | Mapping[str, Any]],
+) -> Iterator[StoredUnitEmbedding]:
+    """SQL drivers and older stores return keyed rows. Keep the original vector and normalize only the lookup key."""
+    for row in rows:
+        if isinstance(row, StoredUnitEmbedding):
+            yield row
+        else:
+            yield StoredUnitEmbedding(unit_id=str(row["id"]), embedding=row["embedding"], fact_type=row["fact_type"])
 
 
 @dataclass

@@ -2481,6 +2481,7 @@ async def _run_final_semantic_ann(
 
     # Load embeddings and fact_types for all committed units
     from ..memories import get_memories
+    from ..memories.base import iter_stored_embeddings
 
     store = get_memories()
     load_start = time.perf_counter()
@@ -2491,7 +2492,7 @@ async def _run_final_semantic_ann(
         log_buffer.append("[streaming] Final ANN: no units found in DB (unexpected)")
         return
 
-    unit_map = {row.unit_id: row for row in rows}
+    unit_map = {row.unit_id: row for row in iter_stored_embeddings(rows)}
 
     # Filter to units that have embeddings
     ann_unit_ids = []
