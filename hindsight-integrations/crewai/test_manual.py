@@ -9,10 +9,9 @@ Usage:
   uv run python test_manual.py
 """
 
-from crewai import Agent, Crew, Task
-from crewai.memory.external.external_memory import ExternalMemory
+from crewai import Agent, Task
 
-from hindsight_crewai import HindsightReflectTool, HindsightStorage, configure
+from hindsight_crewai import HindsightCrew, HindsightMemory, HindsightReflectTool, HindsightStorage, configure
 
 BANK_ID = "crewai-test"
 HINDSIGHT_URL = "http://localhost:8888"
@@ -46,13 +45,18 @@ print()
 
 print("=== RUN 1: Initial research ===\n")
 
-researcher = Agent(
-    role="Researcher",
-    goal="Research topics and remember findings",
-    backstory="You are a diligent researcher who remembers everything.",
-    tools=[reflect_tool],
-    verbose=True,
-)
+
+def new_researcher() -> Agent:
+    return Agent(
+        role="Researcher",
+        goal="Research topics and remember findings",
+        backstory="You are a diligent researcher who remembers everything.",
+        tools=[reflect_tool],
+        verbose=True,
+    )
+
+
+researcher = new_researcher()
 
 writer = Agent(
     role="Writer",
@@ -74,10 +78,10 @@ summary_task = Task(
     agent=writer,
 )
 
-crew = Crew(
+crew = HindsightCrew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
     verbose=True,
 )
 
@@ -88,6 +92,7 @@ print(f"\nRun 1 result:\n{result}\n")
 
 print("=== RUN 2: Recall from memory ===\n")
 
+researcher = new_researcher()
 recall_task = Task(
     description=(
         "What do you already know about functional programming from previous research? "
@@ -97,10 +102,10 @@ recall_task = Task(
     agent=researcher,
 )
 
-crew2 = Crew(
+crew2 = HindsightCrew(
     agents=[researcher],
     tasks=[recall_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
     verbose=True,
 )
 

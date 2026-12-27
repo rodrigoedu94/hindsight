@@ -25,13 +25,14 @@ class TestHindsightStorage:
         """Create a storage instance with a mocked client."""
         storage = HindsightStorage(bank_id="test-bank", **kwargs)
         mock_client = MagicMock()
-        storage._local.client = mock_client
+        storage._get_client = MagicMock(return_value=mock_client)
         storage._created_banks.add("test-bank")
         return storage, mock_client
 
     def _make_recall_result(self, text="Memory text", type_="world", **kwargs):
         """Create a mock RecallResult."""
         r = MagicMock()
+        r.id = "test-fact"
         r.text = text
         r.type = type_
         r.context = kwargs.get("context")
@@ -192,6 +193,15 @@ class TestHindsightStorage:
         assert scores == sorted(scores, reverse=True)
         assert scores[0] == 1.0
 
+    @pytest.mark.parametrize("mode, expected", [("any_strict", ["school"]), ("exact", [])])
+    def test_empty_recall_tags_keep_the_default_filter_except_for_exact(self, mode, expected):
+        configure(recall_tags=["school"], recall_tags_match=mode)
+        storage, client = self._make_storage(recall_tags=[])
+        client.recall.return_value.results = []
+        storage.search("meeting")
+        assert client.recall.call_args.kwargs["tags"] == expected
+        assert client.recall.call_args.kwargs["tags_match"] == mode
+
     # --- reset() tests ---
 
     @patch("hindsight_crewai.storage.call_sync", side_effect=_passthrough)
@@ -228,7 +238,7 @@ class TestHindsightStorage:
     def test_save_uses_per_agent_bank(self, _mock_cs):
         storage = HindsightStorage(bank_id="crew", per_agent_banks=True)
         mock_client = MagicMock()
-        storage._local.client = mock_client
+        storage._get_client = MagicMock(return_value=mock_client)
         storage._created_banks.add("crew-researcher")
 
         storage.save("output", agent="Researcher")

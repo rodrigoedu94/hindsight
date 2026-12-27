@@ -7,39 +7,76 @@ Persistent memory for AI agent crews via [CrewAI](https://github.com/crewAIInc/c
 
 ## Features
 
-- **Drop-in Storage Backend** - Implements CrewAI's `Storage` interface for `ExternalMemory`
+- **Crew memory** - Connect `HindsightMemory` to `HindsightCrew(memory=...)`
 - **Automatic Memory Flow** - CrewAI automatically stores task outputs and retrieves relevant memories
-- **Per-Agent Banks** - Optionally give each agent its own isolated memory bank
+- **Per-Agent Banks** - Route task outputs to a bank for each agent
 - **Reflect Tool** - Agents can explicitly reason over memories with disposition-aware synthesis
 - **Simple Configuration** - Configure once, use everywhere
 
 ## Installation
 
+Use a fresh Python environment for CrewAI. A self-hosted Hindsight server runs in its own environment and communicates with the adapter over HTTP. From the repository root, install the adapter in the CrewAI environment.
+
 ```bash
-pip install hindsight-crewai
+python -m pip install ./hindsight-integrations/crewai
 ```
 
 ## Quick Start
+
+Updated 2026-12-27 01:03 UTC by Codex Astra (LIN-663).
+
+This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
+use `HindsightCrew` in place of `Crew` and replace
+`external_memory=ExternalMemory(storage=storage)` with
+`memory=HindsightMemory(backend=storage)`. Existing `HindsightStorage` calls still
+accept text. CrewAI's vector storage protocol receives embeddings, while Hindsight
+needs the original query. The adapter therefore connects at the text-level
+`MemoryScope` API and lets Hindsight extract facts and compute embeddings.
+
+Use `HindsightCrew` for crews that use Hindsight tools or memory. It rejects
+tool caching on the crew and its agents. CrewAI's cache key omits the bank, so
+a cached call can return another bank's answer or skip a write. A plain
+`Crew(cache=True)` bypasses these checks. Create a fresh agent for each crew.
+CrewAI reuses an agent's executor, which can keep writing to the previous
+bank even when the new bank is read-only. Reuse the storage to share a bank.
+
+For `kickoff_for_each()`, attach the adapter to the **crew**. CrewAI copies
+agents through serialized settings that omit the bank connection. A copied
+agent with its own adapter stops before the task because its scope is unbound.
+Use a separate crew per bank when processing isolated batches. `HindsightCrew`
+disables checkpoints because native restore can bind a default provider to
+a serialized scope. To resume, rebuild the crew with the intended bank.
+
+Each adapter targets a bank. Use separate banks for isolated data. CrewAI scope,
+category and private filters are rejected to prevent access outside the requested
+subset. `HindsightMemory.reset()` clears a whole bank, so it rejects read-only,
+tag-filtered, per-agent and custom-routed configurations. Use Hindsight directly
+for individual record management. Serialized settings omit the storage and
+credentials.
+
+With per-agent banks or a custom resolver, automatic task saves pass the agent
+role. Explicit writes must supply `agent_role`. CrewAI's built-in save tool does
+not identify the agent, so those writes are rejected. For tool-driven saves,
+give each agent its own fixed bank. With Hindsight client 1.4.1 or newer,
+`recall_tags_match="exact"` and no tags select only untagged memories.
 
 > **💡 Recommended: Hindsight Cloud**
 >
 [Sign up free](https://ui.hindsight.ai) and grab an API key — no self-hosting required.
 ```python
-from hindsight_crewai import configure, HindsightStorage
-from crewai.memory.external.external_memory import ExternalMemory
-from crewai import Agent, Crew, Task
+from hindsight_crewai import configure, HindsightCrew, HindsightMemory, HindsightStorage
+from crewai import Agent, Task
 
 configure(
     hindsight_api_url="https://api.hindsight.ai",
     api_key="hsk_...",  # or set HINDSIGHT_API_KEY env var
 )
 
-crew = Crew(
-    agents=[Agent(role="Researcher", goal="Find information", backstory="...")],
-    tasks=[Task(description="Research AI trends", expected_output="Report")],
-    external_memory=ExternalMemory(
-        storage=HindsightStorage(bank_id="my-crew")
-    ),
+researcher = Agent(role="Researcher", goal="Find information", backstory="Research assistant")
+crew = HindsightCrew(
+    agents=[researcher],
+    tasks=[Task(description="Research AI trends", expected_output="Report", agent=researcher)],
+    memory=HindsightMemory(backend=HindsightStorage(bank_id="my-crew")),
 )
 
 crew.kickoff()
@@ -63,15 +100,15 @@ See the [installation guide](../../developer/installation.md) for self-hosting s
 
 ## How It Works
 
-The integration maps CrewAI's 3-method `Storage` interface to Hindsight's API:
+`HindsightMemory` translates CrewAI text operations into these `HindsightStorage` calls.
 
-| CrewAI | Hindsight | What happens |
+| HindsightStorage | Hindsight | What happens |
 |--------|-----------|--------------|
 | `save(value, metadata, agent)` | `retain(bank_id, content, ...)` | Task output is stored. Hindsight extracts facts, entities, and relationships from the raw text. |
 | `search(query, limit)` | `recall(bank_id, query, ...)` | CrewAI constructs a query from the task description. Hindsight runs semantic search, BM25, graph traversal, and reranking. |
 | `reset()` | `delete_bank(bank_id)` | Wipes the bank and optionally recreates it with its original mission. |
 
-CrewAI calls `search()` automatically at the start of each task and `save()` after each task completes.
+`HindsightMemory.recall()` queries the bank before a task. `remember_many()` retains task outputs after completion.
 
 ## Configuration Options
 
@@ -85,7 +122,7 @@ configure(
     max_tokens=4096,                            # Max tokens for recall results
     tags=["env:prod"],                          # Tags for stored memories
     recall_tags=["scope:global"],               # Tags to filter recall
-    recall_tags_match="any",                    # Tag match: any/all/any_strict/all_strict
+    recall_tags_match="any",                    # Tag match: any/all/any_strict/all_strict/exact
     verbose=True,                               # Enable logging
 )
 ```
@@ -116,7 +153,7 @@ storage = HindsightStorage(
 
 ## Per-Agent Memory Banks
 
-Give each agent its own isolated memory bank:
+Route each agent's writes to its own bank:
 
 ```python
 storage = HindsightStorage(
@@ -138,10 +175,10 @@ storage = HindsightStorage(
 
 > **ℹ️ Info**
 >
-When `per_agent_banks=True`, the automatic `search()` at task start queries the base bank (shared context), since CrewAI's `search()` method does not receive the agent parameter. For per-agent search isolation, create separate `HindsightStorage` instances per agent.
+Automatic recall still uses the shared base bank because CrewAI provides no agent role on reads. For isolated reads and writes, use one fixed bank per crew.
 ## Reflect Tool
 
-CrewAI's storage interface only supports save/search/reset. To give agents access to Hindsight's `reflect` (disposition-aware memory synthesis), add it as a tool:
+Hindsight also supports reflection. To give agents access to Hindsight's `reflect` (disposition-aware memory synthesis), add it as a tool:
 
 ```python
 from hindsight_crewai import HindsightReflectTool
@@ -167,9 +204,8 @@ When the agent calls this tool, it gets a synthesized, contextual answer based o
 A research crew that remembers findings across runs:
 
 ```python
-from hindsight_crewai import configure, HindsightStorage, HindsightReflectTool
-from crewai.memory.external.external_memory import ExternalMemory
-from crewai import Agent, Crew, Task
+from hindsight_crewai import configure, HindsightCrew, HindsightMemory, HindsightStorage, HindsightReflectTool
+from crewai import Agent, Task
 
 configure(
     hindsight_api_url="https://api.hindsight.ai",
@@ -197,13 +233,13 @@ writer = Agent(
     tools=[reflect_tool],
 )
 
-crew = Crew(
+crew = HindsightCrew(
     agents=[researcher, writer],
     tasks=[
         Task(description="Research the benefits of Rust", expected_output="Analysis", agent=researcher),
         Task(description="Write an executive summary", expected_output="Summary", agent=writer),
     ],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
 )
 
 # Run 1: researches Rust, stores findings
@@ -236,7 +272,7 @@ crew.kickoff()
 | `tags` | `None` | Tags applied when storing |
 | `recall_tags` | `None` | Tags to filter when searching |
 | `recall_tags_match` | `"any"` | Tag matching mode |
-| `per_agent_banks` | `False` | Give each agent its own bank |
+| `per_agent_banks` | `False` | Route writes by agent role |
 | `bank_resolver` | `None` | Custom `(bank_id, agent) -> bank_id` |
 | `mission` | `None` | Bank mission for memory organization |
 | `verbose` | `False` | Enable verbose logging |
@@ -254,5 +290,5 @@ crew.kickoff()
 ## Requirements
 
 - Python >= 3.10
-- crewai >= 0.86.0
+- crewai >= 1.15.55, < 1.16
 - A running Hindsight API server
