@@ -90,6 +90,7 @@ from ..extensions.operation_validator import (
     MemoryCurationAction,
     MemoryUpdateContext,
     MemoryUpdateResult,
+    MentalModelAppendApproval,
     MentalModelCandidateContext,
     MentalModelGetContext,
     MentalModelGetResult,
@@ -2771,6 +2772,38 @@ def _operation_details(operation_type: str, result_metadata: dict[str, Any]) -> 
         # stays readable under result_metadata.
         logger.warning(f"Unrecognized refresh outcome {outcome!r} on an operation; reporting no details")
         return None
+
+
+_CURATED_PREFERENCES = ("ai-hub", "user-preferences")
+
+
+def _preference_units(markdown: str) -> list[tuple[int, str]]:
+    """Ordered headings and whole blocks. Level zero distinguishes prose from headings."""
+    from .reflect.structured_doc import split_markdown
+
+    units: list[tuple[int, str]] = []
+    for section in split_markdown(markdown).sections:
+        if section.heading:
+            units.append((section.level, section.heading))
+        units.extend((0, block.text) for block in section.blocks)
+    return units
+
+
+def _compatible_preferences(
+    current: str, query: str, candidate: str, approval: MentalModelAppendApproval | None
+) -> bool:
+    """Keep the entire ordered prefix, including repeated headings and their scopes.
+
+    Even a pure append can revoke a rule. Only an independently reviewed transition
+    can establish compatibility. An ordinary validator's accept() cannot.
+    """
+    if _is_unwritten_body(current) or current == candidate:
+        return True
+    before = _preference_units(current)
+    after = _preference_units(candidate)
+    if after == before:
+        return True
+    return after[: len(before)] == before and approval == MentalModelAppendApproval(query, current, candidate)
 
 
 def _delta_failure_reason(fallback: ModeFallbackReason | None) -> RefreshFailureReason:
@@ -21000,6 +21033,9 @@ class MemoryEngine(MemoryEngineInterface):
             f"mental model '{mental_model_id}'",
         )
 
+        baseline = (_stored_text(mental_model.get("content")), mental_model["source_query"])
+        curated = (bank_id, mental_model_id) == _CURATED_PREFERENCES
+
         # Create parent span for mental model refresh operation. The trace is bound for the whole
         # refresh, not just its reflect pass, so the page write that follows (and its embedding)
         # groups under the same run; the reflect pass joins it (see operation_trace_context).
@@ -21010,6 +21046,7 @@ class MemoryEngine(MemoryEngineInterface):
             # the next prompt, and without it the model writes the same page again.
             rejections: list[str] = []
             rejected: ValidationResult | None = None
+            approval = None
             while True:
                 try:
                     run = await self._execute_mental_model_refresh(
@@ -21064,7 +21101,7 @@ class MemoryEngine(MemoryEngineInterface):
                         source_query=run.source_query,
                         max_tokens=mental_model.get("max_tokens") or 0,
                         refresh_mode=run.effective_mode,
-                        current_content=run.current_content,
+                        current_content=baseline[0] if curated else run.current_content,
                         candidate_content=run.final_content,
                         candidate_structured=run.final_structured,
                         attempt=len(rejections),
@@ -21072,6 +21109,7 @@ class MemoryEngine(MemoryEngineInterface):
                     )
                 )
                 if verdict.allowed:
+                    approval = verdict.append_approval
                     break
                 if not verdict.retry or len(rejections) >= _MAX_CANDIDATE_REDRAFTS:
                     rejected = verdict
@@ -21119,7 +21157,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # there is, so it counts. Left unstamped, a full_refresh_cron on a
                     # quiet scope would come due again on every scheduler tick.
                     full_refresh_completed=run.effective_mode == "full",
-                    refresh_baseline=run.current_content,
+                    refresh_baseline=baseline,
                     request_context=request_context,
                 )
 
@@ -21141,6 +21179,10 @@ class MemoryEngine(MemoryEngineInterface):
                 because no refresh finished. Then raise, because a caller that is
                 told nothing assumes the document was refreshed.
                 """
+                if curated:
+                    # Do not publish a rejected draft, trace or free-form validator feedback in the audit.
+                    detail = f"curated refresh refused ({reason})."
+                    reflect_response_payload.clear()
                 logger.warning(f"[MENTAL_MODELS] Refresh for {mental_model_id} failed ({reason}); {detail}")
                 reflect_response_payload["refresh_skipped"] = reason
                 reflect_response_payload["outcome"] = outcome
@@ -21161,7 +21203,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # and stamping the query of a run that wrote nothing makes the
                     # retry after a failed full refresh (source_query changed) run as
                     # a delta against the old query's document (#4579).
-                    refresh_baseline=run.current_content,
+                    refresh_baseline=baseline,
                     request_context=request_context,
                 )
                 # ``refresh_skipped`` above is only readable until the next refresh
@@ -21201,6 +21243,9 @@ class MemoryEngine(MemoryEngineInterface):
                         "If this keeps happening, set the model's refresh mode to full."
                     ),
                 )
+
+            if curated and not _compatible_preferences(*baseline, run.final_content, approval):
+                rejected = ValidationResult.reject("unverified change to curated preferences")
 
             # Last check before readers get the document: the validator's verdict from
             # the loop above. It runs before the structured-output call so a rejected
@@ -21260,7 +21305,7 @@ class MemoryEngine(MemoryEngineInterface):
                 refresh_completed=True,
                 full_refresh_completed=run.effective_mode == "full",
                 structured_content=(run.final_structured.model_dump() if run.final_structured is not None else None),
-                refresh_baseline=run.current_content,
+                refresh_baseline=baseline,
                 request_context=request_context,
             )
 
@@ -21377,7 +21422,7 @@ class MemoryEngine(MemoryEngineInterface):
         refresh_completed: bool = False,
         full_refresh_completed: bool = False,
         structured_content: dict[str, Any] | None = None,
-        refresh_baseline: str | None = None,
+        refresh_baseline: tuple[str, str] | None = None,
         conn: Any | None = None,
         request_context: "RequestContext",
     ) -> dict[str, Any] | None:
@@ -21407,12 +21452,8 @@ class MemoryEngine(MemoryEngineInterface):
             full_refresh_completed: True when that completed refresh ran in full mode;
                 also stamps ``last_full_refreshed_at``, the clock ``full_refresh_cron``
                 comes due against.
-            refresh_baseline: Set by a refresh only: the stripped content it read when
-                it started. The write goes through only if the stored content is still
-                that text. Otherwise the page was cleared or edited while the refresh
-                ran, nothing is written, and ``DeferOperation`` makes the worker rerun
-                the refresh on the new content (#7454). Manual edits leave it None and
-                always write.
+            refresh_baseline: The original (content, source_query). A refresh defers
+                if either changed while it ran (#7454). Manual edits leave this unset.
             conn: Run on this connection instead of acquiring one, so the write joins
                 the caller's open transaction and rolls back with it. Used by the
                 pages patch, where the backing model and its node row have to
@@ -21498,28 +21539,23 @@ class MemoryEngine(MemoryEngineInterface):
         # the worker reruns it from the page as it is now. Compared in Python, not in the
         # UPDATE's WHERE, because Oracle cannot compare a CLOB there.
         def _refuse_if_moved(row: Any) -> None:
-            if refresh_baseline is not None and (row["content"] or "").strip() != refresh_baseline:
+            if refresh_baseline is not None and (_stored_text(row["content"]), row["source_query"]) != refresh_baseline:
                 raise DeferOperation(
                     exec_date=datetime.now(UTC),
                     reason=f"mental model {mental_model_id} changed while its refresh ran; rerunning on the new content",
                 )
 
-        if document_changed or refresh_baseline is not None:
+        if document_changed:
             async with use_or_acquire(backend, conn) as read_conn:
                 current_row = await read_conn.fetchrow(
-                    f"SELECT name, content FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
+                    f"SELECT name, content, source_query FROM {fq_table('mental_models')} "
+                    "WHERE bank_id = $1 AND id = $2",
                     bank_id,
                     mental_model_id,
                 )
             if current_row is None:
                 return None
-            # Refresh writes that carry no content (preserve, failure) rely on this unlocked
-            # read, which leaves a millisecond window before their UPDATE; taking the row lock
-            # for them too would close it. The content write re-checks under the row lock it
-            # already takes below.
             _refuse_if_moved(current_row)
-
-        if document_changed:
             new_embedding_vec = await self._mental_model_embedding_vector(
                 bank_id,
                 name if name is not None else (current_row["name"] or ""),
@@ -21527,8 +21563,7 @@ class MemoryEngine(MemoryEngineInterface):
             )
             new_embedding_str = str(new_embedding_vec) if new_embedding_vec else None
 
-        # The exit stack carries the row lock a trigger patch or document edit takes
-        # below; it stays empty (and free) on every other update.
+        # Metadata-only refreshes also need the locked check before updating a watermark or a failure.
         async with use_or_acquire(backend, conn) as conn, AsyncExitStack() as stack:
             # A supplied trigger PATCHES the stored one (see _merge_trigger): callers
             # send only the fields they set, so the rest have to be read back rather
@@ -21543,10 +21578,11 @@ class MemoryEngine(MemoryEngineInterface):
             # computed from a pre-image read off the lock, and a concurrent edit may have moved
             # the other half since (#5297). Re-checked under the lock, and re-embedded only in
             # that rare race, so a slow embedder still never pins a connection in the common case.
-            if trigger is not None or document_changed:
+            if trigger is not None or document_changed or refresh_baseline is not None:
                 await stack.enter_async_context(conn.transaction())
                 locked_row = await conn.fetchrow(
-                    f"SELECT trigger, tags, name, content, reflect_response FROM {fq_table('mental_models')} "
+                    "SELECT trigger, tags, name, content, source_query, reflect_response "
+                    f"FROM {fq_table('mental_models')} "
                     "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
                     bank_id,
                     mental_model_id,

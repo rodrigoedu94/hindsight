@@ -31,6 +31,15 @@ class OperationValidationError(Exception):
         super().__init__(f"Operation validation failed: {reason}")
 
 
+@dataclass(frozen=True, repr=False)
+class MentalModelAppendApproval:
+    """A trusted validator's independently reviewed transition, never supplied by the model."""
+
+    source_query: str
+    current_content: str
+    candidate_content: str
+
+
 @dataclass
 class ValidationResult:
     """Result of an operation validation.
@@ -53,6 +62,8 @@ class ValidationResult:
     tags: list[str] | None = None  # Enriched recall tags
     tags_match: "TagsMatch | None" = None  # Enriched recall tags match mode
     tag_groups: "list[TagGroup] | None" = None  # Enriched recall tag_groups
+
+    append_approval: MentalModelAppendApproval | None = field(default=None, repr=False)
 
     @classmethod
     def accept(cls) -> "ValidationResult":
@@ -1413,6 +1424,10 @@ class OperationValidatorExtension(Extension, ABC):
         is recorded on the operation and in the model's history
         (``failure_reason == "candidate_rejected"``), and automatic refreshes
         pause until an explicit one succeeds.
+
+        A curated document may additionally require an exact append_approval.
+        Supply it only from independently reviewed values. Echoing the candidate
+        would let the generator authorize its own changes.
 
         A rejection is final by default: the operation fails and the worker does
         not retry it, since the same input would make the same kind of document.

@@ -2,7 +2,7 @@
 
 The refresh reads the page, spends its LLM call on that copy, then writes. A page
 cleared (or edited) during the LLM call used to get the old text back. The write is
-now a compare-and-set on the content the refresh started from: on a mismatch it
+now a compare-and-set on the original content and query: on a mismatch it
 writes nothing and defers, so the worker reruns it on the page as it is now.
 
 The fake ``reflect_async`` is the LLM call: it changes the page before answering,
@@ -97,5 +97,43 @@ async def test_unchanged_page_still_refreshes(memory: MemoryEngine, request_cont
         )
         assert refreshed is not None
         assert "Bob joined." in refreshed["content"]
+    finally:
+        await memory.delete_bank(bank_id, request_context=request_context)
+
+
+@pytest.mark.parametrize("answer", ["New draft.", ORIGINAL, "", None])
+async def test_query_edit_defers_even_metadata_only_refresh(
+    memory: MemoryEngine, request_context, monkeypatch, answer: str | None
+) -> None:
+    """Change only the query after the snapshot, including when there's no source to read."""
+    bank_id = f"test-mm-query-{uuid.uuid4().hex[:8]}"
+    await memory.ensure_bank_profile(bank_id, request_context=request_context)
+    mm = await memory.create_mental_model(bank_id, "Team", "team?", ORIGINAL, request_context=request_context)
+
+    async def change_query(*args, **kwargs) -> bool:
+        await memory.update_mental_model(bank_id, mm["id"], source_query="New query?", request_context=request_context)
+        return answer is not None
+
+    async def reflect(**kwargs) -> ReflectResult:
+        assert answer is not None
+        return ReflectResult(text=answer, based_on={})
+
+    monkeypatch.setattr(memory, "_siblings_are_a_source", change_query)
+    monkeypatch.setattr(memory, "reflect_async", reflect)
+    try:
+        before = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+        with pytest.raises(DeferOperation):
+            await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context, mode="full")
+        after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+        assert after["source_query"] == "New query?"
+        for key in (
+            "content",
+            "reflect_response",
+            "last_refreshed_at",
+            "last_memory_seen_at",
+            "last_refresh_failed_at",
+        ):
+            assert after[key] == before[key]
+        assert not await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
     finally:
         await memory.delete_bank(bank_id, request_context=request_context)
