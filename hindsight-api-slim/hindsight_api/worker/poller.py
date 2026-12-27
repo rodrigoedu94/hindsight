@@ -1104,7 +1104,14 @@ class WorkerPoller:
         self, task: ClaimedTask, exec_date, reason: str, metadata: dict[str, Any] | None = None
     ) -> None:
         for operation_id in task.all_operation_ids:
-            await self._defer_operation(operation_id, exec_date, reason, task.schema, metadata)
+            await self._defer_operation(
+                operation_id,
+                exec_date,
+                reason,
+                task.schema,
+                metadata,
+                expected_claimed_at=self._expected_claim_for_task(task, operation_id),
+            )
 
     async def _schedule_retry_all(self, task: ClaimedTask, retry_at, reason: str) -> None:
         for operation_id in task.all_operation_ids:
@@ -1311,14 +1318,19 @@ class WorkerPoller:
         reason: str,
         schema: str | None,
         metadata: dict[str, Any] | None = None,
+        *,
+        expected_claimed_at: datetime | None,
     ):
-        """Reset task to pending for re-pickup at exec_date without counting as a retry.
+        """Defer only the attempt that requested it, without counting a retry.
 
         Unlike `_schedule_retry`, this does not bump `retry_count` and does not
         populate `error_message` — defer is intentional backpressure, not a failure.
         `metadata` is merged into `result_metadata`, which is how a deferral that
         keeps repeating stays visible (see `_APPEND_CONFLICT_DEFER_COUNT_KEY`).
         """
+        if expected_claimed_at is None:
+            logger.warning("Skipping deferral of task %s without a claim timestamp", operation_id)
+            return
         table = fq_table("async_operations", schema)
         async with self._backend.acquire() as conn:
             result = await conn.execute(
@@ -1327,14 +1339,16 @@ class WorkerPoller:
                 SET status = 'pending', next_retry_at = $2, worker_id = NULL, claimed_at = NULL,
                     updated_at = now(),
                     result_metadata = COALESCE(result_metadata, '{{}}'::jsonb) || $3::jsonb
-                WHERE operation_id = $1 AND status <> 'cancelled'
+                WHERE operation_id = $1 AND status = 'processing' AND worker_id = $4 AND claimed_at = $5
                 """,
                 operation_id,
                 exec_date,
                 json.dumps(metadata or {}),
+                OracleLiteralStr(self._worker_id),
+                expected_claimed_at,
             )
         if not _updated_row_count(result):
-            logger.info(f"Task {operation_id} was cancelled or deleted, not deferring")
+            logger.info("Task %s no longer held by this attempt, not deferring", operation_id)
             return
         logger.info(f"Task {operation_id} deferred until {exec_date}: {reason}")
 

@@ -4,10 +4,11 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
+from hindsight_api.engine.db.oracle import OracleLiteralStr
 from hindsight_api.extensions import OperationValidationError
 from hindsight_api.worker.poller import ClaimedTask, WorkerPoller
 from tests.session_regression_helpers import temp_bank
@@ -143,3 +144,117 @@ async def test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work(memor
         assert await _status(bank, done) == "completed"
         assert await _status(bank, newer) == "processing"
         assert await _status(bank, current) == "pending"
+
+
+async def _retains(bank):
+    async with (await bank.memory._get_backend()).acquire() as conn:
+        rows = await conn.fetch(
+            "SELECT * FROM async_operations WHERE bank_id = $1 AND operation_type = 'retain'", bank.bank_id
+        )
+        return {
+            str(row["operation_id"]): {**dict(row), "result_metadata": conn.parse_json(row["result_metadata"])}
+            for row in rows
+        }
+
+
+async def _claim_for_defer(bank, operation_ids, worker, stamp):
+    async with (await bank.memory._get_backend()).acquire() as conn:
+        for operation_id in operation_ids:
+            await conn.execute(
+                "UPDATE async_operations SET worker_id = $2, claimed_at = $3, retry_count = 2 WHERE operation_id = $1",
+                uuid.UUID(operation_id),
+                OracleLiteralStr(worker),
+                stamp,
+            )
+
+
+async def test_defer_matches_each_processing_claim(memory, request_context):
+    async with temp_bank(memory, request_context) as bank:
+        statuses = [
+            "processing",
+            "completed",
+            "failed",
+            "pending",
+            "cancelled",
+            "processing",
+            "processing",
+            "processing",
+        ]
+        _, ids = await _seed_batch(bank, "pending", statuses)
+        primary, done, failed, waiting, cancelled, other, newer, missing = ids
+        worker = str(uuid.uuid4()).upper()
+        stamp = datetime.now(timezone.utc).replace(microsecond=0)
+        later = stamp + timedelta(seconds=1)
+        await _claim_for_defer(bank, ids, worker, stamp)
+        await _claim_for_defer(bank, [other], "another-worker", stamp)
+        await _claim_for_defer(bank, [newer], worker, later)
+        before = await _retains(bank)
+        removed = str(uuid.uuid4())
+        peers = [done, failed, waiting, cancelled, other, newer, removed]
+        task = ClaimedTask(
+            primary,
+            {},
+            None,
+            folded_operation_ids=[*peers, missing],
+            claimed_at=stamp,
+            member_claimed_at=dict.fromkeys(peers, stamp),
+        )
+        poller = WorkerPoller(backend=await memory._get_backend(), worker_id=worker, executor=AsyncMock())
+        due = stamp + timedelta(minutes=5)
+        await poller._defer_all(task, due, "quota", {"defers": 1})
+        after = await _retains(bank)
+        current = after.pop(primary)
+        original = before.pop(primary)
+        assert after == before
+        assert current["status"] == "pending"
+        assert current["claimed_at"] is None and current["worker_id"] is None
+        assert current["next_retry_at"] == due
+        assert current["retry_count"] == 2 and current["error_message"] is None
+        assert current["result_metadata"] == {**original["result_metadata"], "defers": 1}
+
+
+async def test_partial_defer_replay_preserves_reclaimed_primary(memory, request_context, monkeypatch):
+    async with temp_bank(memory, request_context) as bank:
+        _, (primary, peer) = await _seed_batch(bank, "pending", ["processing", "processing"])
+        worker = "same-worker"
+        first = datetime.now(timezone.utc).replace(microsecond=0)
+        second = first + timedelta(seconds=1)
+        await _claim_for_defer(bank, [primary], worker, first)
+        await _claim_for_defer(bank, [peer], worker, second)
+        task = ClaimedTask(
+            primary, {}, None, folded_operation_ids=[peer], claimed_at=first, member_claimed_at={peer: second}
+        )
+        backend = await memory._get_backend()
+        poller = WorkerPoller(backend=backend, worker_id=worker, executor=AsyncMock())
+        due = second + timedelta(minutes=5)
+        defer = poller._defer_operation
+        reclaimed = None
+
+        async def interrupt_peer(operation_id, *args, **kwargs):
+            nonlocal reclaimed
+            if operation_id == peer and reclaimed is None:
+                async with backend.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE async_operations SET status='processing', worker_id=$2, claimed_at=$3, next_retry_at=NULL "
+                        "WHERE operation_id=$1 AND status='pending'",
+                        uuid.UUID(primary),
+                        worker,
+                        second,
+                    )
+                reclaimed = (await _retains(bank))[primary]
+                raise ConnectionResetError("connection lost before second write")
+            await defer(operation_id, *args, **kwargs)
+
+        monkeypatch.setattr(poller, "_defer_operation", interrupt_peer)
+        monkeypatch.setattr(poller, "_exit_process", lambda: pytest.fail("terminal write exhausted its retries"))
+        with patch("hindsight_api.worker.poller.asyncio", wraps=asyncio) as clock:
+            clock.sleep = AsyncMock()
+            assert await poller._write_terminal(
+                task, "deferred", lambda: poller._defer_all(task, due, "quota", {"defers": 2})
+            )
+            clock.sleep.assert_awaited_once()
+        after = await _retains(bank)
+        assert reclaimed is not None and reclaimed["status"] == "processing" and reclaimed["claimed_at"] == second
+        assert after[primary] == reclaimed
+        assert after[peer]["status"] == "pending" and after[peer]["next_retry_at"] == due
+        assert after[peer]["result_metadata"]["defers"] == 2 and after[peer]["retry_count"] == 2
