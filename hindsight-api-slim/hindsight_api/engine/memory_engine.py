@@ -10800,7 +10800,7 @@ class MemoryEngine(MemoryEngineInterface):
             # pgvector text on Postgres, a VECTOR array on Oracle. Parsed inside the try: a malformed
             # row must not fail the recall.
             vectors = {
-                row["id"]: _stored_embedding_vector(row["embedding"]) for row in rows if row["embedding"] is not None
+                row.unit_id: _stored_embedding_vector(row.embedding) for row in rows if row.embedding is not None
             }
         except Exception:
             logger.warning("recall dedup: embeddings unavailable, asking every pair", exc_info=True)
