@@ -34,8 +34,9 @@ needs the original query. The adapter therefore connects at the text-level
 Use `HindsightCrew` for crews that use Hindsight tools or memory. It rejects
 tool caching on the crew and its agents. CrewAI's cache key omits the bank, so
 a cached call can return another bank's answer or skip a write. A plain
-`Crew(cache=True)` bypasses these checks. Keep agent caching off, including
-when reusing agents from a different crew.
+`Crew(cache=True)` bypasses these checks. Create a fresh agent for each crew.
+CrewAI reuses an agent's executor, which can keep writing to the previous
+bank even when the new bank is read-only. Reuse the storage to share a bank.
 
 For `kickoff_for_each()`, attach the adapter to the **crew**. CrewAI copies
 agents through serialized settings that omit the bank connection. A copied

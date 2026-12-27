@@ -45,13 +45,18 @@ print()
 
 print("=== RUN 1: Initial research ===\n")
 
-researcher = Agent(
-    role="Researcher",
-    goal="Research topics and remember findings",
-    backstory="You are a diligent researcher who remembers everything.",
-    tools=[reflect_tool],
-    verbose=True,
-)
+
+def new_researcher() -> Agent:
+    return Agent(
+        role="Researcher",
+        goal="Research topics and remember findings",
+        backstory="You are a diligent researcher who remembers everything.",
+        tools=[reflect_tool],
+        verbose=True,
+    )
+
+
+researcher = new_researcher()
 
 writer = Agent(
     role="Writer",
@@ -87,6 +92,7 @@ print(f"\nRun 1 result:\n{result}\n")
 
 print("=== RUN 2: Recall from memory ===\n")
 
+researcher = new_researcher()
 recall_task = Task(
     description=(
         "What do you already know about functional programming from previous research? "

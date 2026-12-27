@@ -48,6 +48,37 @@ def test_rejects_unbound_or_cached_memory_tools(memory: HindsightMemory, setting
         HindsightCrew(agents=[agent], tasks=[task], memory=memory, tracing=False, **options)
 
 
+@pytest.mark.parametrize("start_first", [False, True])
+@pytest.mark.parametrize("read_only", [False, True])
+def test_each_crew_owns_its_agents(start_first: bool, read_only: bool) -> None:
+    class OfflineLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            return "Final Answer: Tuesday"
+
+    def new_agent() -> Agent:
+        return Agent(role="Tutor", goal="Recall", backstory="Test", llm=OfflineLLM(model="offline"))
+
+    def build(agent: Agent, bank: str, locked: bool = False) -> HindsightCrew:
+        task = Task(description=bank, expected_output="Answer", agent=agent)
+        memory = HindsightMemory(backend=HindsightStorage(bank_id=bank), read_only=locked)
+        return HindsightCrew(agents=[agent], tasks=[task], memory=memory, tracing=False)
+
+    shared = new_agent()
+    first = build(shared, "red")
+    with (
+        patch.object(HindsightStorage, "save", autospec=True) as save,
+        patch.object(HindsightStorage, "search", return_value=[]),
+    ):
+        if start_first:
+            first.kickoff()
+        with pytest.raises(ValidationError, match="fresh agent"):
+            build(shared, "blue", read_only)
+        if not start_first:
+            first.kickoff()
+        build(new_agent(), "blue", read_only).kickoff()
+    assert [c.args[0]._bank_id for c in save.call_args_list] == (["red"] if read_only else ["red", "blue"])
+
+
 @pytest.mark.parametrize("action", ["search_memory", "save_to_memory"])
 def test_two_agents_never_share_memory_tool_results(action: str) -> None:
     prompts: dict[str, list[str]] = {"red": [], "blue": []}

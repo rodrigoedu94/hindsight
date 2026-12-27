@@ -13,9 +13,16 @@ from pydantic.dataclasses import dataclass
 from .storage import HindsightStorage
 
 
-def _require_live_agent(agent: BaseAgent | None) -> None:
-    if agent is None:
+def _check_ownership(agent: BaseAgent, crew: Crew) -> None:
+    if agent.crew is not None and agent.crew is not crew:
+        raise ValueError("Create a fresh agent for each Hindsight crew")
+    if agent.agent_executor is None:
         return
+    if getattr(agent.agent_executor, "crew", None) is not crew:
+        raise ValueError("A previous executor cannot be reused with a different Hindsight crew")
+
+
+def _require_live_agent(agent: BaseAgent) -> None:
     if agent.cache_handler is not None or agent.tools_handler.cache is not None:
         raise ValueError("Disable agent tool caching before using Hindsight")
     if agent.checkpoint:
@@ -30,11 +37,14 @@ class HindsightCrew(Crew):
 
     @model_validator(mode="after")
     def _require_live_agents(self) -> HindsightCrew:
-        _require_live_agent(self.manager_agent)
-        for agent in self.agents:
+        candidates = [*self.agents, self.manager_agent, *(task.agent for task in self.tasks)]
+        agents = [agent for agent in candidates if agent is not None]
+        for agent in agents:
+            _check_ownership(agent, self)
             _require_live_agent(agent)
-        for task in self.tasks:
-            _require_live_agent(task.agent)
+        # Claim the agents before kickoff. A reused executor saves to its original crew.
+        for agent in agents:
+            agent.crew = self
         return self
 
 
