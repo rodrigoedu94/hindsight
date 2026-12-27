@@ -84,6 +84,7 @@ def setup_tables(sync_pool):
             CREATE TABLE memory_units (
                 id              RAW(16) DEFAULT SYS_GUID() PRIMARY KEY,
                 bank_id         VARCHAR2(255),
+                document_id     VARCHAR2(255),
                 text            CLOB,
                 embedding       VECTOR(384, FLOAT32),
                 context         CLOB,
@@ -375,29 +376,59 @@ class TestResultRowWithOracle:
 class TestOracleVectorOps:
     """Validate vector insert + cosine distance search through the backend."""
 
-    @pytest.mark.asyncio
-    async def test_vector_insert_and_similarity_search(self, oracle_db_url, setup_tables):
-        from hindsight_api.engine.db.oracle import OracleBackend
+    @staticmethod
+    async def _check_final_links(backend, bank_id, keys):
+        from hindsight_api.engine.db.oracle import OracleLiteralStr
+        from hindsight_api.engine.memories import get_memories
+        from hindsight_api.engine.retain.orchestrator import _run_final_semantic_ann
 
+        async with backend.acquire() as conn:
+            recovered = await get_memories().document_unit_ids(
+                conn=conn, fq_table=str, bank_id=bank_id, document_id="committed"
+            )
+        assert sorted(recovered) == sorted(keys)
+        expected = sorted([(keys[0], keys[2]), (keys[2], keys[0])])
+        # Start from a committed document, then replay with the original streaming IDs.
+        for seeds in (recovered, keys):
+            logs = []
+            await _run_final_semantic_ann(backend, bank_id, seeds, threshold=0.9, log_buffer=logs)
+            async with backend.acquire() as conn:
+                rows = await conn.fetch(
+                    "SELECT from_unit_id, to_unit_id FROM memory_links WHERE bank_id = $1 AND link_type = 'semantic'",
+                    OracleLiteralStr(bank_id),
+                )
+            pairs = sorted((str(row["from_unit_id"]), str(row["to_unit_id"])) for row in rows)
+            assert pairs == expected, logs
+
+    @pytest.mark.asyncio
+    async def test_vector_insert_and_similarity_search(self, oracle_db_url, setup_tables, monkeypatch):
+        from hindsight_api.engine.db.oracle import OracleBackend
+        from hindsight_api.engine.memories.pg.retain import unit_embeddings
+
+        monkeypatch.setenv("HINDSIGHT_API_DATABASE_BACKEND", "oracle")
         backend = OracleBackend()
         await backend.initialize(oracle_db_url, min_size=1, max_size=2)
-        bank_id = f"vec-{uuid.uuid4().hex[:6]}"
+        bank_id = str(uuid.uuid4())
+        unit_ids = [uuid.uuid4() for _ in range(3)]
         try:
-            # Insert vectors with different directions
+            # Two neighbors, an orthogonal seed, and a matching vector in another bank.
+            seeds = [
+                (unit_ids[0], bank_id, [1.0, 0.0]),
+                (unit_ids[1], bank_id, [0.0, 1.0]),
+                (unit_ids[2], bank_id, [0.99, 0.01]),
+                (uuid.uuid4(), str(uuid.uuid4()), [1.0, 0.0]),
+            ]
             async with backend.acquire() as conn:
-                for i in range(3):
-                    emb = [0.0] * 384
-                    emb[i] = 1.0
-                    raw_conn = conn._conn
-                    cursor = raw_conn.cursor()
+                cursor = conn._conn.cursor()
+                for i, (unit_id, bank, direction) in enumerate(seeds):
                     await cursor.execute(
                         """
-                        INSERT INTO memory_units (id, bank_id, text, embedding, fact_type)
-                        VALUES (:1, :2, :3, :4, :5)
+                        INSERT INTO memory_units (id, bank_id, text, embedding, fact_type, document_id)
+                        VALUES (:1, :2, :3, :4, :5, 'committed')
                         """,
-                        [uuid.uuid4().bytes, bank_id, f"fact-{i}", to_vector32(emb), "world"],
+                        [unit_id.bytes, bank, f"fact-{i}", to_vector32(direction + [0.0] * 382), "world"],
                     )
-                    await raw_conn.commit()
+                await conn._conn.commit()
 
             # Search for vector closest to [1,0,0,...]
             async with backend.acquire() as conn:
@@ -411,7 +442,7 @@ class TestOracleVectorOps:
                     FROM memory_units
                     WHERE bank_id = :bank
                     ORDER BY VECTOR_DISTANCE(embedding, :qvec, COSINE)
-                    FETCH FIRST 1 ROWS ONLY
+                    FETCH EXACT FIRST 1 ROWS ONLY
                     """,
                     {"qvec": to_vector32(query_vec), "bank": bank_id},
                 )
@@ -419,6 +450,14 @@ class TestOracleVectorOps:
                 assert row is not None
                 assert row[0] == "fact-0"
                 assert row[1] < 0.01
+
+                keys = [str(unit_id) for unit_id in unit_ids]
+                stored = await unit_embeddings(conn=conn, fq_table=lambda name: name, bank_id=bank_id, unit_ids=keys)
+                by_id = {item.unit_id: item.embedding for item in stored}
+                assert set(by_id) == set(keys)
+                assert by_id[keys[0]] == to_vector32(query_vec)
+
+            await self._check_final_links(backend, bank_id, keys)
         finally:
             await backend.shutdown()
 
