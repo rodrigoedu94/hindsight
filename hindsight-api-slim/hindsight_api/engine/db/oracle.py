@@ -137,8 +137,6 @@ _VECTOR_DISTANCE_CALL_RE = re.compile(r"\bVECTOR_DISTANCE\s*\(", re.IGNORECASE)
 _EMBEDDING_ASSIGN_PARAM_RE = re.compile(r'\b"?embedding"?\s*=\s*(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?', re.IGNORECASE)
 _MERGE_SOURCE_EMBEDDING_RE = re.compile(r"(?:TO_VECTOR\(\s*)?:(\w+)(?:\s*\))?\s+AS\s+\"?embedding\"?", re.IGNORECASE)
 _BANK_ID_PARAM_RE = re.compile(r'\bbank_id"?\s*(?:=|<>|!=)\s*:(\d+)\b', re.IGNORECASE)
-# ``bank_id = ANY(:N)`` once rewritten. The marker is a comment, so this one reads the unmasked query.
-_BANK_ID_LIST_RE = re.compile(r'\bbank_id"?\s+(?:NOT\s+)?IN\s*\(\s*/\*EXPAND:(\d+)\*/', re.IGNORECASE)
 _MERGE_SOURCE_BANK_ID_RE = re.compile(r':(\d+)\s+AS\s+"?bank_id\b', re.IGNORECASE)
 _INSERT_COLUMNS_VALUES_RE = re.compile(
     r"INSERT\s+INTO\s+[\w.\"]+\s*\(([^()]*)\)\s*VALUES\s*(\(.*)", re.IGNORECASE | re.DOTALL
@@ -204,7 +202,9 @@ _COALESCE_NUM_RE = re.compile(r"COALESCE\(\s*(:\w+)\s*,\s*(\d+(?:\.\d+)?)\s*\)",
 _LATERAL_RE = re.compile(r"\bCROSS\s+JOIN\s+LATERAL\b", re.IGNORECASE)
 _DML_START_RE = re.compile(r"\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
 
-_EXPAND_MARKER_RE = re.compile(r"(?:(\w+(?:\.\w+)?)\s+(NOT\s+)?IN\s*\(\s*)?/\*EXPAND:(\d+)\*/(\s*\))?", re.IGNORECASE)
+_EXPAND_MARKER_RE = re.compile(
+    r'(?:((?:"?\w+"?\.)?"?\w+"?)\s+(NOT\s+)?IN\s*\(\s*)?/\*EXPAND:(\d+)\*/(\s*\))?', re.IGNORECASE
+)
 _LIKE_ANY_MARKER_RE = re.compile(r"(\w+(?:\.\w+)?)\s*/\*LIKE_ANY:(\d+):(\w+(?:\.\w+)?)\*/")
 _NOT_LIKE_ALL_MARKER_RE = re.compile(r"(\w+(?:\.\w+)?)\s*/\*NOT_LIKE_ALL:(\d+):(\w+(?:\.\w+)?)\*/")
 _ARRAY_POSITION_MARKER_RE = re.compile(r"/\*ARRAY_POSITION:(\d+):([\w.]+)\*/")
@@ -270,15 +270,16 @@ def _convert_arg(value: Any) -> Any:
     return value
 
 
-def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...] | None:
-    """Return the items of a ``/*EXPAND:N*/`` bind, or None when it is not a list.
+def _expand_list_bind(val: Any, *, literal: bool, column: str | None = None) -> list[Any] | tuple[Any, ...] | None:
+    """Return the items of a list filter or ordering bind, or None when it is not a list.
 
     Lists arrive JSON-serialized from ``_convert_arg``. One carrying ``OracleLiteralStr``
     items stays literal whether the caller flagged its key (``literal_list_keys``) or it
     was serialized as an ``OracleLiteralList``.
     """
     if isinstance(val, str):
-        return decode_expand_list(val, literal=literal or isinstance(val, OracleLiteralList))
+        bank_id = (column or "").rsplit(".", 1)[-1].strip('"').lower() == "bank_id"
+        return decode_expand_list(val, literal=bank_id or literal or isinstance(val, OracleLiteralList))
     return val if isinstance(val, (list, tuple)) else None
 
 
@@ -1207,25 +1208,20 @@ class OracleConnection(DatabaseConnection):
         """Names of the bind parameters compared with, or written to, a ``bank_id`` column in ``query``."""
         sql = OracleConnection._mask_sql_text_and_comments(query)
         return frozenset(
-            {*_BANK_ID_PARAM_RE.findall(sql), *_MERGE_SOURCE_BANK_ID_RE.findall(sql), *_BANK_ID_LIST_RE.findall(query)}
+            {*_BANK_ID_PARAM_RE.findall(sql), *_MERGE_SOURCE_BANK_ID_RE.findall(sql)}
             | OracleConnection._insert_bind_keys(sql, "bank_id")
         )
 
     @staticmethod
     def _keep_bank_ids_as_text(query: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
-        """A bank may be named with a UUID, but ``bank_id`` is text everywhere: never bind it as RAW(16)."""
-        named = [a for arg in args for a in (arg if isinstance(arg, (list, tuple)) else (arg,))]
-        if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in named):
+        """Protect scalar bank names. A list's SQL type belongs to each expansion, not to its input bind."""
+        if not any(isinstance(a, _uuid_mod.UUID) or (isinstance(a, str) and _UUID_STR_RE.match(a)) for a in args):
             return args
         keys = OracleConnection._bank_id_bind_keys(query)
-        bound: list[Any] = []
-        for i, arg in enumerate(args, start=1):
-            if str(i) in keys:
-                is_list = isinstance(arg, (list, tuple))
-                texts = [OracleLiteralStr(v) if isinstance(v, str) else v for v in (arg if is_list else (arg,))]
-                arg = texts if is_list else texts[0]
-            bound.append(arg)
-        return tuple(bound)
+        return tuple(
+            OracleLiteralStr(arg) if str(i) in keys and isinstance(arg, (str, _uuid_mod.UUID)) else arg
+            for i, arg in enumerate(args, start=1)
+        )
 
     @staticmethod
     def _convert_vector_params(keys: set[str], params: dict[str, Any]) -> None:
@@ -1348,7 +1344,7 @@ class OracleConnection(DatabaseConnection):
             param_key = m.group(3)
             close_paren = m.group(4) or ""
             head = f"{col} {'NOT ' if not_kw else ''}IN (" if col else ""
-            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys)
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys, column=col)
             if val is None:
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
@@ -1420,15 +1416,12 @@ class OracleConnection(DatabaseConnection):
         def _replace_array_position(m):
             param_key = m.group(1)
             col = m.group(2)
-            from_json = isinstance(params.get(param_key), str)
-            val = OracleConnection._resolve_list_param(params, param_key)
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys, column=col)
             if not val:
                 return "NULL"
             prefix = f"ap{next(ap_slots)}"
             whens = []
             for i, item in enumerate(val):
-                if from_json and isinstance(item, str) and _UUID_STR_RE.match(item):
-                    item = _uuid_mod.UUID(item).bytes
                 k = f"{prefix}_{i}"
                 params[k] = item
                 whens.append(f"WHEN :{k} THEN {i + 1}")
