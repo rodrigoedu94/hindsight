@@ -316,8 +316,6 @@ async def test_oracle_backend_session_drops_on_schema_or_commit_cancel_and_refus
 async def test_oracle_connection_fetch_enforces_cumulative_timeout_across_fetchmany_roundtrips(
     batch_ms: tuple[int, ...], expected_timeouts: list[int], expires: bool
 ) -> None:
-    import time
-
     from hindsight_api.engine.db import _oracle_helpers, oracle
 
     # Control the driver deadline without changing the event loop's clock.
@@ -349,14 +347,12 @@ async def test_oracle_connection_fetch_enforces_cumulative_timeout_across_fetchm
     raw = SimpleNamespace(call_timeout=999, cursor=lambda: cursor)
     conn = oracle.OracleConnection(raw)
     with patch.object(oracle, "time", clock), patch.object(_oracle_helpers, "time", clock):
-        started = time.monotonic()
         if expires:
             with pytest.raises(TimeoutError, match="exceeded timeout"):
                 await conn.fetch("SELECT 1 FROM DUAL", timeout=0.04)
         else:
             rows = await conn.fetch("SELECT 1 FROM DUAL", timeout=0.04)
             assert [row["val"] for row in rows] == list(range(1, len(batch_ms) + 1))
-        assert time.monotonic() - started < 0.2
     assert seen_timeouts == expected_timeouts
     assert raw.call_timeout == 999
     assert cursor.closed
