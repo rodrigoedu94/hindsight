@@ -270,7 +270,7 @@ def _convert_arg(value: Any) -> Any:
     return value
 
 
-def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...] | None:
+def _expand_list_bind(val: Any, *, literal: bool, column: str | None = None) -> list[Any] | tuple[Any, ...] | None:
     """Return the items of a ``/*EXPAND:N*/`` bind, or None when it is not a list.
 
     Lists arrive JSON-serialized from ``_convert_arg``. One carrying ``OracleLiteralStr``
@@ -278,7 +278,8 @@ def _expand_list_bind(val: Any, *, literal: bool) -> list[Any] | tuple[Any, ...]
     was serialized as an ``OracleLiteralList``.
     """
     if isinstance(val, str):
-        return decode_expand_list(val, literal=literal or isinstance(val, OracleLiteralList))
+        bank_id = (column or "").rsplit(".", 1)[-1].lower() == "bank_id"
+        return decode_expand_list(val, literal=bank_id or literal or isinstance(val, OracleLiteralList))
     return val if isinstance(val, (list, tuple)) else None
 
 
@@ -1215,14 +1216,17 @@ class OracleConnection(DatabaseConnection):
     def _keep_bank_ids_as_text(query: str, args: tuple[Any, ...]) -> tuple[Any, ...]:
         """A bank may be named with a UUID, but ``bank_id`` is text everywhere: never bind it as RAW(16)."""
         named = [a for arg in args for a in (arg if isinstance(arg, (list, tuple)) else (arg,))]
-        if not any(isinstance(a, str) and _UUID_STR_RE.match(a) for a in named):
+        if not any(isinstance(a, _uuid_mod.UUID) or (isinstance(a, str) and _UUID_STR_RE.match(a)) for a in named):
             return args
         keys = OracleConnection._bank_id_bind_keys(query)
         bound: list[Any] = []
         for i, arg in enumerate(args, start=1):
             if str(i) in keys:
                 is_list = isinstance(arg, (list, tuple))
-                texts = [OracleLiteralStr(v) if isinstance(v, str) else v for v in (arg if is_list else (arg,))]
+                texts = [
+                    OracleLiteralStr(v) if isinstance(v, (str, _uuid_mod.UUID)) else v
+                    for v in (arg if is_list else (arg,))
+                ]
                 arg = texts if is_list else texts[0]
             bound.append(arg)
         return tuple(bound)
@@ -1348,7 +1352,7 @@ class OracleConnection(DatabaseConnection):
             param_key = m.group(3)
             close_paren = m.group(4) or ""
             head = f"{col} {'NOT ' if not_kw else ''}IN (" if col else ""
-            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys)
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys, column=col)
             if val is None:
                 return f"{head}:{param_key}{close_paren}"
             if len(val) == 0:
@@ -1420,15 +1424,12 @@ class OracleConnection(DatabaseConnection):
         def _replace_array_position(m):
             param_key = m.group(1)
             col = m.group(2)
-            from_json = isinstance(params.get(param_key), str)
-            val = OracleConnection._resolve_list_param(params, param_key)
+            val = _expand_list_bind(params.get(param_key), literal=param_key in literal_list_keys, column=col)
             if not val:
                 return "NULL"
             prefix = f"ap{next(ap_slots)}"
             whens = []
             for i, item in enumerate(val):
-                if from_json and isinstance(item, str) and _UUID_STR_RE.match(item):
-                    item = _uuid_mod.UUID(item).bytes
                 k = f"{prefix}_{i}"
                 params[k] = item
                 whens.append(f"WHEN :{k} THEN {i + 1}")
