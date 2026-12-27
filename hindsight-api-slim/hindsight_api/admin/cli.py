@@ -1,7 +1,7 @@
-"""PostgreSQL-only admin utilities (backup, restore, migration, worker management).
+"""Database administration utilities. Updated 2026-12-26 21:17 UTC by Codex (LIN-547).
 
-Not supported on Oracle backends. Uses asyncpg.connect() directly, binary COPY,
-and TRUNCATE CASCADE — all inherently PG-specific.
+Backup and restore use PostgreSQL-specific binary COPY and TRUNCATE CASCADE.
+The rename-bank command also supports Oracle.
 """
 
 import asyncio
@@ -45,7 +45,8 @@ from ..pg0 import parse_pg0_url, resolve_database_url
 from ..schema_context import _current_schema
 from ..utils import configure_stdio, mask_network_location
 from .reembed import SchemaReembed, finish_schema, reembed_schema
-from .rename_oracle import OracleRenameRequest, RenameBankError, run_rename_bank_oracle
+from .rename import RenameBankError, rename_database_url
+from .rename_oracle import OracleRenameRequest, run_rename_bank_oracle
 
 # Setup logging
 logging.basicConfig(
@@ -54,7 +55,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-app = typer.Typer(name="hindsight-admin", help="Hindsight administrative commands")
+app = typer.Typer(name="hindsight-admin", help="Hindsight administrative commands", pretty_exceptions_show_locals=False)
 
 # Tables to backup/restore in foreign-key dependency order (parents first).
 # Restore COPYs in this order and TRUNCATEs in reverse, so every child must
@@ -1407,6 +1408,9 @@ def rename_bank(
     clients first: anything still calling the old id gets a 404 or, if it creates
     banks on demand, a new empty bank under the old id. Refused while the bank
     has pending or processing operations.
+
+    Oracle uses HINDSIGHT_API_MIGRATION_DATABASE_URL when configured. If the logins
+    differ, set --schema or HINDSIGHT_API_DATABASE_SCHEMA. Dry runs also need DDL privileges.
     """
     if not new_bank_id.strip() or new_bank_id == old_bank_id:
         typer.echo("Error: --to must be a non-empty id different from --from.", err=True)
@@ -1421,9 +1425,8 @@ def rename_bank(
     target_schema = schema or config.database_schema or DEFAULT_DATABASE_SCHEMA
     typer.echo(f"Renaming bank '{old_bank_id}' -> '{new_bank_id}' in schema '{target_schema}'...")
     try:
-        moved = asyncio.run(
-            _run_rename_bank(config.database_url, target_schema, old_bank_id, new_bank_id, dry_run=dry_run)
-        )
+        db_url = rename_database_url(config, target_schema)
+        moved = asyncio.run(_run_rename_bank(db_url, target_schema, old_bank_id, new_bank_id, dry_run=dry_run))
     except RenameBankError as exc:
         typer.echo(f"Error: {exc}", err=True)
         raise typer.Exit(1) from exc

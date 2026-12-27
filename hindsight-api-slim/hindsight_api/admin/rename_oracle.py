@@ -1,5 +1,7 @@
 """Oracle 26ai implementation of ``hindsight-admin rename-bank``.
 
+Updated 2026-12-26 21:36 UTC by Codex (LIN-547).
+
 Oracle cannot flip a foreign key's deferrability in place with ``ALTER CONSTRAINT``,
 and list-partitioned tables on ``bank_id`` (``memory_units``) refuse partition-key
 updates unless ``ROW MOVEMENT`` is enabled. This module discovers every ``BANK_ID``
@@ -23,7 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import functools
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -42,6 +45,7 @@ from ..engine.db.oracle import (
 from ..engine.memories import sql_memories
 from ..engine.storage import bank_storage_prefix, create_file_storage
 from ..schema_context import _current_schema
+from .rename import RenameBankError
 
 _DDL_LOCK_TIMEOUT_SECONDS = 5
 _ORACLE_LOCK_TIMEOUT_CODES = ("ORA-00054", "ORA-30006")
@@ -52,10 +56,6 @@ _SUPPORTED_FK_STATES: dict[str, tuple[str, ...]] = {
     "validated": ("VALIDATED", "NOT VALIDATED"),
     "rely": ("RELY", ""),
 }
-
-
-class RenameBankError(Exception):
-    """A rename-bank precondition failed; nothing was changed."""
 
 
 class OracleSessionTaintedError(RuntimeError):
@@ -108,7 +108,8 @@ def _is_default_oracle_schema(schema: str, session_user: str) -> bool:
     """Return True when ``schema`` maps to the connected Oracle user's own schema."""
     if not schema or schema == DEFAULT_DATABASE_SCHEMA:
         return True
-    return bool(session_user and schema.upper() == session_user.upper())
+    # Explicit tenants are quoted below. A mixed-case tenant may coexist with the owner.
+    return schema == session_user
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,8 +437,8 @@ async def _prepare_oracle_fks(conn: Any, rigid: list[OracleForeignKey], touched:
     for fk in rigid:
         touched.append(fk)
         try:
-            await conn.execute(fk.drop_constraint_sql())
-            await conn.execute(fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"))
+            await conn.execute_ddl(fk.drop_constraint_sql())
+            await conn.execute_ddl(fk.add_constraint_sql("DEFERRABLE INITIALLY IMMEDIATE"))
         except Exception as exc:
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
@@ -453,8 +454,8 @@ async def _converge_fk(conn: Any, fk: OracleForeignKey, owner: str | None) -> No
     if current == fk:
         return
     if current is not None:
-        await conn.execute(fk.drop_constraint_sql())
-    await conn.execute(fk.add_constraint_sql("NOT DEFERRABLE"))
+        await conn.execute_ddl(fk.drop_constraint_sql())
+    await conn.execute_ddl(fk.add_constraint_sql("NOT DEFERRABLE"))
 
 
 async def _retry_restore(step: Callable[[], Awaitable[Any]]) -> str | None:
@@ -475,7 +476,7 @@ def _undo_steps(conn: Any, plan: _SchemaRestorePlan) -> dict[str, Callable[[], A
         fk.label: functools.partial(_converge_fk, conn, fk, plan.owner) for fk in reversed(plan.fks)
     }
     for tbl in reversed(plan.row_movement):
-        steps[tbl.row_movement_label] = functools.partial(conn.execute, tbl.disable_row_movement_sql())
+        steps[tbl.row_movement_label] = functools.partial(conn.execute_ddl, tbl.disable_row_movement_sql())
     return steps
 
 
@@ -518,7 +519,7 @@ async def _enable_row_movement(conn: Any, tables: list[OracleBankTable], enabled
             continue
         enabled.append(tbl)  # before the DDL: DISABLE on a table that never enabled it is a no-op
         try:
-            await conn.execute(f"ALTER TABLE {tbl.table_ref()} ENABLE ROW MOVEMENT")
+            await conn.execute_ddl(f"ALTER TABLE {tbl.table_ref()} ENABLE ROW MOVEMENT")
         except Exception as exc:
             if _is_oracle_lock_timeout(exc):
                 raise RenameBankError(
@@ -554,7 +555,24 @@ async def _close_quietly(sessions: OracleAdminSessions, raw_conn: Any, what: str
         typer.echo(f"Warning: closing {what} failed ({exc!r}).", err=True)
 
 
-async def _open_restore_session(sessions: OracleAdminSessions, plan: _SchemaRestorePlan) -> OracleAdminSession:
+async def _select_rename_schema(conn: OracleConnection, schema: str) -> None:
+    """Pin unqualified SQL to the requested tenant, even if a logon trigger selected another schema."""
+    await conn.execute_ddl(f"ALTER SESSION SET CURRENT_SCHEMA = {_quote_oracle_ident(schema)}")
+    row = await conn.fetchrow("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM DUAL")
+    if not row or row["schema_name"] != schema:
+        raise RenameBankError("Oracle CURRENT_SCHEMA does not match the requested tenant.")
+
+
+async def _session_user(conn: OracleConnection) -> str:
+    row = await conn.fetchrow("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') AS schema_name FROM DUAL")
+    if not row or not row["schema_name"]:
+        raise RenameBankError("Oracle did not confirm SESSION_USER for the rename.")
+    return row["schema_name"]
+
+
+async def _open_restore_session(
+    sessions: OracleAdminSessions, plan: _SchemaRestorePlan, schema: str
+) -> OracleAdminSession:
     """Open and configure a clean session for the restore; any failure is a critical restore error."""
     try:
         session = await sessions.open()
@@ -564,6 +582,9 @@ async def _open_restore_session(sessions: OracleAdminSessions, plan: _SchemaRest
         ) from exc
     try:
         await session.conn.execute(f"ALTER SESSION SET DDL_LOCK_TIMEOUT = {_DDL_LOCK_TIMEOUT_SECONDS}")
+        if plan.owner is None and await _session_user(session.conn) != schema:
+            raise RenameBankError("Oracle SESSION_USER changed before restoring the owner's schema.")
+        await _select_rename_schema(session.conn, schema)
     except Exception as exc:
         await _close_quietly(sessions, session.raw_conn, "the restore session")
         raise OracleSchemaRestoreError(
@@ -590,7 +611,7 @@ async def _restore_on_clean_session(ctx: OracleRenameContext, plan: _SchemaResto
             )
         )
     await _close_quietly(sessions, ctx.raw_conn, "the unusable rename session")
-    session = await _open_restore_session(sessions, plan)
+    session = await _open_restore_session(sessions, plan, ctx.schema_label)
     try:
         await _restore_schema_on(session.conn, plan)
     finally:
@@ -697,6 +718,21 @@ async def rename_bank_oracle(conn: Any, ctx: OracleRenameContext) -> dict[str, i
         await _run_to_completion(_restore_schema(conn, ctx, plan))
 
 
+@dataclass(frozen=True, slots=True)
+class _RenameFilePool:
+    """Select the rename tenant for each file operation, including pooled sessions with a different logon schema."""
+
+    backend: OracleBackend
+    schema: str
+    _wraps_backend = True
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[OracleConnection]:
+        async with self.backend.acquire() as conn:
+            await _select_rename_schema(conn, self.schema)
+            yield conn
+
+
 async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveSpec) -> int:
     """Re-key stored files for a renamed bank on Oracle, committing each repoint before prefix deletion."""
     old_prefix = bank_storage_prefix(spec.old_id, spec.schema)
@@ -705,9 +741,10 @@ async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveS
     await backend.initialize(spec.db_url, min_size=1, max_size=2)
     token = _current_schema.set(spec.oracle_schema) if spec.oracle_schema is not None else None
     try:
+        pool = _RenameFilePool(backend, spec.oracle_schema) if spec.oracle_schema is not None else backend
         storage = create_file_storage(
             storage_type=HindsightConfig.from_env().file_storage_type,
-            pool_getter=lambda: backend,
+            pool_getter=lambda: pool,
             schema=spec.oracle_schema or spec.schema,
         )
         pg_store = sql_memories()
@@ -749,13 +786,11 @@ async def move_bank_files_oracle(conn: Any, raw_conn: Any, spec: OracleFileMoveS
 async def _configure_oracle_session(conn: OracleConnection, raw_conn: Any, schema: str) -> _OracleSessionSchema:
     """Disable parallel DML and resolve optional tenant schema on the admin Oracle session."""
     await _disable_parallel_dml(raw_conn, None)
-    session_user = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL") or "")
-    if _is_default_oracle_schema(schema, session_user):
-        return _OracleSessionSchema(owner=None, label=session_user or schema)
-    safe_schema = schema.replace('"', '""')
-    await conn.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{safe_schema}"')
-    active_schema = str(await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM DUAL") or schema)
-    return _OracleSessionSchema(owner=active_schema, label=active_schema)
+    session_user = await _session_user(conn)
+    owner = None if _is_default_oracle_schema(schema, session_user) else schema
+    target = owner or session_user
+    await _select_rename_schema(conn, target)
+    return _OracleSessionSchema(owner=owner, label=target)
 
 
 class _OwnedOracleSessions:
@@ -802,7 +837,7 @@ async def run_rename_bank_oracle(request: OracleRenameRequest) -> dict[str, int]
             spec = OracleFileMoveSpec(
                 db_url=request.db_url,
                 schema=request.schema,
-                oracle_schema=resolved.owner,
+                oracle_schema=resolved.label,
                 old_id=request.old_bank_id,
                 new_id=request.new_bank_id,
             )
