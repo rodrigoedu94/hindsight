@@ -21,21 +21,28 @@ pip install hindsight-crewai
 
 ## Quick Start
 
-Updated 2026-12-27 00:06 UTC by Codex Astra (LIN-663).
+Updated 2026-12-27 00:31 UTC by Codex Astra (LIN-663).
 
 This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
 replace `external_memory=ExternalMemory(storage=storage)` with
 `memory=HindsightMemory(backend=storage)`. Existing `HindsightStorage` calls still
 accept text. CrewAI's vector storage protocol receives embeddings, while Hindsight
 needs the original query. The adapter therefore connects at the text-level
-`Memory` API and lets Hindsight extract facts and compute embeddings.
+`MemoryScope` API and lets Hindsight extract facts and compute embeddings.
+
+For `kickoff_for_each()`, attach the adapter to the **crew**. CrewAI copies
+agents through serialized settings that omit the bank connection. A copied
+agent with its own adapter stops before the task because its scope is unbound.
+Use a separate crew per bank when processing isolated batches. Native checkpoint
+restore can bind a default provider to a serialized scope. Do not use it with
+this adapter. Rebuild the crew with the intended bank instead.
 
 Each adapter targets a bank. Use separate banks for isolated data. CrewAI scope,
 category and private filters are rejected to prevent access outside the requested
 subset. `HindsightMemory.reset()` clears a whole bank, so it rejects read-only,
 tag-filtered, per-agent and custom-routed configurations. Use Hindsight directly
-for individual record management. Reattach the adapter when rebuilding a crew
-from serialized settings. Its storage and credentials are excluded.
+for individual record management. Serialized settings omit the storage and
+credentials.
 
 With per-agent banks or a custom resolver, automatic task saves pass the agent
 role. Explicit writes must supply `agent_role`. CrewAI's built-in save tool does

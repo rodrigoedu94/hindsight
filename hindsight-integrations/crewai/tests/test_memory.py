@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from crewai import Agent, Crew, Task
 from crewai.llms.base_llm import BaseLLM
+from crewai.llms.providers.openai.completion import OpenAICompletion
 from crewai.memory import MemoryMatch, MemoryRecord
 from crewai.tools.memory_tools import RecallMemoryTool, RememberTool
 from hindsight_client_api.exceptions import NotFoundException
@@ -43,6 +44,53 @@ def test_crew_dump_never_exposes_the_configured_client() -> None:
     assert exported.get("storage") is None
     assert "backend" not in exported
     assert "synthetic-test-key" not in crew.model_dump_json()
+
+
+def test_agent_batch_without_a_bound_bank_stops_before_the_task(
+    memory: HindsightMemory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-test-only")
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
+    prompts = []
+
+    class OfflineLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            prompts.append(messages)
+            return "Final Answer: Tuesday."
+
+    agent = Agent(role="Tutor", goal="Recall", backstory="Study guide", llm=OfflineLLM(model="offline"), memory=memory)
+    task = Task(description="When does the group meet?", expected_output="Weekday", agent=agent)
+    crew = Crew(agents=[agent], tasks=[task], cache=False, tracing=False)
+    with (
+        patch.object(OpenAICompletion, "call", side_effect=AssertionError("Unexpected model call")) as provider,
+        patch(
+            "crewai.memory.unified_memory._default_embedder", side_effect=AssertionError("Unexpected embedding")
+        ) as embed,
+        patch.object(memory.backend, "_get_client") as client,
+    ):
+        with pytest.raises(RuntimeError, match="not bound"):
+            crew.kickoff_for_each(inputs=[{}])
+        provider.assert_not_called()
+        embed.assert_not_called()
+        client.assert_not_called()
+    assert prompts == []
+
+
+def test_crew_batch_keeps_the_hindsight_bank(memory: HindsightMemory) -> None:
+    class OfflineLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            return "Final Answer: Tuesday."
+
+    crew = _crew(memory, OfflineLLM(model="offline"))
+    with (
+        patch.object(OpenAICompletion, "call", side_effect=AssertionError("Unexpected model call")) as provider,
+        patch.object(memory.backend, "save") as save,
+        patch.object(memory.backend, "search", return_value=[]) as search,
+    ):
+        assert len(crew.kickoff_for_each(inputs=[{}, {}])) == 2
+        assert save.call_count == search.call_count == 2
+        assert all(call.kwargs["agent"] == "Tutor" for call in save.call_args_list)
+        provider.assert_not_called()
 
 
 @pytest.mark.parametrize("contents", [["private"], ["first", "second"]])
@@ -173,8 +221,10 @@ def test_memory_copies_do_not_serialize_the_connection(memory: HindsightMemory) 
     with patch.object(clone.backend, "reset") as reset:
         clone.reset_all()
         reset.assert_called_once_with()
-    clone.close()
-    memory.drain_writes()
+    with patch.object(clone.backend, "_get_client") as client:
+        client.return_value.recall.return_value.results = []
+        assert clone.recall("schedule") == []
+        client.return_value.close.assert_called_once_with()
 
 
 def test_read_only_memory_does_not_write(storage: HindsightStorage) -> None:

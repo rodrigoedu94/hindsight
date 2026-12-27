@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any, Literal
 
-from crewai.memory import Memory, MemoryMatch, MemoryRecord
+from crewai.memory import MemoryMatch, MemoryRecord, MemoryScope
 from pydantic import ConfigDict, Field, InstanceOf
 from pydantic.dataclasses import dataclass
 
@@ -38,19 +37,19 @@ class _RecallOptions:
     include_private: Literal[False] = False
 
 
-class HindsightMemory(Memory):
-    """Crew memory backed by one Hindsight bank. Filtering belongs to HindsightStorage."""
+class HindsightMemory(MemoryScope):
+    """One bank is a runtime-bound scope. Agent copies must never build a default Memory."""
 
     model_config = ConfigDict(extra="forbid")
-    # Crew serializes the base Memory fields, even when the subclass excludes them.
-    storage: None = Field(default=None, exclude=True, frozen=True)
+    root_path: Literal["/"] = Field(default="/", frozen=True)
     backend: InstanceOf[HindsightStorage] = Field(exclude=True, repr=False)
     root_scope: None = Field(default=None, frozen=True)
+    default_importance: float = Field(default=0.5, ge=0.0, le=1.0)
+    write_disabled: bool = Field(default=False, alias="read_only")
 
-    def __deepcopy__(self, memo: dict[int, Any] | None = None) -> HindsightMemory:
-        # Rebuild private locks via Pydantic. CrewAI's get_default() skips their factories on Pydantic 2.13.
-        fields = {name: getattr(self, name) for name in type(self).model_fields}
-        return type(self)(**deepcopy(fields, memo))
+    @property
+    def read_only(self) -> bool:
+        return self.write_disabled
 
     def extract_memories(self, content: str) -> list[str]:
         """Hand the original text to Hindsight for extraction during retain."""
