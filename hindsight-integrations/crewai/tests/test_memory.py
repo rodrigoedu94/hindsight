@@ -12,7 +12,10 @@ import pytest
 from crewai import Agent, Crew, Task
 from crewai.llms.base_llm import BaseLLM
 from crewai.memory import MemoryMatch, MemoryRecord
+from crewai.tools.memory_tools import RecallMemoryTool, RememberTool
 from hindsight_client_api.exceptions import NotFoundException
+from hindsight_client_api.models.recall_request import RecallRequest
+from hindsight_client_api.models.recall_result import RecallResult
 from pydantic import ValidationError
 
 from hindsight_crewai import HindsightError, HindsightMemory, HindsightStorage
@@ -23,6 +26,61 @@ def test_default_lock_does_not_include_chromadb() -> None:
     assert 'name = "chromadb"' not in lock.splitlines()
 
 
+def _crew(memory: HindsightMemory, llm: BaseLLM) -> Crew:
+    agent = Agent(role="Tutor", goal="Recall the schedule", backstory="Study guide", llm=llm)
+    task = Task(description="When does the group meet?", expected_output="Weekday", agent=agent)
+    return Crew(agents=[agent], tasks=[task], memory=memory, cache=False, tracing=False)
+
+
+def test_crew_dump_never_exposes_the_configured_client() -> None:
+    class UnusedLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            raise AssertionError("Serialization must not call the LLM")
+
+    storage = HindsightStorage(bank_id="school", api_key="synthetic-test-key")
+    crew = _crew(HindsightMemory(backend=storage), UnusedLLM(model="offline"))
+    exported = crew.model_dump()["memory"]
+    assert exported.get("storage") is None
+    assert "backend" not in exported
+    assert "synthetic-test-key" not in crew.model_dump_json()
+
+
+@pytest.mark.parametrize("contents", [["private"], ["first", "second"]])
+def test_tool_without_an_agent_cannot_write_to_the_shared_bank(contents: list[str]) -> None:
+    storage = HindsightStorage(bank_id="school", per_agent_banks=True)
+    memory = HindsightMemory(backend=storage)
+    with patch.object(storage, "_get_client") as client:
+        with pytest.raises(ValueError, match="agent"):
+            RememberTool(memory=memory)._run(contents)
+        client.assert_not_called()
+        memory.remember("private", agent_role="Tutor")
+        assert client.return_value.retain.call_args.kwargs["bank_id"] == "school-tutor"
+
+
+@pytest.mark.parametrize("tags", [None, [], ["school"]])
+def test_exact_scope_is_preserved_even_when_untagged(tags: list[str] | None) -> None:
+    storage = HindsightStorage(bank_id="school", recall_tags=tags, recall_tags_match="exact")
+    memory = HindsightMemory(backend=storage)
+    with patch.object(storage, "_get_client") as client:
+        client.return_value.recall.return_value.results = []
+        memory.recall("schedule")
+        args = client.return_value.recall.call_args.kwargs
+        assert args["tags_match"] == "exact"
+        assert args["tags"] == tags
+        RecallRequest(query="schedule", tags=args["tags"], tags_match=args["tags_match"])
+        with pytest.raises(ValueError):
+            memory.reset_all()
+        client.return_value.delete_bank.assert_not_called()
+
+
+def test_crew_tool_deduplicates_repeated_recall_results(memory: HindsightMemory) -> None:
+    with patch.object(memory.backend, "_get_client") as client:
+        result = RecallResult(id="fact-1", text="Meet on Tuesday.")
+        client.return_value.recall.return_value.results = [result]
+        output = RecallMemoryTool(memory=memory)._run(["group meeting", "weekly schedule"])
+        assert output.count(result.text) == 1
+
+
 @pytest.fixture
 def storage() -> HindsightStorage:
     return HindsightStorage(bank_id="crew-test", hindsight_api_url="http://127.0.0.1:9")
@@ -30,7 +88,7 @@ def storage() -> HindsightStorage:
 
 @pytest.fixture
 def memory(storage: HindsightStorage) -> HindsightMemory:
-    return HindsightMemory(storage=storage)
+    return HindsightMemory(backend=storage)
 
 
 def test_crew_saves_output_and_recalls_it_on_the_next_run(
@@ -47,20 +105,16 @@ def test_crew_saves_output_and_recalls_it_on_the_next_run(
             return f"Final Answer: {answer}"
 
     def run_crew() -> None:
-        agent = Agent(
-            role="Tutor", goal="Recall the schedule", backstory="Study guide", llm=OfflineLLM(model="offline")
-        )
-        task = Task(description="When does the group meet?", expected_output="Weekday", agent=agent)
-        crew = Crew(agents=[agent], tasks=[task], memory=memory, cache=False, tracing=False)
-        crew.kickoff()
+        _crew(memory, OfflineLLM(model="offline")).kickoff()
 
     client = MagicMock()
     recalled = MagicMock()
+    recalled.id = "task-1"
     recalled.text = answer
     recalled.metadata = {"agent": "Tutor"}
     recalled.context = recalled.tags = recalled.type = recalled.occurred_start = recalled.document_id = None
     client.recall.side_effect = [MagicMock(results=[]), MagicMock(results=[recalled])]
-    with patch.object(memory.storage, "_get_client", return_value=client):
+    with patch.object(memory.backend, "_get_client", return_value=client):
         run_crew()
         assert client.retain.call_count == 1
         saved = client.retain.call_args.kwargs
@@ -77,11 +131,11 @@ def test_crew_saves_output_and_recalls_it_on_the_next_run(
 def test_blank_bank_is_empty_only_for_its_own_not_found_response(memory: HindsightMemory) -> None:
     client = MagicMock()
     client.recall.side_effect = NotFoundException(status=404, body=json.dumps({"detail": "Bank 'crew-test' not found"}))
-    with patch.object(memory.storage, "_get_client", return_value=client):
+    with patch.object(memory.backend, "_get_client", return_value=client):
         assert memory.recall("first task") == []
         client.create_bank.assert_not_called()
         with pytest.raises(HindsightError):
-            memory.storage.search("direct search")
+            memory.backend.search("direct search")
         for body in ("not json", '{"detail":"route not found"}', json.dumps({"detail": "Bank 'other' not found"})):
             client.recall.side_effect = NotFoundException(status=404, body=body)
             with pytest.raises(HindsightError):
@@ -90,13 +144,13 @@ def test_blank_bank_is_empty_only_for_its_own_not_found_response(memory: Hindsig
 
 
 def test_private_or_scoped_requests_cannot_widen_to_the_bank(memory: HindsightMemory) -> None:
-    with patch.object(memory.storage, "_get_client") as client:
+    with patch.object(memory.backend, "_get_client") as client:
         with pytest.raises(ValidationError):
-            HindsightMemory(storage=memory.storage, root_scope="/child")
+            HindsightMemory(backend=memory.backend, root_scope="/child")
         with pytest.raises(ValidationError):
             memory.root_scope = "/child"
         with pytest.raises(ValidationError):
-            HindsightMemory(storage=memory.storage, scope="/child")
+            HindsightMemory(backend=memory.backend, scope="/child")
         with pytest.raises(ValueError):
             memory.remember_many(["private"], private=True)
         with pytest.raises(ValueError):
@@ -114,9 +168,9 @@ def test_private_or_scoped_requests_cannot_widen_to_the_bank(memory: HindsightMe
 
 def test_memory_copies_do_not_serialize_the_connection(memory: HindsightMemory) -> None:
     clone = copy.deepcopy(memory)
-    assert clone.storage is not memory.storage
+    assert clone.backend is not memory.backend
     assert "storage" not in clone.model_dump()
-    with patch.object(clone.storage, "reset") as reset:
+    with patch.object(clone.backend, "reset") as reset:
         clone.reset_all()
         reset.assert_called_once_with()
     clone.close()
@@ -124,7 +178,7 @@ def test_memory_copies_do_not_serialize_the_connection(memory: HindsightMemory) 
 
 
 def test_read_only_memory_does_not_write(storage: HindsightStorage) -> None:
-    view = HindsightMemory(storage=storage, read_only=True)
+    view = HindsightMemory(backend=storage, read_only=True)
     with patch.object(storage, "_get_client") as client:
         assert view.extract_memories("  ") == []
         assert view.remember("keep out") is None
@@ -146,7 +200,7 @@ def test_read_only_memory_does_not_write(storage: HindsightStorage) -> None:
 )
 def test_reset_cannot_delete_a_shared_or_filtered_bank(options: dict[str, Any]) -> None:
     storage = HindsightStorage(bank_id="shared", **options)
-    memory = HindsightMemory(storage=storage)
+    memory = HindsightMemory(backend=storage)
     with patch.object(storage, "_get_client") as client:
         with pytest.raises(ValueError):
             memory.reset_all()
@@ -154,13 +208,15 @@ def test_reset_cannot_delete_a_shared_or_filtered_bank(options: dict[str, Any]) 
 
 
 def test_native_records_keep_metadata_and_limit(memory: HindsightMemory) -> None:
-    with patch.object(memory.storage, "save") as save:
+    with patch.object(memory.backend, "save") as save:
         record = memory.remember("fact", metadata={"days": 2}, importance=0.0, agent_role="Tutor")
         assert isinstance(record, MemoryRecord)
         assert record.importance == 0.0
         save.assert_called_once_with("fact", metadata={"days": 2}, agent="Tutor")
     with patch.object(
-        memory.storage, "search", return_value=[{"context": "fact", "score": 0.9, "metadata": {"days": 2}}]
+        memory.backend,
+        "search",
+        return_value=[{"id": "fact-2", "context": "fact", "score": 0.9, "metadata": {"days": 2}}],
     ) as search:
         (match,) = memory.recall("query", limit=1)
         assert isinstance(match, MemoryMatch)
@@ -170,13 +226,13 @@ def test_native_records_keep_metadata_and_limit(memory: HindsightMemory) -> None
 
 
 def test_crewai_positional_options_keep_their_meaning(memory: HindsightMemory) -> None:
-    with patch.object(memory.storage, "save") as save:
+    with patch.object(memory.backend, "save") as save:
         memory.remember_many(["first"], None, None, {"chapter": 3}, 0.1, None, False, "Teacher")
         save.assert_called_once_with("first", metadata={"chapter": 3}, agent="Teacher")
         with pytest.raises(ValueError):
             memory.remember("private", None, None, None, None, None, True)
         save.assert_called_once()
-    with patch.object(memory.storage, "search", return_value=[]) as search:
+    with patch.object(memory.backend, "search", return_value=[]) as search:
         memory.recall("query", None, None, 2, "shallow")
         assert search.call_args.kwargs["limit"] == 2
         with pytest.raises(ValueError):

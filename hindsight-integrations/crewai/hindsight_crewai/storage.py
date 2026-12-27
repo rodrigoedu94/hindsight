@@ -29,7 +29,7 @@ try:
 except metadata.PackageNotFoundError:
     _VERSION = "0.0.0"
 _USER_AGENT = f"hindsight-crewai/{_VERSION}"
-_TAGS_MATCH = TypeAdapter(Literal["any", "all", "any_strict", "all_strict"])
+_TAGS_MATCH = TypeAdapter(Literal["any", "all", "any_strict", "all_strict", "exact"])
 
 
 def _missing_bank(error: NotFoundException, bank_id: str) -> bool:
@@ -86,7 +86,7 @@ class HindsightStorage:
             api_key="hsk_...",
         )
         storage = HindsightStorage(bank_id="my-crew")
-        memory = HindsightMemory(storage=storage)
+        memory = HindsightMemory(backend=storage)
     """
 
     def __init__(
@@ -117,8 +117,10 @@ class HindsightStorage:
         self._budget = budget or (config.budget if config else "mid")
         self._max_tokens = max_tokens or (config.max_tokens if config else 4096)
         self._tags = tags or (config.tags if config else None)
-        self._recall_tags = recall_tags or (config.recall_tags if config else None)
         self._recall_tags_match = recall_tags_match or (config.recall_tags_match if config else "any")
+        self._recall_tags = recall_tags or (config.recall_tags if config else None)
+        if self._recall_tags_match == "exact" and recall_tags == []:
+            self._recall_tags = []
         self._verbose = verbose if verbose is not None else (config.verbose if config else False)
 
         # Eagerly create the default bank if mission is provided
@@ -241,7 +243,7 @@ class HindsightStorage:
             missing_bank_ok: Treat a missing bank as empty on the first CrewAI read.
 
         Returns:
-            List of dicts with keys: context, score, metadata.
+            List of dicts with keys: id, context, score, metadata.
 
         Raises:
             HindsightError: If the recall operation fails.
@@ -264,6 +266,7 @@ class HindsightStorage:
 
                 results.append(
                     {
+                        "id": r.id,
                         "context": r.text,
                         "score": round(score, 4),
                         "metadata": _result_metadata(r),
@@ -287,8 +290,8 @@ class HindsightStorage:
                     query=query,
                     budget=self._budget,
                     max_tokens=self._max_tokens,
-                    tags=self._recall_tags or None,
-                    tags_match=_TAGS_MATCH.validate_python(self._recall_tags_match) if self._recall_tags else "any",
+                    tags=self._recall_tags,
+                    tags_match=_TAGS_MATCH.validate_python(self._recall_tags_match),
                 )
                 return getattr(response, "results", [])
 
@@ -300,9 +303,16 @@ class HindsightStorage:
             raise
 
     @property
+    def requires_agent(self) -> bool:
+        """Whether the CrewAI adapter needs an identity to route a write."""
+        return self._per_agent_banks or self._bank_resolver is not None
+
+    @property
     def is_whole_bank(self) -> bool:
         """Whether a CrewAI reset can target exactly this storage's data."""
-        return not (self._per_agent_banks or self._bank_resolver is not None or self._tags or self._recall_tags)
+        if self._tags or self._recall_tags:
+            return False
+        return not self.requires_agent and self._recall_tags_match == "any"
 
     def reset(self) -> None:
         """Clear all memories by deleting and recreating the bank.

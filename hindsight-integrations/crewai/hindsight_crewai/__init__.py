@@ -16,7 +16,7 @@ Basic usage::
         agents=[...],
         tasks=[...],
         memory=HindsightMemory(
-            storage=HindsightStorage(bank_id="my-crew")
+            backend=HindsightStorage(bank_id="my-crew")
         ),
     )
 

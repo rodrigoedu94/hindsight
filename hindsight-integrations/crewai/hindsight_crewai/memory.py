@@ -42,7 +42,9 @@ class HindsightMemory(Memory):
     """Crew memory backed by one Hindsight bank. Filtering belongs to HindsightStorage."""
 
     model_config = ConfigDict(extra="forbid")
-    storage: InstanceOf[HindsightStorage] = Field(exclude=True, repr=False)
+    # Crew serializes the base Memory fields, even when the subclass excludes them.
+    storage: None = Field(default=None, exclude=True, frozen=True)
+    backend: InstanceOf[HindsightStorage] = Field(exclude=True, repr=False)
     root_scope: None = Field(default=None, frozen=True)
 
     def __deepcopy__(self, memo: dict[int, Any] | None = None) -> HindsightMemory:
@@ -58,9 +60,12 @@ class HindsightMemory(Memory):
         if self.read_only or not content.strip():
             return None
         options = _WriteOptions(*args, **kwargs)
+        role = (options.agent_role or "").strip()
+        if self.backend.requires_agent and not role:
+            raise ValueError("Routed memory requires an agent role for every write")
         importance = self.default_importance if options.importance is None else options.importance
         record = MemoryRecord(content=content, metadata=options.metadata or {}, importance=importance)
-        self.storage.save(content, metadata=options.metadata, agent=options.agent_role)
+        self.backend.save(content, metadata=options.metadata, agent=options.agent_role)
         return record
 
     def remember_many(self, contents: list[str], *args: Any, **kwargs: Any) -> list[MemoryRecord]:
@@ -74,18 +79,18 @@ class HindsightMemory(Memory):
             return []
         return [
             MemoryMatch(
-                record=MemoryRecord(content=result["context"], metadata=result["metadata"]),
+                record=MemoryRecord(id=result["id"], content=result["context"], metadata=result["metadata"]),
                 score=result["score"],
             )
-            for result in self.storage.search(query, limit=options.limit, missing_bank_ok=True)
+            for result in self.backend.search(query, limit=options.limit, missing_bank_ok=True)
         ]
 
     def reset(self, scope: str | None = None) -> None:
         if self.read_only:
             raise ValueError("Cannot reset read-only Hindsight memory")
-        if scope is not None or not self.storage.is_whole_bank:
+        if scope is not None or not self.backend.is_whole_bank:
             raise ValueError("Reset requires a single, unfiltered Hindsight bank")
-        self.storage.reset()
+        self.backend.reset()
 
     def reset_all(self) -> None:
         self.reset()

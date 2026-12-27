@@ -28,7 +28,7 @@ classifiers = [
 
 dependencies = [
     "crewai>=1.15.55,<1.16",
-    "hindsight-client>=0.4.0",
+    "hindsight-client>=1.4.1,<2",
     # Transitive dependency security fixes
     "cryptography>=50.0.0", # GHSA-g6cj-pr64-35w5: Bleichenbacher oracle in PKCS#7 EnvelopedData decryption
     "pyjwt>=2.12.0", # Accepts unknown crit header extensions fix

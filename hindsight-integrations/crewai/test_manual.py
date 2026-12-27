@@ -76,7 +76,7 @@ summary_task = Task(
 crew = Crew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    memory=HindsightMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
     verbose=True,
 )
 
@@ -99,7 +99,7 @@ recall_task = Task(
 crew2 = Crew(
     agents=[researcher],
     tasks=[recall_task],
-    memory=HindsightMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
     verbose=True,
 )
 

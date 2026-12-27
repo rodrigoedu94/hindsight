@@ -32,6 +32,7 @@ class TestHindsightStorage:
     def _make_recall_result(self, text="Memory text", type_="world", **kwargs):
         """Create a mock RecallResult."""
         r = MagicMock()
+        r.id = "test-fact"
         r.text = text
         r.type = type_
         r.context = kwargs.get("context")
@@ -191,6 +192,15 @@ class TestHindsightStorage:
         scores = [r["score"] for r in results]
         assert scores == sorted(scores, reverse=True)
         assert scores[0] == 1.0
+
+    @pytest.mark.parametrize("mode, expected", [("any_strict", ["school"]), ("exact", [])])
+    def test_empty_recall_tags_keep_the_default_filter_except_for_exact(self, mode, expected):
+        configure(recall_tags=["school"], recall_tags_match=mode)
+        storage, client = self._make_storage(recall_tags=[])
+        client.recall.return_value.results = []
+        storage.search("meeting")
+        assert client.recall.call_args.kwargs["tags"] == expected
+        assert client.recall.call_args.kwargs["tags_match"] == mode
 
     # --- reset() tests ---
 

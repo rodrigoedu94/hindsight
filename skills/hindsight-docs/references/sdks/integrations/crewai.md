@@ -21,11 +21,11 @@ pip install hindsight-crewai
 
 ## Quick Start
 
-Updated 2026-12-26 23:58 UTC by Codex Astra (LIN-663).
+Updated 2026-12-27 00:06 UTC by Codex Astra (LIN-663).
 
 This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
 replace `external_memory=ExternalMemory(storage=storage)` with
-`memory=HindsightMemory(storage=storage)`. Existing `HindsightStorage` calls still
+`memory=HindsightMemory(backend=storage)`. Existing `HindsightStorage` calls still
 accept text. CrewAI's vector storage protocol receives embeddings, while Hindsight
 needs the original query. The adapter therefore connects at the text-level
 `Memory` API and lets Hindsight extract facts and compute embeddings.
@@ -36,6 +36,12 @@ subset. `HindsightMemory.reset()` clears a whole bank, so it rejects read-only,
 tag-filtered, per-agent and custom-routed configurations. Use Hindsight directly
 for individual record management. Reattach the adapter when rebuilding a crew
 from serialized settings. Its storage and credentials are excluded.
+
+With per-agent banks or a custom resolver, automatic task saves pass the agent
+role. Explicit writes must supply `agent_role`. CrewAI's built-in save tool does
+not identify the agent, so those writes are rejected. For tool-driven saves,
+give each agent its own fixed bank. With Hindsight client 1.4.1 or newer,
+`recall_tags_match="exact"` and no tags select only untagged memories.
 
 > **💡 Recommended: Hindsight Cloud**
 >
@@ -53,7 +59,7 @@ researcher = Agent(role="Researcher", goal="Find information", backstory="Resear
 crew = Crew(
     agents=[researcher],
     tasks=[Task(description="Research AI trends", expected_output="Report", agent=researcher)],
-    memory=HindsightMemory(storage=HindsightStorage(bank_id="my-crew")),
+    memory=HindsightMemory(backend=HindsightStorage(bank_id="my-crew")),
 )
 
 crew.kickoff()
@@ -99,7 +105,7 @@ configure(
     max_tokens=4096,                            # Max tokens for recall results
     tags=["env:prod"],                          # Tags for stored memories
     recall_tags=["scope:global"],               # Tags to filter recall
-    recall_tags_match="any",                    # Tag match: any/all/any_strict/all_strict
+    recall_tags_match="any",                    # Tag match: any/all/any_strict/all_strict/exact
     verbose=True,                               # Enable logging
 )
 ```
@@ -216,7 +222,7 @@ crew = Crew(
         Task(description="Research the benefits of Rust", expected_output="Analysis", agent=researcher),
         Task(description="Write an executive summary", expected_output="Summary", agent=writer),
     ],
-    memory=HindsightMemory(storage=storage),
+    memory=HindsightMemory(backend=storage),
 )
 
 # Run 1: researches Rust, stores findings
