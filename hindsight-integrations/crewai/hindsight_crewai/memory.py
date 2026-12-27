@@ -106,9 +106,9 @@ class HindsightMemory(MemoryScope):
         return record
 
     def remember_many(self, contents: list[str], *args: Any, **kwargs: Any) -> list[MemoryRecord]:
-        for content in contents:
-            self.remember(content, *args, **kwargs)
-        return []
+        """Return the records from synchronous writes in input order, skipping blank or read-only items."""
+        records = (self.remember(content, *args, **kwargs) for content in contents)
+        return list(filter(None, records))
 
     def recall(self, query: str, *args: Any, **kwargs: Any) -> list[MemoryMatch]:
         options = _RecallOptions(*args, **kwargs)

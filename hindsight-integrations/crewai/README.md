@@ -20,7 +20,7 @@ python -m pip install ./hindsight-integrations/crewai
 
 ## Quick Start
 
-Updated 2026-12-27 01:03 UTC by Codex Astra (LIN-663).
+Updated 2026-12-27 04:09 UTC by Codex Astra (LIN-663).
 
 This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
 use `HindsightCrew` in place of `Crew` and replace
@@ -43,6 +43,11 @@ agent with its own adapter stops before the task because its scope is unbound.
 Use a separate crew per bank when processing isolated batches. `HindsightCrew`
 disables checkpoints because native restore can bind a default provider to
 a serialized scope. To resume, rebuild the crew with the intended bank.
+
+The adapter writes synchronously. `remember_many` returns the records written in
+input order and skips blank items. An empty batch or a read-only adapter returns
+`[]`. If a write fails, earlier writes remain in the bank and the error stops
+the batch.
 
 Each adapter targets a bank. Use separate banks for isolated data. CrewAI scope,
 category and private filters are rejected to prevent access outside the requested

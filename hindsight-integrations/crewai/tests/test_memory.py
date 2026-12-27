@@ -6,7 +6,7 @@ import copy
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from crewai import Agent, Crew, Task
@@ -325,6 +325,29 @@ def test_memory_copies_do_not_serialize_the_connection(memory: HindsightMemory) 
         client.return_value.recall.return_value.results = []
         assert clone.recall("schedule") == []
         client.return_value.close.assert_called_once_with()
+
+
+def test_batch_returns_written_records_in_order(memory: HindsightMemory) -> None:
+    with patch.object(memory.backend, "save") as save:
+        assert memory.remember_many([]) == []
+        records = memory.remember_many(
+            ["first", "  ", "last"], agent_role="Tutor", metadata={"days": 2}, importance=0.0
+        )
+        assert [(r.content, r.metadata, r.importance) for r in records] == [
+            ("first", {"days": 2}, 0.0),
+            ("last", {"days": 2}, 0.0),
+        ]
+        assert save.call_args_list == [
+            call("first", metadata={"days": 2}, agent="Tutor"),
+            call("last", metadata={"days": 2}, agent="Tutor"),
+        ]
+
+
+def test_batch_propagates_the_first_write_error(memory: HindsightMemory) -> None:
+    with patch.object(memory.backend, "save", side_effect=[None, HindsightError("offline")]) as save:
+        with pytest.raises(HindsightError, match="offline"):
+            memory.remember_many(["first", "second", "last"])
+        assert [entry.args[0] for entry in save.call_args_list] == ["first", "second"]
 
 
 def test_read_only_memory_does_not_write(storage: HindsightStorage) -> None:
