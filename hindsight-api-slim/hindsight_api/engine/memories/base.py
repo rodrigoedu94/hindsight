@@ -1182,6 +1182,15 @@ class BankContentCounts:
 # What the retain path's document reads return.
 
 
+@dataclass(slots=True)
+class StoredUnitEmbedding:
+    """A text lookup key and the backend's original vector for recall and final linking."""
+
+    unit_id: str
+    embedding: EmbeddingLike | None
+    fact_type: str
+
+
 @dataclass
 class DocumentBase:
     """The stored document an append builds on: its body and the version it was read at.
@@ -4294,8 +4303,8 @@ class MemoriesExtension(Extension, ABC):
         """Write the document's chunk rows. A no-op here: the chunk texts and hashes travel with
         the document record (:meth:`put_document`), and there are no SQL chunk rows."""
 
-    async def unit_embeddings(self, *, conn, fq_table, bank_id: str, unit_ids: list[str]) -> list:
-        """``(id, embedding, fact_type)`` rows, embedding as pgvector text, for the end-of-retain
+    async def unit_embeddings(self, *, conn, fq_table, bank_id: str, unit_ids: list[str]) -> list[StoredUnitEmbedding]:
+        """Text IDs and pgvector text or native vectors for the end-of-retain
         semantic-link pass and recall's dedup. Empty here, so the pass links nothing: that pass
         writes SQL links, and a store that owns its memories derives its own (and sets
         :attr:`derives_semantic_links_internally`, which skips the pass altogether). Recall's

@@ -13,10 +13,12 @@ import re
 import uuid
 
 import pytest
+import pytest_asyncio
 
-from hindsight_api.engine.db.oracle import _oracle_connect_params
+from hindsight_api.engine.db.oracle import OracleBackend, _oracle_connect_params
 from hindsight_api.engine.db.oracle_migrations import (
     _ORACLE_PENDING_INDEXES_MARKER,
+    _check_runtime_table_dimension,
     _ensure_oracle_table_embedding_dimension,
 )
 
@@ -484,11 +486,25 @@ def test_live_resize_leaves_a_vector_index_on_another_column_alone(oracle_cursor
     assert cursor.fetchall() == [(f"{table}_EMB", "EMBEDDING"), (f"{table}_OTH", "OTHER_VEC")]
 
 
+@pytest_asyncio.fixture
+async def runtime_connection(oracle_db_url):
+    backend = OracleBackend()
+    await backend.initialize(oracle_db_url, min_size=1, max_size=1)
+    try:
+        async with backend.acquire() as conn:
+            yield conn
+    finally:
+        await backend.shutdown()
+
+
 @pytest.mark.oracle
-def test_live_resize_replaces_the_column_and_keeps_the_vector_index(oracle_cursor):
+@pytest.mark.asyncio
+async def test_live_resize_replaces_the_column_and_keeps_the_vector_index(oracle_cursor, runtime_connection):
     cursor, table = oracle_cursor
     # Same shape as the baseline: VECTOR(384, FLOAT32) with an IVF (neighbor partitions) index.
     cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, text CLOB, embedding VECTOR(384, FLOAT32))")
+    await _check_runtime_table_dimension(runtime_connection, table, 1536)
+    assert _vector_info(cursor, table) == "VECTOR(384,FLOAT32,DENSE)"
     cursor.execute(
         f"CREATE VECTOR INDEX {table}_IVF ON {table} (embedding) ORGANIZATION NEIGHBOR PARTITIONS "
         "DISTANCE COSINE WITH TARGET ACCURACY 95"
@@ -509,6 +525,9 @@ def test_live_resize_replaces_the_column_and_keeps_the_vector_index(oracle_curso
 
     # Once embeddings are stored, a model with another dimension is refused, not mixed in.
     cursor.execute(f"INSERT INTO {table} VALUES (1, 'x', :v)", {"v": array.array("f", [0.1] * 1536)})
+    await _check_runtime_table_dimension(runtime_connection, table, 1536)
+    with pytest.raises(RuntimeError, match="1536.*768"):
+        await _check_runtime_table_dimension(runtime_connection, table, 768)
     with pytest.raises(RuntimeError, match="from 1536 to 768"):
         _ensure_oracle_table_embedding_dimension(cursor, table, 768)
     assert _vector_info(cursor, table) == "VECTOR(1536,FLOAT32,DENSE)"
@@ -580,16 +599,25 @@ def test_live_resize_interrupted_mid_way_rebuilds_the_vector_index(oracle_cursor
 
 
 @pytest.mark.oracle
-def test_live_flexible_column_is_validated_not_altered(oracle_cursor):
+@pytest.mark.asyncio
+async def test_live_flexible_column_is_validated_not_altered(oracle_cursor, runtime_connection):
     cursor, table = oracle_cursor
     cursor.execute(f"CREATE TABLE {table} (id NUMBER PRIMARY KEY, embedding VECTOR)")
+    await _check_runtime_table_dimension(runtime_connection, table, 1536)
     cursor.execute(f"INSERT INTO {table} VALUES (1, :v)", {"v": array.array("f", [0.1] * 1536)})
+    await _check_runtime_table_dimension(runtime_connection, table, 1536)
 
     _ensure_oracle_table_embedding_dimension(cursor, table, 1536)
     assert _vector_info(cursor, table) == "VECTOR(*,*,DENSE)"
 
     with pytest.raises(RuntimeError, match="flexible VECTOR column holding 1536"):
         _ensure_oracle_table_embedding_dimension(cursor, table, 384)
+
+    cursor.execute(f"INSERT INTO {table} VALUES (2, NULL)")
+    cursor.execute(f"INSERT INTO {table} VALUES (3, :v)", {"v": array.array("f", [0.1] * 384)})
+    with pytest.raises(RuntimeError, match="384.*1536"):
+        await _check_runtime_table_dimension(runtime_connection, table, 1536)
+    assert _vector_info(cursor, table) == "VECTOR(*,*,DENSE)"
 
 
 class _FakeOracleDriver:
