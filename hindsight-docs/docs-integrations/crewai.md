@@ -20,17 +20,19 @@ Persistent memory for AI agent crews via [CrewAI](https://github.com/crewAIInc/c
 
 ## Installation
 
+Run this command from the repository root to install the adapter used below.
+
 ```bash
-pip install hindsight-crewai
+python -m pip install ./hindsight-integrations/crewai
 ```
 
 ## Quick Start
 
-Updated 2026-12-27 00:31 UTC by Codex Astra (LIN-663).
+Updated 2026-12-27 00:59 UTC by Codex Astra (LIN-663).
 
 This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
 use `HindsightCrew` in place of `Crew` and replace
-`external_memory=ExternalMemory(storage=storage)` with
+`memory=HindsightMemory(backend=storage)` with
 `memory=HindsightMemory(backend=storage)`. Existing `HindsightStorage` calls still
 accept text. CrewAI's vector storage protocol receives embeddings, while Hindsight
 needs the original query. The adapter therefore connects at the text-level
@@ -104,15 +106,15 @@ See the [installation guide](/developer/installation) for self-hosting setup.
 
 ## How It Works
 
-The integration maps CrewAI's 3-method `Storage` interface to Hindsight's API:
+`HindsightMemory` translates CrewAI text operations into these `HindsightStorage` calls.
 
-| CrewAI | Hindsight | What happens |
+| HindsightStorage | Hindsight | What happens |
 |--------|-----------|--------------|
 | `save(value, metadata, agent)` | `retain(bank_id, content, ...)` | Task output is stored. Hindsight extracts facts, entities, and relationships from the raw text. |
 | `search(query, limit)` | `recall(bank_id, query, ...)` | CrewAI constructs a query from the task description. Hindsight runs semantic search, BM25, graph traversal, and reranking. |
 | `reset()` | `delete_bank(bank_id)` | Wipes the bank and optionally recreates it with its original mission. |
 
-CrewAI calls `search()` automatically at the start of each task and `save()` after each task completes.
+`HindsightMemory.recall()` queries the bank before a task. `remember_many()` retains task outputs after completion.
 
 ## Configuration Options
 

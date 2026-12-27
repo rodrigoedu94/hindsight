@@ -12,17 +12,19 @@ Persistent memory for AI agent crews via Hindsight. Give your CrewAI crews long-
 
 ## Installation
 
+Run this command from the repository root to install the adapter used below.
+
 ```bash
-pip install hindsight-crewai
+python -m pip install ./hindsight-integrations/crewai
 ```
 
 ## Quick Start
 
-Updated 2026-12-27 00:31 UTC by Codex Astra (LIN-663).
+Updated 2026-12-27 00:59 UTC by Codex Astra (LIN-663).
 
 This version uses CrewAI 1.15.55 without the optional ChromaDB extra. When upgrading,
 use `HindsightCrew` in place of `Crew` and replace
-`external_memory=ExternalMemory(storage=storage)` with
+`memory=HindsightMemory(backend=storage)` with
 `memory=HindsightMemory(backend=storage)`. Existing `HindsightStorage` calls still
 accept text. CrewAI's vector storage protocol receives embeddings, while Hindsight
 needs the original query. The adapter therefore connects at the text-level
