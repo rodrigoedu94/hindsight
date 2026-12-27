@@ -2297,25 +2297,22 @@ class TestOracleSessionAndClobBinding:
             assert {i for i, v in enumerate(bound, 1) if isinstance(v, OracleLiteralStr)} == text_keys, sql
 
     def test_a_list_of_banks_named_with_uuids_is_bound_as_text_and_ids_stay_raw(self):
-        from hindsight_api.engine.db.oracle import (
-            OracleConnection,
-            OracleLiteralStr,
-            _convert_arg,
-            _rewrite_pg_to_oracle,
-        )
+        import uuid
+
+        from hindsight_api.engine.db.oracle import OracleConnection, _convert_arg, _rewrite_pg_to_oracle
 
         value = "11111111-2222-3333-4444-555555555555"
         query = _rewrite_pg_to_oracle(
             "SELECT 1 FROM t b WHERE b.bank_id = ANY($1::text[]) AND id = ANY($2) AND bank_id != ALL($3)"
         )[0]
-        bound = OracleConnection._keep_bank_ids_as_text(query, ([value, "named"], [value], [value]))
-        assert [[type(v) for v in values] for values in bound] == [
-            [OracleLiteralStr, OracleLiteralStr],
-            [str],
-            [OracleLiteralStr],
-        ]
-        banks = OracleConnection._keep_bank_ids_as_text(query, ([None, value],))[0]
-        assert json.loads(_convert_arg(banks)) == [None, value]
+        binds = {"1": _convert_arg([value, "named"]), "2": _convert_arg([value]), "3": _convert_arg([value])}
+        sql, params = OracleConnection._expand_any_lists(query, binds)
+        assert "bank_id NOT IN (:any2_0)" in sql
+        assert params == {"any0_0": value, "any0_1": "named", "any1_0": uuid.UUID(value).bytes, "any2_0": value}
+        _, params = OracleConnection._expand_any_lists(
+            'b."bank_id" IN (/*EXPAND:1*/)', {"1": _convert_arg([None, value])}
+        )
+        assert params == {"any0_0": None, "any0_1": value}
 
     def test_vector_bind_keys_skip_comments_and_alternative_quoted_literals(self):
         from hindsight_api.engine.db.oracle import OracleConnection
