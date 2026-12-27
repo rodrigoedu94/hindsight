@@ -9,9 +9,9 @@ Usage:
   uv run python test_manual.py
 """
 
-from crewai import Agent, Crew, Task
+from crewai import Agent, Task
 
-from hindsight_crewai import HindsightMemory, HindsightReflectTool, HindsightStorage, configure
+from hindsight_crewai import HindsightCrew, HindsightMemory, HindsightReflectTool, HindsightStorage, configure
 
 BANK_ID = "crewai-test"
 HINDSIGHT_URL = "http://localhost:8888"
@@ -73,7 +73,7 @@ summary_task = Task(
     agent=writer,
 )
 
-crew = Crew(
+crew = HindsightCrew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
     memory=HindsightMemory(backend=storage),
@@ -96,7 +96,7 @@ recall_task = Task(
     agent=researcher,
 )
 
-crew2 = Crew(
+crew2 = HindsightCrew(
     agents=[researcher],
     tasks=[recall_task],
     memory=HindsightMemory(backend=storage),

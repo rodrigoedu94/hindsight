@@ -4,11 +4,38 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from crewai import Crew
+from crewai.agents.agent_builder.base_agent import BaseAgent
 from crewai.memory import MemoryMatch, MemoryRecord, MemoryScope
-from pydantic import ConfigDict, Field, InstanceOf
+from pydantic import ConfigDict, Field, InstanceOf, model_validator
 from pydantic.dataclasses import dataclass
 
 from .storage import HindsightStorage
+
+
+def _require_live_agent(agent: BaseAgent | None) -> None:
+    if agent is None:
+        return
+    if agent.cache_handler is not None or agent.tools_handler.cache is not None:
+        raise ValueError("Disable agent tool caching before using Hindsight")
+    if agent.checkpoint:
+        raise ValueError("Checkpoints cannot restore a live Hindsight bank")
+
+
+class HindsightCrew(Crew):
+    """Keep tool calls bound to the live bank. CrewAI cache keys omit the bank."""
+
+    cache: Literal[False] = Field(default=False, frozen=True)
+    checkpoint: Literal[False] = Field(default=False, frozen=True)
+
+    @model_validator(mode="after")
+    def _require_live_agents(self) -> HindsightCrew:
+        _require_live_agent(self.manager_agent)
+        for agent in self.agents:
+            _require_live_agent(agent)
+        for task in self.tasks:
+            _require_live_agent(task.agent)
+        return self
 
 
 @dataclass(config=ConfigDict(extra="forbid"))

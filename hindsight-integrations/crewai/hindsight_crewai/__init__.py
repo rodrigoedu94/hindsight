@@ -4,15 +4,14 @@ Use HindsightMemory for automatic recall and retention across crew runs.
 
 Basic usage::
 
-    from hindsight_crewai import configure, HindsightMemory, HindsightStorage
-    from crewai import Crew
+    from hindsight_crewai import configure, HindsightCrew, HindsightMemory, HindsightStorage
 
     configure(
         hindsight_api_url="https://api.hindsight.ai",
         api_key="hsk_...",
     )
 
-    crew = Crew(
+    crew = HindsightCrew(
         agents=[...],
         tasks=[...],
         memory=HindsightMemory(
@@ -35,7 +34,7 @@ from .config import (
     reset_config,
 )
 from .errors import HindsightError
-from .memory import HindsightMemory
+from .memory import HindsightCrew, HindsightMemory
 from .storage import HindsightStorage
 from .tools import HindsightReflectTool
 
@@ -47,6 +46,7 @@ __all__ = [
     "reset_config",
     "HindsightCrewAIConfig",
     "HindsightStorage",
+    "HindsightCrew",
     "HindsightMemory",
     "HindsightReflectTool",
     "HindsightError",

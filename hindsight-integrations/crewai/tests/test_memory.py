@@ -19,7 +19,7 @@ from hindsight_client_api.models.recall_request import RecallRequest
 from hindsight_client_api.models.recall_result import RecallResult
 from pydantic import ValidationError
 
-from hindsight_crewai import HindsightError, HindsightMemory, HindsightStorage
+from hindsight_crewai import HindsightCrew, HindsightError, HindsightMemory, HindsightStorage
 
 
 def test_default_lock_does_not_include_chromadb() -> None:
@@ -30,7 +30,65 @@ def test_default_lock_does_not_include_chromadb() -> None:
 def _crew(memory: HindsightMemory, llm: BaseLLM) -> Crew:
     agent = Agent(role="Tutor", goal="Recall the schedule", backstory="Study guide", llm=llm)
     task = Task(description="When does the group meet?", expected_output="Weekday", agent=agent)
-    return Crew(agents=[agent], tasks=[task], memory=memory, cache=False, tracing=False)
+    return HindsightCrew(agents=[agent], tasks=[task], memory=memory, tracing=False)
+
+
+@pytest.mark.parametrize("setting", ["cache", "checkpoint", "agent_cache"])
+def test_rejects_unbound_or_cached_memory_tools(memory: HindsightMemory, setting: str) -> None:
+    class OfflineLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            raise AssertionError("Unsafe crew must fail before kickoff")
+
+    agent = Agent(
+        role="Tutor", goal="Recall", backstory="Test", llm=OfflineLLM(model="offline"), cache=setting == "agent_cache"
+    )
+    task = Task(description="When?", expected_output="Answer", agent=agent)
+    options = {setting: True} if setting != "agent_cache" else {}
+    with pytest.raises(ValidationError, match="cache|caching|checkpoint"):
+        HindsightCrew(agents=[agent], tasks=[task], memory=memory, tracing=False, **options)
+
+
+@pytest.mark.parametrize("action", ["search_memory", "save_to_memory"])
+def test_two_agents_never_share_memory_tool_results(action: str) -> None:
+    prompts: dict[str, list[str]] = {"red": [], "blue": []}
+    payload = {"queries" if action == "search_memory" else "contents": ["same"]}
+
+    class ScriptedLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            history = prompts[self.model]
+            history.append(str(messages))
+            if len(history) == 1:
+                return f"Thought: use memory\nAction: {action}\nAction Input: {json.dumps(payload)}"
+            return "Final Answer: Done"
+
+    def search(storage: HindsightStorage, query: str, **kwargs: Any) -> list[dict[str, Any]]:
+        if query != "same":
+            return []
+        return [{"id": "fact", "context": f"FACT-{storage._bank_id}", "score": 1.0, "metadata": {}}]
+
+    agents = [
+        Agent(
+            role=bank,
+            goal="Recall",
+            backstory="Test",
+            llm=ScriptedLLM(model=bank),
+            memory=HindsightMemory(backend=HindsightStorage(bank_id=bank)),
+            max_iter=3,
+        )
+        for bank in prompts
+    ]
+    tasks = [Task(description=agent.role, expected_output="Answer", agent=agent, context=[]) for agent in agents]
+    crew = HindsightCrew(agents=agents, tasks=tasks, tracing=False)
+    with (
+        patch.object(HindsightStorage, "search", search),
+        patch.object(HindsightStorage, "save", autospec=True) as save,
+    ):
+        crew.kickoff()
+    if action == "search_memory":
+        assert "FACT-blue" in prompts["blue"][-1]
+        assert "FACT-red" not in prompts["blue"][-1]
+    else:
+        assert [c.args[0]._bank_id for c in save.call_args_list if c.args[1] == "same"] == ["red", "blue"]
 
 
 def test_crew_dump_never_exposes_the_configured_client() -> None:
