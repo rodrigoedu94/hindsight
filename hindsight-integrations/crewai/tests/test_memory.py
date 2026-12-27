@@ -33,6 +33,17 @@ def _crew(memory: HindsightMemory, llm: BaseLLM) -> Crew:
     return HindsightCrew(agents=[agent], tasks=[task], memory=memory, tracing=False)
 
 
+def test_legacy_external_memory_argument_cannot_silently_disable_memory(memory: HindsightMemory) -> None:
+    class OfflineLLM(BaseLLM):
+        def call(self, messages: Any, **kwargs: Any) -> str:
+            raise AssertionError("Invalid configuration must fail before kickoff")
+
+    agent = Agent(role="Tutor", goal="Recall", backstory="Test", llm=OfflineLLM(model="offline"))
+    task = Task(description="When?", expected_output="Answer", agent=agent)
+    with pytest.raises(ValidationError, match="external_memory"):
+        HindsightCrew(agents=[agent], tasks=[task], external_memory=memory, tracing=False)
+
+
 @pytest.mark.parametrize("setting", ["cache", "checkpoint", "agent_cache"])
 def test_rejects_unbound_or_cached_memory_tools(memory: HindsightMemory, setting: str) -> None:
     class OfflineLLM(BaseLLM):

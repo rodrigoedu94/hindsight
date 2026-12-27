@@ -32,6 +32,7 @@ def _require_live_agent(agent: BaseAgent) -> None:
 class HindsightCrew(Crew):
     """Keep tool calls bound to the live bank. CrewAI cache keys omit the bank."""
 
+    model_config = ConfigDict(extra="forbid")
     cache: Literal[False] = Field(default=False, frozen=True)
     checkpoint: Literal[False] = Field(default=False, frozen=True)
 
