@@ -15,6 +15,7 @@ import json
 import os
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -6001,6 +6002,12 @@ class TestTerminalOperationRetention:
         assert backend._default_schema == "APP_USER"
 
 
+@dataclass(frozen=True)
+class CancelledOperation:
+    operation_id: uuid.UUID
+    claimed_at: datetime
+
+
 class TestCancelledStatusIsFinal:
     """`DELETE /operations/{id}` may now cancel a 'processing' row (issue #4131).
 
@@ -6011,7 +6018,7 @@ class TestCancelledStatusIsFinal:
     would put the cancelled work back on the queue to be re-claimed.
     """
 
-    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> tuple[uuid.UUID, datetime]:
+    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> CancelledOperation:
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         op_id = uuid.uuid4()
         await _ensure_bank(pool, bank_id)
@@ -6024,7 +6031,7 @@ class TestCancelledStatusIsFinal:
             bank_id,
             op_type,
         )
-        return op_id, claim
+        return CancelledOperation(operation_id=op_id, claimed_at=claim)
 
     def _poller(self, backend):
         from hindsight_api.worker import WorkerPoller
@@ -6033,24 +6040,29 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_mark_failed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
-        op_id, _ = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
-        await self._poller(backend)._mark_failed(str(op_id), "boom", None)
+        await self._poller(backend)._mark_failed(str(operation.operation_id), "boom", None)
 
-        row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow(
+            "SELECT status, error_message FROM async_operations WHERE operation_id = $1", operation.operation_id
+        )
         assert row["status"] == "cancelled"
         assert row["error_message"] is None
 
     @pytest.mark.asyncio
     async def test_schedule_retry_does_not_requeue_cancelled(self, pool, backend, clean_operations):
         """The important one: without the guard the row goes back to 'pending' and is re-claimed."""
-        op_id, claim = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
         retry_at = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._schedule_retry(str(op_id), retry_at, "transient", None, expected_claimed_at=claim)
+        await self._poller(backend)._schedule_retry(
+            str(operation.operation_id), retry_at, "transient", None, expected_claimed_at=operation.claimed_at
+        )
 
         row = await pool.fetchrow(
-            "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1", op_id
+            "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1",
+            operation.operation_id,
         )
         assert row["status"] == "cancelled"
         assert (row["retry_count"] or 0) == 0
@@ -6058,22 +6070,24 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_defer_does_not_requeue_cancelled(self, pool, backend, clean_operations):
-        op_id, claim = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
         exec_date = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._defer_operation(str(op_id), exec_date, "quota", None, expected_claimed_at=claim)
+        await self._poller(backend)._defer_operation(
+            str(operation.operation_id), exec_date, "quota", None, expected_claimed_at=operation.claimed_at
+        )
 
-        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", operation.operation_id)
         assert row["status"] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_mark_completed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
         """Already guarded on status='processing' — asserted here so it stays that way."""
-        op_id, _ = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
-        await self._poller(backend)._mark_completed(str(op_id), None)
+        await self._poller(backend)._mark_completed(str(operation.operation_id), None)
 
-        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", operation.operation_id)
         assert row["status"] == "cancelled"
 
     @pytest.mark.asyncio
