@@ -84,10 +84,64 @@ jobs:
       integrations-roo-code: ${{ steps.filter.outputs.integrations-roo-code }}
       dev: ${{ steps.filter.outputs.dev }}
       ci: ${{ steps.filter.outputs.ci }}
-      # Secrets are available for internal PRs and workflow_dispatch.
-      # Fork PRs via pull_request event do NOT have access to secrets.
-      has_secrets: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      # A same-repository PR can still lack provider credentials on a fork.
+      internal: ${{ steps.providers.outcome == 'success' }}
+      has_inference: ${{ steps.providers.outputs.inference }}
+      has_vision: ${{ steps.providers.outputs.vision }}
+      has_slim: ${{ steps.providers.outputs.slim }}
+      has_core: ${{ steps.providers.outputs.core }}
+      has_judge: ${{ steps.providers.outputs.judge }}
+      llm_matrix: ${{ steps.providers.outputs.matrix }}
     steps:
+    - name: Check provider availability
+      id: providers
+      if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+      # Run before checkout. Only presence flags enter this step.
+      env:
+        INFERENCE: ${{ secrets.HINDSIGHT_INFERENCE_DEV_API_KEY != '' }}
+        COHERE: ${{ secrets.COHERE_API_KEY != '' }}
+        GEMINI: ${{ secrets.GEMINI_API_KEY != '' }}
+        VERTEXAI: ${{ secrets.GCP_VERTEXAI_CREDENTIALS != '' }}
+        OPENAI: ${{ secrets.OPENAI_API_KEY != '' }}
+        GROQ: ${{ secrets.GROQ_API_KEY != '' }}
+        BEDROCK: ${{ secrets.AWS_ACCESS_KEY_ID != '' && secrets.AWS_SECRET_ACCESS_KEY != '' && secrets.AWS_REGION_NAME != '' }}
+      shell: python
+      run: |
+        import json
+        import os
+
+        providers = ("INFERENCE", "COHERE", "GEMINI", "VERTEXAI", "OPENAI", "GROQ", "BEDROCK")
+        available = {name for name in providers if os.environ[name] == "true"}
+        missing = sorted(set(providers) - available)
+        if missing:
+            message = "Provider checks unavailable: " + ", ".join(missing)
+            print("::warning::" + message)
+            with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                print("### " + message, file=summary)
+                print("API and Oracle tests use Inference. Jobs configured with a vision model "
+                      "also need Vertex AI at startup, including pip slim and core. "
+                      "Both slim smoke tests need Cohere. Core and acceptance use a Gemini judge. "
+                      "System tests use local stubs and cp-only smoke needs no key.", file=summary)
+
+        # The reflection acceptance test calls the Gemini judge for every provider.
+        judge = "GEMINI" in available
+        matrix = [
+            ("VERTEXAI", {"provider": "vertexai", "model": "google/gemini-2.5-flash-lite"}),
+            ("GEMINI", {"provider": "gemini", "model": "gemini-2.5-flash-lite", "api_key_secret": "GEMINI_API_KEY"}),
+            ("OPENAI", {"provider": "openai", "model": "gpt-6-luna", "api_key_secret": "OPENAI_API_KEY"}),
+            ("GROQ", {"provider": "groq", "model": "openai/gpt-oss-20b", "api_key_secret": "GROQ_API_KEY"}),
+            ("BEDROCK", {"provider": "bedrock", "model": "us.amazon.nova-2-lite-v1:0"}),
+            ("OPENAI", {"provider": "litellmrouter", "model": "gpt-6-luna"}),
+        ]
+        inference = "INFERENCE" in available
+        vision = inference and "VERTEXAI" in available
+        with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+            print("inference=" + json.dumps(inference), file=output)
+            print("vision=" + json.dumps(vision), file=output)
+            print("slim=" + json.dumps(inference and "COHERE" in available), file=output)
+            print("core=" + json.dumps(vision and judge), file=output)
+            print("judge=" + json.dumps(judge), file=output)
+            print("matrix=" + json.dumps([case for key, case in matrix if judge and key in available]), file=output)
     - uses: actions/checkout@v6
 
     - uses: dorny/paths-filter@v4
@@ -1384,7 +1438,7 @@ jobs:
   test-rust-cli:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.cli == 'true' ||
@@ -1662,7 +1716,7 @@ jobs:
   build-docker-images:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.internal == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.docker == 'true' ||
@@ -1743,18 +1797,17 @@ jobs:
         # causing buildx to fail with "failed to parse error response 502"
         # Build will be slower but more reliable
 
-    # Slim variants require external embedding providers; cp-only needs no
-    # credentials at all, so the credential step stays gated on the variant
-    # while the smoke test itself is gated on `smoke`.
+    # Build every variant. Only slim smoke needs hosted inference and Cohere.
+    # docker/test-image.sh forwards Vertex credentials only for a Vertex LLM.
     - name: Setup GCP credentials for smoke test
-      if: matrix.variant == 'slim' && matrix.smoke
+      if: matrix.variant == 'slim' && matrix.smoke && needs.detect-changes.outputs.has_slim == 'true' && needs.detect-changes.outputs.has_vision == 'true'
       run: |
         printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
         PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
         echo "HINDSIGHT_API_LLM_VERTEXAI_PROJECT_ID=$PROJECT_ID" >> $GITHUB_ENV
 
     - name: Smoke test - verify container starts
-      if: matrix.smoke
+      if: matrix.smoke && (matrix.variant != 'slim' || needs.detect-changes.outputs.has_slim == 'true')
       env:
         HINDSIGHT_API_LLM_PROVIDER: openai
         HINDSIGHT_API_LLM_BASE_URL: https://inference.dev.hindsight.vectorize.io/v1
@@ -1784,7 +1837,7 @@ jobs:
   test-api:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_inference == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.ci == 'true')
@@ -1827,6 +1880,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Setup GCP credentials
+      if: needs.detect-changes.outputs.has_vision == 'true'
       run: |
         printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
         PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
@@ -1922,7 +1976,7 @@ jobs:
   test-api-llm-core:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_core == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.ci == 'true')
@@ -2016,7 +2070,7 @@ jobs:
   test-api-llm-acceptance:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_judge == 'true' &&
       ((github.event_name == 'pull_request_review' && github.event.review.state == 'approved') ||
       github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
@@ -2026,24 +2080,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - provider: vertexai
-            model: google/gemini-2.5-flash-lite
-          - provider: gemini
-            model: gemini-2.5-flash-lite
-            api_key_secret: GEMINI_API_KEY
-          - provider: openai
-            model: gpt-6-luna
-            api_key_secret: OPENAI_API_KEY
-          - provider: groq
-            model: openai/gpt-oss-20b
-            api_key_secret: GROQ_API_KEY
-          - provider: bedrock
-            model: us.amazon.nova-2-lite-v1:0
-          - provider: litellmrouter
-            model: gpt-6-luna
-            # Single-deployment chain over OpenAI — verifies the Router-backed
-            # call path works end-to-end. Built from secrets in the step below.
+        include: ${{ fromJSON(needs.detect-changes.outputs.llm_matrix) }}
     name: LLM acceptance (${{ matrix.provider }}/${{ matrix.model }})
     env:
       HINDSIGHT_API_LLM_PROVIDER: ${{ matrix.provider }}
@@ -2064,6 +2101,7 @@ jobs:
         ref: ${{ github.event.pull_request.head.sha || '' }}
 
     - name: Setup GCP credentials
+      if: matrix.provider == 'vertexai'
       run: |
         printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
         PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
@@ -2123,7 +2161,7 @@ jobs:
     # Gated behind the "oracle-tests" PR label so it doesn't run by default.
     # Add the label to any PR that needs Oracle validation.
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_inference == 'true' &&
       contains(github.event.pull_request.labels.*.name, 'oracle-tests') &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
@@ -2219,6 +2257,7 @@ jobs:
         "
 
     - name: Setup GCP credentials
+      if: needs.detect-changes.outputs.has_vision == 'true'
       run: |
         printf '%s' '${{ secrets.GCP_VERTEXAI_CREDENTIALS }}' > /tmp/gcp-credentials.json
         PROJECT_ID=$(jq -r '.project_id' /tmp/gcp-credentials.json)
@@ -2272,7 +2311,7 @@ jobs:
   test-python-client:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-python == 'true' ||
@@ -2399,7 +2438,7 @@ jobs:
   test-typescript-client:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-ts == 'true' ||
@@ -2544,7 +2583,7 @@ jobs:
   test-python-client-oracle:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-python == 'true' ||
@@ -2740,7 +2779,7 @@ jobs:
   test-typescript-client-oracle:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-ts == 'true' ||
@@ -2936,7 +2975,7 @@ jobs:
   test-typescript-client-deno:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-ts == 'true' ||
@@ -3148,7 +3187,7 @@ jobs:
   test-rust-client:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-rust == 'true' ||
@@ -3279,7 +3318,7 @@ jobs:
   test-go-client:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-go == 'true' ||
@@ -3408,7 +3447,7 @@ jobs:
   test-openclaw-integration:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.integrations-openclaw == 'true' ||
@@ -3554,7 +3593,7 @@ jobs:
   test-integration:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.integration-tests == 'true' ||
@@ -3675,10 +3714,10 @@ jobs:
 
   test-system:
     needs: [detect-changes]
-    # Deliberately NOT gated on `has_secrets`. The whole suite runs against a stub
+    # Independent of provider credentials. The whole suite runs against a stub
     # that implements the OpenAI chat-completions/embeddings APIs and a
     # Cohere-compatible rerank endpoint, so it needs no provider credentials — and
-    # therefore runs on fork PRs, which skip every secret-gated test-api job.
+    # therefore runs on fork PRs, which skip every hosted test-api job.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
@@ -3704,6 +3743,10 @@ jobs:
       uses: actions/setup-python@v6
       with:
         python-version-file: ".python-version"
+
+    - name: Verify CI provider selection without credentials
+      if: needs.detect-changes.outputs.ci == 'true' || github.event_name == 'workflow_dispatch'
+      run: uv run --script .github/scripts/test-ci-providers.py
 
     - name: Install API dependencies
       working-directory: ./hindsight-api-slim
@@ -4768,7 +4811,7 @@ jobs:
   test-pip-slim:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_slim == 'true' && needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.ci == 'true')
@@ -4888,7 +4931,7 @@ jobs:
   test-embed:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.embed == 'true' ||
@@ -4964,7 +5007,7 @@ jobs:
     # (closes #1240).
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.embed == 'true' ||
@@ -5157,7 +5200,7 @@ jobs:
   # Only the plugin reaches Hermes users from this repo: its hindsight-client /
   # hindsight-embed come from PyPI, so core and client changes don't trigger it.
   #
-  # Deliberately not gated on has_secrets — everything but the retain/recall
+  # Independent of provider credentials — everything but the retain/recall
   # round-trip needs no credentials, so this runs on fork PRs too; the key below
   # is empty there and the script skips exactly that, reporting that it did.
   test-hermes-compat:
@@ -5215,7 +5258,7 @@ jobs:
   test-hindsight-all:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.hindsight-all == 'true' ||
@@ -5315,7 +5358,7 @@ jobs:
   test-doc-examples:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.clients-ts == 'true' ||
@@ -5483,7 +5526,7 @@ jobs:
   test-upgrade:
     needs: [detect-changes]
     if: >-
-      needs.detect-changes.outputs.has_secrets == 'true' &&
+      needs.detect-changes.outputs.has_vision == 'true' &&
       (github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.core == 'true' ||
       needs.detect-changes.outputs.dev == 'true' ||
