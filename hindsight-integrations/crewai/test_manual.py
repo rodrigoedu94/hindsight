@@ -10,9 +10,8 @@ Usage:
 """
 
 from crewai import Agent, Crew, Task
-from crewai.memory.external.external_memory import ExternalMemory
 
-from hindsight_crewai import HindsightReflectTool, HindsightStorage, configure
+from hindsight_crewai import HindsightMemory, HindsightReflectTool, HindsightStorage, configure
 
 BANK_ID = "crewai-test"
 HINDSIGHT_URL = "http://localhost:8888"
@@ -77,7 +76,7 @@ summary_task = Task(
 crew = Crew(
     agents=[researcher, writer],
     tasks=[research_task, summary_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(storage=storage),
     verbose=True,
 )
 
@@ -100,7 +99,7 @@ recall_task = Task(
 crew2 = Crew(
     agents=[researcher],
     tasks=[recall_task],
-    external_memory=ExternalMemory(storage=storage),
+    memory=HindsightMemory(storage=storage),
     verbose=True,
 )
 

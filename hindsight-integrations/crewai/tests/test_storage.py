@@ -25,7 +25,7 @@ class TestHindsightStorage:
         """Create a storage instance with a mocked client."""
         storage = HindsightStorage(bank_id="test-bank", **kwargs)
         mock_client = MagicMock()
-        storage._local.client = mock_client
+        storage._get_client = MagicMock(return_value=mock_client)
         storage._created_banks.add("test-bank")
         return storage, mock_client
 
@@ -228,7 +228,7 @@ class TestHindsightStorage:
     def test_save_uses_per_agent_bank(self, _mock_cs):
         storage = HindsightStorage(bank_id="crew", per_agent_banks=True)
         mock_client = MagicMock()
-        storage._local.client = mock_client
+        storage._get_client = MagicMock(return_value=mock_client)
         storage._created_banks.add("crew-researcher")
 
         storage.save("output", agent="Researcher")
