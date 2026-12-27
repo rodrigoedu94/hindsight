@@ -6,12 +6,17 @@ changes merge cleanly without touching Oracle-specific DDL or catalog logic.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
+from weakref import WeakValueDictionary
+
+from ...schema_context import get_current_schema
+from .base import DatabaseBackend, DatabaseConnection
 
 logger = logging.getLogger(__name__)
 
@@ -449,6 +454,73 @@ def _ensure_oracle_table_embedding_dimension(cursor: Any, table_name: str, requi
     )
 
 
+def _oracle_embedding_tables(store_owned_memories: bool) -> list[str]:
+    return ["MENTAL_MODELS"] if store_owned_memories else ["MEMORY_UNITS", "MENTAL_MODELS"]
+
+
+async def _check_runtime_table_dimension(conn: DatabaseConnection, table_name: str, required_dimension: int) -> None:
+    """Use the column declaration when it proves every row matches, otherwise check the stored vectors."""
+    info = await conn.fetchval(
+        "SELECT vector_info FROM all_tab_columns "
+        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AND table_name = $1 AND column_name = 'EMBEDDING'",
+        table_name,
+    )
+    declared = _ORACLE_VECTOR_INFO_RE.match(info or "")
+    if declared and declared.group(1) == str(required_dimension):
+        return
+
+    other = await conn.fetchval(
+        f"SELECT VECTOR_DIMENSION_COUNT(embedding) FROM {table_name} "
+        "WHERE embedding IS NOT NULL AND VECTOR_DIMENSION_COUNT(embedding) <> $1 FETCH FIRST 1 ROWS ONLY",
+        required_dimension,
+    )
+    if other is not None:
+        raise RuntimeError(
+            f"{table_name.lower()}.embedding contains {other}-dimensional vectors, "
+            f"but the embeddings model produces {required_dimension} dimensions. "
+            "Use the matching model or re-embed the stored data before starting."
+        )
+    if declared and declared.group(1) != "*":
+        logger.warning(
+            "%s.embedding has no stored vectors but is fixed at %s dimensions. Run migrations before writing %s dimensions.",
+            table_name,
+            declared.group(1),
+            required_dimension,
+        )
+
+
+async def check_oracle_runtime_dimensions(
+    conn: DatabaseConnection, required_dimension: int, *, store_owned_memories: bool
+) -> None:
+    for table_name in _oracle_embedding_tables(store_owned_memories):
+        await _check_runtime_table_dimension(conn, table_name, required_dimension)
+
+
+class OracleRuntimeDimensions:
+    """Share successful checks between startup and routes added to a running engine."""
+
+    def __init__(self, backend: DatabaseBackend, dimension: int, *, store_owned_memories: bool):
+        self._backend = backend
+        self._dimension = dimension
+        self._store_owned_memories = store_owned_memories
+        self._checked: set[str] = set()
+        self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
+
+    async def check_current_schema(self) -> None:
+        schema = get_current_schema()
+        if schema in self._checked:
+            return
+        # Coalesce first requests for this schema only. Drop the lock when the last waiter leaves.
+        async with self._locks.setdefault(schema, asyncio.Lock()):
+            if schema in self._checked:
+                return
+            async with self._backend.acquire() as conn:
+                await check_oracle_runtime_dimensions(
+                    conn, self._dimension, store_owned_memories=self._store_owned_memories
+                )
+            self._checked.add(schema)
+
+
 def _ensure_embedding_dimension_oracle(
     database_url: str, required_dimension: int, schema: str | None, *, store_owned_memories: bool
 ) -> None:
@@ -456,7 +528,7 @@ def _ensure_embedding_dimension_oracle(
     from .oracle import _import_oracledb, _oracle_connect_params
 
     oracledb = _import_oracledb()
-    tables = ["MENTAL_MODELS"] if store_owned_memories else ["MEMORY_UNITS", "MENTAL_MODELS"]
+    tables = _oracle_embedding_tables(store_owned_memories)
     with oracledb.connect(**_oracle_connect_params(database_url)) as conn:
         cursor = conn.cursor()
         # Wait for DDL locks instead of failing immediately (ORA-00054), like the migrations.

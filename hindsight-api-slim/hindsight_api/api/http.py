@@ -4817,6 +4817,8 @@ def create_app(
     from hindsight_api.profiling import install as _install_profiling
 
     _install_profiling()
+    if isinstance(memory, MemoryEngine):
+        memory._register_api_mount("http")
     # Load HTTP extension from environment if not provided
     if http_extension is None:
         http_extension = load_extension("HTTP", HttpExtension)
@@ -4829,22 +4831,16 @@ def create_app(
         Lifespan context manager for startup and shutdown events.
         Note: This only fires when running the app standalone, not when mounted.
         """
-        import asyncio
-        import socket
-
         from hindsight_api.config import get_config
         from hindsight_api.loop_lag import install as _install_loop_lag
-        from hindsight_api.worker import WorkerPoller
+
+        from . import _memory_lifespan
 
         config = get_config()
 
         # Started here rather than at import time because it needs a running loop, and it must run
         # on the loop that actually serves requests — that is the only one whose lag says anything.
         _install_loop_lag(config.loop_lag_report_seconds, metric=config.loop_lag_metric)
-
-        poller = None
-        poller_task = None
-        loop_watchdog = None
 
         # Initialize OpenTelemetry metrics. Remember the collector we displace so
         # shutdown can put it back: the collector is a module global, so an app
@@ -4873,9 +4869,27 @@ def create_app(
 
         initialize_tracing_from_config(config)
 
-        # Startup: Initialize database and memory system (migrations run inside initialize if enabled)
+        async with _memory_lifespan(memory, initialize=initialize_memory, http=True), serve(config):
+            yield
+
+        # Flush any spans still queued in the BatchSpanProcessor.
+        from hindsight_api.tracing import shutdown_tracing
+
+        shutdown_tracing()
+
+        # Put back whatever collector was installed before startup (#3780).
+        reset_metrics_collector(previous_metrics_collector)
+
+    @asynccontextmanager
+    async def serve(config):
+        import asyncio
+        import socket
+
+        from hindsight_api.worker import WorkerPoller
+
+        poller = None
+        poller_task = None
         if initialize_memory:
-            await memory.initialize()
             logging.info("Memory system initialized")
             # Startup leaves ~800k long-lived objects (models, config, pools). Left
             # tracked, every full GC pass walks them all, which turns a request that
@@ -4980,18 +4994,6 @@ def create_app(
         if http_extension:
             await http_extension.on_shutdown()
             logging.info("HTTP extension stopped")
-
-        # Shutdown: Cleanup memory system
-        await memory.close()
-        logging.info("Memory system closed")
-
-        # Flush any spans still queued in the BatchSpanProcessor.
-        from hindsight_api.tracing import shutdown_tracing
-
-        shutdown_tracing()
-
-        # Put back whatever collector was installed before startup (#3780).
-        reset_metrics_collector(previous_metrics_collector)
 
     from hindsight_api import __version__
     from hindsight_api.config import get_config
