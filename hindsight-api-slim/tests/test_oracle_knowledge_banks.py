@@ -1231,15 +1231,18 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
     from hindsight_api.config import clear_config_cache
     from hindsight_api.engine.cross_encoder import CrossEncoderModel
     from hindsight_api.engine.embeddings import Embeddings
+    from hindsight_api.engine.task_backend import SyncTaskBackend
     from hindsight_api.extensions.builtin.tenant import ApiKeyTenantExtension
     from hindsight_api.extensions.operation_validator import (
         KnowledgeBankReadContext,
         OperationValidatorExtension,
         ValidationResult,
     )
+    from hindsight_api.knowledge.embedders import TextEmbedder
     from hindsight_api.knowledge.service import get_knowledge_service
     from hindsight_api.mcp_tools import _KNOWLEDGE_TOOLS
     from tests.oracle_wave4_support import assert_no_connection_details
+    from tests.test_knowledge_banks import _check_mixed_pdf, _check_scanned_pdf
 
     class _DetEmbeddings(Embeddings):
         @property
@@ -1256,6 +1259,7 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
         async def encode(self, texts: list[str]) -> list[list[float]]:
             out = []
             for t in texts:
+                assert t.strip(), "Oracle text embeddings need non-empty input"
                 v = [0.0] * 384
                 v[0] = 1.0 if "password" in t.lower() or "vault" in t.lower() else 0.1
                 v[1] = 1.0 if "red" in t.lower() else 0.1
@@ -1272,23 +1276,6 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
 
         async def predict(self, pairs: list[tuple[str, str]]) -> list[float]:
             return [0.5] * len(pairs)
-
-    class _DetKBEmbedder:
-        provider = "fake"
-        model = "fake"
-        dimension = 384
-        modalities = frozenset({"text"})
-
-        def __init__(self, emb: _DetEmbeddings) -> None:
-            self._emb = emb
-
-        async def embed_documents(self, items: list[Any]) -> list[list[float]]:
-            return await self._emb.encode([getattr(i, "text", None) or "" for i in items])
-
-        async def embed_query(
-            self, text: str | None, image: bytes | None = None, video: bytes | None = None
-        ) -> list[float]:
-            return (await self._emb.encode([text or ""]))[0]
 
     class _HideForbiddenKB(OperationValidatorExtension):
         def __init__(self, forbidden_id: str) -> None:
@@ -1318,6 +1305,7 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
         memory_llm_provider="mock",
         embeddings=emb,
         cross_encoder=_NoopCrossEncoder(),
+        task_backend=SyncTaskBackend(),
         run_migrations=False,
         pool_min_size=1,
         pool_max_size=4,
@@ -1329,7 +1317,7 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
     mem_id = f"mem-ora-{uuid.uuid4().hex[:8]}"
     try:
         svc = get_knowledge_service(mem)
-        monkeypatch.setattr(svc, "_embedder", _DetKBEmbedder(emb))
+        monkeypatch.setattr(svc, "_embedder", TextEmbedder(emb, owned=False))
 
         mem._tenant_extension = ApiKeyTenantExtension({"api_key": "ora-secret-key"})
         mem._operation_validator = _HideForbiddenKB(forbidden_kb)
@@ -1408,6 +1396,8 @@ async def test_oracle_knowledge_bank_operations_and_mcp_e2e(oracle_db_url, monke
                         assert (
                             await s.call_tool("delete_knowledge_document", {"document_id": "pw"})
                         ).structuredContent == {"deleted": True}
+                        await _check_mixed_pdf(http, kb_id, "scan_003.pdf", [1, 3])
+                        await _check_scanned_pdf(http, kb_id)
                         assert (await s.call_tool("delete_knowledge_bank", {})).structuredContent == {"deleted": True}
 
                 # 5. Memory bank still works on /banks/{mem_id}/operations
