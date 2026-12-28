@@ -16,7 +16,7 @@ import { releaseLease, SURVEY_SPEC_ENV } from "./survey-lease";
 import { resolveConfig } from "./config";
 import { hookStorage, takeToolContext } from "./tool-context";
 import { repoNameOf } from "./git";
-import { bankProjectName, deriveBankId } from "./bank";
+import { bankProjectName } from "./bank";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
 import type { RawConfig } from "./config";
 import { readSessionCache, sessionCacheFile, writeSessionCache } from "./session-cache";
@@ -668,7 +668,7 @@ describe("runSessionStartHook preamble marker", () => {
     await run("grok-build", sessionId);
     const harness = "grok-build";
     const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
-    const target = { cwd: repo, sessionId, cfg, bankId: deriveBankId(cfg, repo, harness) };
+    const target = { cwd: repo, sessionId, cfg };
     const storage = await hookStorage({ harness, defer: true }, {}, target);
     expect(await takeToolContext(harness, {}, target)).toContain("<hindsight_pages>");
     expect(readSessionCache(storage!.cacheFile).preambleDelivered).toBeUndefined();

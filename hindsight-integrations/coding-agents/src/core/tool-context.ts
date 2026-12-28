@@ -1,4 +1,4 @@
-// Updated 2026-12-28 00:32 UTC by Codex (LIN-905).
+// Updated 2026-12-28 00:41 UTC by Codex (LIN-905).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -11,13 +11,20 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import type { Config } from "./config";
+import { deriveBankIdOrSkip, isWithin } from "./bank";
+import { applyBankConfig, type Config } from "./config";
+import { log } from "./log";
 import { probeGitLayout } from "./git-layout";
 import { commandHeaders } from "./header-command";
 import type { ClientOpts } from "./hindsight";
 import { sessionScope } from "./live-entry";
 import { resolveRecallTags } from "./retain-stamp";
-import { pendingContextFile, sessionCacheFile } from "./session-cache";
+import {
+  pendingContextFile,
+  readSessionRoot,
+  sessionCacheFile,
+  sessionRootDir,
+} from "./session-cache";
 
 const TTL_MS = 5 * 60_000;
 
@@ -27,12 +34,16 @@ interface HookSource {
   sessionStart?: boolean;
 }
 
-interface Destination {
+interface HookLocation {
   cfg: Config;
-  bankId: string;
   cwd: string;
-  sessionRoot?: string;
   sessionId?: string;
+}
+
+interface Destination extends HookLocation {
+  bankId: string;
+  derived: string;
+  sessionRoot: string;
 }
 
 function canonicalDirectory(path: unknown): string | undefined {
@@ -47,15 +58,40 @@ function removeTemporary(path: string) {
   }
 }
 
-function checkoutScope({ cwd }: Destination, workspaceRoot: unknown) {
+function checkoutScope({ cwd }: HookLocation, workspaceRoot: unknown) {
   const directory = canonicalDirectory(cwd);
   if (!directory) return;
   const repo = probeGitLayout(directory);
   if (repo.status === "failed") return;
-  const worktree = repo.status === "resolved" ? repo.worktreeRoot : directory;
-  const workspace = canonicalDirectory(workspaceRoot ?? worktree);
+  const workspace = canonicalDirectory(
+    workspaceRoot ?? (repo.status === "resolved" ? repo.worktreeRoot : directory)
+  );
   if (!workspace) return;
-  return [repo.status === "resolved" ? repo.commonDir : directory, worktree, workspace];
+  if (repo.status === "resolved") {
+    return { commonDir: repo.commonDir, root: repo.worktreeRoot, workspace };
+  }
+  // A plain workspace has no Git boundary. Only a real descendant can use its root.
+  if (isWithin(directory, workspace)) return { root: workspace, workspace };
+}
+
+function authorizedDestination(
+  { harness }: HookSource,
+  location: HookLocation,
+  sessionRoot: string
+): Destination | undefined {
+  const { cfg, cwd, sessionId } = location;
+  const derived = deriveBankIdOrSkip(cfg, cwd, harness, sessionRoot);
+  if (derived === null) return;
+  const resolved = applyBankConfig(cfg, derived, cwd);
+  if (resolved.cfg.disabled) {
+    log.debug(
+      harness,
+      "hook skipped: memory off for this directory (disabled, optInOnly, requireGitRepo or a banks override)",
+      { bank: resolved.bankId }
+    );
+    return;
+  }
+  return { ...resolved, cwd, sessionId, derived, sessionRoot };
 }
 
 function clientOptions(
@@ -96,24 +132,49 @@ async function pinHeaders(client: ClientOpts, cfg: Config) {
   return names.sort().map((name) => [name, headers[name]]);
 }
 
+function scopeKey(parts: unknown[]): string {
+  return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+}
+
+// The checkout bounds the session but need not be the directory it started in (#3563).
+// Keep that first directory per checkout so a different workspace cannot name this bank.
+function deferredDestination(
+  source: HookSource,
+  ev: Record<string, unknown>,
+  location: HookLocation
+) {
+  const { sessionId } = location;
+  const checkout = checkoutScope(location, ev.workspaceRoot);
+  if (!checkout || !sessionId) return;
+  const rootId = scopeKey([sessionId, checkout]);
+  const root = readSessionRoot(source.harness, rootId) ?? location.cwd;
+  const sessionRoot = canonicalDirectory(root);
+  if (!sessionRoot || !isWithin(sessionRoot, checkout.root)) return;
+  const destination = authorizedDestination(source, location, sessionRoot);
+  if (destination) return { destination, rootId, sessionId };
+}
+
 // Resolve once after authorization. Even a retry must use the credentials that keyed the cache.
 async function deferredContext(
   source: HookSource,
   ev: Record<string, unknown>,
-  destination: Destination
+  location: HookLocation
 ) {
-  const { cfg, sessionId } = destination;
   const { harness } = source;
   try {
-    const checkout = checkoutScope(destination, ev.workspaceRoot);
-    if (!checkout || !sessionId) return;
+    const resolved = deferredDestination(source, ev, location);
+    if (!resolved) return;
+    const { destination, rootId, sessionId } = resolved;
+    const { cfg } = destination;
     const client = clientOptions(source, destination);
     const headers = await pinHeaders(client, cfg);
     if (!headers) return;
-    const scope = [
+    const key = scopeKey([
       harness,
       sessionScope(sessionId, destination),
-      checkout,
+      rootId,
+      cfg.serverMode,
+      cfg.serverMode === "daemon" ? cfg.daemonProfile : undefined,
       cfg.autoInject,
       cfg.sessionContext,
       client.headers,
@@ -121,9 +182,8 @@ async function deferredContext(
       client.recallTags,
       client.recallTagsMatch,
       client.recallOptions,
-    ];
-    const key = createHash("sha256").update(JSON.stringify(scope)).digest("hex");
-    return { key, client, path: pendingContextFile(harness, key) };
+    ]);
+    return { key, client, destination, rootId, path: pendingContextFile(harness, key) };
   } catch {
     return;
   }
@@ -199,6 +259,7 @@ function uniqueBlocks(blocks: Block[], now: number) {
 }
 
 export interface HookStorage {
+  destination: Destination;
   client: ClientOpts;
   cacheFile: string;
   deliver(text?: string): string | undefined;
@@ -207,20 +268,28 @@ export interface HookStorage {
 export async function hookStorage(
   source: HookSource,
   ev: Record<string, unknown>,
-  destination: Destination
+  location: HookLocation
 ): Promise<HookStorage | undefined> {
   const { harness, defer } = source;
   if (!defer) {
+    const root = sessionRootDir(harness, location.sessionId, location.cwd);
+    const destination = authorizedDestination(source, location, root);
+    if (!destination) return;
     return {
+      destination,
       client: clientOptions(source, destination),
       cacheFile: sessionCacheFile(harness, destination.sessionId || "no-session"),
       deliver: (text) => text,
     };
   }
-  const context = await deferredContext(source, ev, destination);
+  const context = await deferredContext(source, ev, location);
   if (!context) return;
-  const { key, client } = context;
+  // Only authorized producers pin roots. Retain hooks still use the harness-wide session id.
+  const { key, client, destination, rootId } = context;
+  sessionRootDir(harness, rootId, destination.sessionRoot);
+  sessionRootDir(harness, location.sessionId, location.cwd);
   return {
+    destination,
     client,
     cacheFile: sessionCacheFile(harness, key),
     deliver(text) {
@@ -233,9 +302,9 @@ export async function hookStorage(
 export async function takeToolContext(
   harness: string,
   ev: Record<string, unknown>,
-  destination: Destination
+  location: HookLocation
 ): Promise<string | undefined> {
-  const context = await deferredContext({ harness, defer: true }, ev, destination);
+  const context = await deferredContext({ harness, defer: true }, ev, location);
   if (!context) return;
   return claimBatch(context);
 }

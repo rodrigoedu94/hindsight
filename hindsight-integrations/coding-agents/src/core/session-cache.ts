@@ -158,6 +158,15 @@ function sessionRootFile(harness: string, sessionId: string): string {
   return join(tmpdir(), `hindsight-${harness}`, `${sessionId}.root`);
 }
 
+/** Consumers may look up a producer's root, but must never establish one. */
+export function readSessionRoot(harness: string, sessionId: string): string | undefined {
+  try {
+    return readFileSync(sessionRootFile(harness, sessionId), "utf8").trim() || undefined;
+  } catch {
+    return;
+  }
+}
+
 /**
  * The directory this session STARTED in: recorded the first time any of its hooks runs — normally
  * SessionStart — and returned unchanged for the rest of the session.
@@ -185,15 +194,10 @@ export function sessionRootDir(
   cwd: string
 ): string {
   if (!sessionId || !cwd) return cwd;
-  const file = sessionRootFile(harness, sessionId);
+  const recorded = readSessionRoot(harness, sessionId);
+  if (recorded) return recorded;
   try {
-    const recorded = readFileSync(file, "utf8").trim();
-    if (recorded) return recorded;
-  } catch {
-    /* not recorded yet — this hook is the session's first */
-  }
-  try {
-    writeFileAtomic(file, cwd);
+    writeFileAtomic(sessionRootFile(harness, sessionId), cwd);
   } catch {
     /* best-effort: an unrecorded root costs stability, never data */
   }

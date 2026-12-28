@@ -24,9 +24,8 @@
  * without stdin/stdout; `runHook` is thin plumbing around it, with a `makeClient` seam for tests.
  */
 import { existsSync } from "node:fs";
-import { deriveBankIdOrSkip } from "./bank";
 import type { Config } from "./config";
-import { applyBankConfig, loadConfig, isLive } from "./config";
+import { loadConfig, isLive } from "./config";
 import { diag, diagFilePath, readHookEvent } from "./diag";
 import { describeError, log, setLogLevel } from "./log";
 import { startBackgroundSeed } from "./seed";
@@ -46,7 +45,6 @@ import type { PageRef } from "./page-injection";
 import { buildRosterRefresh, parsePageList, toolGuideOpts } from "./page-injection";
 import {
   readSessionCache,
-  sessionRootDir,
   takePendingContext,
   writeSessionCache,
   type SessionCache,
@@ -574,8 +572,7 @@ async function pendingToolOutput(
   if (!sessionId || typeof cwd !== "string") return;
   const cfg = readEnabledConfig(spec);
   if (!cfg) return;
-  const bank = resolveBankForHook(cfg, spec, { cwd, sessionId });
-  if (bank) return takeToolContext(spec.harness, ev, { ...bank, cwd, sessionId });
+  return takeToolContext(spec.harness, ev, { cfg, cwd, sessionId });
 }
 
 async function handleToolHook(
@@ -601,26 +598,6 @@ async function readPromptFields(
   const prompt = stripInjectedMemory(rawPrompt || "").trim();
   if (!prompt) return undefined;
   return { prompt, cwd: rawCwd || process.cwd(), sessionId };
-}
-
-function resolveBankForHook(
-  cfg: Config,
-  spec: HookSpec,
-  fields: { cwd: string; sessionId?: string }
-): { cfg: Config; bankId: string; sessionRoot: string } | undefined {
-  const sessionRoot = sessionRootDir(spec.harness, fields.sessionId, fields.cwd);
-  const derived = deriveBankIdOrSkip(cfg, fields.cwd, spec.harness, sessionRoot);
-  if (derived === null) return undefined;
-  const resolved = applyBankConfig(cfg, derived, fields.cwd);
-  if (resolved.cfg.disabled) {
-    log.debug(
-      spec.harness,
-      "hook skipped: memory off for this directory (disabled, optInOnly, requireGitRepo or a banks override)",
-      { bank: resolved.bankId }
-    );
-    return undefined;
-  }
-  return { cfg: resolved.cfg, bankId: resolved.bankId, sessionRoot };
 }
 
 function readEnabledConfig(spec: HookSpec): Config | undefined {
@@ -658,11 +635,11 @@ async function resolveHookContext(spec: HookSpec): Promise<HookContext | undefin
   const cfg = readEnabledConfig(spec);
   if (!cfg) return undefined;
   maybeJournalPrompt(spec, fields);
-  const bank = resolveBankForHook(cfg, spec, fields);
-  if (!bank) return undefined;
-  const ctx = { spec, ev, ...fields, ...bank };
-  const storage = await hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, ctx);
-  if (storage) return { ...ctx, storage };
+  const storage = await hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, {
+    cfg,
+    ...fields,
+  });
+  if (storage) return { spec, ev, ...fields, ...storage.destination, storage };
 }
 
 function shouldStartLiveSync(ctx: HookContext): boolean {

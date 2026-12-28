@@ -27,10 +27,10 @@ import { startBackgroundSeed } from "./seed";
 import { maybeAutoUpdate } from "./auto-update";
 import { syncCompanionSkill } from "./skill-sync";
 import { SURVEY_DOC_IDS, startCodebaseSurvey, type SurveyHarness } from "./survey";
-import { applyBankConfig, loadConfig, isLive } from "./config";
+import { loadConfig, isLive } from "./config";
 import { DAEMON_WAIT_SESSION_START_MS, ensureDaemon } from "./daemon";
 import type { Config } from "./config";
-import { bankProjectName, deriveBankIdOrSkip } from "./bank";
+import { bankProjectName } from "./bank";
 import { brandWord } from "./brand";
 import { diag, readHookEvent } from "./diag";
 import { setLogLevel } from "./log";
@@ -45,7 +45,6 @@ import {
   readSessionCache,
   resetSessionCache,
   sessionCacheFile,
-  sessionRootDir,
   writeSessionCache,
 } from "./session-cache";
 import { hookStorage } from "./tool-context";
@@ -550,22 +549,14 @@ export async function runSessionStartHook(
     // Detached and rate-limited to once a day; the update lands for the NEXT session.
     void maybeAutoUpdate(cfg);
 
-    // Recorded HERE, on the session's first hook, so every later hook of this session resolves the
-    // same bank however far the agent navigates (#3563).
-    const sessionRoot = sessionRootDir(harness, sessionId, cwd);
-    const derived = deriveBankIdOrSkip(cfg, cwd, harness, sessionRoot);
-    if (derived === null) return; // repository unidentifiable: no bank, no seed, no injection
-    const resolved = applyBankConfig(cfg, derived, cwd);
-    cfg = resolved.cfg;
-    const bankId = resolved.bankId;
-    if (cfg.disabled) return; // per-bank opt-out (banks.<id> override)
-    const location = { ...resolved, cwd, sessionId, sessionRoot };
     const storage = await hookStorage(
       { harness, defer: spec.deferContextToToolHook, sessionStart: true },
       ev,
-      location
+      { cfg, cwd, sessionId }
     );
     if (!storage) return;
+    const { sessionRoot, bankId, derived } = storage.destination;
+    cfg = storage.destination.cfg;
     if (spec.deferContextToToolHook && ev.source === "compact")
       resetSessionCache(storage.cacheFile);
     // Memory is live HERE — the one point where registering the host's per-repo MCP access is
@@ -583,8 +574,7 @@ export async function runSessionStartHook(
       // pages whenever deepen does not run (#6932); without a project it wrote the shared-bank
       // scope sentence, deepen wrote this repo's back, and every flip re-queued a refresh of every
       // page (#7051).
-      project:
-        resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
+      project: bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
       // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so
       // without it a bank's own `pageScope` never reached those pages (#6526).
       pageScope: cfg.pageScope,

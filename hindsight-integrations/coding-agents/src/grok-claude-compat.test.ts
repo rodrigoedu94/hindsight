@@ -4,7 +4,16 @@
  * lifecycle declarations with Grok's envelope and assert which ones do any work.
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  symlinkSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -14,7 +23,6 @@ import { runRetainHook } from "./core/retain-hook";
 import { runSessionStartHook } from "./core/session-start";
 import { pendingContextFile } from "./core/session-cache";
 import { hookStorage, takeToolContext } from "./core/tool-context";
-import { deriveBankId } from "./core/bank";
 import { resolveConfig, type RawConfig } from "./core/config";
 import { HOOK_HARNESSES } from "./harness/hook-lifecycle";
 
@@ -267,6 +275,157 @@ describe("Grok deferred context isolation", () => {
     expect(await tool()).toBe("");
   });
 
+  const rootFiles = () => {
+    const dir = join(tmpdir(), "hindsight-grok-build");
+    return existsSync(dir) ? readdirSync(dir).filter((name) => name.endsWith(".root")) : [];
+  };
+
+  const promptBank = async (cwd: string, label: string, workspaceRoot = cwd) => {
+    stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", {
+      cwd,
+      workspaceRoot,
+      prompt: "which parser?",
+    });
+    await captured(() =>
+      runHook(grok.prompt, ({ bank }) => ({
+        ...promptClient()(),
+        reflect: async () => label + bank,
+      }))
+    );
+  };
+
+  it.each([true, false])(
+    "a first tool cannot choose a later prompt's bank (denied=%s)",
+    async (denied) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      rawConfig.requireGitRepo = false;
+      rawConfig.optInOnly = denied;
+      rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      expect(await tool(other)).toBe("");
+      if (denied) expect(readHeaders).not.toHaveBeenCalled();
+      expect(rootFiles()).toEqual([]);
+      await promptBank(root, "MARKER_");
+      const recorded = rootFiles();
+      expect(recorded).toContain(sessionId + ".root");
+      const result = await tool();
+      expect(rootFiles()).toEqual(recorded);
+      expect(result).toContain("MARKER_coding-agent::" + basename(root));
+      expect(await tool()).toBe("");
+    }
+  );
+
+  it.each(["prompt", "start"])(
+    "a denied %s cannot pin the next workspace's bank",
+    async (source) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      rawConfig.requireGitRepo = false;
+      rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      if (source === "prompt") await prompt(other);
+      else {
+        stdin = grokEvent("session_start", "SessionStart", { cwd: other, workspaceRoot: other });
+        const makeClient = vi.fn();
+        await captured(() => runSessionStartHook(grok.sessionStart, makeClient));
+        expect(makeClient).not.toHaveBeenCalled();
+      }
+      expect(readHeaders).not.toHaveBeenCalled();
+      expect(rootFiles()).toEqual([]);
+      await promptBank(root, "APPROVED_");
+      expect(await tool()).toContain("APPROVED_coding-agent::" + basename(root));
+    }
+  );
+
+  it.each([false, true])(
+    "delivers within a plain workspace but rejects spoofed siblings (shared=%s)",
+    async (shared) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      rmSync(join(other, ".git"), { recursive: true });
+      rawConfig = {
+        ...rawConfig,
+        requireGitRepo: false,
+        optInOnly: false,
+        bankId: shared ? "global" : undefined,
+      };
+      const a = join(root, "plain");
+      const b = join(root, "plain-other");
+      const child = join(a, "src");
+      mkdirSync(child, { recursive: true });
+      mkdirSync(b);
+      symlinkSync(other, join(a, "outside"), "junction");
+      await promptBank(a, "A_");
+      expect(await tool(b, a)).toBe("");
+      expect(await tool(other, a)).toBe("");
+      expect(await tool(join(a, "outside"), a)).toBe("");
+      await promptBank(b, "B_");
+      expect(await tool(a, b)).toBe("");
+      expect(await tool(child, a)).toContain(shared ? "A_global" : "A_coding-agent::plain");
+      expect(await tool(a)).toBe("");
+      expect(await tool(b)).toContain(shared ? "B_global" : "B_coding-agent::plain-other");
+      expect(await tool(b)).toBe("");
+    }
+  );
+
+  it.each([true, false])("preserves a session started in a subdirectory (Git=%s)", async (git) => {
+    if (!git) rmSync(join(root, ".git"), { recursive: true });
+    rawConfig.requireGitRepo = false;
+    rawConfig.resolveWorktrees = false;
+    const start = join(root, "start");
+    const child = join(start, "child");
+    mkdirSync(child, { recursive: true });
+    await promptBank(start, "START_", root);
+    expect(await tool(child, root)).toContain("START_coding-agent::start");
+    expect(await tool(start, root)).toBe("");
+  });
+
+  it.each(["profile", "backend"])(
+    "separates daemon %s on the same port, in both directions",
+    async (change) => {
+      rawConfig = {
+        ...rawConfig,
+        serverMode: "daemon",
+        apiPort: 9595,
+        bankId: "shared",
+        daemonProfile: "alpha",
+      };
+      const original = rawConfig;
+      const alternate: RawConfig =
+        change === "profile"
+          ? { ...original, banks: { shared: { daemonProfile: "beta" } } }
+          : { ...original, serverMode: "self-hosted", apiUrl: "http://127.0.0.1:9595" };
+      await promptBank(root, "ALPHA_");
+      rawConfig = alternate;
+      expect(await tool()).toBe("");
+      await promptBank(root, "BETA_");
+      rawConfig = original;
+      const first = await tool();
+      expect(first).toContain("ALPHA_shared");
+      expect(first).not.toContain("BETA_shared");
+      expect(await tool()).toBe("");
+      rawConfig = alternate;
+      expect(await tool()).toContain("BETA_shared");
+      expect(await tool()).toBe("");
+    }
+  );
+
+  it("does not reuse a daemon profile's cached roster on timeout", async () => {
+    rawConfig = {
+      ...rawConfig,
+      serverMode: "daemon",
+      daemonProfile: "alpha",
+      pageRefreshEveryTurns: 1,
+    };
+    await prompt();
+    rawConfig.daemonProfile = "beta";
+    await prompt(root, true);
+    const beta = await tool();
+    expect(beta).toContain("<hindsight_page_refresh>");
+    expect(beta).not.toMatch(/SYNTHETIC_CONTEXT_A|1 (Hindsight )?page covers/);
+    rawConfig.daemonProfile = "alpha";
+    expect(await tool()).toContain(marker);
+    expect(await tool()).toBe("");
+  });
+
   it("does not reuse a shared bank's other roster on timeout", async () => {
     rawConfig = {
       ...rawConfig,
@@ -440,8 +599,8 @@ describe("Grok deferred context isolation", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       const harness = grok.prompt.harness;
-      const cfg = resolveConfig(rawConfig);
-      const target = { cfg, cwd: root, sessionId, bankId: deriveBankId(cfg, root, harness) };
+      const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
+      const target = { cfg, cwd: root, sessionId };
       const store = await hookStorage({ harness, defer: true }, {}, target);
       const at = Date.now();
       store!.deliver(marker);
@@ -460,8 +619,8 @@ describe("Grok deferred context isolation", () => {
 
   it("keeps both writers when a second prompt publishes during the first write", async () => {
     const harness = grok.prompt.harness;
-    const cfg = resolveConfig(rawConfig);
-    const target = { cfg, cwd: root, sessionId, bankId: deriveBankId(cfg, root, harness) };
+    const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
+    const target = { cfg, cwd: root, sessionId };
     const first = await hookStorage({ harness, defer: true }, {}, target);
     const second = await hookStorage({ harness, defer: true }, {}, target);
     beforeWrite = () => second!.deliver("SECOND");
