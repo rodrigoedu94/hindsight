@@ -11,6 +11,7 @@ from hindsight_api.engine.memory_engine import _compatible_preferences
 from hindsight_api.engine.reflect.structured_doc import Section, StructuredDocument, render_document, split_markdown
 from hindsight_api.engine.response_models import ReflectResult
 from hindsight_api.extensions.operation_validator import MentalModelAppendApproval, ValidationResult
+from hindsight_api.models import RequestContext
 from tests.conftest import stub_refresh_has_sources
 from tests.test_refresh_outcome_metadata import (
     _BASELINE,
@@ -130,19 +131,29 @@ async def test_curated_loss_without_validator(
     assert history[0]["previous_content"] is None
 
 
+_BankWithModel = tuple[memory_engine.MemoryEngine, str, dict[str, Any]]
+
+
 @pytest.fixture(params=["full", "delta"])
-async def curated_model(request, bank_with_model, request_context, monkeypatch):
+async def curated_model(
+    request: pytest.FixtureRequest,
+    bank_with_model: _BankWithModel,
+    request_context: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     memory, bank_id, mm = bank_with_model
     monkeypatch.setattr(memory_engine, "_CURATED_PREFERENCES", (bank_id, mm["id"]))
     await memory.update_mental_model(
         bank_id, mm["id"], trigger={"mode": request.param}, request_context=request_context
     )
-    return bank_with_model
 
 
 @pytest.mark.parametrize("separator", ["\u2028", "\n\n"])
-async def test_curated_collapsed_heading(curated_model, request_context, monkeypatch, separator: str) -> None:
-    memory, bank_id, mm = curated_model
+@pytest.mark.usefixtures("curated_model")
+async def test_curated_collapsed_heading(
+    bank_with_model: _BankWithModel, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, separator: str
+) -> None:
+    memory, bank_id, mm = bank_with_model
     before = await memory.update_mental_model(
         bank_id,
         mm["id"],
@@ -166,15 +177,20 @@ async def test_curated_collapsed_heading(curated_model, request_context, monkeyp
         await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context)
     assert error.value.reason == "candidate_rejected"
     after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+    assert before is not None and after is not None
     assert after["content"] == before["content"]
     assert after["structured_content"] == before["structured_content"]
 
 
 @pytest.mark.parametrize("edit", [{"source_query": "Edited?"}, {"content": "Revised."}, {"content": _BASELINE}, {}])
+@pytest.mark.usefixtures("curated_model")
 async def test_curated_refusal_belongs_to_rejected_version(
-    curated_model, request_context, monkeypatch, edit: dict[str, str]
+    bank_with_model: _BankWithModel,
+    request_context: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: dict[str, str],
 ) -> None:
-    memory, bank_id, mm = curated_model
+    memory, bank_id, mm = bank_with_model
     update = memory.update_mental_model
     await update(bank_id, mm["id"], content=_BASELINE, request_context=request_context)
     _patch_reflect(monkeypatch, memory, text="Replacement.", facts=_FACTS)
@@ -184,10 +200,18 @@ async def test_curated_refusal_belongs_to_rejected_version(
     async def edit_after_commit(*args, **kwargs):
         result = await update(*args, **kwargs)
         if edit:
-            await asyncio.create_task(update(bank_id, mm["id"], **edit, request_context=request_context))
-            history_at_edit.extend(
-                await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
+            await asyncio.create_task(
+                update(
+                    bank_id,
+                    mm["id"],
+                    content=edit.get("content"),
+                    source_query=edit.get("source_query"),
+                    request_context=request_context,
+                )
             )
+            records = await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
+            assert records is not None
+            history_at_edit.extend(records)
         return result
 
     monkeypatch.setattr(memory, "update_mental_model", edit_after_commit)
@@ -198,6 +222,7 @@ async def test_curated_refusal_belongs_to_rejected_version(
     assert views.status["result_metadata"]["failure_reason"] == "candidate_rejected"
     after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
     history = await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
+    assert after is not None and history is not None
     assert after["content"] == edit.get("content", _BASELINE).rstrip() + "\n"
     assert after["source_query"] == edit.get("source_query", mm["source_query"])
     if edit:
@@ -208,8 +233,11 @@ async def test_curated_refusal_belongs_to_rejected_version(
         assert history[0]["failure_reason"] == "candidate_rejected"
 
 
-async def test_edit_after_failure_history_prevents_stale_pause(curated_model, request_context, monkeypatch) -> None:
-    memory, bank_id, mm = curated_model
+@pytest.mark.usefixtures("curated_model")
+async def test_edit_after_failure_history_prevents_stale_pause(
+    bank_with_model: _BankWithModel, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory, bank_id, mm = bank_with_model
     await memory.update_mental_model(bank_id, mm["id"], content=_BASELINE, request_context=request_context)
     _patch_reflect(monkeypatch, memory, text="Replacement.", facts=_FACTS)
     _patch_delta_llm(monkeypatch, memory, returns=[_VALID_OP])
@@ -232,11 +260,13 @@ async def test_edit_after_failure_history_prevents_stale_pause(curated_model, re
         try:
             await asyncio.wait_for(reached_pause.wait(), timeout=10)
             history = await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
+            assert history is not None
             assert history[0]["failure_reason"] == "candidate_rejected"
             await memory.update_mental_model(bank_id, mm["id"], source_query="Edited?", request_context=request_context)
         finally:
             edited.set()
     after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+    assert after is not None
     assert after["last_refresh_failed_at"] is None
     assert after["source_query"] == "Edited?"
     assert await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context) == history
