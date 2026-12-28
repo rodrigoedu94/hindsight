@@ -215,6 +215,7 @@ class TestATPContract(unittest.TestCase):
 
     def test_live_acceptance_has_the_required_behavior(self):
         manifest = parse(CASES.read_bytes())
+        self.assertGreaterEqual(len(set().union(*manifest.values())), 77)
         critical = {
             "backend": {"test_for_update_skip_locked", "test_concurrent_reads"},
             "indexes": {"test_approx_mode_reads_the_vector_index"},
@@ -222,6 +223,8 @@ class TestATPContract(unittest.TestCase):
                 "test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn[failed]",
                 "test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn[cancelled]",
                 "test_concurrent_syncs_after_lost_reply_share_one_committed_batch",
+                "test_defer_matches_each_processing_claim",
+                "test_partial_defer_replay_preserves_reclaimed_primary",
                 "test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work",
             },
             "storage": {
