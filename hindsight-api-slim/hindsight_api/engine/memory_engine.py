@@ -2833,10 +2833,10 @@ def _refresh_version(model: Mapping[str, Any]) -> str:
 
 
 @dataclass(frozen=True)
-class _RefreshBaseline:
+class _CuratedRefreshBaseline:
     content: str
     query: str
-    version: str | None
+    version: str
 
 
 def _delta_failure_reason(fallback: ModeFallbackReason | None) -> RefreshFailureReason:
@@ -21083,13 +21083,14 @@ class MemoryEngine(MemoryEngineInterface):
         )
 
         curated = (bank_id, mental_model_id) == _CURATED_PREFERENCES
-        baseline = _RefreshBaseline(
-            _stored_text(mental_model.get("content")),
-            mental_model["source_query"],
-            _refresh_version(mental_model) if curated else None,
+        version = _refresh_version(mental_model) if curated else None
+        preferences = (
+            _CuratedRefreshBaseline(_stored_text(mental_model.get("content")), mental_model["source_query"], version)
+            if version is not None
+            else None
         )
         if _refresh_task is not None:
-            _refresh_task[_REFRESH_VERSION_KEY] = baseline.version
+            _refresh_task[_REFRESH_VERSION_KEY] = version
 
         # Create parent span for mental model refresh operation. The trace is bound for the whole
         # refresh, not just its reflect pass, so the page write that follows (and its embedding)
@@ -21134,14 +21135,14 @@ class MemoryEngine(MemoryEngineInterface):
                         outcome="refresh_failed_error",
                         failure_reason=failure_reason,
                         error_message=detail,
-                        refused_version=baseline.version,
+                        refused_version=version,
                     )
                     raise MentalModelRefreshError(
                         f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
                         f"Previous content preserved in DB; recorded in the model's history for audit.",
                         outcome="refresh_failed_error",
                         reason=failure_reason,
-                        refused_version=baseline.version,
+                        refused_version=version,
                     ) from exc
                 if run is None:
                     return None
@@ -21158,7 +21159,7 @@ class MemoryEngine(MemoryEngineInterface):
                         source_query=run.source_query,
                         max_tokens=mental_model.get("max_tokens") or 0,
                         refresh_mode=run.effective_mode,
-                        current_content=baseline.content if curated else run.current_content,
+                        current_content=preferences.content if preferences is not None else run.current_content,
                         candidate_content=run.final_content,
                         candidate_structured=run.final_structured,
                         attempt=len(rejections),
@@ -21166,13 +21167,15 @@ class MemoryEngine(MemoryEngineInterface):
                     )
                 )
                 if verdict.allowed:
-                    approval = verdict.append_approval
+                    if curated:
+                        approval = verdict.append_approval
                     break
                 if not verdict.retry or len(rejections) >= _MAX_CANDIDATE_REDRAFTS:
                     rejected = verdict
                     break
                 rejections.append(verdict.reason or "no reason given")
 
+            baseline = preferences if preferences is not None else run.current_content
             reflect_response_payload = run.reflect_response
             # What this run did with the document. Recorded unconditionally (the
             # full trace is opt-in via keep_trace) because the outcome is what
@@ -21308,9 +21311,9 @@ class MemoryEngine(MemoryEngineInterface):
                     ),
                 )
 
-            if curated and not _compatible_preferences(
-                baseline.content,
-                baseline.query,
+            if preferences is not None and not _compatible_preferences(
+                preferences.content,
+                preferences.query,
                 run.final_content,
                 approval,
                 stored=mental_model.get("structured_content"),
@@ -21493,7 +21496,7 @@ class MemoryEngine(MemoryEngineInterface):
         refresh_completed: bool = False,
         full_refresh_completed: bool = False,
         structured_content: dict[str, Any] | None = None,
-        refresh_baseline: _RefreshBaseline | None = None,
+        refresh_baseline: str | _CuratedRefreshBaseline | None = None,
         conn: Any | None = None,
         request_context: "RequestContext",
     ) -> dict[str, Any] | None:
@@ -21523,8 +21526,8 @@ class MemoryEngine(MemoryEngineInterface):
             full_refresh_completed: True when that completed refresh ran in full mode;
                 also stamps ``last_full_refreshed_at``, the clock ``full_refresh_cron``
                 comes due against.
-            refresh_baseline: Original content and query (#7454), plus the full
-                version for curated preferences. Manual edits leave this unset.
+            refresh_baseline: The stripped content the refresh read (#7454), or
+                the exact snapshot for curated preferences. Manual edits leave this unset.
             conn: Run on this connection instead of acquiring one, so the write joins
                 the caller's open transaction and rolls back with it. Used by the
                 pages patch, where the backing model and its node row have to
@@ -21612,7 +21615,9 @@ class MemoryEngine(MemoryEngineInterface):
         def _refuse_if_moved(row: Any, *, locked: bool = False) -> None:
             if refresh_baseline is None:
                 return
-            if locked and refresh_baseline.version is not None:
+            if isinstance(refresh_baseline, str):
+                moved = _stored_text(row["content"]).strip() != refresh_baseline
+            elif locked:
                 moved = _refresh_version(self._row_to_mental_model(row)) != refresh_baseline.version
             else:
                 moved = (_stored_text(row["content"]), row["source_query"]) != (
@@ -21625,17 +21630,20 @@ class MemoryEngine(MemoryEngineInterface):
                     reason=f"mental model {mental_model_id} changed while its refresh ran; rerunning on the new content",
                 )
 
-        if document_changed:
+        curated_refresh = isinstance(refresh_baseline, _CuratedRefreshBaseline)
+        if document_changed or isinstance(refresh_baseline, str):
+            columns = "name, content, source_query" if curated_refresh else "name, content"
             async with use_or_acquire(backend, conn) as read_conn:
                 current_row = await read_conn.fetchrow(
-                    f"SELECT name, content, source_query FROM {fq_table('mental_models')} "
-                    "WHERE bank_id = $1 AND id = $2",
+                    f"SELECT {columns} FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
                     bank_id,
                     mental_model_id,
                 )
             if current_row is None:
                 return None
             _refuse_if_moved(current_row)
+
+        if document_changed:
             new_embedding_vec = await self._mental_model_embedding_vector(
                 bank_id,
                 name if name is not None else (current_row["name"] or ""),
@@ -21643,7 +21651,7 @@ class MemoryEngine(MemoryEngineInterface):
             )
             new_embedding_str = str(new_embedding_vec) if new_embedding_vec else None
 
-        # Metadata-only refreshes also need the locked check before updating a watermark or a failure.
+        # Only curated refreshes lock metadata-only writes. Ordinary ones keep the pre-read above (#7454).
         async with use_or_acquire(backend, conn) as conn, AsyncExitStack() as stack:
             # A supplied trigger PATCHES the stored one (see _merge_trigger): callers
             # send only the fields they set, so the rest have to be read back rather
@@ -21658,11 +21666,11 @@ class MemoryEngine(MemoryEngineInterface):
             # computed from a pre-image read off the lock, and a concurrent edit may have moved
             # the other half since (#5297). Re-checked under the lock, and re-embedded only in
             # that rare race, so a slow embedder still never pins a connection in the common case.
-            if trigger is not None or document_changed or refresh_baseline is not None:
+            if trigger is not None or document_changed or curated_refresh:
                 await stack.enter_async_context(conn.transaction())
-                columns = "trigger, tags, name, content, source_query, reflect_response"
-                if refresh_baseline is not None and refresh_baseline.version is not None:
-                    columns = _REFRESH_VERSION_COLUMNS
+                columns = (
+                    _REFRESH_VERSION_COLUMNS if curated_refresh else "trigger, tags, name, content, reflect_response"
+                )
                 locked_row = await conn.fetchrow(
                     f"SELECT {columns} FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2 FOR UPDATE",
                     bank_id,

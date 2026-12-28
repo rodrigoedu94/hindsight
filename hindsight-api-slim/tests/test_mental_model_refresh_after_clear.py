@@ -2,7 +2,7 @@
 
 The refresh reads the page, spends its LLM call on that copy, then writes. A page
 cleared (or edited) during the LLM call used to get the old text back. The write is
-now a compare-and-set on the original content and query: on a mismatch it
+now a compare-and-set on the content the refresh started from: on a mismatch it
 writes nothing and defers, so the worker reruns it on the page as it is now.
 
 The fake ``reflect_async`` is the LLM call: it changes the page before answering,
@@ -10,13 +10,20 @@ so the ordering is fixed, with no sleeps.
 """
 
 import uuid
+from dataclasses import dataclass
+from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
-from hindsight_api.engine.memory_engine import MemoryEngine
+from hindsight_api.engine import memory_engine
+from hindsight_api.engine.memory_engine import MemoryEngine, MentalModelRefreshError
+from hindsight_api.engine.reflect.structured_doc import split_markdown
 from hindsight_api.engine.response_models import ReflectResult
+from hindsight_api.models import RequestContext
 from hindsight_api.worker.exceptions import DeferOperation
 from tests.conftest import stub_refresh_has_sources
+from tests.test_refresh_outcome_metadata import bank_with_model as bank_with_model
 
 ORIGINAL = "# Team\n\nAlice leads platform.\n"
 EDITED = "# Team\n\nWritten by hand.\n"
@@ -101,39 +108,85 @@ async def test_unchanged_page_still_refreshes(memory: MemoryEngine, request_cont
         await memory.delete_bank(bank_id, request_context=request_context)
 
 
-@pytest.mark.parametrize("answer", ["New draft.", ORIGINAL, "", None])
-async def test_query_edit_defers_even_metadata_only_refresh(
-    memory: MemoryEngine, request_context, monkeypatch, answer: str | None
-) -> None:
-    """Change only the query after the snapshot, including when there's no source to read."""
-    bank_id = f"test-mm-query-{uuid.uuid4().hex[:8]}"
-    await memory.ensure_bank_profile(bank_id, request_context=request_context)
-    mm = await memory.create_mental_model(bank_id, "Team", "team?", ORIGINAL, request_context=request_context)
+@dataclass
+class _Page:
+    memory: MemoryEngine
+    bank: str
+    model: str
+    context: RequestContext
+    curated: bool
 
-    async def change_query(*args, **kwargs) -> bool:
-        await memory.update_mental_model(bank_id, mm["id"], source_query="New query?", request_context=request_context)
+
+@pytest.fixture(params=[False, True], ids=["ordinary", "curated"])
+async def page(
+    request: pytest.FixtureRequest,
+    bank_with_model: tuple[MemoryEngine, str, dict[str, Any]],
+    request_context: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _Page:
+    memory, bank, mm = bank_with_model
+    if request.param:
+        monkeypatch.setattr(memory_engine, "_CURATED_PREFERENCES", (bank, mm["id"]))
+    await memory.update_mental_model(bank, mm["id"], content=ORIGINAL, request_context=request_context)
+    return _Page(memory, bank, mm["id"], request_context, request.param)
+
+
+@pytest.mark.parametrize("edit", ["query", "structure", "outer_space", "content"])
+@pytest.mark.parametrize("answer", ["New draft.", ORIGINAL, "", None], ids=["write", "same", "failure", "no_sources"])
+async def test_refresh_compare_and_set_scope(
+    page: _Page, monkeypatch: pytest.MonkeyPatch, edit: str, answer: str | None
+) -> None:
+    """Only curated preferences defer for changes beyond the stripped body."""
+    memory, bank, model, context = page.memory, page.bank, page.model, page.context
+    structure = split_markdown(ORIGINAL)
+    changed = structure.model_copy(deep=True)
+    changed.sections[0].id = "manual"
+    edits: dict[str, dict[str, Any]] = {
+        "query": {"source_query": "New query?"},
+        "structure": {"structured_content": changed.model_dump()},
+        "outer_space": {"content": " " + ORIGINAL + "\n", "structured_content": structure.model_dump()},
+        "content": {"content": EDITED},
+    }
+    edited: dict[str, Any] = {}
+    history_at_edit: list[dict[str, Any]] = []
+
+    async def edit_during_refresh(*args: Any, **kwargs: Any) -> bool:
+        row = await memory.update_mental_model(bank, model, **edits[edit], request_context=context)
+        assert row is not None
+        edited.update(row)
+        history_at_edit.extend(await memory.get_mental_model_history(bank, model, request_context=context) or [])
         return answer is not None
 
-    async def reflect(**kwargs) -> ReflectResult:
-        assert answer is not None
-        return ReflectResult(text=answer, based_on={})
-
-    monkeypatch.setattr(memory, "_siblings_are_a_source", change_query)
-    monkeypatch.setattr(memory, "reflect_async", reflect)
-    try:
-        before = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+    monkeypatch.setattr(memory, "_siblings_are_a_source", edit_during_refresh)
+    monkeypatch.setattr(memory, "reflect_async", AsyncMock(return_value=ReflectResult(text=answer or "", based_on={})))
+    refresh = memory.refresh_mental_model(bank, model, request_context=context, mode="full")
+    if page.curated or edit == "content":
         with pytest.raises(DeferOperation):
-            await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context, mode="full")
-        after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
-        assert after["source_query"] == "New query?"
+            await refresh
+        after = await memory.get_mental_model(bank, model, request_context=context)
+        assert after is not None
         for key in (
             "content",
+            "structured_content",
+            "source_query",
             "reflect_response",
             "last_refreshed_at",
             "last_memory_seen_at",
             "last_refresh_failed_at",
         ):
-            assert after[key] == before[key]
-        assert not await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
-    finally:
-        await memory.delete_bank(bank_id, request_context=request_context)
+            assert after[key] == edited[key]
+        assert await memory.get_mental_model_history(bank, model, request_context=context) == history_at_edit
+    elif answer == "":
+        with pytest.raises(MentalModelRefreshError) as error:
+            await refresh
+        assert error.value.reason == "empty_candidate"
+        after = await memory.get_mental_model(bank, model, request_context=context)
+        assert after is not None
+        assert after["content"] == edited["content"]
+        assert after["reflect_response"]["refresh_skipped"] == "empty_candidate"
+    else:
+        after = await refresh
+        assert after is not None
+        assert after["content"] == (edited["content"] if answer is None else answer.rstrip() + "\n")
+        assert after["last_refreshed_at"] != edited["last_refreshed_at"]
+    assert after["source_query"] == edited["source_query"]
