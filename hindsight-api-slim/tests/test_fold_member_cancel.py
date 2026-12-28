@@ -11,6 +11,7 @@ the cancelled turn was stored anyway.
 
 import json
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -24,12 +25,13 @@ def _item(document_id: str, text: str) -> dict:
     return {"content": text, "document_id": document_id, "update_mode": "append"}
 
 
-async def _insert_processing(pool, operation_id: uuid.UUID, bank_id: str, payload: dict) -> None:
-    await pool.execute(
+async def _insert_processing(pool, operation_id: uuid.UUID, bank_id: str, payload: dict) -> datetime:
+    return await pool.fetchval(
         """
         INSERT INTO async_operations
             (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
         VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'w-fold-cancel', now())
+        RETURNING claimed_at
         """,
         operation_id,
         bank_id,
@@ -57,8 +59,8 @@ async def test_cancelling_one_fold_member_requeues_the_others(memory, request_co
         op: {"type": "batch_retain", "operation_id": str(op), "bank_id": bank_id, "contents": [_item(document_id, t)]}
         for op, t in texts.items()
     }
-    for op, payload in payloads.items():
-        await _insert_processing(pool, op, bank_id, payload)
+    # Mirror claim_batch: each member owns the timestamp assigned by its own write.
+    claims = {str(op): await _insert_processing(pool, op, bank_id, payload) for op, payload in payloads.items()}
 
     # The task the claim builds for a fold: the primary's payload over every member's contents.
     fold_payload = {
@@ -74,7 +76,12 @@ async def test_cancelling_one_fold_member_requeues_the_others(memory, request_co
         await _run(
             memory,
             ClaimedTask(
-                operation_id=str(primary), task_dict=fold_payload, schema=None, folded_operation_ids=[str(peer)]
+                operation_id=str(primary),
+                task_dict=fold_payload,
+                schema=None,
+                folded_operation_ids=[str(peer)],
+                claimed_at=claims[str(primary)],
+                member_claimed_at=claims,
             ),
         )
 
@@ -89,8 +96,16 @@ async def test_cancelling_one_fold_member_requeues_the_others(memory, request_co
         assert statuses[survivor] == "pending", "a live member whose turn was not stored must go back to the queue"
 
         # The survivor runs again on its own and its turn — only its turn — lands.
-        await pool.execute("UPDATE async_operations SET status = 'processing' WHERE operation_id = $1", survivor)
-        await _run(memory, ClaimedTask(operation_id=str(survivor), task_dict=payloads[survivor], schema=None))
+        reclaimed_at = await pool.fetchval(
+            """UPDATE async_operations SET status = 'processing', worker_id = 'w-fold-cancel', claimed_at = now()
+               WHERE operation_id = $1 AND status = 'pending' RETURNING claimed_at""",
+            survivor,
+        )
+        assert reclaimed_at is not None
+        await _run(
+            memory,
+            ClaimedTask(operation_id=str(survivor), task_dict=payloads[survivor], schema=None, claimed_at=reclaimed_at),
+        )
         assert (
             await pool.fetchval("SELECT status FROM async_operations WHERE operation_id = $1", survivor) == "completed"
         )

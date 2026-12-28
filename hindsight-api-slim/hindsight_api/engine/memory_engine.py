@@ -90,6 +90,7 @@ from ..extensions.operation_validator import (
     MemoryCurationAction,
     MemoryUpdateContext,
     MemoryUpdateResult,
+    MentalModelAppendApproval,
     MentalModelCandidateContext,
     MentalModelGetContext,
     MentalModelGetResult,
@@ -674,11 +675,13 @@ class MentalModelRefreshError(Exception):
         outcome: "RefreshOperationOutcome",
         reason: "RefreshFailureReason",
         retryable: bool = True,
+        refused_version: str | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome: RefreshOperationOutcome = outcome
         self.reason: RefreshFailureReason = reason
         self.retryable = retryable
+        self.refused_version = refused_version
 
 
 def validate_sql_schema(sql: str) -> None:
@@ -2771,6 +2774,106 @@ def _operation_details(operation_type: str, result_metadata: dict[str, Any]) -> 
         # stays readable under result_metadata.
         logger.warning(f"Unrecognized refresh outcome {outcome!r} on an operation; reporting no details")
         return None
+
+
+_CURATED_PREFERENCES = ("ai-hub", "user-preferences")
+
+
+@dataclass(frozen=True)
+class _PreferenceUnit:
+    level: int  # Section heading level (1–6), or zero for a block.
+    id: str
+    text: str
+
+
+def _preference_units(document: StructuredDocument) -> list[_PreferenceUnit]:
+    """Keep stored section and block boundaries, even when different structures render identically."""
+    units: list[_PreferenceUnit] = []
+    for section in document.sections:
+        units.append(_PreferenceUnit(level=section.level, id=section.id, text=section.heading))
+        units.extend(_PreferenceUnit(level=0, id=block.id, text=block.text) for block in section.blocks)
+    return units
+
+
+def _preference_baseline(stored: dict | None, current: str) -> StructuredDocument | None:
+    """Only absent and v1 structures can safely be imported from Markdown."""
+    from .reflect.structured_doc import SCHEMA_VERSION, split_markdown
+
+    if stored is None:
+        return split_markdown(current)
+    if not isinstance(stored, dict) or type(stored.get("version")) is not int:
+        return None
+    if stored["version"] == 1:
+        return split_markdown(current)
+    if stored["version"] != SCHEMA_VERSION:
+        return None
+    try:
+        return StructuredDocument.model_validate(stored, strict=True)
+    except ValidationError:
+        # Rebuilding invalid v2 would silently replace persisted section and block ids.
+        return None
+
+
+def _preference_change(
+    current: str, candidate: str, stored: dict | None, proposed: StructuredDocument | None
+) -> Literal["allow", "append", "reject"]:
+    """Classify the deterministic part of publication, also used by the read-only preview."""
+    from .reflect.structured_doc import render_document
+
+    original = _preference_baseline(stored, current)
+    if original is None or proposed is None:
+        return "reject"
+    if render_document(proposed) != candidate:
+        return "reject"
+    if _is_unwritten_body(current):
+        return "allow"
+    if current == candidate:
+        return "allow" if proposed == original else "reject"
+
+    # Re-parsing the render would treat Unicode separators inside a heading as new sections.
+    boundary = "\n" if current.endswith("\n") else "\n\n"
+    if not candidate.startswith(current + boundary) or proposed.version != original.version:
+        return "reject"
+    before = _preference_units(original)
+    after = _preference_units(proposed)
+    return "append" if len(after) > len(before) and after[: len(before)] == before else "reject"
+
+
+def _compatible_preferences(
+    current: str,
+    query: str,
+    candidate: str,
+    approval: MentalModelAppendApproval | None,
+    *,
+    stored: dict | None,
+    proposed: StructuredDocument | None,
+) -> bool:
+    change = _preference_change(current, candidate, stored, proposed)
+    return change == "allow" or (
+        change == "append" and approval == MentalModelAppendApproval(query, current, candidate)
+    )
+
+
+# Use the same projection for the locked checks as for the original full model.
+_REFRESH_VERSION_FIELDS = (
+    "id bank_id name source_query content tags last_refreshed_at last_memory_seen_at last_refresh_failed_at "
+    "last_full_refreshed_at created_at reflect_response max_tokens trigger structured_content"
+).split()
+_REFRESH_VERSION_COLUMNS = ", ".join(_REFRESH_VERSION_FIELDS)
+_REFRESH_VERSION_KEY = "_curated_refresh_version"
+
+
+def _refresh_version(model: Mapping[str, Any]) -> str:
+    """Fingerprint the decoded row, excluding computed fields such as is_stale."""
+    version = [model[key] for key in _REFRESH_VERSION_FIELDS]
+    return hashlib.sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _CuratedRefreshBaseline:
+    content: str
+    query: str
+    version: str
 
 
 def _delta_failure_reason(fallback: ModeFallbackReason | None) -> RefreshFailureReason:
@@ -5574,6 +5677,12 @@ class MemoryEngine(MemoryEngineInterface):
             operation_id=task_dict.get("_operation_id"),
         )
 
+        refresh = self.refresh_mental_model
+        if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+            # The poller keeps this attempt's dict even when it cancels the executor.
+            task_dict.pop(_REFRESH_VERSION_KEY, None)
+            refresh = functools.partial(refresh, _refresh_task=task_dict)
+
         # Rate-limit automatic refreshes before any recall or LLM work happens. Parking
         # the operation rather than dropping it is what makes this a coalesce: this row
         # stays queued, every further trigger folds into it, and when the window expires
@@ -5590,7 +5699,7 @@ class MemoryEngine(MemoryEngineInterface):
             )
 
         try:
-            refreshed = await self.refresh_mental_model(
+            refreshed = await refresh(
                 bank_id=bank_id,
                 mental_model_id=mental_model_id,
                 mode=task_dict.get(_REFRESH_MODE_KEY),
@@ -5632,6 +5741,7 @@ class MemoryEngine(MemoryEngineInterface):
                 outcome="refresh_failed_error",
                 failure_reason="unexpected_error",
                 error_message=f"{type(e).__name__}: {e}",
+                refused_version=task_dict.get(_REFRESH_VERSION_KEY),
             )
             raise
         if refreshed is None:
@@ -5814,17 +5924,22 @@ class MemoryEngine(MemoryEngineInterface):
         if task_dict.get("type") == "refresh_mental_model":
             token = _current_schema.set(schema)
             try:
-                if not stage.endswith((".backoff", ".queued")):
-                    await self._pause_automatic_refresh(
-                        task_dict.get("bank_id", ""), task_dict.get("mental_model_id", "")
-                    )
+                bank_id, model_id = task_dict.get("bank_id", ""), task_dict.get("mental_model_id", "")
+                version = task_dict.get(_REFRESH_VERSION_KEY)
+                pause = not stage.endswith((".backoff", ".queued"))
+                if pause and (bank_id, model_id) != _CURATED_PREFERENCES:
+                    await self._pause_automatic_refresh(bank_id, model_id)
                 await self._record_mental_model_refresh_failure(
-                    task_dict.get("bank_id", ""),
-                    task_dict.get("mental_model_id", ""),
+                    bank_id,
+                    model_id,
                     outcome="refresh_failed_error",
                     failure_reason="unexpected_error",
                     error_message=error_message,
+                    refused_version=version,
                 )
+                # Pausing changes the version, so record the failure first.
+                if pause and (bank_id, model_id) == _CURATED_PREFERENCES:
+                    await self._pause_automatic_refresh(bank_id, model_id, refused_version=version)
             finally:
                 _current_schema.reset(token)
             if task_dict.get("operation_id"):
@@ -20091,7 +20206,10 @@ class MemoryEngine(MemoryEngineInterface):
             use_delta = last_refreshed_source_query is None or last_refreshed_source_query == source_query
             if not use_delta:
                 mode_fallback_reason = "source_query_changed"
-            if tracking_row is not None:
+            if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+                # Edit the same structure the guard will compare, even across a concurrent repair.
+                stored_structured_content = mental_model.get("structured_content")
+            elif tracking_row is not None:
                 raw_struct = tracking_row["structured_content"]
                 if isinstance(raw_struct, str):
                     try:
@@ -20953,6 +21071,7 @@ class MemoryEngine(MemoryEngineInterface):
         *,
         mode: RefreshMode | None = None,
         request_context: "RequestContext",
+        _refresh_task: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Refresh a pinned mental model by re-running its source query.
 
@@ -21000,6 +21119,16 @@ class MemoryEngine(MemoryEngineInterface):
             f"mental model '{mental_model_id}'",
         )
 
+        curated = (bank_id, mental_model_id) == _CURATED_PREFERENCES
+        version = _refresh_version(mental_model) if curated else None
+        preferences = (
+            _CuratedRefreshBaseline(_stored_text(mental_model.get("content")), mental_model["source_query"], version)
+            if version is not None
+            else None
+        )
+        if _refresh_task is not None:
+            _refresh_task[_REFRESH_VERSION_KEY] = version
+
         # Create parent span for mental model refresh operation. The trace is bound for the whole
         # refresh, not just its reflect pass, so the page write that follows (and its embedding)
         # groups under the same run; the reflect pass joins it (see operation_trace_context).
@@ -21010,6 +21139,7 @@ class MemoryEngine(MemoryEngineInterface):
             # the next prompt, and without it the model writes the same page again.
             rejections: list[str] = []
             rejected: ValidationResult | None = None
+            approval = None
             while True:
                 try:
                     run = await self._execute_mental_model_refresh(
@@ -21042,12 +21172,14 @@ class MemoryEngine(MemoryEngineInterface):
                         outcome="refresh_failed_error",
                         failure_reason=failure_reason,
                         error_message=detail,
+                        refused_version=version,
                     )
                     raise MentalModelRefreshError(
                         f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
                         f"Previous content preserved in DB; recorded in the model's history for audit.",
                         outcome="refresh_failed_error",
                         reason=failure_reason,
+                        refused_version=version,
                     ) from exc
                 if run is None:
                     return None
@@ -21064,20 +21196,23 @@ class MemoryEngine(MemoryEngineInterface):
                         source_query=run.source_query,
                         max_tokens=mental_model.get("max_tokens") or 0,
                         refresh_mode=run.effective_mode,
-                        current_content=run.current_content,
+                        current_content=preferences.content if preferences is not None else run.current_content,
                         candidate_content=run.final_content,
-                        candidate_structured=run.final_structured,
+                        candidate_structured=copy.deepcopy(run.final_structured) if curated else run.final_structured,
                         attempt=len(rejections),
                         previous_rejections=list(rejections),
                     )
                 )
                 if verdict.allowed:
+                    if curated:
+                        approval = verdict.append_approval
                     break
                 if not verdict.retry or len(rejections) >= _MAX_CANDIDATE_REDRAFTS:
                     rejected = verdict
                     break
                 rejections.append(verdict.reason or "no reason given")
 
+            baseline = preferences if preferences is not None else run.current_content
             reflect_response_payload = run.reflect_response
             # What this run did with the document. Recorded unconditionally (the
             # full trace is opt-in via keep_trace) because the outcome is what
@@ -21119,7 +21254,7 @@ class MemoryEngine(MemoryEngineInterface):
                     # there is, so it counts. Left unstamped, a full_refresh_cron on a
                     # quiet scope would come due again on every scheduler tick.
                     full_refresh_completed=run.effective_mode == "full",
-                    refresh_baseline=run.current_content,
+                    refresh_baseline=baseline,
                     request_context=request_context,
                 )
 
@@ -21141,6 +21276,10 @@ class MemoryEngine(MemoryEngineInterface):
                 because no refresh finished. Then raise, because a caller that is
                 told nothing assumes the document was refreshed.
                 """
+                if curated:
+                    # Do not publish a rejected draft, trace or free-form validator feedback in the audit.
+                    detail = f"curated refresh refused ({reason})."
+                    reflect_response_payload.clear()
                 logger.warning(f"[MENTAL_MODELS] Refresh for {mental_model_id} failed ({reason}); {detail}")
                 reflect_response_payload["refresh_skipped"] = reason
                 reflect_response_payload["outcome"] = outcome
@@ -21153,26 +21292,35 @@ class MemoryEngine(MemoryEngineInterface):
                 # page's source is gone (#6764).
                 # A page that never stored one cites nothing yet, not what this run read.
                 reflect_response_payload["based_on"] = prev_based_on if prev_based_on is not None else {}
-                await self.update_mental_model(
-                    bank_id,
-                    mental_model_id,
-                    reflect_response=reflect_response_payload,
-                    # No last_refreshed_source_query either: it decides full vs delta,
-                    # and stamping the query of a run that wrote nothing makes the
-                    # retry after a failed full refresh (source_query changed) run as
-                    # a delta against the old query's document (#4579).
-                    refresh_baseline=run.current_content,
-                    request_context=request_context,
+                # A timeout during pool release must see the committed refusal. Keep the
+                # connection until the transaction has exited and RETURNING has supplied
+                # the new version. A rollback leaves the original task version intact.
+                connection = (
+                    acquire_with_retry(await self._get_backend())
+                    if curated and _refresh_task is not None
+                    else nullcontext()
                 )
-                # ``refresh_skipped`` above is only readable until the next refresh
-                # overwrites the reflect_response. The history row is the durable
-                # copy, and the one a reader of the model's own timeline sees.
+                async with connection as conn:
+                    refused = await self.update_mental_model(
+                        bank_id,
+                        mental_model_id,
+                        reflect_response=reflect_response_payload,
+                        # Leave last_refreshed_source_query alone so a failed full
+                        # refresh cannot retry as a delta on the old document (#4579).
+                        refresh_baseline=baseline,
+                        request_context=request_context,
+                        conn=conn,
+                    )
+                    refused_version = _refresh_version(refused) if curated and refused is not None else None
+                    if _refresh_task is not None:
+                        _refresh_task[_REFRESH_VERSION_KEY] = refused_version
                 await self._record_mental_model_refresh_failure(
                     bank_id,
                     mental_model_id,
                     outcome=outcome,
                     failure_reason=reason,
                     error_message=detail,
+                    refused_version=refused_version,
                 )
                 raise MentalModelRefreshError(
                     f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
@@ -21180,6 +21328,7 @@ class MemoryEngine(MemoryEngineInterface):
                     outcome=outcome,
                     reason=reason,
                     retryable=retryable,
+                    refused_version=refused_version,
                 )
 
             if run.outcome == "refresh_failed_empty_candidate":
@@ -21201,6 +21350,16 @@ class MemoryEngine(MemoryEngineInterface):
                         "If this keeps happening, set the model's refresh mode to full."
                     ),
                 )
+
+            if preferences is not None and not _compatible_preferences(
+                preferences.content,
+                preferences.query,
+                run.final_content,
+                approval,
+                stored=mental_model.get("structured_content"),
+                proposed=run.final_structured,
+            ):
+                rejected = ValidationResult.reject("unverified change to curated preferences")
 
             # Last check before readers get the document: the validator's verdict from
             # the loop above. It runs before the structured-output call so a rejected
@@ -21260,7 +21419,7 @@ class MemoryEngine(MemoryEngineInterface):
                 refresh_completed=True,
                 full_refresh_completed=run.effective_mode == "full",
                 structured_content=(run.final_structured.model_dump() if run.final_structured is not None else None),
-                refresh_baseline=run.current_content,
+                refresh_baseline=baseline,
                 request_context=request_context,
             )
 
@@ -21320,14 +21479,27 @@ class MemoryEngine(MemoryEngineInterface):
         if run is None:
             return None
 
-        # Both writing outcomes persist the candidate — ``content_unchanged`` just
-        # happens to persist text identical to the stored document, so the preview
-        # and the diff come out the same either way.
+        # The outcome describes generation. Publication also depends on the curated
+        # document check, and a preview must never solicit an actual approval.
         writes_content = run.outcome in ("content_written", "content_unchanged")
-        preview_content = run.final_content if writes_content else run.current_content
+        current_content = run.current_content
+        if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+            current_content = _stored_text(mental_model.get("content"))
+            if writes_content:
+                change = _preference_change(
+                    current_content, run.final_content, mental_model.get("structured_content"), run.final_structured
+                )
+                writes_content = change == "allow"
+                if change == "append":
+                    run.warnings.append(
+                        "Curated preferences require explicit approval of this append before publication."
+                    )
+                elif change == "reject":
+                    run.warnings.append("This change to curated preferences would be rejected.")
+        preview_content = run.final_content if writes_content else current_content
         diff = "\n".join(
             difflib.unified_diff(
-                run.current_content.splitlines(),
+                current_content.splitlines(),
                 preview_content.splitlines(),
                 fromfile="current",
                 tofile="preview",
@@ -21349,7 +21521,7 @@ class MemoryEngine(MemoryEngineInterface):
             # The same evidence a real refresh would persist, surfaced so the
             # preview can show its sources without writing anything.
             based_on=run.reflect_response.get("based_on") or {},
-            current_content=run.current_content,
+            current_content=current_content,
             candidate_content=run.candidate_content,
             preview_content=preview_content,
             diff=diff,
@@ -21377,7 +21549,7 @@ class MemoryEngine(MemoryEngineInterface):
         refresh_completed: bool = False,
         full_refresh_completed: bool = False,
         structured_content: dict[str, Any] | None = None,
-        refresh_baseline: str | None = None,
+        refresh_baseline: str | _CuratedRefreshBaseline | None = None,
         conn: Any | None = None,
         request_context: "RequestContext",
     ) -> dict[str, Any] | None:
@@ -21407,12 +21579,8 @@ class MemoryEngine(MemoryEngineInterface):
             full_refresh_completed: True when that completed refresh ran in full mode;
                 also stamps ``last_full_refreshed_at``, the clock ``full_refresh_cron``
                 comes due against.
-            refresh_baseline: Set by a refresh only: the stripped content it read when
-                it started. The write goes through only if the stored content is still
-                that text. Otherwise the page was cleared or edited while the refresh
-                ran, nothing is written, and ``DeferOperation`` makes the worker rerun
-                the refresh on the new content (#7454). Manual edits leave it None and
-                always write.
+            refresh_baseline: The stripped content the refresh read (#7454), or
+                the exact snapshot for curated preferences. Manual edits leave this unset.
             conn: Run on this connection instead of acquiring one, so the write joins
                 the caller's open transaction and rolls back with it. Used by the
                 pages patch, where the backing model and its node row have to
@@ -21497,26 +21665,35 @@ class MemoryEngine(MemoryEngineInterface):
         # write is a compare-and-set on that content: on a mismatch it writes nothing and
         # the worker reruns it from the page as it is now. Compared in Python, not in the
         # UPDATE's WHERE, because Oracle cannot compare a CLOB there.
-        def _refuse_if_moved(row: Any) -> None:
-            if refresh_baseline is not None and (row["content"] or "").strip() != refresh_baseline:
+        def _refuse_if_moved(row: Any, *, locked: bool = False) -> None:
+            if refresh_baseline is None:
+                return
+            if isinstance(refresh_baseline, str):
+                moved = _stored_text(row["content"]).strip() != refresh_baseline
+            elif locked:
+                moved = _refresh_version(self._row_to_mental_model(row)) != refresh_baseline.version
+            else:
+                moved = (_stored_text(row["content"]), row["source_query"]) != (
+                    refresh_baseline.content,
+                    refresh_baseline.query,
+                )
+            if moved:
                 raise DeferOperation(
                     exec_date=datetime.now(UTC),
                     reason=f"mental model {mental_model_id} changed while its refresh ran; rerunning on the new content",
                 )
 
-        if document_changed or refresh_baseline is not None:
+        curated_refresh = isinstance(refresh_baseline, _CuratedRefreshBaseline)
+        if document_changed or isinstance(refresh_baseline, str):
+            columns = "name, content, source_query" if curated_refresh else "name, content"
             async with use_or_acquire(backend, conn) as read_conn:
                 current_row = await read_conn.fetchrow(
-                    f"SELECT name, content FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
+                    f"SELECT {columns} FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2",
                     bank_id,
                     mental_model_id,
                 )
             if current_row is None:
                 return None
-            # Refresh writes that carry no content (preserve, failure) rely on this unlocked
-            # read, which leaves a millisecond window before their UPDATE; taking the row lock
-            # for them too would close it. The content write re-checks under the row lock it
-            # already takes below.
             _refuse_if_moved(current_row)
 
         if document_changed:
@@ -21527,8 +21704,7 @@ class MemoryEngine(MemoryEngineInterface):
             )
             new_embedding_str = str(new_embedding_vec) if new_embedding_vec else None
 
-        # The exit stack carries the row lock a trigger patch or document edit takes
-        # below; it stays empty (and free) on every other update.
+        # Only curated refreshes lock metadata-only writes. Ordinary ones keep the pre-read above (#7454).
         async with use_or_acquire(backend, conn) as conn, AsyncExitStack() as stack:
             # A supplied trigger PATCHES the stored one (see _merge_trigger): callers
             # send only the fields they set, so the rest have to be read back rather
@@ -21543,17 +21719,19 @@ class MemoryEngine(MemoryEngineInterface):
             # computed from a pre-image read off the lock, and a concurrent edit may have moved
             # the other half since (#5297). Re-checked under the lock, and re-embedded only in
             # that rare race, so a slow embedder still never pins a connection in the common case.
-            if trigger is not None or document_changed:
+            if trigger is not None or document_changed or curated_refresh:
                 await stack.enter_async_context(conn.transaction())
+                columns = (
+                    _REFRESH_VERSION_COLUMNS if curated_refresh else "trigger, tags, name, content, reflect_response"
+                )
                 locked_row = await conn.fetchrow(
-                    f"SELECT trigger, tags, name, content, reflect_response FROM {fq_table('mental_models')} "
-                    "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
+                    f"SELECT {columns} FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2 FOR UPDATE",
                     bank_id,
                     mental_model_id,
                 )
                 if locked_row is None:
                     return None
-                _refuse_if_moved(locked_row)
+                _refuse_if_moved(locked_row, locked=True)
                 if trigger is not None:
                     trigger = self._merge_trigger(trigger, base=self._stored_trigger(locked_row["trigger"]))
                     trigger = _scope_mental_model_trigger(trigger, tag_scope)
@@ -21839,6 +22017,30 @@ class MemoryEngine(MemoryEngineInterface):
                     max_entries,
                 )
 
+    @asynccontextmanager
+    async def _refresh_failure_connection(
+        self, bank_id: str, mental_model_id: str, refused_version: str | None
+    ) -> AsyncIterator[DatabaseConnection | None]:
+        """Hold the version check through the history insert or the worker's final pause."""
+        backend = await self._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            if (bank_id, mental_model_id) != _CURATED_PREFERENCES:
+                yield conn
+                return
+            if refused_version is None:
+                # An attempt that never read a version cannot fail somebody else's page.
+                yield None
+                return
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"SELECT {_REFRESH_VERSION_COLUMNS} FROM {fq_table('mental_models')} "
+                    "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
+                    bank_id,
+                    mental_model_id,
+                )
+                current = _refresh_version(self._row_to_mental_model(row)) if row is not None else None
+                yield conn if current == refused_version else None
+
     async def _pause_automatic_refresh_after_final_failure(self, task_dict: dict[str, Any], e: Exception) -> None:
         """Pause a model's automatic refresh once its operation has failed for good.
 
@@ -21851,9 +22053,17 @@ class MemoryEngine(MemoryEngineInterface):
         """
         if is_transient_remote_error(e):
             return
-        await self._pause_automatic_refresh(task_dict.get("bank_id", ""), task_dict.get("mental_model_id", ""))
+        await self._pause_automatic_refresh(
+            task_dict.get("bank_id", ""),
+            task_dict.get("mental_model_id", ""),
+            refused_version=e.refused_version
+            if isinstance(e, MentalModelRefreshError)
+            else task_dict.get(_REFRESH_VERSION_KEY),
+        )
 
-    async def _pause_automatic_refresh(self, bank_id: str, mental_model_id: str) -> None:
+    async def _pause_automatic_refresh(
+        self, bank_id: str, mental_model_id: str, *, refused_version: str | None = None
+    ) -> None:
         """Stamp ``last_refresh_failed_at``, which stops the automatic triggers.
 
         A failed refresh leaves ``last_refreshed_at`` behind, so the model still looks
@@ -21864,8 +22074,9 @@ class MemoryEngine(MemoryEngineInterface):
         to raise; losing this write must not also swallow that exception.
         """
         try:
-            backend = await self._get_backend()
-            async with acquire_with_retry(backend) as conn:
+            async with self._refresh_failure_connection(bank_id, mental_model_id, refused_version) as conn:
+                if conn is None:
+                    return
                 await conn.execute(
                     f"UPDATE {fq_table('mental_models')} SET last_refresh_failed_at = now() "
                     "WHERE bank_id = $1 AND id = $2",
@@ -21883,6 +22094,7 @@ class MemoryEngine(MemoryEngineInterface):
         outcome: "RefreshOperationOutcome",
         failure_reason: "RefreshFailureReason",
         error_message: str,
+        refused_version: str | None = None,
     ) -> None:
         """Record a refusal to write as a row in the model's history.
 
@@ -21911,8 +22123,9 @@ class MemoryEngine(MemoryEngineInterface):
             }
         )
         try:
-            backend = await self._get_backend()
-            async with acquire_with_retry(backend) as conn:
+            async with self._refresh_failure_connection(bank_id, mental_model_id, refused_version) as conn:
+                if conn is None:
+                    return
                 await self._insert_mental_model_history_row(
                     conn,
                     bank_id,
