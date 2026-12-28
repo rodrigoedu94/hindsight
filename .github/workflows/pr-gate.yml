@@ -27,14 +27,17 @@ jobs:
       - name: Checkout for evidence verification
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: refs/heads/${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - name: Verify signed Autonomous ATP build and acceptance
         env:
           ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
           ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
           ATP_SCOPE: release
-        run: /usr/bin/python3 -I .github/scripts/atp_receipt.py
+        run: |
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
+          /usr/bin/python3 -I .github/scripts/atp_receipt.py
 
   pr-gate:
     name: Deterministic Quality Gate

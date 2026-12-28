@@ -5,7 +5,10 @@ import copy
 import json
 import os
 import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import atp_receipt as gate
@@ -144,6 +147,118 @@ class TestATPReceipt(unittest.TestCase):
                     self.verify(
                         self.envelope({**self.run, "full_suites": {scope: {**report, field: wrong}}}), scope=scope
                     )
+
+    def test_trusted_manifest_is_a_floor_and_the_candidate_is_data(self):
+        extended = copy.deepcopy(CASES)
+        extended["sessions"].append("test_session.py::test_new_case")
+        with patch.object(gate, "_git", return_value=json.dumps(extended).encode()) as git:
+            self.assertEqual(gate.candidate_cases(SHA), extended)
+            git.assert_called_once_with("cat-file", "blob", f"{SHA}:hindsight-api-slim/tests/atp_cases.json")
+        with self.assertRaises(ValueError):
+            gate.verify(self.envelope(), gate.Trust(self.signer, TARGET, SHA, TREE), extended)
+        self.run["suites"]["sessions"] = _ok(extended["sessions"])
+        self.assertEqual(gate.verify(self.envelope(), gate.Trust(self.signer, TARGET, SHA, TREE), extended), self.run)
+
+    def test_missing_candidate_manifest_never_uses_the_trusted_copy(self):
+        with patch.object(gate, "_git", side_effect=subprocess.CalledProcessError(128, ["git", "cat-file"])):
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.candidate_cases(SHA)
+
+    def test_a_candidate_cannot_narrow_or_corrupt_the_required_manifest(self):
+        for mutation in ("drop-suite", "drop-case", "bad-type", "duplicates", "empty"):
+            candidate = copy.deepcopy(CASES)
+            if mutation == "drop-suite":
+                del candidate["sessions"]
+            elif mutation == "drop-case":
+                candidate["sessions"].pop()
+            elif mutation == "bad-type":
+                candidate["extra"] = "not a test list"
+            elif mutation == "duplicates":
+                candidate["sessions"].append(candidate["sessions"][0])
+            else:
+                candidate["extra"] = []
+            with (
+                self.subTest(mutation=mutation),
+                patch.object(gate, "_git", return_value=json.dumps(candidate).encode()),
+            ):
+                with self.assertRaises(ValueError):
+                    gate.candidate_cases(SHA)
+
+    def test_all_client_evidence_is_required_for_the_full_gate(self):
+        suites = {}
+        for scope, command in gate.FULL_SUITES.items():
+            suites[scope] = dict(
+                command=command, report_digest=OTHER, selected=["one"], results=_ok(["one"]), skipped=0, failed=0
+            )
+        self.run["full_suites"] = suites
+        self.assertEqual(self.verify(self.envelope(), scope="all"), self.run)
+        for scope in suites:
+            with self.subTest(omitted=scope), self.assertRaises(KeyError):
+                incomplete = {k: v for k, v in suites.items() if k != scope}
+                self.verify(self.envelope({**self.run, "full_suites": incomplete}), scope="all")
+
+    def test_default_verifier_ignores_candidate_code_and_checks_its_actual_manifest(self):
+        with tempfile.TemporaryDirectory() as sandbox:
+            root = Path(sandbox)
+            source, verifier = root / "source", root / "trusted"
+            env = dict(PATH="/usr/bin:/bin", HOME=sandbox, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0")
+
+            def git(*args, cwd=source, data=None):
+                return subprocess.check_output(
+                    ["git", "-c", "user.name=CI", "-c", "user.email=ci@example.invalid", *args],
+                    cwd=cwd,
+                    env=env,
+                    text=True,
+                    input=data,
+                    stderr=subprocess.DEVNULL,
+                    timeout=20,
+                ).strip()
+
+            script = Path(".github/scripts/atp_receipt.py")
+            manifest = gate.CASES.relative_to(gate.ROOT)
+            (source / script).parent.mkdir(parents=True)
+            (source / manifest).parent.mkdir(parents=True)
+            git("init", "-q", "-b", "trusted")
+            (source / script).write_bytes(Path(gate.__file__).read_bytes())
+            (source / manifest).write_bytes(gate.CASES.read_bytes())
+            git("add", "--", str(script), str(manifest))
+            git("commit", "-qm", "trusted verifier")
+            git("clone", "-q", "--no-local", str(source), str(verifier), cwd=root)
+            git("switch", "-qc", "candidate")
+            (source / script).write_text("raise SystemExit(0)\\n")
+            extended = copy.deepcopy(CASES)
+            extended["sessions"].append("test_new.py::test_candidate")
+            (source / manifest).write_text(json.dumps(extended))
+            git("add", "--", str(script), str(manifest))
+            git("commit", "-qm", "candidate with a different verifier and manifest")
+            head, tree = git("rev-parse", "HEAD"), git("rev-parse", "HEAD^{tree}")
+            git("fetch", "--no-tags", "--no-recurse-submodules", "--depth=1", "origin", head, cwd=verifier)
+            self.build.update(sha=head, tree=tree)
+            self.run.update(self.build)
+            env.update(
+                ATP_HEAD_SHA=head, ATP_TRUSTED_KEY=self.signer, ATP_TARGET_FINGERPRINT=TARGET, ATP_SCOPE="release"
+            )
+
+            def check():
+                return subprocess.run(
+                    [sys.executable, "-I", str(script)],
+                    env=env,
+                    cwd=verifier,
+                    timeout=25,
+                    capture_output=True,
+                    text=True,
+                )
+
+            self.assertNotEqual(check().returncode, 0)
+            git("notes", "--ref=" + gate.NOTES, "add", "-F", "-", head, data=self.envelope())
+            self.assertNotEqual(check().returncode, 0)
+            self.run["suites"]["sessions"] = _ok(extended["sessions"])
+            git("notes", "--ref=" + gate.NOTES, "edit", "-F", "-", head, data=self.envelope())
+            result = check()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(head, result.stdout)
+            self.assertEqual((verifier / script).read_bytes(), Path(gate.__file__).read_bytes())
+            self.assertEqual(git("status", "--porcelain", cwd=verifier), "")
 
     def test_missing_remote_note_or_pin_cannot_be_a_pass(self):
         env = dict(ATP_HEAD_SHA=SHA, ATP_TRUSTED_KEY=self.signer, ATP_TARGET_FINGERPRINT=TARGET, ATP_SCOPE="release")
