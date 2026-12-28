@@ -1,7 +1,8 @@
-// Updated 2026-12-27 14:24 UTC by Codex Astra (LIN-656).
+// Updated 2026-12-28 16:24 UTC by Codex Astra (LIN-656).
 import { describe, expect, it } from "vitest";
 import {
   scopedMemories,
+  validScope,
   type MemoryFact,
   type RecallData,
   type RecallScope,
@@ -43,6 +44,21 @@ function answer(
   const data = { results, source_facts: { first: source }, ...extras };
   return scopedMemories(data, filter, now).join("\n");
 }
+
+it.each([
+  ["forge:1/team/project", true],
+  ["forge:65535/team/sub/project", true],
+  ["forge:65536/team/project", false],
+  ["forge:0/team/project", false],
+  ["forge:/team/project", false],
+  ["forge:abc/team/project", false],
+  ["forge:84a/team/project", false],
+  ["forge:8443/project", false],
+  ["forge/team:8443/project", false],
+  ["forge/team/project:8443", false],
+] as const)("validates the repository port in %s", (repository, allowed) => {
+  expect(validScope({ ...scope, repository })).toBe(allowed);
+});
 
 describe("Como devo delegar nesta tarefa?", () => {
   it.each(["fix/LIN-594", "chore/lin-594-docs", "team/OPS-476", "fix/LIN-494-LIN-594"])(

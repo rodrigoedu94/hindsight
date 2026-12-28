@@ -1,4 +1,4 @@
-// Updated 2026-12-28 07:00 UTC by Codex Astra (LIN-656).
+// Updated 2026-12-28 16:24 UTC by Codex Astra (LIN-656).
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -381,6 +381,30 @@ it.each([
     expect(args.client.recallEvidence).toHaveBeenCalledTimes(allowed ? 1 : 0);
   }
 );
+
+it.each([
+  ["gitlab.example.com:8443", true],
+  ["gitlab.example.com:9443", false],
+  ["gitlab.example.com", false],
+] as const)("matches the checkout port against evidence from %s", async (host, matches) => {
+  const remote = "https://gitlab.example.com:8443/team/ai-hub";
+  git("-C", directory, "remote", "set-url", "origin", remote + ".git");
+  const args = pullOptions();
+  const evidence = await args.client.recallEvidence();
+  evidence.source_facts["123"].metadata.repository = host + "/team/ai-hub";
+  args.client.recallEvidence.mockClear();
+  const read = (url: string) =>
+    buildHookOutput({ ...args, prompt: "Confira " + url + "/-/merge_requests/7" });
+  expect((await read(remote.replace(":8443", ":9443"))).context).toBeUndefined();
+  expect((await read(remote.replace(":8443", ""))).context).toBeUndefined();
+  const other = remote.replace(":8443", ":9443");
+  expect((await read(remote + "/-/merge_requests/7 e " + other)).context).toBeUndefined();
+  expect(args.client.recallEvidence).not.toHaveBeenCalled();
+  const result = await read(remote);
+  expect(args.client.recallEvidence).toHaveBeenCalledOnce();
+  if (matches) expect(result.context).toContain("Goldfish");
+  else expect(result.context).toBeUndefined();
+});
 
 it.each(["example/dev", "example/dev/api"])(
   "checks the entire GitLab namespace %s",

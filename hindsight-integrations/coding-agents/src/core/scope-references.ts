@@ -1,4 +1,4 @@
-// Updated 2026-12-28 07:02 UTC by Codex Astra (LIN-656).
+// Updated 2026-12-28 16:27 UTC by Codex Astra (LIN-656).
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { RecallScope } from "./scoped-memories";
@@ -26,22 +26,23 @@ function repositoryPath({ host, path }: ForgePath) {
 }
 
 function remoteReferences({ text }: RequestText) {
-  const urls = text.matchAll(
-    /(?:\b(?:https?|git|ssh):\/\/(?:[\w.-]+@)?|\bgit@|\b(?=(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/))([\w.-]+(?::\d+)?)[/:]([\w.-]+(?:\/[\w.-]+)+)\b/gi
-  );
+  const urls =
+    /(?:\b(?:https?|git|ssh):\/\/(?:[\w.-]+@)?|\bgit@|\b(?=(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)\/))([\w.-]+(?::\d+)?)[/:]([\w.-]+(?:\/[\w.-]+)+)\b/gi;
   const refs: string[] = [];
-  for (const match of urls) {
-    const [address, host, path] = match;
-    const prefix = text.slice(Math.max(0, match.index - 96), match.index);
+  const unqualified = text.replace(urls, (address, host: string, path: string, index: number) => {
+    const prefix = text.slice(Math.max(0, index - 96), index);
     const url = { host: host.toLowerCase(), path, prefix, address };
     if (
       /^(?:api\.)?github\.com$/.test(url.host) &&
       /^advisories\/GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/i.test(path)
     )
-      continue;
-    if (isForge(url)) refs.push(url.host + "/" + repositoryPath(url));
-  }
-  return refs;
+      return address;
+    if (!isForge(url)) return address;
+    refs.push(url.host + "/" + repositoryPath(url));
+    // Do not parse a port as the start of a second, relative repository.
+    return host.includes(":") ? " " : address;
+  });
+  return { refs, unqualified };
 }
 
 function isForge({ host, path, prefix, address }: ForgePath & { prefix: string; address: string }) {
@@ -219,7 +220,9 @@ function ordinaryPair(pair: string) {
   return technicalPair.test(pair) || syntaxPair.test(pair) || mediaType.test(pair);
 }
 
-function repositoryReferences({ text, directory }: RequestText, grouped: string[]) {
+function repositoryReferences(request: RequestText, grouped: string[]) {
+  const { directory } = request;
+  const { refs, unqualified: text } = remoteReferences(request);
   const named = text.matchAll(
     /(?<!\b(?:deste|desse|neste|nesse|this|current)\s)\b(?:repo|repository|reposit[oó]rio|projeto|project|github|gitlab|gitea|bitbucket|codeberg)(?:\s*[:=]\s*|\s+)([\w.-]+(?:\/[\w.-]+)+)\b(?!-)/gi
   );
@@ -238,11 +241,7 @@ function repositoryReferences({ text, directory }: RequestText, grouped: string[
     ...grouped,
     ...Array.from([...pairs, ...namespaces], ([, repo]) => repo),
   ].filter((repo) => !ordinaryPair(repo) && !localPath(directory, repo));
-  return [
-    ...remoteReferences({ text }),
-    ...explicit,
-    ...inferred,
-  ].map((repo) =>
+  return [...refs, ...explicit, ...inferred].map((repo) =>
     repo
       .trim()
       .toLowerCase()

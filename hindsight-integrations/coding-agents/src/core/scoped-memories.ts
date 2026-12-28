@@ -1,4 +1,4 @@
-// Updated 2026-12-27 14:20 UTC by Codex Astra (LIN-656).
+// Updated 2026-12-28 16:25 UTC by Codex Astra (LIN-656).
 import { branchConflicts } from "./scope-references";
 
 // Use the source facts of an observation, never its recency or wording, to
@@ -207,9 +207,15 @@ function validTask({ issue, pull_request }: RecallScope) {
   return pull_request === undefined || /^[1-9]\d*$/.test(pull_request);
 }
 
+function validRepository(repository: string) {
+  if (/^[\w.-]+(?:\/[\w.-]+)+$/.test(repository)) return true;
+  const port = /^[\w.-]+:([1-9]\d{0,4})(?:\/[\w.-]+){2,}$/.exec(repository);
+  return port !== null && Number(port[1]) <= 65535;
+}
+
 export function validScope(scope: RecallScope, now = Date.now()) {
   if (!identifier(scope.project) || scope.project === "unknown") return false;
-  if (!/^[\w.-]+(?:\/[\w.-]+)+$/.test(scope.repository)) return false;
+  if (!validRepository(scope.repository)) return false;
   if (scope.asOf !== undefined && !(instant(scope.asOf) <= now)) return false;
   return validTask(scope);
 }
