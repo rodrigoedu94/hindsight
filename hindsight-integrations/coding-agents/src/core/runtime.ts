@@ -27,7 +27,7 @@ import { buildPagesPreamble, toolGuideOpts } from "./page-injection";
 import { loadSessionContext } from "./session-context";
 import { buildPageTools, type ToolSpec } from "./page-tools";
 import { buildPageTrigger } from "./missions";
-import { retainLiveSession, type TransportTurn } from "./chat";
+import { retainLiveSession, type TranscriptSnapshot, type TransportTurn } from "./chat";
 import { fingerprintTurns, type RetainCursorStore } from "./retain-cursor";
 import { memoryUsageCursorStore, recordUsage } from "./usage";
 import { buildRetainStamp } from "./retain-stamp";
@@ -313,7 +313,7 @@ export class RuntimeCore {
     lastTurnComplete: boolean
   ): Promise<void> {
     if (process.env.HINDSIGHT_DISABLE_HOOKS) return; // anti-recursion (see seedIfCold)
-    if (!sessionId || !turns.length) return;
+    if (!sessionId) return;
     // Usage is a local file, so it is recorded whether or not write-back is on (#5391).
     this.recordUsage(sessionId, turns, lastTurnComplete);
     if (!this.writeBackEnabled) return;
@@ -343,19 +343,26 @@ export class RuntimeCore {
   private async sessionIdle(sessionId: string): Promise<void> {
     if (process.env.HINDSIGHT_DISABLE_HOOKS) return; // anti-recursion (see seedIfCold)
     if (!sessionId || !this.fetchTranscript) return;
-    let turns: TransportTurn[];
-    try {
-      turns = await this.fetchTranscript(sessionId);
-    } catch (e) {
-      diag(this.harness, "idle_fetch_failed", {
-        error: describeError(e),
-        session: sessionId,
+    const fetch = this.fetchTranscript;
+    // Reserve the write before starting I/O. Reads may overlap, but only the queue
+    // compares their fingerprints and advances the shared cursor.
+    const reading = Promise.resolve()
+      .then(() => fetch(sessionId))
+      .catch((e) => {
+        diag(this.harness, "idle_fetch_failed", {
+          error: describeError(e),
+          session: sessionId,
+        });
+        return undefined;
       });
-      return;
+    if (this.writeBackEnabled) {
+      this.retain(sessionId, reading, this.stateFor(sessionId).startTs, "idle", true);
     }
-    if (!turns.length) return;
-    this.recordUsage(sessionId, turns, true); // idle: the reply is in
-    if (!this.writeBackEnabled) return; // usage above is local and recorded regardless (#5391)
+    const turns = await reading;
+    if (turns) this.recordUsage(sessionId, turns, true);
+  }
+
+  private repeatedIdle(sessionId: string, turns: TransportTurn[]): boolean {
     const st = this.stateFor(sessionId);
     // idle can fire more than once for one exchange (and again on a session with no new activity),
     // so skip a transcript identical to the one idle last wrote. Only IDENTICAL: a growth-only count
@@ -363,7 +370,8 @@ export class RuntimeCore {
     // never climbed back past the old high-water mark. A shorter or rewritten transcript is retained
     // and planRetain turns it into a replace.
     const fingerprint = fingerprintTurns(turns, turns.length);
-    if (fingerprint === st.retainedFingerprint) return;
+    // Another runtime may have advanced the same session in a different bank.
+    if (fingerprint === st.retainedFingerprint) return true;
     if (turns.length < st.retainedTurns)
       diag(this.harness, "retain_after_shrink", {
         from: st.retainedTurns,
@@ -372,7 +380,7 @@ export class RuntimeCore {
       });
     st.retainedTurns = turns.length;
     st.retainedFingerprint = fingerprint;
-    this.retain(sessionId, turns, st.startTs, "idle", true);
+    return false;
   }
 
   private recordUsage(sessionId: string, turns: TransportTurn[], lastTurnComplete: boolean): void {
@@ -430,9 +438,9 @@ export class RuntimeCore {
   /** Fire-and-forget upsert of the session transcript; never throws into the host. */
   private retain(
     sessionId: string,
-    turns: TransportTurn[],
+    source: TranscriptSnapshot,
     startTs: string,
-    trigger: string,
+    trigger: "turn" | "idle",
     /** Whether the agent finished the last turn: a session's turn ends with this write. */
     turnEnd: boolean
   ): void {
@@ -449,33 +457,23 @@ export class RuntimeCore {
     // unlike the Stop hook it costs the host nothing: this call already returns before the retain
     // does. Deliberately not gated on the result — retain proceeds either way, so an unreachable
     // daemon produces the same `retain_failed` diagnostic as an unreachable Cloud server.
-    const write = ensureDaemon(this.cfg, this.harness, { waitMs: DAEMON_WAIT_RETAIN_MS })
-      .then(() =>
-        // Dated by the transcript's first turn when it has one, like the hook path: the date is in
-        // the replace's bytes, and a replay from another process (which only has the turns) has to
-        // rebuild the same bytes to go out as the same operation (#6559).
-        retainLiveSession(
-          this.client,
-          sessionId,
-          turns,
-          turns[0]?.timestamp ?? startTs,
-          this.harness,
-          {
-            cursors: this.cursors,
-            stamp,
-            ...(usesSessionsApi(this.cfg, this.harness)
-              ? {
-                  session: turnSessionOptions(this.cfg, sessionId, this.harness, stamp),
-                  turnEnd,
-                }
-              : {}),
+    const write = retainLiveSession(this.client, sessionId, source, startTs, this.harness, {
+      cursors: this.cursors,
+      checkOnly: trigger === "idle" ? (turns) => this.repeatedIdle(sessionId, turns) : undefined,
+      beforeWrite: () => ensureDaemon(this.cfg, this.harness, { waitMs: DAEMON_WAIT_RETAIN_MS }),
+      stamp,
+      ...(usesSessionsApi(this.cfg, this.harness)
+        ? {
+            session: turnSessionOptions(this.cfg, sessionId, this.harness, stamp),
+            turnEnd,
           }
-        )
-      )
-      .then(() => {
+        : {}),
+    })
+      .then(async (outcome) => {
+        if (outcome === "skipped") return;
         diag(this.harness, "retain_ok", {
           ms: Date.now() - t0,
-          turns: turns.length,
+          turns: (await source)?.length,
           session: sessionId,
           trigger,
         });

@@ -171,14 +171,29 @@ async def _save_two_turns_per_bank(backend, banks, now):
                 )
 
 
-async def _turns_kept_by_a_sweep(oracle_bank, *, bank_days: AsyncMock | None = None) -> dict[str, list[int]]:
+async def _sweep_windows(engine, retention, now, tenant_keeps_sessions):
+    from types import SimpleNamespace
+
+    from hindsight_api.engine import retention as policy
+
+    if not tenant_keeps_sessions:
+        await retention._run_schema(get_config().database_schema, now, 7)
+        return
+    with pytest.MonkeyPatch.context() as patch:
+        v14._tenant_keeps_sessions(engine, patch)
+        patch.setattr(policy, "_get_raw_config", lambda: SimpleNamespace(session_retention_days=7))
+        await retention.run(get_config())
+
+
+async def _turns_kept_by_a_sweep(
+    oracle_bank, *, bank_days: AsyncMock | None = None, tenant_keeps_sessions: bool = False
+) -> dict[str, list[int]]:
     """Two turns per bank, both past the server's 7 days or the bank's own 2, and only the first saved.
 
     ``bank_days`` answers the sweep's first read of the banks' windows, taken before they got the ones they have.
     """
     from datetime import datetime, timezone
 
-    from hindsight_api.config import get_config
     from hindsight_api.engine import maintenance
 
     engine, backend, _ = oracle_bank
@@ -192,7 +207,7 @@ async def _turns_kept_by_a_sweep(oracle_bank, *, bank_days: AsyncMock | None = N
         if bank_days is not None:
             bank_days.return_value = {banks[name]: days for name, days in bank_days.return_value.items()}
             retention._bank_days = bank_days
-        await retention._run_schema(get_config().database_schema, now, 7)
+        await _sweep_windows(engine, retention, now, tenant_keeps_sessions)
         kept = {}
         async with backend.acquire() as conn:
             for name, bank in banks.items():
@@ -212,6 +227,9 @@ async def _turns_kept_by_a_sweep(oracle_bank, *, bank_days: AsyncMock | None = N
 async def test_each_bank_keeps_its_sessions_for_its_own_retention(oracle_bank):
     kept = await _turns_kept_by_a_sweep(oracle_bank)
     assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [2]}
+
+    kept = await _turns_kept_by_a_sweep(oracle_bank, tenant_keeps_sessions=True)
+    assert kept == {"long": [1, 2], "forever": [1, 2], "short": [2], "server": [1, 2]}
 
 
 @pytest.mark.asyncio

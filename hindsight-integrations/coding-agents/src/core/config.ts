@@ -1,3 +1,4 @@
+// Updated 2026-12-27 15:35 UTC by Codex Astra (LIN-788).
 /**
  * ONE config file: ~/.hindsight/coding-agent.json.
  *
@@ -11,11 +12,24 @@
  * surface (untrusted repos influencing memory behavior) and a second place to look. Per-repo bank
  * routing is `mapPathToBank`; per-agent differences are `harnesses.<name>`.
  */
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_SEED_LIMIT } from "./seed";
-import { isOptedIn, meetsGitRepoRequirement, pathSection } from "./bank";
+import {
+  deriveBankIdOrSkip,
+  isDeclaredPath,
+  isOptedIn,
+  mainWorktreeRoot,
+  meetsGitRepoRequirement,
+  pathSection,
+  type BankConfig,
+  type ProjectRoot,
+  sessionDirectory,
+  type SessionRoot,
+} from "./bank";
+import { sessionRootDir } from "./session-cache";
+import { bindTranscript, compatibleCapture, type TranscriptRef } from "./session-destination";
 import { log } from "./log";
 import { parseSessionContext, type SessionContextRef } from "./session-context";
 import { type KeptToolInput, setKeptToolInputs, setRetainActions } from "./transcript-util";
@@ -1295,6 +1309,114 @@ const BANK_OVERRIDE_EXCLUDED = [
   "retainActions",
 ] as const;
 
+interface SessionLocation extends TranscriptRef {
+  cwd: string;
+}
+
+interface BankLocation {
+  directory?: string;
+  project?: ProjectRoot;
+}
+
+type FallbackProject = Extract<ProjectRoot, { status: "resolved" }> & { fallback: string };
+
+function hasFallback(project?: ProjectRoot): project is FallbackProject {
+  return project?.status === "resolved" && Boolean(project.fallback);
+}
+
+function policyProject(
+  cfg: Config & BankConfig,
+  directory: string,
+  sessionRoot: SessionRoot
+): ProjectRoot | undefined {
+  const needsApproval = cfg.optInOnly || cfg.requireGitRepo;
+  const hasOverrides = Object.keys(cfg.paths).length > 0 || Object.keys(cfg.banks).length > 0;
+  const inheritOverrides = cfg.resolveWorktrees !== false && hasOverrides;
+  if (!needsApproval && !inheritOverrides) return;
+  const project = mainWorktreeRoot(directory, sessionRoot, cfg.verifiedProject);
+  if (hasFallback(project) && cfg.resolveWorktrees === false) {
+    return { status: "absent" };
+  }
+  return project;
+}
+
+// A prefix grants access without assigning a bank. A mapping routes the directory
+// independently, even when its bank happens to match the project's bank.
+function fallbackRoute(
+  cfg: Config,
+  { directory, project }: { directory: string; project: FallbackProject },
+  changedBank: boolean
+) {
+  const local: ProjectRoot = { status: "absent" };
+  if (changedBank || pathSection(cfg, cfg.mapPathToBank, directory, local)) return "local";
+  if (!isDeclaredPath(cfg, directory, local)) return "inherited";
+  return isOptedIn(cfg, project.fallback, project) ? "shared" : "local";
+}
+
+function applyDirectoryPolicy(
+  cfg: Config,
+  harness: string,
+  derived: string,
+  location: BankLocation & { directory: string }
+) {
+  const { directory, project } = location;
+  if (project?.status === "failed") return null;
+  if (!hasFallback(project)) return applyAtLocation(cfg, derived, location);
+
+  // A different bank must qualify locally, e.g. through a direct mapping. Only explicit
+  // fallback overrides can further restrict it. A previously bound session is checked separately.
+  const origin = project.fallback;
+  const original = deriveBankIdOrSkip(cfg, origin, harness, { directory: origin });
+  if (original === null) return null;
+  const route = fallbackRoute(cfg, { directory, project }, original !== derived);
+  const local: BankLocation = { directory, project: { status: "absent" } };
+  const target = applyAtLocation(cfg, derived, route === "local" ? local : location);
+  const source = applySections(route === "local" ? target.cfg : cfg, original, {
+    directory: origin,
+    project,
+  });
+  return restrictToSource(target, source);
+}
+
+function restrictToSource(
+  target: ReturnType<typeof applyBankConfig>,
+  source: ReturnType<typeof applyBankConfig>
+) {
+  if (!compatibleCapture(target.cfg, source.cfg)) {
+    return { ...target, cfg: { ...target.cfg, disabled: true } };
+  }
+  return source.cfg.retainSessions
+    ? target
+    : { ...target, cfg: { ...target.cfg, retainSessions: false } };
+}
+
+export function resolveBankAt(
+  cfg: Config,
+  harness: string,
+  cwd: string,
+  sessionRoot: SessionRoot = cwd
+) {
+  const derived = deriveBankIdOrSkip(cfg, cwd, harness, sessionRoot);
+  if (derived === null) return null;
+  const location = { directory: cwd, project: policyProject(cfg, cwd, sessionRoot) };
+  const target = applyDirectoryPolicy(cfg, harness, derived, location);
+  return target && { ...target, derived, sessionRoot: sessionDirectory(sessionRoot) };
+}
+
+/** The current directory decides access, bounded by the session's original policy. */
+export function resolveSessionBank(cfg: Config, location: SessionLocation) {
+  const { harness, sessionId, cwd } = location;
+  const sessionRoot = sessionRootDir(harness, sessionId, cwd);
+  const current = resolveBankAt(cfg, harness, cwd, sessionRoot);
+  const original = sessionRoot === cwd ? current : resolveBankAt(cfg, harness, sessionRoot);
+  const access = bindTranscript(location, current, original, (dir) =>
+    resolveBankAt(cfg, harness, dir, sessionRoot)
+  );
+  if (!current || access === "enabled") return current;
+  const restriction = access === "no-retain" ? { retainSessions: false } : { disabled: true };
+  return { ...current, cfg: { ...current.cfg, ...restriction } };
+}
+
 /**
  * Apply the `banks.<bankId>` override section (if any) to an already-resolved config — the step
  * that runs AFTER bank resolution, giving per-repo opt-in/out (disable, retainSessions, gitIngest,
@@ -1307,11 +1429,23 @@ export function applyBankConfig(
    *  point already has it to hand, having just passed it to bank resolution. */
   directory?: string
 ): { cfg: Config; bankId: string } {
-  const out = applyOverrides(cfg, resolvedId, directory);
+  if (directory === undefined) return applyAtLocation(cfg, resolvedId);
+  const location = { directory, project: policyProject(cfg, directory, directory) };
+  return (
+    applyDirectoryPolicy(cfg, cfg.harness, resolvedId, location) ?? {
+      cfg: { ...cfg, disabled: true },
+      bankId: resolvedId,
+    }
+  );
+}
+
+function applyAtLocation(cfg: Config, resolvedId: string, location?: BankLocation) {
+  const out = applyOverrides(cfg, resolvedId, location);
   // Cloud refuses every request without a key, so a keyless Cloud config (the default, when the
   // plugin was added without running the installer) would ship each session only to be thrown
   // away. Checked AFTER the overrides: a `paths`/`banks` entry may be what supplies the key.
-  if (!out.cfg.disabled && !out.cfg.apiToken && out.cfg.apiUrl.replace(/\/+$/, "") === CLOUD_URL) {
+  if (out.cfg.disabled || out.cfg.apiToken) return out;
+  if (out.cfg.apiUrl.replace(/\/+$/, "") === CLOUD_URL) {
     log.warn(
       "config",
       "Hindsight Cloud needs an API key and none is set — memory is off. Set apiToken in " +
@@ -1323,20 +1457,41 @@ export function applyBankConfig(
   return out;
 }
 
+// A removed worktree can still belong to the recorded session. An existing
+// directory outside Git has to satisfy the current policy on its own.
+function approvalProject({ directory, project }: BankLocation): ProjectRoot | undefined {
+  if (!hasFallback(project)) return project;
+  try {
+    if (directory) lstatSync(directory);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return project;
+  }
+  return { status: "absent" };
+}
+
 function applyOverrides(
   cfg: Config,
   resolvedId: string,
-  directory?: string
+  { directory, project }: BankLocation = {}
 ): { cfg: Config; bankId: string } {
   // Rides the `disabled` gate every entry point already checks after bank resolution, rather than
   // adding a second thing eight call sites must remember — and that gate is known to stop the run
   // before anything creates a bank.
-  if (
-    directory !== undefined &&
-    (!isOptedIn(cfg, directory) || !meetsGitRepoRequirement(cfg, directory))
-  )
-    return { cfg: { ...cfg, disabled: true }, bankId: resolvedId };
-  const byPath = directory === undefined ? undefined : pathSection(cfg, cfg.paths, directory);
+  if (directory !== undefined && (cfg.optInOnly || cfg.requireGitRepo)) {
+    const approval = approvalProject({ directory, project });
+    if (!isOptedIn(cfg, directory, approval) || !meetsGitRepoRequirement(cfg, directory, approval))
+      return { cfg: { ...cfg, disabled: true }, bankId: resolvedId };
+  }
+  return applySections(cfg, resolvedId, { directory, project });
+}
+
+function applySections(
+  cfg: Config,
+  resolvedId: string,
+  { directory, project }: BankLocation
+): { cfg: Config; bankId: string } {
+  const byPath =
+    directory === undefined ? undefined : pathSection(cfg, cfg.paths, directory, project);
   if (byPath) {
     // A path entry never renames the bank: only `banks.<id>` may, below.
     const { bank: _rename, ...rest } = overrideFields(byPath);

@@ -1,10 +1,11 @@
+// Updated 2026-12-27 15:28 UTC by Codex Astra (LIN-788).
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deriveBankId, isOptedIn } from "./bank";
-import { applyBankConfig, resolveConfig } from "./config";
+import { applyBankConfig, resolveConfig, resolveSessionBank } from "./config";
 
 /**
  * Opt-in-only: memory runs in declared projects and nowhere else. Real directories, because the
@@ -17,6 +18,7 @@ describe("optInOnly", () => {
 
   beforeEach(() => {
     root = mkdtempSync(join(tmpdir(), "hs-optin-"));
+    vi.stubEnv("TMPDIR", root);
     approved = join(root, "work", "client-x");
     other = join(root, "scratch", "throwaway");
     for (const d of [approved, other]) {
@@ -26,6 +28,7 @@ describe("optInOnly", () => {
   });
 
   afterEach(() => {
+    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
     delete process.env.CLAUDE_PROJECT_DIR;
   });
@@ -56,6 +59,371 @@ describe("optInOnly", () => {
     expect(isOptedIn(cfg, approved)).toBe(true);
     expect(isOptedIn(cfg, other)).toBe(false);
   });
+
+  it.each([
+    { requireGitRepo: true, optInOnly: false },
+    { requireGitRepo: false, optInOnly: true },
+    { requireGitRepo: true, optInOnly: true },
+  ])("does not grant a live external directory the session's approval (%o)", (gates) => {
+    const cwd = join(root, "scratch");
+    const cfg = resolveConfig({
+      apiToken: "fixture",
+      ...gates,
+      optInPaths: [approved],
+      mapPathToBank: { [approved]: "client-x" },
+    });
+    for (const harness of ["codex", "claude-code"]) {
+      if (harness === "claude-code") vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+      const ref = { harness, sessionId: "moving" };
+      expect(resolveSessionBank(cfg, { ...ref, cwd: approved })?.cfg.disabled).toBe(false);
+      expect(resolveSessionBank(cfg, { ...ref, cwd })?.cfg.disabled).toBe(true);
+      expect(resolveSessionBank(cfg, { ...ref, cwd: approved })?.cfg.disabled).toBe(true);
+      expect(
+        applyBankConfig(cfg, deriveBankId(cfg, cwd, harness, approved), cwd).cfg.disabled
+      ).toBe(true);
+    }
+  });
+
+  it("rescues the original bank and restrictions when a worktree disappears", () => {
+    const scratch = join(root, "removed");
+    const cfg = resolveConfig({
+      apiUrl: "http://localhost:8888",
+      optInOnly: true,
+      requireGitRepo: true,
+      mapPathToBank: { [approved]: "client-x" },
+      paths: { [approved]: { apiUrl: "http://localhost:8881" } },
+    });
+    const session = `s-policy-${Math.random().toString(36).slice(2)}`;
+    const move = (cwd: string) =>
+      resolveSessionBank(cfg, { harness: "codex", sessionId: session, cwd })!;
+    expect(move(approved).cfg.disabled).toBe(false);
+    const moved = move(scratch);
+    expect(moved.cfg.disabled).toBe(false);
+    expect(moved.cfg.apiUrl).toBe("http://localhost:8881");
+    expect(moved.bankId).toBe("client-x");
+    expect(move(approved).cfg.disabled).toBe(false);
+    expect(move(other).cfg.disabled).toBe(true);
+    cfg.paths[scratch] = { disabled: true };
+    expect(move(scratch).cfg.disabled).toBe(true);
+    expect(move(approved).cfg.disabled).toBe(true);
+  });
+
+  it.each([
+    { disabled: true, endpoint: "https://original.invalid", deny: true },
+    { disabled: true, endpoint: "https://other.invalid", deny: true },
+    { disabled: false, endpoint: "https://other.invalid", deny: true },
+    { disabled: false, endpoint: "https://original.invalid", deny: false },
+  ])(
+    "checks the fallback's own policy on the first hook ($disabled, $endpoint)",
+    ({ disabled, endpoint, deny }) => {
+      const start = join(approved, "hidden");
+      const scratch = join(root, "scratch");
+      mkdirSync(start);
+      process.env.CLAUDE_PROJECT_DIR = start;
+      const cfg = resolveConfig({
+        apiUrl: "https://original.invalid",
+        optInOnly: true,
+        optInPaths: [approved, scratch],
+        paths: { [start]: { disabled }, [scratch]: { apiUrl: endpoint } },
+      });
+      const location = { harness: "claude-code", cwd: scratch, sessionId: "first" };
+      expect(resolveSessionBank(cfg, location)?.cfg.disabled).toBe(deny);
+      expect(resolveSessionBank(cfg, { ...location, sessionId: undefined })?.cfg.disabled).toBe(
+        deny
+      );
+    }
+  );
+
+  it.each(["{project}", "{gitProject}-{project}", "{gitProject}"])(
+    "does not lose a fallback denial when the bank template includes another directory (%s)",
+    (bankIdTemplate) => {
+      const scratch = join(root, "outside");
+      mkdirSync(scratch);
+      process.env.CLAUDE_PROJECT_DIR = approved;
+      const cfg = resolveConfig({
+        apiUrl: "https://original.invalid",
+        autoInject: "thoughts",
+        bankIdTemplate,
+        paths: { [approved]: { disabled: true } },
+      });
+      const location = { harness: "claude-code", cwd: scratch, sessionId: "first" };
+      expect(resolveSessionBank(cfg, location)?.cfg.disabled).toBe(true);
+      expect(resolveSessionBank(cfg, { ...location, sessionId: undefined })?.cfg.disabled).toBe(
+        true
+      );
+    }
+  );
+
+  it.each([
+    { disabled: true, retainSessions: true },
+    { disabled: false, retainSessions: false },
+  ])("keeps a bank-only fallback restriction without path overrides (%o)", (policy) => {
+    const cwd = join(root, "scratch");
+    vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+    const cfg = resolveConfig({
+      apiToken: "fixture",
+      bankIdTemplate: "{project}",
+      banks: { "client-x": policy },
+    });
+    const ref = { harness: "claude-code", cwd, sessionId: "bank-policy" };
+    expect(resolveSessionBank(cfg, ref)).toMatchObject({ bankId: "scratch", cfg: policy });
+  });
+
+  it("ignores policies for unrelated checkouts when naming a bank after the live directory", () => {
+    const scratch = join(root, "outside");
+    mkdirSync(scratch);
+    process.env.CLAUDE_PROJECT_DIR = approved;
+    const cfg = resolveConfig({
+      apiUrl: "https://original.invalid",
+      bankIdTemplate: "{project}",
+      paths: { [other]: { disabled: true } },
+    });
+    const resolved = resolveSessionBank(cfg, { harness: "claude-code", cwd: scratch });
+    expect(resolved?.cfg.disabled).toBe(false);
+    expect(resolved?.bankId).toBe("outside");
+  });
+
+  it.each([
+    { requireGitRepo: true, optInOnly: false },
+    { requireGitRepo: false, optInOnly: true },
+    { requireGitRepo: true, optInOnly: true },
+  ])("allows a mapped scratch directory on its own merits (%o)", (approval) => {
+    const scratch = join(root, "scratch");
+    const cwd = join(scratch, "notes");
+    mkdirSync(cwd);
+    vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+    const cfg = resolveConfig({
+      ...approval,
+      apiToken: "fixture",
+      optInPaths: [approved],
+      mapPathToBank: { [scratch]: "notes" },
+    });
+    const ref = { harness: "claude-code", sessionId: "mapped", cwd };
+    expect(resolveSessionBank(cfg, ref)).toMatchObject({
+      bankId: "notes",
+      cfg: { disabled: false },
+    });
+
+    const started = { ...ref, sessionId: "moved", cwd: approved };
+    expect(resolveSessionBank(cfg, started)?.cfg.disabled).toBe(false);
+    expect(resolveSessionBank(cfg, { ...started, cwd })?.cfg.disabled).toBe(true);
+    cfg.paths[approved] = { disabled: true };
+    expect(resolveSessionBank(cfg, { ...ref, sessionId: "denied" })?.cfg.disabled).toBe(true);
+  });
+
+  it.each(["mapping", "optInPaths"])(
+    "accepts a shared bank approved by %s when the project hint is not listed",
+    (approval) => {
+      const cwd = join(root, "scratch");
+      vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+      const cfg = resolveConfig({
+        apiToken: "fixture",
+        optInOnly: true,
+        bankId: "shared",
+        ...(approval === "mapping"
+          ? { mapPathToBank: { [cwd]: "shared" } }
+          : { optInPaths: [cwd] }),
+      });
+      const ref = { harness: "claude-code", sessionId: "shared", cwd };
+      expect(resolveSessionBank(cfg, ref)).toMatchObject({
+        bankId: "shared",
+        cfg: { disabled: false },
+      });
+      cfg.paths[approved] = { disabled: true };
+      expect(resolveSessionBank(cfg, ref)?.cfg.disabled).toBe(true);
+    }
+  );
+
+  it.each([
+    { policy: { logLevel: "debug" as const }, disabled: false, retainSessions: true },
+    { policy: { retainSessions: false }, disabled: false, retainSessions: false },
+    { policy: { apiToken: "different" }, disabled: true, retainSessions: true },
+    { policy: { disabled: true }, disabled: true, retainSessions: true },
+  ])(
+    "checks a fallback override without binding to its bank ($policy)",
+    ({ policy, disabled, retainSessions }) => {
+      const cwd = join(root, "scratch");
+      vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+      const cfg = resolveConfig({
+        apiToken: "fixture",
+        requireGitRepo: true,
+        mapPathToBank: { [cwd]: "notes" },
+        paths: { [approved]: policy },
+      });
+      const ref = { harness: "claude-code", sessionId: "explicit", cwd };
+      expect(resolveSessionBank(cfg, ref)).toMatchObject({
+        bankId: "notes",
+        cfg: { disabled, retainSessions },
+      });
+    }
+  );
+
+  it.each(["shared", "distinct"])(
+    "retains the explicitly mapped directory's own overrides with %s banks",
+    (bank) => {
+      const cwd = join(root, "scratch");
+      vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+      const cfg = resolveConfig({
+        bankId: bank === "shared" ? "shared" : "another",
+        apiUrl: "https://base.invalid",
+        retainSessions: false,
+        optInOnly: true,
+        mapPathToBank: { [cwd]: "shared" },
+        paths: {
+          [approved]: { logLevel: "debug" },
+          [cwd]: { apiUrl: "https://notes.invalid", retainSessions: true },
+        },
+      });
+      const ref = { harness: "claude-code", sessionId: "local", cwd };
+      expect(resolveSessionBank(cfg, ref)).toMatchObject({
+        bankId: "shared",
+        cfg: { disabled: false, retainSessions: true, apiUrl: "https://notes.invalid" },
+      });
+      cfg.paths[approved] = { retainSessions: false };
+      expect(resolveSessionBank(cfg, ref)?.cfg.retainSessions).toBe(false);
+      cfg.paths[approved] = { apiUrl: "https://restricted.invalid" };
+      expect(resolveSessionBank(cfg, ref)?.cfg.disabled).toBe(true);
+    }
+  );
+
+  it.each([false, true])(
+    "never imports a hinted subdirectory's permissions into a mapped bank (new account: %s)",
+    (differentAccount) => {
+      const cwd = join(root, "scratch");
+      const hint = join(approved, "private");
+      mkdirSync(hint);
+      vi.stubEnv("CLAUDE_PROJECT_DIR", hint);
+      const cfg = resolveConfig({
+        bankId: "shared",
+        apiUrl: "https://local.invalid",
+        apiToken: "fixture",
+        retainSessions: false,
+        optInOnly: true,
+        mapPathToBank: { [cwd]: "shared" },
+        paths: {
+          [hint]: {
+            retainSessions: true,
+            ...(differentAccount ? { apiUrl: "https://hint.invalid", apiToken: "other" } : {}),
+          },
+        },
+      });
+      const ref = { harness: "claude-code", sessionId: "mapped-local", cwd };
+      expect(resolveSessionBank(cfg, ref)).toMatchObject({
+        bankId: "shared",
+        cfg: {
+          disabled: differentAccount,
+          retainSessions: false,
+          apiUrl: "https://local.invalid",
+          apiToken: "fixture",
+        },
+      });
+    }
+  );
+
+  it("resolves the same hinted subdirectory for manual imports and hooks", () => {
+    const cwd = join(root, "scratch");
+    const hint = join(approved, "sub");
+    mkdirSync(hint);
+    vi.stubEnv("CLAUDE_PROJECT_DIR", hint);
+    const cfg = resolveConfig({
+      apiUrl: "https://base.invalid",
+      optInOnly: true,
+      optInPaths: [approved, cwd],
+      mapPathToBank: { [hint]: "team" },
+      paths: { [hint]: { apiUrl: "https://sub.invalid", retainSessions: false } },
+    });
+    const manual = applyBankConfig(cfg, deriveBankId(cfg, cwd, cfg.harness), cwd);
+    const hook = resolveSessionBank(cfg, { harness: cfg.harness, cwd, sessionId: "hinted" });
+    for (const result of [hook, manual]) {
+      expect(result).toMatchObject({
+        bankId: "team",
+        cfg: { disabled: false, apiUrl: "https://sub.invalid", retainSessions: false },
+      });
+    }
+  });
+
+  it("keeps a separately approved directory local when the project hint is unapproved", () => {
+    const cwd = join(root, "scratch");
+    const hint = join(approved, "sub");
+    mkdirSync(hint);
+    vi.stubEnv("CLAUDE_PROJECT_DIR", hint);
+    const cfg = resolveConfig({
+      apiUrl: "https://local.invalid",
+      bankId: "shared",
+      optInOnly: true,
+      optInPaths: [cwd],
+      retainSessions: false,
+      paths: { [hint]: { retainSessions: true } },
+    });
+    const manual = applyBankConfig(cfg, deriveBankId(cfg, cwd, cfg.harness), cwd);
+    const hook = resolveSessionBank(cfg, { harness: cfg.harness, cwd, sessionId: "separate" });
+    for (const result of [hook, manual]) {
+      expect(result?.cfg).toMatchObject({ disabled: false, retainSessions: false });
+    }
+  });
+
+  it("ignores inactive opt-in paths when applying project settings", () => {
+    const cwd = join(root, "scratch");
+    vi.stubEnv("CLAUDE_PROJECT_DIR", approved);
+    const cfg = resolveConfig({
+      apiUrl: "https://base.invalid",
+      optInOnly: false,
+      optInPaths: [cwd],
+      paths: { [approved]: { apiUrl: "https://project.invalid", autoSeed: false } },
+    });
+    const hook = resolveSessionBank(cfg, { harness: cfg.harness, cwd, sessionId: "inactive" });
+    expect(hook?.cfg).toMatchObject({
+      disabled: false,
+      apiUrl: "https://project.invalid",
+      autoSeed: false,
+    });
+  });
+
+  it("keeps the session's disabled subdirectory when falling back to its checkout", () => {
+    const hidden = join(approved, "hidden");
+    const scratch = join(root, "outside");
+    mkdirSync(hidden);
+    mkdirSync(scratch);
+    const cfg = resolveConfig({
+      apiUrl: "http://localhost:8888",
+      optInOnly: true,
+      optInPaths: [approved],
+      paths: {
+        [approved]: { apiUrl: "http://localhost:8881" },
+        [hidden]: { disabled: true },
+        [scratch]: { apiUrl: "http://localhost:8882" },
+      },
+    });
+    const sessionId = `s-hidden-${Math.random().toString(36).slice(2)}`;
+    for (const cwd of [hidden, scratch]) {
+      expect(resolveSessionBank(cfg, { harness: "codex", sessionId, cwd })?.cfg.disabled).toBe(
+        true
+      );
+    }
+  });
+
+  it.each([false, true])(
+    "does not approve a new directory bank just because the session began in an approved repo (env %s)",
+    (env) => {
+      if (env) process.env.CLAUDE_PROJECT_DIR = approved;
+      const scratch = join(root, "outside");
+      mkdirSync(scratch);
+      const cfg = resolveConfig({
+        apiUrl: "http://localhost:8888",
+        bankIdTemplate: "{project}",
+        optInOnly: true,
+        optInPaths: [approved],
+      });
+      const session = `s-cwd-${Math.random().toString(36).slice(2)}`;
+      expect(
+        resolveSessionBank(cfg, { harness: "codex", sessionId: session, cwd: approved })?.cfg
+          .disabled
+      ).toBe(false);
+      const moved = resolveSessionBank(cfg, { harness: "codex", sessionId: session, cwd: scratch });
+      expect(moved?.bankId).toBe("outside");
+      expect(moved?.cfg.disabled).toBe(true);
+    }
+  );
 
   it("carries path approval and bank mapping from a checkout to its linked worktree", () => {
     const worktree = join(root, "external-worktrees", "client-x");

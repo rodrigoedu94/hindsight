@@ -12,9 +12,11 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { deriveBankIdOrSkip, withVerifiedCheckout, type BankConfig } from "./bank";
-import { applyBankConfig, type Config } from "./config";
+import { withVerifiedCheckout, type BankConfig } from "./bank";
+import { resolveBankAt, resolveSessionBank, type Config } from "./config";
+import { hookLocation } from "./session-destination";
 import { log } from "./log";
+import { diag } from "./diag";
 import { probeGitLayout, type GitLayout } from "./git-layout";
 import { commandHeaders } from "./header-command";
 import type { ClientOpts } from "./hindsight";
@@ -23,6 +25,7 @@ import { resolveRecallTags } from "./retain-stamp";
 import {
   pendingContextFile,
   readSessionRoot,
+  resetSessionCache,
   sessionCacheFile,
   sessionRootDir,
   withSessionRoot,
@@ -84,13 +87,10 @@ function checkoutScope(directory: string, workspaceRoot: unknown, repo: GitLayou
 
 function authorizedDestination(
   { harness }: HookSource,
-  location: HookLocation,
-  sessionRoot: string
+  { cwd, sessionId }: HookLocation,
+  resolved: ReturnType<typeof resolveBankAt>
 ): Destination | undefined {
-  const { cfg, cwd, sessionId } = location;
-  const derived = deriveBankIdOrSkip(cfg, cwd, harness, sessionRoot);
-  if (derived === null) return;
-  const resolved = applyBankConfig(cfg, derived, cwd);
+  if (!resolved) return;
   if (resolved.cfg.disabled) {
     log.debug(
       harness,
@@ -99,7 +99,7 @@ function authorizedDestination(
     );
     return;
   }
-  return { ...resolved, cwd, sessionId, derived, sessionRoot };
+  return { ...resolved, cwd, sessionId };
 }
 
 function clientOptions(
@@ -159,7 +159,9 @@ function readScope(
   sessionRoot: string,
   sessionId: string
 ) {
-  const destination = authorizedDestination(source, location, sessionRoot);
+  // A consumer or an alias probe must never claim the transcript or choose its root.
+  const resolved = resolveBankAt(location.cfg, source.harness, location.cwd, sessionRoot);
+  const destination = authorizedDestination(source, location, resolved);
   if (!destination) return;
   const { cfg } = destination;
   const read = readOptions(source.harness, destination);
@@ -322,35 +324,48 @@ export interface HookStorage {
   deliver(text?: string): string | undefined;
 }
 
+function directHookStorage(
+  source: HookSource,
+  ev: Record<string, unknown>,
+  location: HookLocation
+): HookStorage | undefined {
+  const { harness } = source;
+  const resolved = resolveSessionBank(location.cfg, hookLocation(harness, ev, location));
+  const destination = authorizedDestination(source, location, resolved);
+  if (!destination) return;
+  return {
+    destination,
+    client: clientOptions(
+      destination,
+      source.sessionStart ? undefined : readOptions(harness, destination)
+    ),
+    cacheFile: sessionCacheFile(harness, destination.sessionId || "no-session"),
+    deliver: (text) => text,
+  };
+}
+
 export async function hookStorage(
   source: HookSource,
   ev: Record<string, unknown>,
   location: HookLocation
 ): Promise<HookStorage | undefined> {
   const { harness, defer } = source;
-  if (!defer) {
-    const root = sessionRootDir(harness, location.sessionId, location.cwd);
-    const destination = authorizedDestination(source, location, root);
-    if (!destination) return;
-    return {
-      destination,
-      client: clientOptions(
-        destination,
-        source.sessionStart ? undefined : readOptions(harness, destination)
-      ),
-      cacheFile: sessionCacheFile(harness, destination.sessionId || "no-session"),
-      deliver: (text) => text,
-    };
-  }
+  if (!defer) return directHookStorage(source, ev, location);
   const context = await deferredContext(source, ev, location, "producer");
   if (!context) return;
   // Retain hooks still use the harness-wide session id.
   const { key, client, destination } = context;
   sessionRootDir(harness, location.sessionId, location.cwd);
+  // Only an authorized producer knows which checkout's cache to reset.
+  const cacheFile = sessionCacheFile(harness, key);
+  if (source.sessionStart && ev.source === "compact") {
+    resetSessionCache(cacheFile);
+    diag(harness, "session_compacted", { session: destination.sessionId });
+  }
   return {
     destination,
     client,
-    cacheFile: sessionCacheFile(harness, key),
+    cacheFile,
     deliver(text) {
       if (text) stashToolContext(context, { at: Date.now(), text });
       return undefined;

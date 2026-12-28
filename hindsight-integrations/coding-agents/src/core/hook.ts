@@ -1,4 +1,5 @@
 /**
+ * Updated 2026-12-27 14:09 UTC by Codex Astra (LIN-788).
  * Shared runtime for HOOK-based harnesses (Claude Code, Codex, Cursor CLI, ...).
  *
  * The ONE runtime path (see docs/superpowers/specs/2026-07-27-reflect-pages-runtime.md):
@@ -26,6 +27,7 @@
 import { existsSync } from "node:fs";
 import type { Config } from "./config";
 import { loadConfig, isLive } from "./config";
+import { transcriptPathOf } from "./session-destination";
 import { diag, diagFilePath, readHookEvent } from "./diag";
 import { describeError, log, setLogLevel } from "./log";
 import { startBackgroundSeed } from "./seed";
@@ -329,12 +331,7 @@ function startRosterFetch(
     .catch((error: unknown) => ({ error, ms: Date.now() - startedAt }));
 }
 
-function isRefreshDue(
-  cfg: Config,
-  cached: SessionCache,
-  turns: number,
-  answer?: string
-): boolean {
+function isRefreshDue(cfg: Config, cached: SessionCache, turns: number, answer?: string): boolean {
   const every = cfg.autoInject === "reflect" ? 0 : cfg.autoInjectEveryTurns;
   if (every <= 0) return false;
   if (answer === undefined || cached.injectedAtTurn === undefined) return false;
@@ -402,7 +399,12 @@ async function handleReflectFailure(
   });
   let fallback: string | null | undefined;
   if (error instanceof ReflectError && error.fallbackEligible) {
-    fallback = await reflectFallback(args.harness, args.query, args.client, args.cfg.injectTimeoutMs);
+    fallback = await reflectFallback(
+      args.harness,
+      args.query,
+      args.client,
+      args.cfg.injectTimeoutMs
+    );
     if (fallback) answer = fallback;
   }
   return { ranThisTurn: true, attempts: meta.attempts, failed: true, answer, fallback };
@@ -448,7 +450,12 @@ async function runAutoInject(
   if (mode === "pages" || mode === "recall") {
     const patch = await runRetrievalInject(
       mode,
-      { harness: args.harness, query: args.query, client: args.client, timeoutMs: args.cfg.injectTimeoutMs },
+      {
+        harness: args.harness,
+        query: args.query,
+        client: args.client,
+        timeoutMs: args.cfg.injectTimeoutMs,
+      },
       attempts
     );
     return { ...state, ...patch };
@@ -489,7 +496,13 @@ function shouldEmitRosterRefresh(opts: {
 }
 
 function buildContextBlocks(
-  opts: { cfg: Config; pages: PageRef[]; live: boolean; turns: number; preambleOnFirstTurn: boolean },
+  opts: {
+    cfg: Config;
+    pages: PageRef[];
+    live: boolean;
+    turns: number;
+    preambleOnFirstTurn: boolean;
+  },
   inject: InjectState
 ): string | undefined {
   const blocks: string[] = [];
@@ -497,7 +510,14 @@ function buildContextBlocks(
     blocks.push(buildSystemInjection(inject.answer, { writeTools: opts.cfg.writeTools }));
   }
   const cadence = opts.cfg.pageRefreshEveryTurns;
-  if (shouldEmitRosterRefresh({ live: opts.live, cadence, turns: opts.turns, preambleOnFirstTurn: opts.preambleOnFirstTurn })) {
+  if (
+    shouldEmitRosterRefresh({
+      live: opts.live,
+      cadence,
+      turns: opts.turns,
+      preambleOnFirstTurn: opts.preambleOnFirstTurn,
+    })
+  ) {
     const short = opts.preambleOnFirstTurn || opts.turns > cadence;
     blocks.push(buildRosterRefresh(opts.pages, { ...toolGuideOpts(opts.cfg), short }));
   }
@@ -608,10 +628,7 @@ function readEnabledConfig(spec: HookSpec): Config | undefined {
   return undefined;
 }
 
-function maybeJournalPrompt(
-  spec: HookSpec,
-  fields: { prompt: string; sessionId?: string }
-): void {
+function maybeJournalPrompt(spec: HookSpec, fields: { prompt: string; sessionId?: string }): void {
   if (!spec.journalPrompt) return;
   appendJournalTurn(journalPath(spec.harness, fields.sessionId), {
     role: "user",
@@ -649,10 +666,9 @@ function shouldStartLiveSync(ctx: HookContext): boolean {
 
 function maybeStartLiveSync(ctx: HookContext): string | undefined {
   if (!shouldStartLiveSync(ctx) || !ctx.sessionId) return undefined;
-  const transcriptPath = (ctx.ev as { transcript_path?: unknown }).transcript_path;
   startSync(ctx.spec.harness, {
     session_id: ctx.sessionId,
-    transcript_path: typeof transcriptPath === "string" ? transcriptPath : undefined,
+    transcript_path: transcriptPathOf(ctx.ev, ctx.spec.harness),
     cwd: ctx.cwd,
     prompt: ctx.prompt,
   });

@@ -1,3 +1,4 @@
+// Updated 2026-12-27 15:28 UTC by Codex Astra (LIN-788).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -123,6 +124,95 @@ describe("resolveHostMemory", () => {
     const { resolveHostMemory } = await loadFactory();
 
     expect(resolveHostMemory("dsh", root).cfg.disabled).toBe(true);
+  });
+
+  it.each([false, true])(
+    "keeps the inherited bank's path settings under a shared opt-in prefix (requireGitRepo %s)",
+    async (requireGitRepo) => {
+      const repo = join(root, "repo");
+      const cwd = join(root, "scratch");
+      mkdirSync(cwd);
+      execFileSync("git", ["init", "-q", repo]);
+      process.env.CLAUDE_PROJECT_DIR = repo;
+      const policy = {
+        writeTools: false,
+        autoSeed: false,
+        gitIngest: "none",
+        recallTags: ["repo"],
+      };
+      writeConfig({
+        apiUrl: "https://local.invalid",
+        optInOnly: true,
+        requireGitRepo,
+        optInPaths: [root],
+        paths: { [repo]: policy },
+      });
+      const { resolveHostMemory } = await loadFactory();
+      const { selectTools } = await import("../mcp-server");
+      const { cfg, client, bankId } = resolveHostMemory("dsh", cwd);
+      expect(bankId).toBe("coding-agent::repo");
+      const names = selectTools(cfg, client, bankId, { cwd }).map((tool) => tool.name);
+      expect(names).not.toContain("hindsight_ingest_document");
+      expect(names).not.toContain("hindsight_capture_initiative");
+      if (requireGitRepo) {
+        expect(names).toEqual([]);
+        expect(cfg.disabled).toBe(true);
+      } else {
+        expect(names).toContain("hindsight_diagnose");
+        expect(cfg).toMatchObject({ ...policy, disabled: false });
+      }
+    }
+  );
+
+  it("does not expose tools for another bank through a project hint", async () => {
+    const repo = join(root, "app");
+    const hint = join(repo, "allowed");
+    const cwd = join(root, "notes");
+    mkdirSync(hint, { recursive: true });
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q", repo]);
+    process.env.CLAUDE_PROJECT_DIR = hint;
+    writeConfig({
+      apiToken: "fixture",
+      bankIdTemplate: "{project}",
+      optInOnly: true,
+      optInPaths: [hint],
+    });
+    const { resolveHostMemory } = await loadFactory();
+    const { selectTools } = await import("../mcp-server");
+    const tools = (dir: string) => {
+      const { cfg, client, bankId } = resolveHostMemory("dsh", dir);
+      return selectTools(cfg, client, bankId, { cwd: dir });
+    };
+    expect(tools(hint).length).toBeGreaterThan(0);
+    expect(tools(cwd)).toHaveLength(0);
+  });
+
+  it("diagnoses the same approved hinted path as the persistent host without disclosing its key", async () => {
+    const repo = join(root, "app");
+    const hint = join(repo, "allowed");
+    const cwd = join(root, "notes");
+    mkdirSync(hint, { recursive: true });
+    mkdirSync(cwd);
+    execFileSync("git", ["init", "-q", repo]);
+    process.env.CLAUDE_PROJECT_DIR = hint;
+    writeConfig({
+      apiUrl: "https://base.invalid",
+      optInOnly: true,
+      optInPaths: [hint, cwd],
+      paths: { [hint]: { apiUrl: "https://sub.invalid", apiToken: "synthetic-sub-key" } },
+    });
+    const { resolveHostMemory } = await loadFactory();
+    const { selectTools } = await import("../mcp-server");
+    const { cfg, client, bankId } = resolveHostMemory("dsh", cwd);
+    const tools = selectTools(cfg, client, bankId, { cwd, harness: "dsh" });
+    const diagnose = tools.find((t) => t.name === "hindsight_diagnose")!;
+    const report = (await diagnose.handler({})).content[0].text;
+    expect(report).not.toContain("synthetic-sub-key");
+    expect(JSON.parse(report)).toMatchObject({
+      config: { api_url: "https://sub.invalid", disabled: false },
+      credential: { api_token_matches_config: true },
+    });
   });
 
   it("does not derive a bank when memory is disabled — that path is a zero-overhead baseline", async () => {

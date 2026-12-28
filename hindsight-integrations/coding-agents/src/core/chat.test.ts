@@ -752,6 +752,34 @@ describe("retainLiveSession — incremental write-back", () => {
     });
   });
 
+  it.each([false, true])(
+    "leaves a split cursor and its outbox untouched on a rewrite (dirty %s)",
+    async (dirty) => {
+      const { mk, sent } = bankClients();
+      const cursors = memoryCursorStore();
+      const id = `split-${dirty}`;
+      const save = (client: HindsightClient, list: TransportTurn[]) =>
+        retainLiveSession(client, id, list, "2026-01-01T00:00:00Z", "codex", { cursors });
+      const b = mk("repo-b");
+      await save(mk("repo-a"), turns(2));
+      await save(b, turns(4));
+      const pending = [{ content: JSON.stringify(turn(3)), operationId: "op-b", at: Date.now() }];
+      const before = { ...cursors.read(id)!, dirty, pending, appendSupported: false };
+      cursors.write(id, before);
+      const probe = vi.spyOn(b, "supportsAppendRetain");
+      const req = vi.fn();
+      Object.assign(b, { req, bankUrl: (s: string) => s });
+      const changed = turns(5);
+      changed[1] = { ...turn(1), role: "assistant" };
+      expect(await save(b, changed)).toBe("skipped");
+      expect(await save(b, turns(5))).toBe("skipped");
+      expect(probe).not.toHaveBeenCalled();
+      expect(req).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(2);
+      expect(cursors.read(id)).toEqual(before);
+    }
+  );
+
   it("never replays the old bank's buffered appends into the new bank", async () => {
     const { sent, mk } = bankClients();
     const cursors = memoryCursorStore();

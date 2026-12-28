@@ -14,9 +14,14 @@
  * in core/hook.ts.
  */
 import { existsSync } from "node:fs";
-import { deriveBankIdOrSkip } from "./bank";
 import { REQUEST_BUDGET_MS, retainLiveSession } from "./chat";
-import { applyBankConfig, loadConfig, usesSessionsApi } from "./config";
+import {
+  applyBankConfig,
+  loadConfig,
+  resolveBankAt,
+  resolveSessionBank,
+  usesSessionsApi,
+} from "./config";
 import { DAEMON_WAIT_RETAIN_MS, ensureDaemon } from "./daemon";
 import { diag, readHookEvent } from "./diag";
 import { commandHeaders } from "./header-command";
@@ -24,17 +29,18 @@ import { describeError, log, setLogLevel } from "./log";
 import type { Config } from "./config";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient } from "./hindsight";
-import type { RetainCursorStore } from "./retain-cursor";
+import type { RetainCursor, RetainCursorStore } from "./retain-cursor";
 import { buildRetainStamp, type RetainStamp } from "./retain-stamp";
 import {
   fileCursorStore,
   fileUsageCursorStore,
   orphanedCursors,
-  sessionRootDir,
+  readSessionRoot,
   stashPendingContext,
   takePendingContext,
   type OrphanedCursor,
 } from "./session-cache";
+import { canResumeTranscript, compatibleCapture, isSegmented } from "./session-destination";
 import { SESSION_HARNESSES, type SessionOptions } from "./session-events";
 import { sessionsUnsupported, type SyncResult } from "./session-sync";
 import { turnSessionOptions } from "./session-turns";
@@ -131,6 +137,17 @@ interface RetainClient {
   supportsAppendRetain: HindsightClient["supportsAppendRetain"];
 }
 
+// Stop can arrive before the final reply is flushed. Only an assistant turn
+// can be the same reply, even when the user sent exactly the same text.
+function includeStopReply(turns: TransportTurn[], raw?: string, decode?: LastMessageReader) {
+  if (!raw) return;
+  const content = stripInjectedMemory(decode?.(raw) ?? raw).trim();
+  if (!content) return;
+  const last = turns.at(-1);
+  if (last?.role === "assistant" && last.content === content) return;
+  turns.push({ role: "assistant", content, timestamp: new Date().toISOString() });
+}
+
 /**
  * Pure retain logic: read the transcript, and if it has any usable turns, upsert the full
  * conversation under `conversation:<sessionId>`. A transcript with no usable turns (e.g. only
@@ -151,6 +168,7 @@ export async function buildRetain(args: {
   cursors?: RetainCursorStore;
   /** Absolute time the host will kill this process; bounds any rate-limit retry. */
   retryUntil?: number;
+  cwd?: string;
   /** Resolved bank, recorded on the usage line. */
   bankId?: string;
   /** Injectable for tests; defaults to the per-session temp file. */
@@ -162,25 +180,8 @@ export async function buildRetain(args: {
   const readTranscript = args.readTranscript ?? readClaudeTranscript;
 
   const turns = readTranscript(transcriptPath);
-  // Decode BEFORE stripping/trimming: the raw field can be a serialized content-block list rather
-  // than prose (see LastMessageReader), and the injected-memory tags live inside its text blocks.
-  const decoded = args.lastAssistantMessage
-    ? (args.readLastMessage?.(args.lastAssistantMessage) ?? args.lastAssistantMessage)
-    : "";
-  const lastAssistantMessage = stripInjectedMemory(decoded).trim();
-  // Dcode materializes before Stop handlers run, so its final response can be absent from the
-  // file. Dedupe by adjacent content because the same response is present after a flush on some
-  // runs; this keeps repeated Stop delivery idempotent without dropping a legitimate later reply.
-  // The decode above is what makes that compare meaningful — both sides now join text blocks the
-  // same way, so an already-flushed reply matches instead of being appended twice.
-  if (lastAssistantMessage && turns.at(-1)?.content !== lastAssistantMessage) {
-    turns.push({
-      role: "assistant",
-      content: lastAssistantMessage,
-      timestamp: new Date().toISOString(),
-    });
-  }
-  if (turns.length === 0) return;
+  includeStopReply(turns, args.lastAssistantMessage, args.readLastMessage);
+  const segmented = isSegmented({ harness, sessionId });
   // Stop fires once the reply is finished, so every turn in the transcript is complete.
   recordUsage({
     harness,
@@ -199,14 +200,24 @@ export async function buildRetain(args: {
   const startTs = turns[0]?.timestamp ?? new Date().toISOString();
   const t0 = Date.now();
   try {
-    await retainLiveSession(client as HindsightClient, sessionId, turns, startTs, harness, {
-      cursors: args.cursors ?? fileCursorStore(harness),
-      stamp: args.stamp,
-      retryUntil: args.retryUntil,
-      transcriptPath,
-      session: args.session,
-      turnEnd: true,
-    });
+    const outcome = await retainLiveSession(
+      client as HindsightClient,
+      sessionId,
+      turns,
+      startTs,
+      harness,
+      {
+        cursors: args.cursors ?? fileCursorStore(harness),
+        segmented,
+        stamp: args.stamp,
+        directory: args.cwd,
+        retryUntil: args.retryUntil,
+        transcriptPath,
+        session: args.session,
+        turnEnd: true,
+      }
+    );
+    if (outcome === "skipped") return;
     diag(harness, "retain_ok", { ms: Date.now() - t0, turns: turns.length, session: sessionId });
   } catch (e) {
     log.warn(harness, "session write-back failed", {
@@ -226,22 +237,38 @@ const ORPHAN_IDLE_MS = 30 * 60 * 1000;
 /** Past this a failed session is given up on: its transcript is likely gone. */
 const ORPHAN_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
-/**
- * Re-send the write-backs of this harness's OTHER sessions whose last one failed (#6097).
- *
- * The cursor of a failed session says so (`dirty` or `pending`), but only that session's own next
- * Stop reads it — a session that ended on a failure kept its last turns out of the bank forever.
- * Any later Stop of the same harness now picks it up: the transcript is re-read with this harness's
- * own reader and written exactly as that session's next Stop would have, through the same cursor,
- * so a write that did land collapses into its original operation server-side. The persistent-plugin
- * runtime (core/runtime.ts) also runs it after each of its own successful saves, reading an orphan's
- * turns back from the host through `fetchTurns`, since those sessions have no transcript file (#6559).
- *
- * ponytail: the idle window is the only guard against replaying a session that is still running in
- * another process; a session resumed at the very moment of a replay can race it. A per-session
- * lock file would close that if it is ever seen.
- */
-export async function replayOrphanedSessions(args: {
+function replayWithoutRoot(cfg: Config, bank: string, transcriptPath?: string) {
+  const needsLocation = cfg.optInOnly || cfg.requireGitRepo || Object.keys(cfg.paths).length > 0;
+  if (transcriptPath && needsLocation) return;
+  return applyBankConfig(cfg, bank);
+}
+
+function replayFromRoot(
+  base: Config,
+  { bank, projectDir, directory }: RetainCursor,
+  harness: string,
+  first: string
+) {
+  const root = { directory: first, projectDir };
+  const target = resolveBankAt(base, harness, directory ?? first, root);
+  if (target?.bankId !== bank) return;
+  if (!directory || directory === first) return target;
+  const start = resolveBankAt(base, harness, first, root);
+  if (start?.cfg.retainSessions && compatibleCapture(target.cfg, start.cfg)) return target;
+}
+
+function replayDestination(base: Config, cursor: RetainCursor, ref: ReplayRef) {
+  const first = readSessionRoot(ref.harness, ref.sessionId);
+  if (cursor.directory && !first) return;
+  // A retry can check an existing binding, never establish one for an old cursor.
+  const target = first
+    ? replayFromRoot(base, cursor, ref.harness, first)
+    : replayWithoutRoot(base, cursor.bank, ref.transcriptPath);
+  if (!target?.cfg.retainSessions) return;
+  if (canResumeTranscript(ref, target, { requireBinding: Boolean(first) })) return target;
+}
+
+interface ReplayOptions {
   harness: string;
   /** The session this Stop is for: its own write-back already ran. */
   currentSessionId: string;
@@ -259,13 +286,53 @@ export async function replayOrphanedSessions(args: {
   /** Injectable for tests. */
   orphans?: OrphanedCursor[];
   cursors?: RetainCursorStore;
-}): Promise<void> {
+}
+
+interface ReplayRef {
+  harness: string;
+  sessionId: string;
+  transcriptPath?: string;
+}
+
+async function readOrphan(args: ReplayOptions, ref: ReplayRef, cfg: Config) {
+  const { harness, sessionId, transcriptPath } = ref;
+  if (transcriptPath && cfg.skipOriginators.length) {
+    const originator = args.originator?.(transcriptPath);
+    if (originator && cfg.skipOriginators.includes(originator)) return;
+  }
+  try {
+    if (!transcriptPath) return await args.fetchTurns?.(sessionId);
+    return (args.readTranscript ?? readClaudeTranscript)(transcriptPath);
+  } catch (e) {
+    // A missing host session or a damaged file leaves this cursor owed but cannot stop the others.
+    diag(harness, transcriptPath ? "retain_replay_failed" : "retain_replay_unavailable", {
+      error: describeError(e),
+      session: sessionId,
+    });
+  }
+}
+
+/**
+ * Re-send the write-backs of this harness's OTHER sessions whose last one failed (#6097).
+ *
+ * The cursor of a failed session says so (`dirty` or `pending`), but only that session's own next
+ * Stop reads it — a session that ended on a failure kept its last turns out of the bank forever.
+ * Any later Stop of the same harness now picks it up: the transcript is re-read with this harness's
+ * own reader and written exactly as that session's next Stop would have, through the same cursor,
+ * so a write that did land collapses into its original operation server-side. The persistent-plugin
+ * runtime (core/runtime.ts) also runs it after each of its own successful saves, reading an orphan's
+ * turns back from the host through `fetchTurns`, since those sessions have no transcript file (#6559).
+ *
+ * ponytail: the idle window is the only guard against replaying a session that is still running in
+ * another process; a session resumed at the very moment of a replay can race it. A per-session
+ * lock file would close that if it is ever seen.
+ */
+export async function replayOrphanedSessions(args: ReplayOptions): Promise<void> {
   const { harness } = args;
   const orphans =
     args.orphans ??
     orphanedCursors(harness, { idleMs: ORPHAN_IDLE_MS, maxAgeMs: ORPHAN_MAX_AGE_MS });
   const cursors = args.cursors ?? fileCursorStore(harness);
-  const readTranscript = args.readTranscript ?? readClaudeTranscript;
   for (const { sessionId, cursor } of orphans) {
     if (sessionId === args.currentSessionId) continue;
     // Never start one that cannot finish before the host kills this process.
@@ -273,30 +340,16 @@ export async function replayOrphanedSessions(args: {
     // A cursor with no file is a persistent-plugin session: only its host can give its turns back.
     const transcriptPath = cursor.paths?.at(-1);
     if (transcriptPath ? !existsSync(transcriptPath) : !args.fetchTurns) continue;
-    // Resolved from the bank id alone: the ended session's working folder is not known here, so a
-    // folder-scoped (`paths`) override does not apply — a `banks.<id>` section does.
-    const { cfg, bankId } = applyBankConfig(args.cfg, cursor.bank);
-    if (cfg.disabled || !cfg.retainSessions) continue;
-    if (transcriptPath && cfg.skipOriginators.length) {
-      const originator = args.originator?.(transcriptPath);
-      if (originator && cfg.skipOriginators.includes(originator)) continue;
-    }
-    let turns: TransportTurn[];
-    try {
-      // Guarded: a reader can throw on a damaged file (see transcript-qwen.ts), and one bad old
-      // transcript must neither reject this Stop hook nor stop the others from being replayed.
-      turns = transcriptPath ? readTranscript(transcriptPath) : await args.fetchTurns!(sessionId);
-    } catch (e) {
-      // A host that no longer has the session (deleted, or another project's) is not a failed
-      // write: say so quietly. The cursor stays owed, so it is asked again — one cheap local read
-      // per save — until the age window drops it. ponytail: clear its owed flags if that shows up.
-      diag(harness, transcriptPath ? "retain_replay_failed" : "retain_replay_unavailable", {
-        error: describeError(e),
-        session: sessionId,
-      });
-      continue;
-    }
-    if (!turns.length) continue;
+    const ref = { harness, sessionId, transcriptPath };
+    const target = replayDestination(args.cfg, cursor, ref);
+    if (!target) continue;
+    const { cfg, bankId } = target;
+    const transcript = await readOrphan(args, ref, cfg);
+    if (!transcript || !canResumeTranscript(ref, target)) continue;
+    const segmented = isSegmented(ref) || Boolean(cursor.segments?.length);
+    // Only the original session's next Stop can assign a new suffix to a bank.
+    // retainLiveSession verifies the saved prefix before replaying the failed write.
+    const turns = segmented ? transcript.slice(0, cursor.turns) : transcript;
     const client = (args.makeClient ?? ((o) => new HindsightClient(o)))({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
@@ -308,7 +361,7 @@ export async function replayOrphanedSessions(args: {
     });
     const t0 = Date.now();
     try {
-      await retainLiveSession(
+      const outcome = await retainLiveSession(
         client as HindsightClient,
         sessionId,
         turns,
@@ -316,7 +369,9 @@ export async function replayOrphanedSessions(args: {
         harness,
         {
           cursors,
+          replayCursor: cursor,
           stamp: cursor.stamp,
+          segmented,
           retryUntil: args.deadline,
           transcriptPath,
           // A session that went through the sessions API finishes there: written back here as
@@ -326,6 +381,7 @@ export async function replayOrphanedSessions(args: {
             : {}),
         }
       );
+      if (outcome === "skipped") continue;
       diag(harness, "retain_replayed", { ms: Date.now() - t0, session: sessionId });
     } catch (e) {
       // Still owed: the cursor keeps saying so, and the next Stop tries again. The others would
@@ -334,6 +390,17 @@ export async function replayOrphanedSessions(args: {
       return;
     }
   }
+}
+
+function canStreamStop(
+  spec: RetainHookSpec,
+  target: { cfg: Config; bankId: string },
+  { sessionId, transcriptPath }: { sessionId: string; transcriptPath: string }
+): boolean {
+  if (!SESSION_HARNESSES[spec.harness] || !usesSessionsApi(target.cfg, spec.harness)) return false;
+  if (isSegmented({ harness: spec.harness, sessionId })) return false;
+  if (target.cfg.skipOriginators.includes(spec.originator?.(transcriptPath) ?? "")) return false;
+  return !sessionsUnsupported(sessionStateDir(sessionId), sessionScope(sessionId, target));
 }
 
 /** Run one Stop-hook invocation: stdin event in, no stdout output (a Stop hook injects nothing). */
@@ -378,12 +445,10 @@ export async function runRetainHook(
   if (!transcriptPath) return;
 
   const baseCfg = cfg;
-  const sessionRoot = sessionRootDir(spec.harness, sessionId, cwd);
-  const derived = deriveBankIdOrSkip(cfg, cwd, spec.harness, sessionRoot);
-  // Skipping the write-back loses this session; retaining it into a guessed bank loses it AND
-  // pollutes the server with a bank nothing ever reads back (#3950).
-  if (derived === null) return;
-  const resolved = applyBankConfig(cfg, derived, cwd);
+  const location = { harness: spec.harness, sessionId, cwd, transcriptPath };
+  const resolved = resolveSessionBank(cfg, location);
+  if (!resolved) return;
+  const { sessionRoot } = resolved;
   cfg = resolved.cfg;
   const bankId = resolved.bankId;
   if (cfg.disabled) return; // per-bank opt-out (banks.<id> override)
@@ -398,16 +463,7 @@ export async function runRetainHook(
   // the document would get the turn twice when the session saves it later. With the memory
   // watcher, a note written after the agent's last tool call is handed over now as a reason to go
   // on, where the harness allows it, instead of waiting a turn.
-  if (
-    SESSION_HARNESSES[spec.harness] &&
-    sessionId &&
-    // `sessionsApi` (default on) or "thoughts" mode; otherwise the turn is written back per turn below.
-    usesSessionsApi(cfg, spec.harness) &&
-    // A client the user excluded (`skipOriginators`, e.g. `codex exec`) is not streamed either: the
-    // session would save what the write-back below skips.
-    !(transcriptPath && cfg.skipOriginators.includes(spec.originator?.(transcriptPath) ?? "")) &&
-    !sessionsUnsupported(sessionStateDir(sessionId), sessionScope(sessionId, { cfg, bankId }))
-  ) {
+  if (sessionId && canStreamStop(spec, resolved, { sessionId, transcriptPath })) {
     await ensureDaemon(cfg, spec.harness, { waitMs: DAEMON_WAIT_RETAIN_MS });
     const stopReply = reply ? { reply: spec.readReply?.(reply) ?? reply } : {};
     let synced: SyncResult | null = null;
@@ -506,6 +562,7 @@ export async function runRetainHook(
     });
   }
 
+  if (client && !canResumeTranscript(location, resolved)) return;
   const stamp = buildRetainStamp(cfg, {
     directory: cwd,
     sessionRoot,
@@ -514,9 +571,8 @@ export async function runRetainHook(
     sessionId: sessionId || "no-session",
   });
   await buildRetain({
-    harness: spec.harness,
+    ...location,
     sessionId: sessionId || "no-session",
-    transcriptPath,
     client,
     readTranscript,
     lastAssistantMessage,

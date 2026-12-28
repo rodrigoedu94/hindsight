@@ -532,7 +532,8 @@ export async function runSessionStartHook(
     // session say so with SessionStart `source: "compact"` (Claude Code, Codex, Qwen Code, Factory
     // Droid) and get the rest of this hook too; a bare compaction event only resets.
     const compactionEvent = COMPACTION_EVENTS.has(ev.hook_event_name as string);
-    if ((compactionEvent || ev.source === "compact") && sessionId) {
+    const compact = compactionEvent || ev.source === "compact";
+    if (compact && sessionId && !spec.deferContextToToolHook) {
       resetSessionCache(sessionCacheFile(harness, sessionId));
       diag(harness, "session_compacted", { session: sessionId });
     }
@@ -557,8 +558,6 @@ export async function runSessionStartHook(
     if (!storage) return;
     const { sessionRoot, bankId, derived } = storage.destination;
     cfg = storage.destination.cfg;
-    if (spec.deferContextToToolHook && ev.source === "compact")
-      resetSessionCache(storage.cacheFile);
     // Memory is live HERE — the one point where registering the host's per-repo MCP access is
     // correct: the caller of an opt-out repo must not gain a config file it never asked for.
     const mcpHint = spec.ensureMcpRegistration?.(cwd);

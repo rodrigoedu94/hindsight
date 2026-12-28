@@ -571,6 +571,21 @@ secrets out of the file, name a variable per server:
 
 ### Bank resolution
 
+<!-- Updated 2026-12-28 03:20 UTC by Codex Astra (LIN-788). -->
+
+**Fork behavior (LIN-788).** After a directory change, session start, recall, retention and the
+live hook all check `optInOnly`, `requireGitRepo` and `paths` against the current directory.
+The original session policy still limits what a shared transcript may send. A directory change
+cannot re-enable capture that the session started without. When a session moves between banks,
+only new turns after the last verified prefix belong to the next bank. If the host edits or
+truncates that prefix or switches transcript files, the hook skips the write and logs
+`retain_ambiguous_cross_bank_rewrite`. Start a new session to resume capture in that case.
+A session limited to one bank still replaces a rewritten transcript.
+
+The fork also treats timezone-free bounds on `sessions/activity` as UTC, as session search
+already does. An explicit offset keeps its meaning. Session cleanup uses the tenant retention
+policy when it overrides the default.
+
 Coding memory is **per repository**. Resolution order for the working directory:
 
 1. `mapPathToBank` — longest matching absolute-path prefix (mapping a repo root covers every

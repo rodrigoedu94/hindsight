@@ -246,6 +246,7 @@ describe("replay of a session whose last append failed", () => {
       dirty: true,
       session: { sent: 0, fingerprint: "" },
     };
+    cursors.write("lost", cursor);
     await replayOrphanedSessions({
       harness: "kilo",
       currentSessionId: "other",

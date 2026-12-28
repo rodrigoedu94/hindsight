@@ -10,6 +10,8 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from ..config import ConfigLike, _get_raw_config, normalize_config_dict
+from ..extensions.tenant import TenantExtension
+from ..models import RequestContext
 from ..schema_context import _current_schema
 from .db.oracle import OracleLiteralStr
 from .db_utils import acquire_with_retry
@@ -58,10 +60,116 @@ SESSION_MIN_DISCOVERY_DAYS = 1
 MAY_SET_SESSION_DAYS = "LOWER(config::text) LIKE '%session_retention_days%'"
 
 
+def _inherits_server_policy(extension: TenantExtension) -> bool:
+    return getattr(extension.get_tenant_config, "__func__", None) is TenantExtension.get_tenant_config
+
+
+async def _schema_owners(extension: TenantExtension, default_schema: str) -> dict[str, set[str | None]]:
+    try:
+        tenants = await extension.list_tenants()
+    except Exception:
+        # The built-in single-tenant policy has no overrides and can still sweep its default schema.
+        logger.warning("Session retention tenant discovery failed", exc_info=True)
+        if not _inherits_server_policy(extension):
+            return {}
+        tenants = []
+
+    owners: dict[str, set[str | None]] = {default_schema: set()}
+    for tenant in tenants:
+        owners.setdefault(tenant.schema, set()).add(tenant.tenant_id)
+    return owners
+
+
+async def _oracle_session_user(backend: Any) -> str | None:
+    try:
+        async with acquire_with_retry(backend, max_retries=1) as conn:
+            user = await conn.fetchval("SELECT SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL")
+        if isinstance(user, str) and user:
+            return user
+    except Exception:
+        logger.warning("Session retention could not resolve the Oracle session user", exc_info=True)
+    return None
+
+
+def _deduplicate_default(owners: dict[str, set[str | None]], user: str) -> None:
+    if user not in owners or user == "public":
+        return
+    if owners["public"] and owners[user]:
+        logger.warning("Session retention skipped for duplicate Oracle schema %s", user)
+        del owners[user], owners["public"]
+    else:
+        del owners["public" if owners[user] else user]
+
+
+async def _oracle_owners(backend: Any, owners: dict[str, set[str | None]]) -> dict[str, set[str | None]]:
+    """Oracle selects SESSION_USER for the public alias. Never sweep it twice under different policies."""
+    if "" in owners:
+        owners.setdefault("public", set()).update(owners.pop(""))
+    if "public" in owners and len(owners) > 1:
+        user = await _oracle_session_user(backend)
+        if user is None:
+            return {}
+        _deduplicate_default(owners, user)
+    return owners
+
+
+@dataclass(frozen=True)
+class SessionPolicy:
+    extension: TenantExtension
+    schema: str
+    tenant_id: str | None
+    server_days: int
+
+    async def days(self) -> int | None:
+        """Re-read before a destructive batch. Unknown policy defers deletion until a later sweep."""
+        token = _current_schema.set(self.schema)
+        try:
+            context = RequestContext(internal=True, tenant_id=self.tenant_id)
+            overrides = normalize_config_dict(await self.extension.get_tenant_config(context))
+            days = overrides.get("session_retention_days", self.server_days)
+            if type(days) is not int or days < 0:
+                raise ValueError("Invalid tenant session retention window")
+            return days
+        except Exception:
+            logger.warning("Session retention skipped for schema %s: tenant config unavailable", self.schema)
+            return None
+        finally:
+            _current_schema.reset(token)
+
+
+async def session_policies(
+    extension: TenantExtension,
+    default_schema: str,
+    server_days: int,
+    *,
+    discovered_schemas: Iterable[str] = (),
+) -> dict[str, SessionPolicy]:
+    """Resolve ownership once, leaving each tenant's retention window live."""
+    owners = await _schema_owners(extension, default_schema)
+    if _inherits_server_policy(extension):
+        # PostgreSQL discovery survives an extension restart. A cache miss is safe only
+        # when no tenant-specific override can change the server's window.
+        for schema in discovered_schemas:
+            owners.setdefault(schema, set())
+    return _policies_for_owners(extension, owners, server_days)
+
+
+def _policies_for_owners(
+    extension: TenantExtension, owners: dict[str, set[str | None]], server_days: int
+) -> dict[str, SessionPolicy]:
+    policies = {}
+    for schema, ids in owners.items():
+        if len(ids) > 1:
+            logger.warning("Session retention skipped for schema %s: ambiguous tenant", schema)
+            continue
+        policies[schema] = SessionPolicy(extension, schema, next(iter(ids), None), server_days)
+    return policies
+
+
 def bank_session_days(conn: Any, rows: Iterable[Any], default_days: int) -> dict[str, int]:
     """The window of each bank in ``rows`` (those matching ``MAY_SET_SESSION_DAYS``).
 
-    A value that is not a non-negative integer is ignored: the bank follows the server, as config
+    A value that is not a non-negative integer is ignored: the bank follows its schema's default, as config
     resolution does.
     """
     out: dict[str, int] = {}
@@ -99,6 +207,10 @@ class SessionWindow:
     default_days: int
     banks_table: str
     banks: list[str] | None = None
+    policy: SessionPolicy | None = None
+
+    async def unchanged(self) -> bool:
+        return self.policy is None or await self.policy.days() == self.default_days
 
     async def banks_now(self, conn: Any) -> list[str] | None:
         """``banks`` without those whose window changed since the sweep read it; the next sweep takes them."""
@@ -108,15 +220,17 @@ class SessionWindow:
         return [bank for bank in self.banks if own.get(bank) == self.days]
 
 
-def session_windows(own: dict[str, int], default_days: int, banks_table: str) -> list[SessionWindow]:
-    """The purge passes of one sweep: the server's window, then each one that banks set."""
-    windows = [SessionWindow(default_days, default_days, banks_table)] if default_days > 0 else []
+def session_windows(
+    own: dict[str, int], default_days: int, banks_table: str, policy: SessionPolicy | None = None
+) -> list[SessionWindow]:
+    """The purge passes of one sweep: the schema's default, then each one that banks set."""
+    windows = [SessionWindow(default_days, default_days, banks_table, policy=policy)] if default_days > 0 else []
     by_days: dict[int, list[str]] = {}
     for bank_id, days in own.items():
         if days > 0:
             by_days.setdefault(days, []).append(bank_id)
     return windows + [
-        SessionWindow(days, default_days, banks_table, sorted(banks)) for days, banks in sorted(by_days.items())
+        SessionWindow(days, default_days, banks_table, sorted(banks), policy) for days, banks in sorted(by_days.items())
     ]
 
 
@@ -174,24 +288,25 @@ class OracleSessionRetention:
             return
         now = datetime.now(timezone.utc)
         # Per-bank field: the guarded config refuses it. This is only the server default (#7781).
-        default_days = _get_raw_config().session_retention_days
-        try:
-            tenants = await self._engine._tenant_extension.list_tenants()
-        except Exception:
-            logger.warning(
-                "Oracle session retention limited to the default schema: tenant discovery failed", exc_info=True
-            )
-            tenants = []
-        for schema in dict.fromkeys([cfg.database_schema, *(t.schema for t in tenants)]):
+        extension = self._engine._tenant_extension
+        owners = await _schema_owners(extension, cfg.database_schema)
+        owners = await _oracle_owners(self._engine._backend, owners)
+        policies = _policies_for_owners(extension, owners, _get_raw_config().session_retention_days)
+        for schema, policy in policies.items():
+            default_days = await policy.days()
+            if default_days is None:
+                continue
             token = _current_schema.set(schema)
             try:
-                await self._run_schema(schema, now, default_days)
+                await self._run_schema(schema, now, default_days, policy)
             finally:
                 _current_schema.reset(token)
 
-    async def _run_schema(self, schema: str, now: datetime, default_days: int) -> None:
+    async def _run_schema(
+        self, schema: str, now: datetime, default_days: int, policy: SessionPolicy | None = None
+    ) -> None:
         try:
-            windows = session_windows(await self._bank_days(default_days), default_days, fq_table("banks"))
+            windows = session_windows(await self._bank_days(default_days), default_days, fq_table("banks"), policy)
         except Exception:
             logger.exception("Session retention skipped for Oracle schema %s: bank windows not read", schema)
             return
@@ -230,6 +345,8 @@ class OracleSessionRetention:
                 return
             if batch:
                 await asyncio.sleep(BATCH_PAUSE_SECONDS)
+            if window and not await window.unchanged():
+                return
             if await self._delete_batch(table, column, [cutoff, limit], window) < limit:
                 return
 

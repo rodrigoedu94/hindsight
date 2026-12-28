@@ -54,16 +54,19 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-class TransientProbeError extends Error {}
+function isMissing(error: unknown): boolean {
+  const code = errorCode(error);
+  return code === "ENOENT" || code === "ENOTDIR";
+}
 
-/** `lstat` reduced to the three answers the walk cares about; transient failures propagate. */
+/** Only a missing entry permits the walk to continue to another repository. */
 function entryKind(path: string): "dir" | "file" | "none" {
   try {
     const st = lstatSync(path);
     return st.isDirectory() ? "dir" : "file";
   } catch (error) {
-    if (TRANSIENT.has(errorCode(error))) throw new TransientProbeError(errorCode(error));
-    return "none"; // ENOENT, ENOTDIR, and unreadable paths: nothing discoverable here
+    if (!isMissing(error)) throw error;
+    return "none";
   }
 }
 
@@ -71,7 +74,7 @@ function readTextOrNull(path: string): string | null {
   try {
     return readFileSync(path, "utf8");
   } catch (error) {
-    if (TRANSIENT.has(errorCode(error))) throw new TransientProbeError(errorCode(error));
+    if (!isMissing(error)) throw error;
     return null;
   }
 }
@@ -171,7 +174,8 @@ export function probeGitLayout(directory: string): GitLayout {
     try {
       return probeOnce(directory);
     } catch (error) {
-      last = error instanceof TransientProbeError ? error.message : errorCode(error) || "unknown";
+      last = errorCode(error) || "unknown";
+      if (!TRANSIENT.has(last)) break;
     }
   }
   return { status: "failed", reason: last };

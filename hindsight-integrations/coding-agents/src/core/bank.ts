@@ -31,7 +31,6 @@
  * hooks skip the session (`deriveBankIdOrSkip`). Guessing there is how a linked worktree ended up
  * with a permanent bank of its own (#3950): a skipped session is recoverable, a scattered one is not.
  */
-import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, sep } from "node:path";
 import { diag } from "./diag";
@@ -71,7 +70,7 @@ const DEFAULT_TEMPLATE = "coding-agent::{gitProject}";
  * own banks (#3950).
  */
 export type ProjectRoot =
-  | { status: "resolved"; root: string; commonDir: string }
+  | { status: "resolved"; root: string; commonDir: string; fallback?: string }
   | { status: "absent" }
   | { status: "failed"; reason: string };
 
@@ -121,38 +120,23 @@ export function projectNameOf(
 
 /**
  * Project roots a harness exports into its hook process. Only Claude Code is known to export one,
- * so this is deliberately a list of ONE rather than a guess at nine names — the mechanism that
- * covers every harness is the ancestor walk in `nearestExistingDir`, not this.
+ * so only that variable is consulted. The mechanism that
+ * covers every harness is the ancestor walk in `probeGitLayout`, not this.
  *
  * It earns its place for the case the walk cannot reach: a LINKED worktree (a sibling directory,
  * not a child of the repo) that has been deleted. Walking up from it lands outside the repository
  * entirely, while this variable still names it. The session root passed by the hook runtimes covers
  * the same case harness-neutrally when a session is what is being resolved.
  */
-const PROJECT_ROOT_ENV = ["CLAUDE_PROJECT_DIR"] as const;
+export function projectHint(): string | undefined {
+  return process.env.CLAUDE_PROJECT_DIR;
+}
 
-/**
- * The nearest ancestor of `directory` that still exists, or "" if none does.
- *
- * A hook runs after the fact, so the directory it reports can already be gone — an ephemeral
- * worktree removed once the task finished, a checkout moved or deleted mid-session. git can only
- * answer about a path that exists, so probing the vanished leaf fails and its basename — a
- * throwaway name like `agent-a33c4d63` — becomes the project identity, scattering memory into
- * orphan banks (#3110). Walking up finds the repository that contained it. Harness-agnostic: no
- * harness has to export anything for this to work.
- *
- * When the directory does exist this returns it unchanged, so the common path is untouched and no
- * existing bank moves.
- */
-function nearestExistingDir(directory: string): string {
-  let current = directory;
-  while (current) {
-    if (existsSync(current)) return current;
-    const parent = dirname(current);
-    if (parent === current) return "";
-    current = parent;
-  }
-  return "";
+/** Live hooks use their own environment. A detached replay must use only recorded roots. */
+export type SessionRoot = string | { directory: string; projectDir?: string };
+
+export function sessionDirectory(root: SessionRoot): string {
+  return typeof root === "string" ? root : root.directory;
 }
 
 /** Basename of a directory, or "unknown" — never the empty string. `basename("/")` is "", which
@@ -174,39 +158,27 @@ export function nfc(s: string): string {
   return s.normalize("NFC");
 }
 
-/**
- * The main-worktree root for a location, or null — ONE cascade, shared by the two things that ask
- * it: which repo names this bank (`gitProjectName`) and which repo's approval and mapping this
- * directory inherits (`lookupDirectories`). They used to walk their own copies, and the copies
- * disagreed: bank identity consulted the session root while approval did not, so a directory could
- * be named after a repo it was not allowed to be remembered for.
- *
- * The directory itself comes first (via the walk, a no-op when it exists), so anything git can
- * still resolve keeps its historical answer. Hooks with a verified checkout already know
- * the answer. An exported root can belong to a different harness in the parent process.
- */
-function mainWorktreeRoot(
+function fallbackRoots(root: SessionRoot) {
+  return typeof root === "string" ? [root, projectHint()] : [root.directory, root.projectDir];
+}
+
+/** Only an absent repo may borrow a root. Keep its literal path for subdirectory policy. */
+export function mainWorktreeRoot(
   directory: string,
-  sessionRoot = "",
+  sessionRoot: SessionRoot = "",
   verifiedProject?: ProjectRoot
 ): ProjectRoot {
+  // An absent verified checkout is conclusive. Never borrow another harness's project.
   if (verifiedProject) return verifiedProject;
-  const candidates = [
-    nearestExistingDir(directory),
-    sessionRoot,
-    ...PROJECT_ROOT_ENV.map((v) => process.env[v] || ""),
-  ];
-  // A failure anywhere in the cascade is remembered but not returned early: a later candidate may
-  // still answer, and only when NONE does does the difference between "no repository here" and
-  // "could not tell" matter.
-  let failure: ProjectRoot | null = null;
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const projectRoot = resolveProjectRoot(candidate);
-    if (projectRoot.status === "resolved") return projectRoot;
-    if (projectRoot.status === "failed") failure = projectRoot;
+  const current = resolveProjectRoot(directory);
+  if (current.status !== "absent") return current;
+  for (const candidate of fallbackRoots(sessionRoot)) {
+    if (!candidate || candidate === directory) continue;
+    const project = resolveProjectRoot(candidate);
+    if (project.status === "resolved") return { ...project, fallback: candidate };
+    if (project.status === "failed") return project;
   }
-  return failure ?? { status: "absent" };
+  return current;
 }
 
 /**
@@ -216,7 +188,7 @@ function mainWorktreeRoot(
  */
 export function projectOrigin(
   directory: string,
-  sessionRoot = "",
+  sessionRoot: SessionRoot = "",
   verifiedProject?: ProjectRoot
 ): RepoRemote | null {
   const projectRoot = mainWorktreeRoot(directory, sessionRoot, verifiedProject);
@@ -246,7 +218,11 @@ export function originResolvers(
   return { gitOwner: field("owner"), gitRepoFullName: field("fullName"), repoUrl: field("url") };
 }
 
-function gitProjectName(directory: string, config: BankConfig, sessionRoot = ""): string {
+function gitProjectName(
+  directory: string,
+  config: BankConfig,
+  sessionRoot: SessionRoot = ""
+): string {
   if (config.resolveWorktrees ?? true) {
     const projectRoot = mainWorktreeRoot(directory, sessionRoot, config.verifiedProject);
     if (projectRoot.status === "resolved") return nfc(basename(projectRoot.root));
@@ -265,7 +241,7 @@ function gitProjectName(directory: string, config: BankConfig, sessionRoot = "")
   // agent and one session was retained into a bank per directory it stepped into (#3563). Name the
   // directory the session STARTED in instead — a subdirectory earns its own bank by starting a
   // session there, not by being visited.
-  return dirName(sessionRoot || directory);
+  return dirName(sessionDirectory(sessionRoot) || directory);
 }
 
 /** A configured directory, `~`-expanded and normalised, without a trailing separator. */
@@ -329,16 +305,16 @@ function mapLookup<T>(
  * linked worktrees outside the configured directory tree. Same cascade the bank name resolves
  * through, session root included, so approval and identity cannot disagree about which repo a
  * directory belongs to. */
-function lookupDirectories(config: BankConfig, directory: string, sessionRoot = ""): string[] {
-  const directories = [normalize(directory)];
-  if (config.resolveWorktrees ?? true) {
-    // Deliberately failure-tolerant, unlike bank naming: approval and mapping fall back to the
-    // literal directory, which can only ever be narrower than the repo-wide answer.
-    const projectRoot = mainWorktreeRoot(directory, sessionRoot, config.verifiedProject);
-    const normalizedRoot = projectRoot.status === "resolved" ? normalize(projectRoot.root) : "";
-    if (normalizedRoot && normalizedRoot !== directories[0]) directories.push(normalizedRoot);
+function lookupDirectories(config: BankConfig, directory: string, project?: ProjectRoot): string[] {
+  const paths = [normalize(directory)];
+  if (config.resolveWorktrees === false) return paths;
+  const root = project ?? config.verifiedProject ?? mainWorktreeRoot(directory);
+  if (root.status === "resolved") {
+    // Only callers that have checked the fallback bank may use the literal hint.
+    if (project && root.fallback) paths.push(normalize(root.fallback));
+    paths.push(normalize(root.root));
   }
-  return directories;
+  return paths;
 }
 
 /**
@@ -357,21 +333,24 @@ function lookupDirectories(config: BankConfig, directory: string, sessionRoot = 
  * cannot express which work is allowed to be remembered. Under `optInOnly` an unlisted project is
  * inert even then — a privacy switch has to fail closed.
  */
-export function isOptedIn(config: BankConfig, directory: string): boolean {
-  if (!config.optInOnly) return true;
+export function isOptedIn(config: BankConfig, directory: string, project?: ProjectRoot): boolean {
+  return !config.optInOnly || isDeclaredPath(config, directory, project);
+}
+
+export function isDeclaredPath(
+  config: BankConfig,
+  directory: string,
+  project?: ProjectRoot
+): boolean {
   if (!directory) return false;
-  const directories = lookupDirectories(config, directory);
+  const directories = lookupDirectories(config, directory, project);
   const { matchesPath = isWithin } = config;
-  if (
-    directories.some((candidate) =>
-      (config.optInPaths ?? []).some(
-        (configured) => configured && matchesPath(candidate, configuredDir(configured))
-      )
-    )
-  )
-    return true;
+  const paths = config.optInOnly ? config.optInPaths : undefined;
   const pathMap = config.mapPathToBank;
-  return Boolean(pathMap && directories.some((candidate) => mapLookup(config, pathMap, candidate)));
+  return directories.some((candidate) => {
+    if (pathMap && mapLookup(config, pathMap, candidate)) return true;
+    return paths?.some((path) => path && matchesPath(candidate, configuredDir(path)));
+  });
 }
 
 /** Whether a directory is inside a git repository: "unknown" when the probe could not tell. */
@@ -394,11 +373,15 @@ export function gitRepoStatus(
  * too, keeping today's behaviour (bank resolution then skips the session itself) — only a clear
  * "no repository here" turns memory off.
  */
-export function meetsGitRepoRequirement(config: BankConfig, directory: string): boolean {
+export function meetsGitRepoRequirement(
+  config: BankConfig,
+  directory: string,
+  project?: ProjectRoot
+): boolean {
   if (!config.requireGitRepo) return true;
   if (config.mapPathToBank && directory && mapLookup(config, config.mapPathToBank, directory))
     return true;
-  return gitRepoStatus(directory, config.verifiedProject) !== "none";
+  return gitRepoStatus(directory, project ?? config.verifiedProject) !== "none";
 }
 
 /** The `paths.<prefix>` section for a directory, if any: longest prefix, checked against the
@@ -407,10 +390,11 @@ export function meetsGitRepoRequirement(config: BankConfig, directory: string): 
 export function pathSection<T>(
   config: BankConfig,
   paths: Record<string, T> | undefined,
-  directory: string
+  directory: string,
+  project?: ProjectRoot
 ): T | undefined {
   if (!directory || !paths) return undefined;
-  return lookupDirectories(config, directory)
+  return lookupDirectories(config, directory, project)
     .map((candidate) => mapLookup(config, paths, candidate))
     .find((section) => section !== undefined);
 }
@@ -420,13 +404,21 @@ export function pathSection<T>(
 function mappedBank(
   config: BankConfig,
   directory: string,
-  sessionRoot?: string
+  sessionRoot?: SessionRoot
 ): string | undefined {
-  const pathMap = config.mapPathToBank;
-  if (!directory || !pathMap) return undefined;
-  return lookupDirectories(config, directory, sessionRoot)
-    .map((candidate) => mapLookup(config, pathMap, candidate))
-    .find((bank) => bank !== undefined);
+  const { mapPathToBank: pathMap = {} } = config;
+  if (!directory || !Object.keys(pathMap).length) return undefined;
+  const project =
+    config.resolveWorktrees === false
+      ? undefined
+      : mainWorktreeRoot(directory, sessionRoot, config.verifiedProject);
+  const mapped = pathSection(config, pathMap, directory, project);
+  if (mapped === undefined && project?.status === "failed") {
+    throw new BankResolutionError(
+      `git probe failed for ${directory} (${project.reason}) — cannot resolve bank mapping`
+    );
+  }
+  return mapped;
 }
 
 /** Derive the bank id for a working directory (see module doc for the resolution order). */
@@ -438,7 +430,7 @@ export function deriveBankId(
    *  `sessionRootDir`). A rescue for a live directory git cannot name: it resolves both the
    *  project the bank is named after (gitProjectName) and the checkout whose `mapPathToBank`
    *  entry this directory inherits (lookupDirectories). */
-  sessionRoot?: string
+  sessionRoot?: SessionRoot
 ): string {
   const mapped = mappedBank(config, directory, sessionRoot);
   if (mapped) return mapped;
@@ -485,8 +477,6 @@ export function bankProjectName(
   sessionRoot?: string,
   harness = "coding"
 ): string | undefined {
-  if (mappedBank(config, directory, sessionRoot)) return undefined;
-
   const dynamic = config.dynamicBankId ?? !config.bankId;
   if (!dynamic) return undefined;
 
@@ -496,6 +486,7 @@ export function bankProjectName(
   if (!template.includes("{gitProject}")) return undefined;
 
   try {
+    if (mappedBank(config, directory, sessionRoot)) return undefined;
     // The IDENTICAL call `deriveBankId` makes for the placeholder, `resolveWorktrees` and
     // `sessionRoot` included — a second, subtly different derivation is the bug being fixed.
     const name = gitProjectName(directory, config, sessionRoot);
@@ -543,7 +534,7 @@ export function deriveBankIdOrSkip(
   config: BankConfig,
   directory: string,
   harness = "coding",
-  sessionRoot?: string
+  sessionRoot?: SessionRoot
 ): string | null {
   try {
     return deriveBankId(config, directory, harness, sessionRoot);

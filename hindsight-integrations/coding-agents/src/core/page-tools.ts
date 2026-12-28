@@ -23,6 +23,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { ZodRawShape } from "zod";
 import { REFLECT_SOURCE_MAX_CHARS, type HindsightClient } from "./hindsight";
 import { syncStatus } from "./status";
+import { resolveHostConfig } from "./host-client";
 import { applyBankConfig, DEFAULT_REFLECT_TOOL_TIMEOUT_MS, loadConfig } from "./config";
 import { diagFilePath } from "./diag";
 import { describeError } from "./log";
@@ -254,11 +255,9 @@ export function buildPageTools(
         // Resolve through the SAME pipeline the host used — including the `banks.<id>` section for
         // the bank this client is bound to, which may carry its own apiToken/apiUrl. A bare
         // loadConfig() would report a mismatch for every per-bank credential.
-        const cfg = applyBankConfig(
-          loadConfig({ harness: opts.harness }),
-          bankId,
-          opts.repoDir
-        ).cfg;
+        const { cfg } = opts.repoDir
+          ? resolveHostConfig(harness, opts.repoDir)
+          : applyBankConfig(loadConfig({ harness: opts.harness }), bankId);
         return ok({
           bank_id: bankId,
           harness,

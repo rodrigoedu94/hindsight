@@ -349,7 +349,25 @@ async def test_a_window_set_while_the_sweep_runs_is_kept(memory, request_context
     assert kept == [True, True, True, False]
 
 
-async def test_bank_retention_applies_when_the_server_keeps_sessions_forever(memory, request_context):
+def _tenant_keeps_sessions(memory, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.config import get_config
+    from hindsight_api.extensions.tenant import Tenant
+    from hindsight_api.schema_context import _current_schema
+
+    tenant = Tenant(schema=get_config().database_schema, tenant_id="archive")
+
+    async def overrides(context):
+        assert context.internal and context.tenant_id == tenant.tenant_id
+        assert _current_schema.get() == tenant.schema
+        return {"session_retention_days": 0}
+
+    monkeypatch.setattr(memory._tenant_extension, "list_tenants", AsyncMock(return_value=[tenant]))
+    monkeypatch.setattr(memory._tenant_extension, "get_tenant_config", overrides)
+
+
+async def test_bank_retention_applies_when_the_server_keeps_sessions_forever(memory, request_context, monkeypatch):
     """With the server at 0 (forever) a bank's own value still expires its turns, and the rest stay."""
     from hindsight_api.engine.maintenance import MaintenanceLoop
 
@@ -365,6 +383,10 @@ async def test_bank_retention_applies_when_the_server_keeps_sessions_forever(mem
     await MaintenanceLoop(memory)._purge_expired_sessions("session_turns", "created_at", 0)
 
     assert await _turn_seqs(memory, own, "s1") == [] and await _turn_seqs(memory, other, "s1")
+
+    _tenant_keeps_sessions(memory, monkeypatch)
+    await MaintenanceLoop(memory)._purge_expired_sessions("session_turns", "created_at", 7)
+    assert await _turn_seqs(memory, other, "s1")
 
 
 async def test_a_negative_bank_retention_is_refused(memory, request_context):
@@ -414,6 +436,11 @@ async def test_a_store_that_keeps_turns_gets_each_banks_own_cutoff(memory, reque
     assert set(asked) == {long, server}
     assert abs(asked[long] - (now - timedelta(days=60))) < timedelta(minutes=1)
     assert abs(asked[server] - (now - timedelta(days=7))) < timedelta(minutes=1)
+
+    _tenant_keeps_sessions(memory, monkeypatch)
+    asked.clear()
+    await loop._expire_store_turns(7)
+    assert set(asked) == {long}
 
 
 async def test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session(
@@ -474,7 +501,20 @@ async def test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_sessio
     two = (await api_client.get(url, params={"session_id": "s2"})).json()
     assert total(two["turns"]) == 1 and two["thoughts"] == []
 
-    later = (datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()
+    now = datetime.now(timezone.utc)
+    start, end = now - timedelta(hours=1), now + timedelta(hours=1)
+    offset = timezone(timedelta(hours=-3))
+    for lower, upper in (
+        (start.replace(tzinfo=None), end.replace(tzinfo=None)),
+        (start.astimezone(offset), end.replace(tzinfo=None)),
+        (start.replace(tzinfo=None), end.astimezone(offset)),
+    ):
+        response = await api_client.get(url, params={"start_date": lower.isoformat(), "end_date": upper.isoformat()})
+        assert response.status_code == 200
+        assert response.json() == bank_wide
+    assert (await api_client.get(url, params={"end_date": "not-a-date"})).status_code == 422
+
+    later = (now + timedelta(minutes=1)).isoformat()
     empty = (await api_client.get(url, params={"start_date": later})).json()
     assert empty["turns"] == [] and empty["thoughts"] == []
     assert (await api_client.get(url, params={"session_id": "nope"})).status_code == 404

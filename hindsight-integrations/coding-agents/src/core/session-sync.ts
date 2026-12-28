@@ -14,6 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { messageParts } from "./session-boundaries";
 import { writeFileAtomic } from "./session-cache";
@@ -244,6 +245,9 @@ function loadState(file: string): SessionSyncState {
     return emptySyncState();
   }
 }
+
+export const sessionStateDir = (sessionId: string): string =>
+  join(tmpdir(), "hindsight-live", sessionId.replace(/[^\w-]/g, "_"));
 
 /** Whether this session already found the server without sessions (read without the lock). */
 export function sessionsUnsupported(dir: string, scope?: SessionScopeInput): boolean {
@@ -749,6 +753,8 @@ export async function syncSession(
     /** Opaque account/credential scope on the endpoint; hashed before persisting. */
     account?: string;
     client: SessionClient;
+    /** A hook can revoke access while this sync waits on the lock or an earlier batch. */
+    canSend?: () => boolean;
     /** How the session is set up; built only for the append that opens it. */
     options: () => SessionOptions;
     prompt?: { text: string; eventId?: string };
@@ -813,6 +819,7 @@ export async function syncSession(
       });
       if (content) {
         lock.check();
+        if (args.canSend?.() === false) return none;
         const result = await args.client.appendSession(
           args.sessionId,
           stopAppend(pending, content, state, args.options),
@@ -861,7 +868,8 @@ export async function syncSession(
       state.turn = (state.turn ?? 0) + 1;
       delete state.lastReply;
     }
-    const stopKey = args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
+    const stopKey =
+      args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
     const replayedStop =
       replayedExplicitStop ||
       isReplayedStop({
@@ -918,6 +926,7 @@ export async function syncSession(
         const other = (checkpoint.pendingPrompts ?? []).filter((p) => p.id !== prompt.id);
         saveState(stateFile, { ...checkpoint, pendingPrompts: [...other, prompt].slice(-20) });
       }
+      if (args.canSend?.() === false) return none;
       const result = await args.client.appendSession(args.sessionId, append, APPEND_TIMEOUT_MS);
       lock.check();
       if (!result.supported) return unsupported();
@@ -947,6 +956,7 @@ export async function syncSession(
       state.pendingStop = stop;
       saveState(stateFile, state);
       lock.check();
+      if (args.canSend?.() === false) return none;
       const result = await args.client.appendSession(
         args.sessionId,
         stopAppend(stop, reply, state, args.options),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import TypeAdapter
 
+from hindsight_api.config import _get_raw_config
 from hindsight_api.engine.db.oracle import (
     OracleConnection,
     OracleLiteralStr,
@@ -432,16 +434,15 @@ async def test_oracle_byte_limits_preserve_character_schemas(column, limit):
 @pytest.mark.asyncio
 async def test_the_oracle_session_sweep_runs_on_the_real_guarded_config(monkeypatch):
     """The Oracle tick must read the server default without the guarded config, which refuses it."""
-    import dataclasses
-
     import hindsight_api.engine.maintenance as maintenance
-    from hindsight_api.config import StaticConfigProxy, _get_raw_config
+    from hindsight_api.config import StaticConfigProxy
 
-    raw = dataclasses.replace(_get_raw_config(), enable_sessions=True, mental_model_refresh_tick_seconds=0)
+    raw = replace(_get_raw_config(), enable_sessions=True, mental_model_refresh_tick_seconds=0)
     monkeypatch.setattr(maintenance, "_is_oracle", lambda: True)
     monkeypatch.setattr(maintenance, "get_config", lambda: StaticConfigProxy(raw))
     engine = AsyncMock()
     engine._tenant_extension.list_tenants.return_value = []
+    engine._tenant_extension.get_tenant_config.return_value = {}
     loop = maintenance.MaintenanceLoop(engine)
     loop._oracle_retention._bank_days = AsyncMock(return_value={})
     loop._oracle_retention.purge = AsyncMock()
@@ -449,3 +450,76 @@ async def test_the_oracle_session_sweep_runs_on_the_real_guarded_config(monkeypa
     await loop._tick()
 
     assert [c.args[0] for c in loop._oracle_retention.purge.await_args_list] == ["session_moments", "session_turns"]
+
+
+@pytest.mark.asyncio
+async def test_oracle_default_schema_does_not_bypass_a_tenants_retention(monkeypatch):
+    from hindsight_api.engine import retention
+    from hindsight_api.engine.maintenance import MaintenanceLoop
+    from hindsight_api.extensions.tenant import Tenant
+    from hindsight_api.schema_context import _current_schema
+
+    conn = AsyncMock()
+    conn.fetchval.return_value = "ARCHIVE"
+
+    @asynccontextmanager
+    async def acquire(*args, **kwargs):
+        yield conn
+
+    monkeypatch.setattr(retention, "acquire_with_retry", acquire)
+    engine = AsyncMock()
+    engine._tenant_extension.list_tenants.return_value = [Tenant(schema="ARCHIVE", tenant_id="archive")]
+
+    async def overrides(context):
+        return {"session_retention_days": 0} if context.tenant_id == "archive" else {}
+
+    engine._tenant_extension.get_tenant_config.side_effect = overrides
+    sweep = MaintenanceLoop(engine)._oracle_retention
+    sweep._bank_days = AsyncMock(return_value={"custom": 5})
+    visited = []
+
+    async def purge(table, column, cutoff, window):
+        visited.append((_current_schema.get(), table, window.banks))
+
+    sweep.purge = purge
+    await sweep.run(replace(_get_raw_config(), database_schema="public"))
+    assert visited == [("ARCHIVE", table, ["custom"]) for table in ("session_moments", "session_turns")]
+    assert "SESSION_USER" in conn.fetchval.await_args.args[0]
+
+    visited.clear()
+    conn.fetchval.side_effect = RuntimeError("lookup failed")
+    await sweep.run(replace(_get_raw_config(), database_schema="public"))
+    assert visited == []
+
+    conn.fetchval.side_effect = None
+    engine._tenant_extension.list_tenants.return_value.append(Tenant(schema="public", tenant_id="other"))
+    await sweep.run(replace(_get_raw_config(), database_schema="public"))
+    assert visited == []
+
+
+@pytest.mark.asyncio
+async def test_oracle_retention_rechecks_each_tenant_and_batch():
+    from hindsight_api.engine.maintenance import MaintenanceLoop
+    from hindsight_api.extensions.tenant import Tenant
+    from hindsight_api.schema_context import _current_schema
+
+    engine = AsyncMock()
+    days = {"first": 7, "second": 7}
+    engine._tenant_extension.list_tenants.return_value = [Tenant(schema=name, tenant_id=name) for name in days]
+
+    async def overrides(context):
+        return {"session_retention_days": days[context.tenant_id]}
+
+    engine._tenant_extension.get_tenant_config.side_effect = overrides
+    sweep = MaintenanceLoop(engine)._oracle_retention
+    sweep._bank_days = AsyncMock(return_value={})
+    visited = []
+
+    async def delete(table, column, args, window):
+        visited.append((_current_schema.get(), table))
+        days.update(first=0, second=0)
+        return args[1] if len(visited) == 1 else 0
+
+    sweep._delete_batch = delete
+    await sweep.run(replace(_get_raw_config(), database_schema="first"))
+    assert visited == [("first", "session_moments")]

@@ -419,16 +419,7 @@ class MaintenanceLoop:
                 logger.info(f"Retention sweep {schema}.{table}: DELETE {deleted}")
         return total
 
-    async def _purge_expired_sessions(self, table: str, ts_col: str, default_days: int) -> int:
-        """``_purge_expired`` for a session table, by each bank's ``session_retention_days``.
-
-        A bank's own value (per-bank config) wins over the server's ``default_days``; 0 keeps forever.
-        Discovery asks for rows older than ``retention.SESSION_MIN_DISCOVERY_DAYS`` rather than the server's
-        window, so a schema whose banks keep sessions shorter than the server is still found. Per
-        schema found: one read of the banks that set a value, then one bounded purge per distinct
-        window (the banks on the server's value, then each group of banks sharing a value of their own).
-        Returns the number of rows deleted by *this* process.
-        """
+    async def _expired_session_schemas(self, table: str, ts_col: str) -> set[str]:
         backend = self._engine._backend
         try:
             async with acquire_with_retry(backend, max_retries=1) as conn:
@@ -440,17 +431,37 @@ class MaintenanceLoop:
                 )
         except Exception as e:
             logger.warning(f"Retention sweep discovery failed for {table}: {e}")
-            return 0
+            return set()
+        return {row[0] for row in rows}
 
+    async def _purge_expired_sessions(self, table: str, ts_col: str, default_days: int) -> int:
+        """``_purge_expired`` for a session table, by each bank's ``session_retention_days``.
+
+        A bank's own value wins over its tenant's, then the server's ``default_days``; 0 keeps forever.
+        Discovery asks for rows older than ``retention.SESSION_MIN_DISCOVERY_DAYS`` rather than the server's
+        window, so a schema whose banks keep sessions shorter than the server is still found. Per
+        schema found: one read of the banks that set a value, then one bounded purge per distinct
+        window (the banks on the schema's default, then each group of banks sharing a value of their own).
+        Returns the number of rows deleted by *this* process.
+        """
+        schemas = await self._expired_session_schemas(table, ts_col)
+        if not schemas:
+            return 0
         now = datetime.now(timezone.utc)
         total = 0
-        for row in rows:
-            schema = row[0]
+        policies = await retention.session_policies(
+            self._engine._tenant_extension, get_config().database_schema, default_days, discovered_schemas=schemas
+        )
+        for schema in sorted(schemas.intersection(policies)):
+            policy = policies[schema]
+            days = await policy.days()
+            if days is None:
+                continue
             qschema = '"' + schema.replace('"', '""') + '"'
             try:
-                own = await self._bank_session_retention(schema, default_days)
+                own = await self._bank_session_retention(schema, days)
                 deleted = 0
-                for window in retention.session_windows(own, default_days, f"{qschema}.banks"):
+                for window in retention.session_windows(own, days, f"{qschema}.banks", policy):
                     deleted += await self._purge_table_in_batches(
                         f"{qschema}.{table}", ts_col, now - timedelta(days=window.days), window
                     )
@@ -473,6 +484,21 @@ class MaintenanceLoop:
         async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
             return await retention.read_bank_days(conn, fq_table_explicit("banks", schema), default_days, banks)
 
+    async def _stored_turn_bounds(self, schema: str) -> dict[str, dict[str, int]]:
+        by_bank: dict[str, dict[str, int]] = {}
+        async with acquire_with_retry(self._engine._backend, max_retries=1) as conn:
+            rows = await conn.fetch(
+                "SELECT bank_id, session_id, saved_seq, last_seq, settings "
+                f"FROM {fq_table_explicit('sessions', schema)} WHERE last_seq > 0"
+            )
+            for r in rows:
+                settings = conn.parse_json(r["settings"]) or {}
+                # As the SQL reads it: `settings->>'document' = 'false'`.
+                bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
+                if bound > 0:
+                    by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
+        return by_bank
+
     async def _expire_store_turns(self, days: int) -> None:
         """The same retention for the turns a bank's memories store keeps (``store_turn_store``),
         which the SQL above never sees: per bank, one ``TurnStore.expire`` naming each session and
@@ -492,36 +518,26 @@ class MaintenanceLoop:
         if keeps is MemoriesExtension.session_turn_store:
             return
         engine = self._engine
-        try:
-            tenants = await engine._tenant_extension.list_tenants()
-        except Exception as e:
-            logger.warning(f"Store turn retention tenant discovery failed: {e}")
-            return
+        policies = await retention.session_policies(engine._tenant_extension, get_config().database_schema, days)
         now = datetime.now(timezone.utc)
-        for schema in sorted({t.schema for t in tenants} | {get_config().database_schema}):
+        for schema, policy in sorted(policies.items()):
             # The store derives where a bank's turns live from the schema, as a request sets it.
             token = _current_schema.set(schema)
             try:
-                by_bank: dict[str, dict[str, int]] = {}
-                async with acquire_with_retry(engine._backend, max_retries=1) as conn:
-                    rows = await conn.fetch(
-                        "SELECT bank_id, session_id, saved_seq, last_seq, settings "
-                        f"FROM {fq_table_explicit('sessions', schema)} WHERE last_seq > 0"
-                    )
-                    for r in rows:
-                        settings = conn.parse_json(r["settings"]) or {}
-                        # As the SQL reads it: `settings->>'document' = 'false'`.
-                        bound = _EVERY_TURN if settings.get("document") in (False, "false") else r["saved_seq"]
-                        if bound > 0:
-                            by_bank.setdefault(r["bank_id"], {})[r["session_id"]] = int(bound)
+                by_bank = await self._stored_turn_bounds(schema)
                 expired = 0
                 for bank_id, sessions in by_bank.items():
                     store = store_turn_store(bank_id)
                     if store is None:
                         continue
                     # Read per bank: a window set while an earlier bank's turns expired counts.
-                    bank_days = (await self._bank_session_retention(schema, days, [bank_id])).get(bank_id, days)
-                    if bank_days <= 0:  # this bank (or the server, for a bank on its value) keeps forever
+                    default_days = await policy.days()
+                    if default_days is None:
+                        break
+                    bank_days = (await self._bank_session_retention(schema, default_days, [bank_id])).get(
+                        bank_id, default_days
+                    )
+                    if bank_days <= 0:  # This bank keeps its sessions forever.
                         continue
                     try:
                         await store.expire(bank_id, now - timedelta(days=bank_days), sessions)
@@ -575,6 +591,8 @@ class MaintenanceLoop:
                 break
             if batch:
                 await asyncio.sleep(retention.BATCH_PAUSE_SECONDS)
+            if window and not await window.unchanged():
+                break
             removed = await self._purge_batch(table, ts_col, cutoff, window)
             deleted += removed
             # A short chunk means the expired range is drained — or that another

@@ -447,6 +447,10 @@ def _store_unavailable(exc: BaseException) -> HTTPException | None:
     return None
 
 
+def _assume_utc(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=timezone.utc) if value is not None and value.tzinfo is None else value
+
+
 def _parse_iso_datetime(value: str | None, param: str) -> datetime | None:
     """Parse an ISO-8601 query parameter into a tz-aware datetime, or 400.
 
@@ -476,7 +480,7 @@ def _parse_iso_datetime(value: str | None, param: str) -> datetime | None:
         raise HTTPException(
             status_code=400, detail=f"Invalid {param}: '{value}' is not an ISO-8601 datetime."
         ) from None
-    return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
+    return _assume_utc(parsed)
 
 
 # The shared prose for the two list endpoints' time window (#4349). One copy so the
@@ -8265,10 +8269,8 @@ def _register_routes(app: FastAPI):
                     query=q,
                     limit=limit,
                     session_ids=session_ids,
-                    start=start_date.replace(tzinfo=timezone.utc)
-                    if start_date and start_date.tzinfo is None
-                    else start_date,
-                    end=end_date.replace(tzinfo=timezone.utc) if end_date and end_date.tzinfo is None else end_date,
+                    start=_assume_utc(start_date),
+                    end=_assume_utc(end_date),
                     role=role,
                 ),
                 request_context=request_context,
@@ -8308,8 +8310,8 @@ def _register_routes(app: FastAPI):
                 bank_id,
                 session_id=session_id,
                 role=None if role == "any" else role,
-                start=start_date,
-                end=end_date,
+                start=_assume_utc(start_date),
+                end=_assume_utc(end_date),
                 bucket_minutes=bucket_minutes,
                 request_context=request_context,
             )

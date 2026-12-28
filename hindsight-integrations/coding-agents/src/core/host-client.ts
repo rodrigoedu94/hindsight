@@ -14,8 +14,8 @@
  * `--harness` flags rather than from a workspace, and their process ends long before a credential
  * can rotate under them.
  */
-import { applyBankConfig, loadConfig, type Config } from "./config";
-import { bankProjectName, deriveBankIdOrSkip } from "./bank";
+import { resolveBankAt, loadConfig, type Config } from "./config";
+import { bankProjectName } from "./bank";
 import { HindsightClient } from "./hindsight";
 import { resolveRecallTags } from "./retain-stamp";
 import { commandHeaders } from "./header-command";
@@ -42,18 +42,17 @@ export function resolveHostConfig(
   // zero-overhead baseline — the same agent with no memory — not merely a silent one. Callers
   // return early on `cfg.disabled`, so the empty bank id never reaches a request.
   if (cfg0.disabled) return { cfg: cfg0, bankId: "" };
-  const bankId = deriveBankIdOrSkip(cfg0, directory, harness);
+  const resolved = resolveBankAt(cfg0, harness, directory);
   // An unidentifiable repository takes the same exit: no bank id is safer than a guessed one, and
   // `disabled` is the signal every caller already handles (#3950).
-  if (bankId === null) return { cfg: { ...cfg0, disabled: true }, bankId: "" };
-  const resolved = applyBankConfig(cfg0, bankId, directory);
+  if (!resolved) return { cfg: { ...cfg0, disabled: true }, bankId: "" };
   // The repository the bank is ABOUT, for page scoping — the same rule as deepen.ts: only a bank
   // that is this repo's, not one a `banks.<id>.bank` rename points several repos at (#4490).
   const project =
-    resolved.bankId === bankId
-      ? bankProjectName(resolved.cfg, directory, undefined, harness)
+    resolved.bankId === resolved.derived
+      ? bankProjectName(resolved.cfg, directory, resolved.sessionRoot, harness)
       : undefined;
-  return { ...resolved, project };
+  return { cfg: resolved.cfg, bankId: resolved.bankId, project };
 }
 
 /**
