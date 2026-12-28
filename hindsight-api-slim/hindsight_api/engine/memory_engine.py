@@ -675,7 +675,7 @@ class MentalModelRefreshError(Exception):
         outcome: "RefreshOperationOutcome",
         reason: "RefreshFailureReason",
         retryable: bool = True,
-        refused_version: bytes | None = None,
+        refused_version: str | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome: RefreshOperationOutcome = outcome
@@ -2817,10 +2817,26 @@ def _compatible_preferences(
     return proposed.version == original.version and len(after) > len(before) and after[: len(before)] == before
 
 
-def _refresh_version(model: Mapping[str, Any] | ResultRow) -> bytes:
-    """Bind later failure writes to this edit without carrying private text in the exception."""
-    version = [_stored_text(model["content"]), model["source_query"], model["created_at"], model["last_refreshed_at"]]
-    return hashlib.sha256(json.dumps(version, default=datetime.isoformat).encode()).digest()
+# Use the same projection for the locked checks as for the original full model.
+_REFRESH_VERSION_FIELDS = (
+    "id bank_id name source_query content tags last_refreshed_at last_memory_seen_at last_refresh_failed_at "
+    "last_full_refreshed_at created_at reflect_response max_tokens trigger structured_content"
+).split()
+_REFRESH_VERSION_COLUMNS = ", ".join(_REFRESH_VERSION_FIELDS)
+_REFRESH_VERSION_KEY = "_curated_refresh_version"
+
+
+def _refresh_version(model: Mapping[str, Any]) -> str:
+    """Fingerprint the decoded row, excluding computed fields such as is_stale."""
+    version = [model[key] for key in _REFRESH_VERSION_FIELDS]
+    return hashlib.sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class _RefreshBaseline:
+    content: str
+    query: str
+    version: str | None
 
 
 def _delta_failure_reason(fallback: ModeFallbackReason | None) -> RefreshFailureReason:
@@ -5624,6 +5640,12 @@ class MemoryEngine(MemoryEngineInterface):
             operation_id=task_dict.get("_operation_id"),
         )
 
+        refresh = self.refresh_mental_model
+        if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+            # The poller keeps this attempt's dict even when it cancels the executor.
+            task_dict.pop(_REFRESH_VERSION_KEY, None)
+            refresh = functools.partial(refresh, _refresh_task=task_dict)
+
         # Rate-limit automatic refreshes before any recall or LLM work happens. Parking
         # the operation rather than dropping it is what makes this a coalesce: this row
         # stays queued, every further trigger folds into it, and when the window expires
@@ -5640,7 +5662,7 @@ class MemoryEngine(MemoryEngineInterface):
             )
 
         try:
-            refreshed = await self.refresh_mental_model(
+            refreshed = await refresh(
                 bank_id=bank_id,
                 mental_model_id=mental_model_id,
                 mode=task_dict.get(_REFRESH_MODE_KEY),
@@ -5682,6 +5704,7 @@ class MemoryEngine(MemoryEngineInterface):
                 outcome="refresh_failed_error",
                 failure_reason="unexpected_error",
                 error_message=f"{type(e).__name__}: {e}",
+                refused_version=task_dict.get(_REFRESH_VERSION_KEY),
             )
             raise
         if refreshed is None:
@@ -5864,17 +5887,22 @@ class MemoryEngine(MemoryEngineInterface):
         if task_dict.get("type") == "refresh_mental_model":
             token = _current_schema.set(schema)
             try:
-                if not stage.endswith((".backoff", ".queued")):
-                    await self._pause_automatic_refresh(
-                        task_dict.get("bank_id", ""), task_dict.get("mental_model_id", "")
-                    )
+                bank_id, model_id = task_dict.get("bank_id", ""), task_dict.get("mental_model_id", "")
+                version = task_dict.get(_REFRESH_VERSION_KEY)
+                pause = not stage.endswith((".backoff", ".queued"))
+                if pause and (bank_id, model_id) != _CURATED_PREFERENCES:
+                    await self._pause_automatic_refresh(bank_id, model_id)
                 await self._record_mental_model_refresh_failure(
-                    task_dict.get("bank_id", ""),
-                    task_dict.get("mental_model_id", ""),
+                    bank_id,
+                    model_id,
                     outcome="refresh_failed_error",
                     failure_reason="unexpected_error",
                     error_message=error_message,
+                    refused_version=version,
                 )
+                # Pausing changes the version, so record the failure first.
+                if pause and (bank_id, model_id) == _CURATED_PREFERENCES:
+                    await self._pause_automatic_refresh(bank_id, model_id, refused_version=version)
             finally:
                 _current_schema.reset(token)
             if task_dict.get("operation_id"):
@@ -20141,7 +20169,10 @@ class MemoryEngine(MemoryEngineInterface):
             use_delta = last_refreshed_source_query is None or last_refreshed_source_query == source_query
             if not use_delta:
                 mode_fallback_reason = "source_query_changed"
-            if tracking_row is not None:
+            if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+                # Edit the same structure the guard will compare, even across a concurrent repair.
+                stored_structured_content = mental_model.get("structured_content")
+            elif tracking_row is not None:
                 raw_struct = tracking_row["structured_content"]
                 if isinstance(raw_struct, str):
                     try:
@@ -21003,6 +21034,7 @@ class MemoryEngine(MemoryEngineInterface):
         *,
         mode: RefreshMode | None = None,
         request_context: "RequestContext",
+        _refresh_task: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Refresh a pinned mental model by re-running its source query.
 
@@ -21050,8 +21082,14 @@ class MemoryEngine(MemoryEngineInterface):
             f"mental model '{mental_model_id}'",
         )
 
-        baseline = (_stored_text(mental_model.get("content")), mental_model["source_query"])
         curated = (bank_id, mental_model_id) == _CURATED_PREFERENCES
+        baseline = _RefreshBaseline(
+            _stored_text(mental_model.get("content")),
+            mental_model["source_query"],
+            _refresh_version(mental_model) if curated else None,
+        )
+        if _refresh_task is not None:
+            _refresh_task[_REFRESH_VERSION_KEY] = baseline.version
 
         # Create parent span for mental model refresh operation. The trace is bound for the whole
         # refresh, not just its reflect pass, so the page write that follows (and its embedding)
@@ -21096,12 +21134,14 @@ class MemoryEngine(MemoryEngineInterface):
                         outcome="refresh_failed_error",
                         failure_reason=failure_reason,
                         error_message=detail,
+                        refused_version=baseline.version,
                     )
                     raise MentalModelRefreshError(
                         f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
                         f"Previous content preserved in DB; recorded in the model's history for audit.",
                         outcome="refresh_failed_error",
                         reason=failure_reason,
+                        refused_version=baseline.version,
                     ) from exc
                 if run is None:
                     return None
@@ -21118,7 +21158,7 @@ class MemoryEngine(MemoryEngineInterface):
                         source_query=run.source_query,
                         max_tokens=mental_model.get("max_tokens") or 0,
                         refresh_mode=run.effective_mode,
-                        current_content=baseline[0] if curated else run.current_content,
+                        current_content=baseline.content if curated else run.current_content,
                         candidate_content=run.final_content,
                         candidate_structured=run.final_structured,
                         attempt=len(rejections),
@@ -21212,7 +21252,7 @@ class MemoryEngine(MemoryEngineInterface):
                 # page's source is gone (#6764).
                 # A page that never stored one cites nothing yet, not what this run read.
                 reflect_response_payload["based_on"] = prev_based_on if prev_based_on is not None else {}
-                await self.update_mental_model(
+                refused = await self.update_mental_model(
                     bank_id,
                     mental_model_id,
                     reflect_response=reflect_response_payload,
@@ -21226,7 +21266,11 @@ class MemoryEngine(MemoryEngineInterface):
                 # ``refresh_skipped`` above is only readable until the next refresh
                 # overwrites the reflect_response. The history row is the durable
                 # copy, and the one a reader of the model's own timeline sees.
-                refused_version = _refresh_version(mental_model) if curated else None
+                # The refusal changed reflect_response. Bind later writes to RETURNING,
+                # never a fresh read that could already include someone else's edit.
+                refused_version = _refresh_version(refused) if curated and refused is not None else None
+                if _refresh_task is not None:
+                    _refresh_task[_REFRESH_VERSION_KEY] = refused_version
                 await self._record_mental_model_refresh_failure(
                     bank_id,
                     mental_model_id,
@@ -21265,7 +21309,8 @@ class MemoryEngine(MemoryEngineInterface):
                 )
 
             if curated and not _compatible_preferences(
-                *baseline,
+                baseline.content,
+                baseline.query,
                 run.final_content,
                 approval,
                 stored=mental_model.get("structured_content"),
@@ -21448,7 +21493,7 @@ class MemoryEngine(MemoryEngineInterface):
         refresh_completed: bool = False,
         full_refresh_completed: bool = False,
         structured_content: dict[str, Any] | None = None,
-        refresh_baseline: tuple[str, str] | None = None,
+        refresh_baseline: _RefreshBaseline | None = None,
         conn: Any | None = None,
         request_context: "RequestContext",
     ) -> dict[str, Any] | None:
@@ -21478,8 +21523,8 @@ class MemoryEngine(MemoryEngineInterface):
             full_refresh_completed: True when that completed refresh ran in full mode;
                 also stamps ``last_full_refreshed_at``, the clock ``full_refresh_cron``
                 comes due against.
-            refresh_baseline: The original (content, source_query). A refresh defers
-                if either changed while it ran (#7454). Manual edits leave this unset.
+            refresh_baseline: Original content and query (#7454), plus the full
+                version for curated preferences. Manual edits leave this unset.
             conn: Run on this connection instead of acquiring one, so the write joins
                 the caller's open transaction and rolls back with it. Used by the
                 pages patch, where the backing model and its node row have to
@@ -21564,8 +21609,17 @@ class MemoryEngine(MemoryEngineInterface):
         # write is a compare-and-set on that content: on a mismatch it writes nothing and
         # the worker reruns it from the page as it is now. Compared in Python, not in the
         # UPDATE's WHERE, because Oracle cannot compare a CLOB there.
-        def _refuse_if_moved(row: Any) -> None:
-            if refresh_baseline is not None and (_stored_text(row["content"]), row["source_query"]) != refresh_baseline:
+        def _refuse_if_moved(row: Any, *, locked: bool = False) -> None:
+            if refresh_baseline is None:
+                return
+            if locked and refresh_baseline.version is not None:
+                moved = _refresh_version(self._row_to_mental_model(row)) != refresh_baseline.version
+            else:
+                moved = (_stored_text(row["content"]), row["source_query"]) != (
+                    refresh_baseline.content,
+                    refresh_baseline.query,
+                )
+            if moved:
                 raise DeferOperation(
                     exec_date=datetime.now(UTC),
                     reason=f"mental model {mental_model_id} changed while its refresh ran; rerunning on the new content",
@@ -21606,16 +21660,17 @@ class MemoryEngine(MemoryEngineInterface):
             # that rare race, so a slow embedder still never pins a connection in the common case.
             if trigger is not None or document_changed or refresh_baseline is not None:
                 await stack.enter_async_context(conn.transaction())
+                columns = "trigger, tags, name, content, source_query, reflect_response"
+                if refresh_baseline is not None and refresh_baseline.version is not None:
+                    columns = _REFRESH_VERSION_COLUMNS
                 locked_row = await conn.fetchrow(
-                    "SELECT trigger, tags, name, content, source_query, reflect_response "
-                    f"FROM {fq_table('mental_models')} "
-                    "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
+                    f"SELECT {columns} FROM {fq_table('mental_models')} WHERE bank_id = $1 AND id = $2 FOR UPDATE",
                     bank_id,
                     mental_model_id,
                 )
                 if locked_row is None:
                     return None
-                _refuse_if_moved(locked_row)
+                _refuse_if_moved(locked_row, locked=True)
                 if trigger is not None:
                     trigger = self._merge_trigger(trigger, base=self._stored_trigger(locked_row["trigger"]))
                     trigger = _scope_mental_model_trigger(trigger, tag_scope)
@@ -21903,22 +21958,27 @@ class MemoryEngine(MemoryEngineInterface):
 
     @asynccontextmanager
     async def _refresh_failure_connection(
-        self, bank_id: str, mental_model_id: str, refused_version: bytes | None
+        self, bank_id: str, mental_model_id: str, refused_version: str | None
     ) -> AsyncIterator[DatabaseConnection | None]:
         """Hold the version check through the history insert or the worker's final pause."""
         backend = await self._get_backend()
         async with acquire_with_retry(backend) as conn:
-            if refused_version is None:
+            if (bank_id, mental_model_id) != _CURATED_PREFERENCES:
                 yield conn
+                return
+            if refused_version is None:
+                # An attempt that never read a version cannot fail somebody else's page.
+                yield None
                 return
             async with conn.transaction():
                 row = await conn.fetchrow(
-                    f"SELECT content, source_query, created_at, last_refreshed_at FROM {fq_table('mental_models')} "
+                    f"SELECT {_REFRESH_VERSION_COLUMNS} FROM {fq_table('mental_models')} "
                     "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
                     bank_id,
                     mental_model_id,
                 )
-                yield conn if row is not None and _refresh_version(row) == refused_version else None
+                current = _refresh_version(self._row_to_mental_model(row)) if row is not None else None
+                yield conn if current == refused_version else None
 
     async def _pause_automatic_refresh_after_final_failure(self, task_dict: dict[str, Any], e: Exception) -> None:
         """Pause a model's automatic refresh once its operation has failed for good.
@@ -21935,11 +21995,13 @@ class MemoryEngine(MemoryEngineInterface):
         await self._pause_automatic_refresh(
             task_dict.get("bank_id", ""),
             task_dict.get("mental_model_id", ""),
-            refused_version=e.refused_version if isinstance(e, MentalModelRefreshError) else None,
+            refused_version=e.refused_version
+            if isinstance(e, MentalModelRefreshError)
+            else task_dict.get(_REFRESH_VERSION_KEY),
         )
 
     async def _pause_automatic_refresh(
-        self, bank_id: str, mental_model_id: str, *, refused_version: bytes | None = None
+        self, bank_id: str, mental_model_id: str, *, refused_version: str | None = None
     ) -> None:
         """Stamp ``last_refresh_failed_at``, which stops the automatic triggers.
 
@@ -21971,7 +22033,7 @@ class MemoryEngine(MemoryEngineInterface):
         outcome: "RefreshOperationOutcome",
         failure_reason: "RefreshFailureReason",
         error_message: str,
-        refused_version: bytes | None = None,
+        refused_version: str | None = None,
     ) -> None:
         """Record a refusal to write as a row in the model's history.
 
