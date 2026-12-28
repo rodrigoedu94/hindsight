@@ -2788,6 +2788,48 @@ def _preference_units(document: StructuredDocument) -> list[tuple[int, str, str]
     return units
 
 
+def _preference_baseline(stored: dict | None, current: str) -> StructuredDocument | None:
+    """Only absent and v1 structures can safely be imported from Markdown."""
+    from .reflect.structured_doc import SCHEMA_VERSION, split_markdown
+
+    if stored is None:
+        return split_markdown(current)
+    if not isinstance(stored, dict) or type(stored.get("version")) is not int:
+        return None
+    if stored["version"] == 1:
+        return split_markdown(current)
+    if stored["version"] != SCHEMA_VERSION:
+        return None
+    try:
+        return StructuredDocument.model_validate(stored, strict=True)
+    except ValidationError:
+        # Rebuilding invalid v2 would silently replace persisted section and block ids.
+        return None
+
+
+def _preference_change(
+    current: str, candidate: str, stored: dict | None, proposed: StructuredDocument | None
+) -> Literal["allow", "append", "reject"]:
+    """Classify the deterministic part of publication, also used by the read-only preview."""
+    from .reflect.structured_doc import render_document
+
+    original = _preference_baseline(stored, current)
+    if original is None or proposed is None or render_document(proposed) != candidate:
+        return "reject"
+    if _is_unwritten_body(current):
+        return "allow"
+    if current == candidate:
+        return "allow" if proposed == original else "reject"
+
+    # Re-parsing the render would treat Unicode separators inside a heading as new sections.
+    boundary = "\n" if current.endswith("\n") else "\n\n"
+    if not candidate.startswith(current + boundary) or proposed.version != original.version:
+        return "reject"
+    before = _preference_units(original)
+    after = _preference_units(proposed)
+    return "append" if len(after) > len(before) and after[: len(before)] == before else "reject"
+
+
 def _compatible_preferences(
     current: str,
     query: str,
@@ -2797,24 +2839,10 @@ def _compatible_preferences(
     stored: dict | None,
     proposed: StructuredDocument | None,
 ) -> bool:
-    """Require both the literal Markdown prefix and its original structure."""
-    from .reflect.structured_doc import structured_document_from_stored
-
-    if _is_unwritten_body(current):
-        return True
-    if proposed is None:
-        return False
-    original = structured_document_from_stored(stored, current)
-    if current == candidate:
-        return proposed == original
-
-    # Re-parsing the render would treat Unicode separators inside a heading as new sections.
-    boundary = "\n" if current.endswith("\n") else "\n\n"
-    if not candidate.startswith(current + boundary) or approval != MentalModelAppendApproval(query, current, candidate):
-        return False
-    before = _preference_units(original)
-    after = _preference_units(proposed)
-    return proposed.version == original.version and len(after) > len(before) and after[: len(before)] == before
+    change = _preference_change(current, candidate, stored, proposed)
+    return change == "allow" or (
+        change == "append" and approval == MentalModelAppendApproval(query, current, candidate)
+    )
 
 
 # Use the same projection for the locked checks as for the original full model.
@@ -21161,7 +21189,7 @@ class MemoryEngine(MemoryEngineInterface):
                         refresh_mode=run.effective_mode,
                         current_content=preferences.content if preferences is not None else run.current_content,
                         candidate_content=run.final_content,
-                        candidate_structured=run.final_structured,
+                        candidate_structured=copy.deepcopy(run.final_structured) if curated else run.final_structured,
                         attempt=len(rejections),
                         previous_rejections=list(rejections),
                     )
@@ -21255,25 +21283,28 @@ class MemoryEngine(MemoryEngineInterface):
                 # page's source is gone (#6764).
                 # A page that never stored one cites nothing yet, not what this run read.
                 reflect_response_payload["based_on"] = prev_based_on if prev_based_on is not None else {}
-                refused = await self.update_mental_model(
-                    bank_id,
-                    mental_model_id,
-                    reflect_response=reflect_response_payload,
-                    # No last_refreshed_source_query either: it decides full vs delta,
-                    # and stamping the query of a run that wrote nothing makes the
-                    # retry after a failed full refresh (source_query changed) run as
-                    # a delta against the old query's document (#4579).
-                    refresh_baseline=baseline,
-                    request_context=request_context,
+                # A timeout during pool release must see the committed refusal. Keep the
+                # connection until the transaction has exited and RETURNING has supplied
+                # the new version. A rollback leaves the original task version intact.
+                connection = (
+                    acquire_with_retry(await self._get_backend())
+                    if curated and _refresh_task is not None
+                    else nullcontext()
                 )
-                # ``refresh_skipped`` above is only readable until the next refresh
-                # overwrites the reflect_response. The history row is the durable
-                # copy, and the one a reader of the model's own timeline sees.
-                # The refusal changed reflect_response. Bind later writes to RETURNING,
-                # never a fresh read that could already include someone else's edit.
-                refused_version = _refresh_version(refused) if curated and refused is not None else None
-                if _refresh_task is not None:
-                    _refresh_task[_REFRESH_VERSION_KEY] = refused_version
+                async with connection as conn:
+                    refused = await self.update_mental_model(
+                        bank_id,
+                        mental_model_id,
+                        reflect_response=reflect_response_payload,
+                        # Leave last_refreshed_source_query alone so a failed full
+                        # refresh cannot retry as a delta on the old document (#4579).
+                        refresh_baseline=baseline,
+                        request_context=request_context,
+                        conn=conn,
+                    )
+                    refused_version = _refresh_version(refused) if curated and refused is not None else None
+                    if _refresh_task is not None:
+                        _refresh_task[_REFRESH_VERSION_KEY] = refused_version
                 await self._record_mental_model_refresh_failure(
                     bank_id,
                     mental_model_id,
@@ -21439,14 +21470,27 @@ class MemoryEngine(MemoryEngineInterface):
         if run is None:
             return None
 
-        # Both writing outcomes persist the candidate — ``content_unchanged`` just
-        # happens to persist text identical to the stored document, so the preview
-        # and the diff come out the same either way.
+        # The outcome describes generation. Publication also depends on the curated
+        # document check, and a preview must never solicit an actual approval.
         writes_content = run.outcome in ("content_written", "content_unchanged")
-        preview_content = run.final_content if writes_content else run.current_content
+        current_content = run.current_content
+        if (bank_id, mental_model_id) == _CURATED_PREFERENCES:
+            current_content = _stored_text(mental_model.get("content"))
+            if writes_content:
+                change = _preference_change(
+                    current_content, run.final_content, mental_model.get("structured_content"), run.final_structured
+                )
+                writes_content = change == "allow"
+                if change == "append":
+                    run.warnings.append(
+                        "Curated preferences require explicit approval of this append before publication."
+                    )
+                elif change == "reject":
+                    run.warnings.append("This change to curated preferences would be rejected.")
+        preview_content = run.final_content if writes_content else current_content
         diff = "\n".join(
             difflib.unified_diff(
-                run.current_content.splitlines(),
+                current_content.splitlines(),
                 preview_content.splitlines(),
                 fromfile="current",
                 tofile="preview",
@@ -21468,7 +21512,7 @@ class MemoryEngine(MemoryEngineInterface):
             # The same evidence a real refresh would persist, surfaced so the
             # preview can show its sources without writing anything.
             based_on=run.reflect_response.get("based_on") or {},
-            current_content=run.current_content,
+            current_content=current_content,
             candidate_content=run.candidate_content,
             preview_content=preview_content,
             diff=diff,
