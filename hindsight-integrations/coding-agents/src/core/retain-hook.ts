@@ -1,4 +1,4 @@
-// Updated 2026-12-28 15:56 UTC by Codex Astra (LIN-788).
+// Updated 2026-12-28 16:12 UTC by Codex Astra (LIN-788).
 /**
  * Shared runtime for the Claude Code `Stop` hook: when a session ends, read its transcript,
  * normalize it, and write it back into the bank so the session compounds into memory. The retain
@@ -25,7 +25,7 @@ import type { Config } from "./config";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient } from "./hindsight";
 import type { RetainCursorStore } from "./retain-cursor";
-import { replayDestination, type ReplayRef } from "./replay-destination";
+import { replayDestination } from "./replay-destination";
 import { buildRetainStamp, type RetainStamp } from "./retain-stamp";
 import {
   fileCursorStore,
@@ -49,7 +49,15 @@ import {
 import { notesForUser } from "./live";
 import { readClaudeTranscript } from "./transcript";
 import { appendJournalTurn, journalPath, readJournalTranscript } from "./turn-journal";
-import { stripInjectedMemory } from "./transcript-util";
+import {
+  excludedOriginator,
+  includeStopReply,
+  readOrphan,
+  type LastMessageReader,
+  type ReplayReaders,
+  type StopReaders,
+  type TranscriptReader,
+} from "./stop-transcript";
 import { recordUsage, type UsageCursorStore } from "./usage";
 
 /** How long a Stop whose sync failed keeps retrying it in the background. */
@@ -58,7 +66,7 @@ const STOP_RETRY_MS = 15 * 60_000;
 /** Headroom left before the host's kill: the response still has to come back after the last wait. */
 const HOST_DEADLINE_MARGIN_MS = 2000;
 
-import type { TransportTurn } from "./chat";
+export type { LastMessageReader, TranscriptReader } from "./stop-transcript";
 
 export interface RetainHookEventFields {
   sessionId?: string;
@@ -70,17 +78,7 @@ export interface RetainHookEventFields {
   reply?: string;
 }
 
-/** Read a harness's transcript file into normalized turns. Claude and Codex use different JSONL
- *  schemas, so each harness supplies its own reader (default: Claude). */
-export type TranscriptReader = (path: string) => TransportTurn[];
-
-/** Normalize a harness's `lastAssistantMessage` into the same text its transcript reader would
- *  produce for that message. Harness-specific because the field is not always prose: Dcode sends
- *  `str(content)`, a Python repr, whenever the provider returns content blocks. Defaults to
- *  identity for harnesses that send the reply verbatim. */
-export type LastMessageReader = (raw: string) => string;
-
-export interface RetainHookSpec {
+export interface RetainHookSpec extends StopReaders {
   /** Harness name — config `harnesses.<name>` section, {harness} template field, diag records. */
   harness: string;
   /** Seconds the HOST allows this hook before killing it — the same number the installer writes
@@ -93,15 +91,10 @@ export interface RetainHookSpec {
   /** Optional event gate for one entry point registered on multiple host events. Evaluated before
    *  config loading or daemon startup, so irrelevant notifications stay cheap no-ops. */
   accept?(event: Record<string, unknown>): boolean;
-  /** Harness-specific transcript parser. Defaults to the Claude JSONL reader. */
-  readTranscript?: TranscriptReader;
   /** Harness-specific decoder for `lastAssistantMessage`. Defaults to identity. */
   readLastMessage?: LastMessageReader;
   /** Decoder for `reply`, the live session's copy of the final reply. Defaults to identity. */
   readReply?: LastMessageReader;
-  /** Which client started the session, read from the transcript — gates `skipOriginators`. Only
-   *  Codex records one (core/transcript-codex.ts). */
-  originator?(transcriptPath: string): string | undefined;
   /**
    * Hosts that expose no durable transcript retain from the plugin's OWN per-session journal
    * (core/turn-journal.ts) instead of a host file: the prompt hook has already appended the user
@@ -130,17 +123,6 @@ export interface RetainHookSpec {
 interface RetainClient {
   retain: HindsightClient["retain"];
   supportsAppendRetain: HindsightClient["supportsAppendRetain"];
-}
-
-// Stop can arrive before the final reply is flushed. Only an assistant turn
-// can be the same reply, even when the user sent exactly the same text.
-function includeStopReply(turns: TransportTurn[], raw?: string, decode?: LastMessageReader) {
-  if (!raw) return;
-  const content = stripInjectedMemory(decode?.(raw) ?? raw).trim();
-  if (!content) return;
-  const last = turns.at(-1);
-  if (last?.role === "assistant" && last.content === content) return;
-  turns.push({ role: "assistant", content, timestamp: new Date().toISOString() });
 }
 
 /**
@@ -232,7 +214,7 @@ const ORPHAN_IDLE_MS = 30 * 60 * 1000;
 /** Past this a failed session is given up on: its transcript is likely gone. */
 const ORPHAN_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
-interface ReplayOptions {
+interface ReplayOptions extends ReplayReaders {
   harness: string;
   /** The session this Stop is for: its own write-back already ran. */
   currentSessionId: string;
@@ -240,41 +222,10 @@ interface ReplayOptions {
   cfg: Config;
   /** Defaults to a plain client: each orphan's bank is only known here. */
   makeClient?: (opts: ClientOpts) => RetainClient;
-  readTranscript?: TranscriptReader;
-  /** Reads back from the HOST an orphan whose cursor names no transcript file: the persistent-plugin
-   *  runtime holds its turns in memory (core/runtime.ts). Absent, such an orphan is skipped. */
-  fetchTurns?: (sessionId: string) => Promise<TransportTurn[]>;
-  /** The harness's originator reader: an orphan from a `skipOriginators` client stays unwritten. */
-  originator?: RetainHookSpec["originator"];
   deadline: number;
   /** Injectable for tests. */
   orphans?: OrphanedCursor[];
   cursors?: RetainCursorStore;
-}
-
-function excludedOriginator(
-  cfg: Config,
-  spec: Pick<RetainHookSpec, "originator">,
-  transcriptPath: string
-) {
-  if (!cfg.skipOriginators.length) return;
-  const originator = spec.originator?.(transcriptPath);
-  if (originator && cfg.skipOriginators.includes(originator)) return originator;
-}
-
-async function readOrphan(args: ReplayOptions, ref: ReplayRef, cfg: Config) {
-  const { harness, sessionId, transcriptPath } = ref;
-  if (transcriptPath && excludedOriginator(cfg, args, transcriptPath)) return;
-  try {
-    if (!transcriptPath) return await args.fetchTurns?.(sessionId);
-    return (args.readTranscript ?? readClaudeTranscript)(transcriptPath);
-  } catch (e) {
-    // A missing host session or a damaged file leaves this cursor owed but cannot stop the others.
-    diag(harness, transcriptPath ? "retain_replay_failed" : "retain_replay_unavailable", {
-      error: describeError(e),
-      session: sessionId,
-    });
-  }
 }
 
 /**
