@@ -46,9 +46,9 @@ import {
   resetSessionCache,
   sessionCacheFile,
   sessionRootDir,
-  stashPendingContext,
   writeSessionCache,
 } from "./session-cache";
+import { hookStorage } from "./tool-context";
 import { commandHeaders } from "./header-command";
 
 /** Minimal client shape `buildSessionStartContext` needs. */
@@ -559,6 +559,11 @@ export async function runSessionStartHook(
     cfg = resolved.cfg;
     const bankId = resolved.bankId;
     if (cfg.disabled) return; // per-bank opt-out (banks.<id> override)
+    const location = { ...resolved, cwd, sessionId };
+    const storage = hookStorage({ harness, defer: spec.deferContextToToolHook }, ev, location);
+    if (!storage) return;
+    if (spec.deferContextToToolHook && ev.source === "compact")
+      resetSessionCache(storage.cacheFile);
     // Memory is live HERE — the one point where registering the host's per-repo MCP access is
     // correct: the caller of an opt-out repo must not gain a config file it never asked for.
     const mcpHint = spec.ensureMcpRegistration?.(cwd);
@@ -600,16 +605,13 @@ export async function runSessionStartHook(
     // user-facing message as the legacy-plugin warning — the banner is the only visible channel.
     if (mcpHint)
       out.systemMessage = out.systemMessage ? `${out.systemMessage}\n${mcpHint}` : mcpHint;
-    if (spec.deferContextToToolHook && out.additionalContext && sessionId) {
-      stashPendingContext(harness, sessionId, out.additionalContext);
-      out.additionalContext = undefined;
-    }
+    out.additionalContext = storage.deliver(out.additionalContext);
     // What the prompt hook reads from this start: a new bank (defer one reflect), and whether the
     // preamble went out from here, so turn 1 need not send its tool guide again (#7222). Merged into
     // what is there: a resumed session keeps its turn count.
     const preambleDelivered = out.additionalContext ? true : undefined;
     if ((out.deferInitialReflect || preambleDelivered) && sessionId) {
-      const cacheFile = sessionCacheFile(harness, sessionId);
+      const { cacheFile } = storage;
       writeSessionCache(cacheFile, {
         ...readSessionCache(cacheFile),
         ...(out.deferInitialReflect ? { deferInitialReflect: true } : {}),

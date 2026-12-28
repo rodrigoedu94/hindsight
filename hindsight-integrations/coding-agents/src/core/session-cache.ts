@@ -92,9 +92,8 @@ export function resetSessionCache(cacheFile: string): void {
   }
 }
 
-/** Context a prompt hook could not deliver itself, waiting for the session's next tool hook (see
- *  HookSpec.toolHook). Its own file: `buildHookOutput` rewrites the session cache every turn. */
-function pendingContextFile(harness: string, sessionId: string): string {
+/** A separate file because the prompt hook rewrites the session cache every turn. */
+export function pendingContextFile(harness: string, sessionId: string): string {
   return join(tmpdir(), `hindsight-${harness}`, `${sessionId}.pending`);
 }
 

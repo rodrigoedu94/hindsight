@@ -4,13 +4,14 @@
  * lifecycle declarations with Grok's envelope and assert which ones do any work.
  */
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runHook } from "./core/hook";
 import { runRetainHook } from "./core/retain-hook";
 import { runSessionStartHook } from "./core/session-start";
+import { pendingContextFile } from "./core/session-cache";
 import type { RawConfig } from "./core/config";
 import { HOOK_HARNESSES } from "./harness/hook-lifecycle";
 
@@ -185,5 +186,170 @@ describe("Grok Build context delivery", () => {
       runHook(HOOK_HARNESSES["claude-code"].prompt, client as never)
     );
     expect(JSON.parse(out).hookSpecificOutput.additionalContext).toContain("REFLECT_ANSWER");
+  });
+});
+
+describe("Grok deferred context isolation", () => {
+  const grok = HOOK_HARNESSES["grok-build"];
+  const marker = "SYNTHETIC_CONTEXT_A";
+  let other: string;
+
+  beforeEach(() => {
+    other = mkdtempSync(join(tmpdir(), "hs-grok-other-"));
+    execFileSync("git", ["init", "-q", other]);
+    vi.stubEnv("TMPDIR", root);
+    vi.stubEnv("TMP", root);
+    vi.stubEnv("TEMP", root);
+    rawConfig = { ...rawConfig, optInOnly: true, optInPaths: [root], autoInject: "reflect" };
+  });
+
+  afterEach(() => rmSync(other, { recursive: true, force: true }));
+
+  const prompt = async (cwd = root, timeout = false) => {
+    stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", {
+      cwd,
+      workspaceRoot: cwd,
+      prompt: "which parser?",
+    });
+    const client = {
+      ...promptClient()(),
+      reflect: async () => (timeout ? Promise.reject(new Error("timeout")) : marker),
+      listPages: async () =>
+        timeout ? Promise.reject(new Error("timeout")) : { items: [{ id: "p1", name: "PAGE_A" }] },
+    };
+    return captured(() => runHook(grok.prompt, () => client));
+  };
+
+  const tool = async (cwd = root, workspaceRoot = cwd) => {
+    stdin = grokEvent("post_tool_use", "PostToolUse", { cwd, workspaceRoot });
+    const makeClient = vi.fn();
+    const result = await captured(() => runHook(grok.prompt, makeClient));
+    expect(makeClient).not.toHaveBeenCalled();
+    return result;
+  };
+
+  it.each(["UserPromptSubmit", "SessionStart"])("keeps %s for the opted-in repo", async (event) => {
+    if (event === "SessionStart") {
+      rawConfig.sessionContext = ["page:p1"];
+      stdin = grokEvent("session_start", "SessionStart");
+      await captured(() =>
+        runSessionStartHook(grok.sessionStart, () => ({
+          listPages: async () => ({ items: [] }),
+          getPage: async () => ({ body: marker }),
+          getMentalModel: async () => null,
+          listDocumentIds: async () => new Set<string>(),
+        }))
+      );
+    } else {
+      await prompt();
+    }
+    expect(await tool(other)).toBe("");
+    expect(await tool()).toContain(marker);
+    expect(await tool()).toBe("");
+  });
+
+  it("does not reuse a shared bank's other roster on timeout", async () => {
+    rawConfig = {
+      ...rawConfig,
+      bankId: "shared",
+      optInPaths: [root, other],
+      pageRefreshEveryTurns: 1,
+    };
+    await prompt();
+    await prompt(other, true);
+    const result = await tool(other);
+    expect(result).not.toContain(marker);
+    expect(result).not.toContain("1 Hindsight page covers");
+    expect(result).not.toContain("1 page covers");
+    expect(result).toContain("<hindsight_page_refresh>");
+    expect(await tool()).toContain(marker);
+  });
+
+  it("requires both the live repository and workspace to match", async () => {
+    rawConfig = { ...rawConfig, bankId: "shared", optInOnly: false };
+    await prompt();
+    expect(await tool(other)).toBe("");
+    expect(await tool(other, root)).toBe("");
+    expect(await tool(root, other)).toBe("");
+    expect(await tool()).toContain(marker);
+  });
+
+  it.each([
+    { disabled: true },
+    { autoInject: "none" as const },
+    { optInPaths: [] },
+    { banks: { shared: { disabled: true } } },
+    { banks: { shared: { bank: "renamed" } } },
+    { apiToken: "synthetic-other" },
+    { apiHeaders: { authorization: "synthetic-other" } },
+    { apiHeadersCommand: { authorization: "synthetic-other" } },
+    { apiUrl: "https://other.invalid" },
+  ])("rechecks policy and destination before claiming %j", async (change) => {
+    const original = { ...rawConfig, bankId: "shared" };
+    rawConfig = original;
+    await prompt();
+    rawConfig = { ...original, ...change };
+    expect(await tool()).toBe("");
+    rawConfig = original;
+    expect(await tool()).toContain(marker);
+    expect(await tool()).toBe("");
+  });
+
+  it("keeps global configuration working in a subdirectory without exposing credentials", async () => {
+    rawConfig = {
+      ...rawConfig,
+      optInOnly: false,
+      apiToken: "synthetic-private",
+      apiHeaders: { x: "synthetic-header" },
+    };
+    await prompt();
+    const dir = join(tmpdir(), "hindsight-grok-build");
+    const files = readdirSync(dir).filter((name) => name.endsWith(".pending"));
+    expect(files.length).toBeGreaterThan(0);
+    for (const name of files) {
+      expect(name + readFileSync(join(dir, name), "utf8")).not.toMatch(
+        /synthetic-private|synthetic-header/
+      );
+    }
+    expect(readFileSync(join(root, "diag.log"), "utf8")).not.toMatch(
+      /synthetic-private|synthetic-header/
+    );
+    const sub = join(root, "src");
+    mkdirSync(sub);
+    expect(await tool(sub, root + "/")).toContain(marker);
+  });
+
+  it("supports an explicit global bank outside Git and honors a later Git requirement", async () => {
+    rmSync(join(other, ".git"), { recursive: true });
+    rawConfig = { ...rawConfig, optInOnly: false, bankId: "global", requireGitRepo: false };
+    await prompt(other);
+    rawConfig.requireGitRepo = true;
+    expect(await tool(other)).toBe("");
+    rawConfig.requireGitRepo = false;
+    expect(await tool(other)).toContain(marker);
+  });
+
+  it("ignores an unscoped legacy file", async () => {
+    const legacy = pendingContextFile(grok.prompt.harness, sessionId);
+    mkdirSync(join(tmpdir(), "hindsight-grok-build"), { recursive: true });
+    writeFileSync(legacy, marker);
+    expect(await tool()).toBe("");
+  });
+
+  it("a later refresh does not extend the five-minute lifetime of the first answer", async () => {
+    rawConfig.pageRefreshEveryTurns = 1;
+    await prompt();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 4 * 60_000);
+      await prompt();
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      const result = await tool();
+      expect(result).not.toContain(marker);
+      expect(result).toContain("<hindsight_page_refresh>");
+      expect(await tool()).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

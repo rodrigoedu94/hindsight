@@ -14,16 +14,12 @@ import {
 import { startCodebaseSurvey, SURVEY_MAX_ATTEMPTS } from "./survey";
 import { releaseLease, SURVEY_SPEC_ENV } from "./survey-lease";
 import { resolveConfig } from "./config";
+import { hookStorage, takeToolContext } from "./tool-context";
 import { repoNameOf } from "./git";
-import { bankProjectName } from "./bank";
+import { bankProjectName, deriveBankId } from "./bank";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
 import type { RawConfig } from "./config";
-import {
-  readSessionCache,
-  sessionCacheFile,
-  takePendingContext,
-  writeSessionCache,
-} from "./session-cache";
+import { readSessionCache, sessionCacheFile, writeSessionCache } from "./session-cache";
 
 /** The SessionStart event `runSessionStartHook` reads from fd 0; every other read stays real. */
 let stdin = "";
@@ -670,10 +666,12 @@ describe("runSessionStartHook preamble marker", () => {
   it("records nothing when the context is stashed for a tool hook (Grok)", async () => {
     const sessionId = `marker-grok-${Date.now()}`;
     await run("grok-build", sessionId);
-    expect(takePendingContext("grok-build", sessionId)).toContain("<hindsight_pages>");
-    expect(readSessionCache(sessionCacheFile("grok-build", sessionId)).preambleDelivered).toBe(
-      undefined
-    );
+    const harness = "grok-build";
+    const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
+    const target = { cwd: repo, sessionId, cfg, bankId: deriveBankId(cfg, repo, harness) };
+    const storage = hookStorage({ harness, defer: true }, {}, target);
+    expect(takeToolContext(harness, {}, target)).toContain("<hindsight_pages>");
+    expect(readSessionCache(storage!.cacheFile).preambleDelivered).toBeUndefined();
   });
 });
 

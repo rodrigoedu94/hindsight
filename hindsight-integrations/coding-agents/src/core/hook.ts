@@ -46,15 +46,14 @@ import type { PageRef } from "./page-injection";
 import { buildRosterRefresh, parsePageList, toolGuideOpts } from "./page-injection";
 import {
   readSessionCache,
-  sessionCacheFile,
   sessionRootDir,
-  stashPendingContext,
   takePendingContext,
   writeSessionCache,
   type SessionCache,
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
 import { resolveRecallTags } from "./retain-stamp";
+import { hookStorage, takeToolContext, type HookStorage } from "./tool-context";
 import { notesKey, startSync } from "./live-entry";
 import { commandHeaders } from "./header-command";
 
@@ -298,6 +297,7 @@ interface HookContext {
   sessionId?: string;
   sessionRoot: string;
   bankId: string;
+  storage: HookStorage;
 }
 
 function truncateQuery(prompt: string, max?: number): string {
@@ -567,9 +567,22 @@ export async function buildHookOutput(args: BuildHookArgs): Promise<HookOutput> 
   return { context, notice, pages, turns };
 }
 
-function handleToolHook(spec: HookSpec, ev: Record<string, unknown>, sessionId?: string): boolean {
+function pendingToolOutput(spec: HookSpec, ev: Record<string, unknown>, fields: HookEventFields) {
+  const { sessionId, cwd } = fields;
+  if (!sessionId || typeof cwd !== "string") return;
+  const cfg = readEnabledConfig(spec);
+  if (!cfg) return;
+  const bank = resolveBankForHook(cfg, spec, { cwd, sessionId });
+  if (bank) return takeToolContext(spec.harness, ev, { ...bank, cwd, sessionId });
+}
+
+function handleToolHook(
+  spec: HookSpec,
+  ev: Record<string, unknown>,
+  fields: HookEventFields
+): boolean {
   if (!spec.toolHook?.accept(ev)) return false;
-  const pending = sessionId ? takePendingContext(spec.harness, sessionId) : undefined;
+  const pending = pendingToolOutput(spec, ev, fields);
   if (pending) process.stdout.write(JSON.stringify(spec.toolHook.emit(pending)));
   return true;
 }
@@ -578,8 +591,9 @@ function readPromptFields(
   spec: HookSpec,
   ev: Record<string, unknown>
 ): { prompt: string; cwd: string; sessionId?: string } | undefined {
-  const { prompt: rawPrompt, cwd: rawCwd, sessionId } = spec.parse(ev);
-  if (handleToolHook(spec, ev, sessionId)) return undefined;
+  const fields = spec.parse(ev);
+  if (handleToolHook(spec, ev, fields)) return undefined;
+  const { prompt: rawPrompt, cwd: rawCwd, sessionId } = fields;
   if (spec.requireCwd && !rawCwd) return undefined;
   const prompt = stripInjectedMemory(rawPrompt || "").trim();
   if (!prompt) return undefined;
@@ -643,7 +657,9 @@ function resolveHookContext(spec: HookSpec): HookContext | undefined {
   maybeJournalPrompt(spec, fields);
   const bank = resolveBankForHook(cfg, spec, fields);
   if (!bank) return undefined;
-  return { spec, cfg: bank.cfg, ev, ...fields, sessionRoot: bank.sessionRoot, bankId: bank.bankId };
+  const ctx = { spec, ev, ...fields, ...bank };
+  const storage = hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, ctx);
+  if (storage) return { ...ctx, storage };
 }
 
 function shouldStartLiveSync(ctx: HookContext): boolean {
@@ -701,20 +717,13 @@ function maybeSeedHookBank(ctx: HookContext, cacheFile: string): void {
   }
 }
 
-function maybeStashForToolHook(ctx: HookContext, context?: string): string | undefined {
-  if (!context || !ctx.sessionId) return context;
-  if (!ctx.spec.toolHook) return context;
-  stashPendingContext(ctx.spec.harness, ctx.sessionId, context);
-  return undefined;
-}
-
 function deliverHookOutput(
   ctx: HookContext,
   liveNotes: string | undefined,
   output: HookOutput
 ): void {
   const joined = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;
-  const context = maybeStashForToolHook(ctx, joined);
+  const context = ctx.storage.deliver(joined);
   if (context || output.notice) {
     process.stdout.write(JSON.stringify(ctx.spec.emit(context ?? "", output.notice, ctx.ev)));
   }
@@ -729,7 +738,7 @@ export async function runHook(
   if (!ctx) return;
   const liveNotes = maybeStartLiveSync(ctx);
   const client = createHookClient(ctx, makeClient);
-  const cacheFile = sessionCacheFile(spec.harness, ctx.sessionId || "no-session");
+  const { cacheFile } = ctx.storage;
   maybeSeedHookBank(ctx, cacheFile);
 
   const output = await buildHookOutput({
