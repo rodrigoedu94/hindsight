@@ -2779,12 +2779,19 @@ def _operation_details(operation_type: str, result_metadata: dict[str, Any]) -> 
 _CURATED_PREFERENCES = ("ai-hub", "user-preferences")
 
 
-def _preference_units(document: StructuredDocument) -> list[tuple[int, str, str]]:
+@dataclass(frozen=True)
+class _PreferenceUnit:
+    level: int  # Section heading level (1–6), or zero for a block.
+    id: str
+    text: str
+
+
+def _preference_units(document: StructuredDocument) -> list[_PreferenceUnit]:
     """Keep stored section and block boundaries, even when different structures render identically."""
-    units: list[tuple[int, str, str]] = []
+    units: list[_PreferenceUnit] = []
     for section in document.sections:
-        units.append((section.level, section.id, section.heading))
-        units.extend((0, block.id, block.text) for block in section.blocks)
+        units.append(_PreferenceUnit(level=section.level, id=section.id, text=section.heading))
+        units.extend(_PreferenceUnit(level=0, id=block.id, text=block.text) for block in section.blocks)
     return units
 
 
