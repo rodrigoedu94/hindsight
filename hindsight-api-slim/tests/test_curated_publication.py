@@ -1,6 +1,7 @@
 """Publication and preview must agree on the curated document (LIN-902)."""
 
 import asyncio
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
@@ -19,11 +20,21 @@ from tests.test_refresh_outcome_metadata import bank_with_model as bank_with_mod
 _A = "# Equipe\n\nKeep A.\n"
 _BODY = _A + "\nKeep B.\n"
 _APPEND = _BODY + "\nKeep C.\n"
-_Model = tuple[memory_engine.MemoryEngine, str, dict[str, Any]]
+
+
+@dataclass
+class _Page:
+    memory: memory_engine.MemoryEngine
+    bank: str
+    before: dict[str, Any]
 
 
 @pytest.fixture
-async def curated(bank_with_model: _Model, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch) -> _Model:
+async def curated(
+    bank_with_model: tuple[memory_engine.MemoryEngine, str, dict[str, Any]],
+    request_context: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> _Page:
     memory, bank, mm = bank_with_model
     monkeypatch.setattr(memory_engine, "_CURATED_PREFERENCES", (bank, mm["id"]))
     before = await memory.update_mental_model(
@@ -31,7 +42,7 @@ async def curated(bank_with_model: _Model, request_context: RequestContext, monk
     )
     assert before is not None
     _patch_reflect(monkeypatch, memory, text=_A, facts=_FACTS)
-    return memory, bank, before
+    return _Page(memory, bank, before)
 
 
 @pytest.mark.parametrize("stored", [None, {"version": 1, "sections": []}])
@@ -42,9 +53,9 @@ def test_legacy_markdown_can_still_supply_the_baseline(stored: dict | None) -> N
 
 
 async def test_invalid_structure_cannot_be_replaced_from_markdown(
-    curated: _Model, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+    curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    memory, bank, before = curated
+    memory, bank, before = curated.memory, curated.bank, curated.before
     stored = before["structured_content"]
     stored["sections"][0].update(id="time", unknown=True)
     await memory.update_mental_model(bank, before["id"], structured_content=stored, request_context=request_context)
@@ -71,9 +82,9 @@ class _MutatingValidator(_CandidateValidator):
 
 
 async def test_reviewer_cannot_edit_the_approved_append(
-    curated: _Model, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
+    curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    memory, bank, before = curated
+    memory, bank, before = curated.memory, curated.bank, curated.before
     approval = MentalModelAppendApproval(before["source_query"], _BODY, _APPEND)
     validator = _MutatingValidator([ValidationResult(allowed=True, append_approval=approval)])
     monkeypatch.setattr(memory, "_operation_validator", validator)
@@ -86,9 +97,9 @@ async def test_reviewer_cannot_edit_the_approved_append(
 
 @pytest.mark.parametrize("case", [(_A, "rejected"), (_APPEND, "approval"), (_BODY, "")])
 async def test_preview_does_not_request_publication_review(
-    curated: _Model, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, case: tuple[str, str]
+    curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, case: tuple[str, str]
 ) -> None:
-    memory, bank, before = curated
+    memory, bank, before = curated.memory, curated.bank, curated.before
     validator = _CandidateValidator([ValidationResult.accept()])
     monkeypatch.setattr(memory, "_operation_validator", validator)
     candidate, warning = case
@@ -130,9 +141,9 @@ def _cancel_at_refusal(monkeypatch: pytest.MonkeyPatch, memory: memory_engine.Me
 
 @pytest.mark.parametrize("phase", ["commit", "rollback", "edit"])
 async def test_timeout_uses_only_the_committed_refusal(
-    curated: _Model, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, phase: str
+    curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
-    memory, bank, before = curated
+    memory, bank, before = curated.memory, curated.bank, curated.before
     model = before["id"]
     task = {"type": "refresh_mental_model", "bank_id": bank, "mental_model_id": model}
     history = await memory.get_mental_model_history(bank, model, request_context=request_context)
