@@ -41,6 +41,8 @@ import { log } from "./log";
 import { applyTemplate } from "./template";
 
 export interface BankConfig {
+  /** Internal path policy. Bank names always keep their normal Unicode spelling. */
+  matchesPath?: typeof isWithin;
   bankId?: string;
   dynamicBankId?: boolean;
   bankIdTemplate?: string;
@@ -263,8 +265,14 @@ export function isWithin(
   platform: NodeJS.Platform = process.platform
 ): boolean {
   // Either side may arrive in NFD on macOS (see `nfc`); compare the same spelling.
-  directory = nfc(directory);
-  configured = nfc(configured);
+  return matchesPathPrefix(nfc(directory), nfc(configured), platform);
+}
+
+function matchesPathPrefix(
+  directory: string,
+  configured: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
   if (platform === "win32") {
     directory = directory.toLowerCase();
     configured = configured.toLowerCase();
@@ -272,13 +280,23 @@ export function isWithin(
   return directory === configured || directory.startsWith(configured + sep);
 }
 
+/** Deferred hooks authorize actual directories. On Linux two NFC-equivalent paths
+ *  can be different directories. Keep the existing macOS path and bank-name rules. */
+export function withNativePaths<T extends BankConfig>(cfg: T): T {
+  return process.platform === "darwin" ? cfg : { ...cfg, matchesPath: matchesPathPrefix };
+}
+
 /** Longest-prefix match of `directory` against the map's absolute paths (exact or ancestor). */
-function mapLookup<T>(map: Record<string, T>, directory: string): T | undefined {
+function mapLookup<T>(
+  { matchesPath = isWithin }: BankConfig,
+  map: Record<string, T>,
+  directory: string
+): T | undefined {
   const cwd = normalize(directory);
   let best: { len: number; value: T } | undefined;
   for (const [dir, value] of Object.entries(map)) {
     const p = configuredDir(dir);
-    if (isWithin(cwd, p)) {
+    if (matchesPath(cwd, p)) {
       if (!best || p.length > best.len) best = { len: p.length, value };
     }
   }
@@ -322,16 +340,17 @@ export function isOptedIn(config: BankConfig, directory: string): boolean {
   if (!config.optInOnly) return true;
   if (!directory) return false;
   const directories = lookupDirectories(config, directory);
+  const { matchesPath = isWithin } = config;
   if (
     directories.some((candidate) =>
       (config.optInPaths ?? []).some(
-        (configured) => configured && isWithin(candidate, configuredDir(configured))
+        (configured) => configured && matchesPath(candidate, configuredDir(configured))
       )
     )
   )
     return true;
   const pathMap = config.mapPathToBank;
-  return Boolean(pathMap && directories.some((candidate) => mapLookup(pathMap, candidate)));
+  return Boolean(pathMap && directories.some((candidate) => mapLookup(config, pathMap, candidate)));
 }
 
 /** Whether a directory is inside a git repository: "unknown" when the probe could not tell. */
@@ -353,7 +372,8 @@ export function gitRepoStatus(directory: string): "repo" | "none" | "unknown" {
  */
 export function meetsGitRepoRequirement(config: BankConfig, directory: string): boolean {
   if (!config.requireGitRepo) return true;
-  if (config.mapPathToBank && directory && mapLookup(config.mapPathToBank, directory)) return true;
+  if (config.mapPathToBank && directory && mapLookup(config, config.mapPathToBank, directory))
+    return true;
   return gitRepoStatus(directory) !== "none";
 }
 
@@ -367,7 +387,7 @@ export function pathSection<T>(
 ): T | undefined {
   if (!directory || !paths) return undefined;
   return lookupDirectories(config, directory)
-    .map((candidate) => mapLookup(paths, candidate))
+    .map((candidate) => mapLookup(config, paths, candidate))
     .find((section) => section !== undefined);
 }
 
@@ -381,7 +401,7 @@ function mappedBank(
   const pathMap = config.mapPathToBank;
   if (!directory || !pathMap) return undefined;
   return lookupDirectories(config, directory, sessionRoot)
-    .map((candidate) => mapLookup(pathMap, candidate))
+    .map((candidate) => mapLookup(config, pathMap, candidate))
     .find((bank) => bank !== undefined);
 }
 

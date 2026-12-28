@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { sessionLock } from "./session-lock";
 import type { PageRef } from "./page-injection";
 import type { RetainCursor, RetainCursorStore } from "./retain-cursor";
 import type { UsageCursorStore } from "./usage";
@@ -165,6 +166,34 @@ export function readSessionRoot(harness: string, sessionId: string): string | un
     return readFileSync(sessionRootFile(harness, sessionId), "utf8") || undefined;
   } catch {
     return;
+  }
+}
+
+/** The first successful producer chooses the root. Competing producers must see that
+ *  choice before resolving a bank or invoking a possibly different credential command. */
+export async function withSessionRoot<T>(
+  harness: string,
+  sessionId: string,
+  directory: string,
+  authorize: (root: string) => Promise<T | undefined>
+): Promise<T | undefined> {
+  const recorded = readSessionRoot(harness, sessionId);
+  if (recorded) return authorize(recorded);
+  const path = sessionRootFile(harness, sessionId);
+  mkdirSync(dirname(path), { recursive: true });
+  // Allow a cold producer's ten-second credential command to finish.
+  const lock = await sessionLock(path + ".lock", 12_000);
+  if (!lock) return;
+  try {
+    const winner = readSessionRoot(harness, sessionId);
+    if (winner) return authorize(winner);
+    const result = await authorize(directory);
+    if (result === undefined) return;
+    lock.check();
+    writeFileAtomic(path, directory);
+    return result;
+  } finally {
+    lock.release();
   }
 }
 

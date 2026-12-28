@@ -1,4 +1,4 @@
-// Updated 2026-12-28 01:04 UTC by Codex (LIN-905).
+// Updated 2026-12-28 01:11 UTC by Codex (LIN-905).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -12,7 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { deriveBankIdOrSkip } from "./bank";
+import { deriveBankIdOrSkip, withNativePaths } from "./bank";
 import { applyBankConfig, type Config } from "./config";
 import { log } from "./log";
 import { probeGitLayout } from "./git-layout";
@@ -25,6 +25,7 @@ import {
   readSessionRoot,
   sessionCacheFile,
   sessionRootDir,
+  withSessionRoot,
 } from "./session-cache";
 
 const TTL_MS = 5 * 60_000;
@@ -170,52 +171,69 @@ function readScope(
 
 // The checkout bounds the session but need not be the directory it started in (#3563).
 // Keep that first directory per checkout so a different workspace cannot name this bank.
-function deferredSession(source: HookSource, ev: Record<string, unknown>, location: HookLocation) {
+function deferredSession(ev: Record<string, unknown>, location: HookLocation) {
   const { sessionId } = location;
   const directory = canonicalDirectory(location.cwd);
   if (!directory || !sessionId) return;
   const checkout = checkoutScope(directory, ev.workspaceRoot);
   if (!checkout) return;
   const rootId = scopeKey([sessionId, checkout]);
-  const recorded = readSessionRoot(source.harness, rootId);
-  const sessionRoot = recorded ? canonicalDirectory(recorded) : directory;
-  if (!sessionRoot || !containsDirectory(checkout.root, sessionRoot)) return;
-  return { directory, rootId, sessionRoot, sessionId };
+  return { directory, rootId, checkoutRoot: checkout.root, sessionId };
 }
+
+type DeferredSession = NonNullable<ReturnType<typeof deferredSession>>;
 
 function deferredDestination(
   source: HookSource,
-  ev: Record<string, unknown>,
-  location: HookLocation
+  location: HookLocation,
+  session: DeferredSession,
+  root: string
 ) {
-  const session = deferredSession(source, ev, location);
-  if (!session) return;
-  const { directory, rootId, sessionRoot, sessionId } = session;
+  const { directory, checkoutRoot, sessionId } = session;
+  const sessionRoot = canonicalDirectory(root);
+  if (!sessionRoot || !containsDirectory(checkoutRoot, sessionRoot)) return;
   const logical = readScope(source, location, sessionRoot, sessionId);
   if (!logical) return;
   if (directory !== location.cwd) {
     const physical = readScope(source, { ...location, cwd: directory }, sessionRoot, sessionId);
     if (physical?.scope !== logical.scope) return;
   }
-  return { ...logical, rootId };
+  return logical;
 }
 
 // Resolve once after authorization. Even a retry must use the credentials that keyed the cache.
+async function authorizedContext(
+  source: HookSource,
+  location: HookLocation,
+  session: DeferredSession,
+  root: string
+) {
+  const resolved = deferredDestination(source, location, session, root);
+  if (!resolved) return;
+  const { destination, read, scope } = resolved;
+  const client = clientOptions(destination, read);
+  const headers = await pinHeaders(client, destination.cfg);
+  if (!headers) return;
+  const { harness } = source;
+  const key = scopeKey([harness, session.rootId, scope, headers]);
+  return { key, client, destination, path: pendingContextFile(harness, key) };
+}
+
 async function deferredContext(
   source: HookSource,
   ev: Record<string, unknown>,
-  location: HookLocation
+  location: HookLocation,
+  role: "producer" | "consumer"
 ) {
-  const { harness } = source;
   try {
-    const resolved = deferredDestination(source, ev, location);
-    if (!resolved) return;
-    const { destination, rootId, read, scope } = resolved;
-    const client = clientOptions(destination, read);
-    const headers = await pinHeaders(client, destination.cfg);
-    if (!headers) return;
-    const key = scopeKey([harness, rootId, scope, headers]);
-    return { key, client, destination, rootId, path: pendingContextFile(harness, key) };
+    const session = deferredSession(ev, location);
+    if (!session) return;
+    const { rootId, directory } = session;
+    const native = { ...location, cfg: withNativePaths(location.cfg) };
+    const authorize = (root: string) => authorizedContext(source, native, session, root);
+    if (role === "consumer")
+      return await authorize(readSessionRoot(source.harness, rootId) ?? directory);
+    return await withSessionRoot(source.harness, rootId, directory, authorize);
   } catch {
     return;
   }
@@ -317,11 +335,10 @@ export async function hookStorage(
       deliver: (text) => text,
     };
   }
-  const context = await deferredContext(source, ev, location);
+  const context = await deferredContext(source, ev, location, "producer");
   if (!context) return;
-  // Only authorized producers pin roots. Retain hooks still use the harness-wide session id.
-  const { key, client, destination, rootId } = context;
-  sessionRootDir(harness, rootId, destination.sessionRoot);
+  // Retain hooks still use the harness-wide session id.
+  const { key, client, destination } = context;
   sessionRootDir(harness, location.sessionId, location.cwd);
   return {
     destination,
@@ -339,7 +356,7 @@ export async function takeToolContext(
   ev: Record<string, unknown>,
   location: HookLocation
 ): Promise<string | undefined> {
-  const context = await deferredContext({ harness, defer: true }, ev, location);
+  const context = await deferredContext({ harness, defer: true }, ev, location, "consumer");
   if (!context) return;
   return claimBatch(context);
 }

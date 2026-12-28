@@ -366,6 +366,77 @@ describe("Grok deferred context isolation", () => {
     }
   );
 
+  const unicodeSiblings = () => {
+    const a = join(root, "café");
+    const b = a.normalize("NFD");
+    mkdirSync(a);
+    mkdirSync(b);
+    rawConfig = { ...rawConfig, bankId: "A", apiHeadersCommand: { tenant: "synthetic" } };
+    readHeaders.mockResolvedValue({ tenant: "A" });
+    return { a, b };
+  };
+
+  it.runIf(process.platform === "linux").each([true, false])(
+    "only the exact opt-in grants access inside one workspace (Git=%s)",
+    async (git) => {
+      if (!git) rmSync(join(root, ".git"), { recursive: true });
+      const { a, b } = unicodeSiblings();
+      rawConfig.optInPaths = [a];
+      await promptBank(a, "ONLY_", root);
+      expect.soft(await tool(b, root)).toBe("");
+      expect.soft(await tool(a, root)).toContain("ONLY_A");
+      expect.soft(readHeaders).toHaveBeenCalledTimes(2);
+      sessionId += "-reverse";
+      rawConfig.optInPaths = [b];
+      await promptBank(b, "OTHER_", root);
+      expect.soft(await tool(a, root)).toBe("");
+      expect(await tool(b, root)).toContain("OTHER_A");
+    }
+  );
+
+  it.runIf(process.platform === "linux")(
+    "an unlisted Unicode sibling cannot pin the root",
+    async () => {
+      const { a, b } = unicodeSiblings();
+      rawConfig.optInPaths = [a];
+      await prompt(b, false, root);
+      expect(rootFiles()).toEqual([]);
+      expect(readHeaders).not.toHaveBeenCalled();
+    }
+  );
+
+  it.runIf(process.platform === "linux").each(["optInOnly", "requireGitRepo"] as const)(
+    "a bank mapping cannot satisfy %s for a Unicode sibling",
+    async (gate) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      const { a, b } = unicodeSiblings();
+      rawConfig.optInOnly = gate === "optInOnly";
+      rawConfig.optInPaths = [];
+      rawConfig.requireGitRepo = gate === "requireGitRepo";
+      rawConfig.mapPathToBank = { [a]: "mapped" };
+      await promptBank(a, "ONLY_", root);
+      expect.soft(await tool(b, root)).toBe("");
+      expect.soft(readHeaders).toHaveBeenCalledTimes(1);
+      expect(await tool(a, root)).toContain("ONLY_mapped");
+    }
+  );
+
+  it.runIf(process.platform === "linux")(
+    "keeps each Unicode sibling's mapping and overrides",
+    async () => {
+      const { a, b } = unicodeSiblings();
+      rawConfig.mapPathToBank = { [b]: "B", [a]: "A" };
+      rawConfig.paths = { [a]: { disabled: true } };
+      await promptBank(b, "OTHER_", root);
+      expect.soft(await tool(a, root)).toBe("");
+      expect.soft(await tool(b, root)).toContain("OTHER_B");
+      rawConfig.paths = {};
+      await promptBank(a, "ONLY_", root);
+      expect.soft(await tool(b, root)).toBe("");
+      expect(await tool(a, root)).toContain("ONLY_A");
+    }
+  );
+
   it.runIf(process.platform === "linux").each([false, true])(
     "distinct NFC and NFD directories cannot consume each other's context (Git=%s)",
     async (git) => {
@@ -800,6 +871,67 @@ describe("Grok deferred context isolation", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each([
+    { childFirst: false, resolveWorktrees: false },
+    { childFirst: true, resolveWorktrees: false },
+    { childFirst: true, resolveWorktrees: true },
+  ])(
+    "elects one root before concurrent producers choose a bank %j",
+    async ({ childFirst, resolveWorktrees }) => {
+      const start = join(root, "start");
+      const child = join(start, "child");
+      mkdirSync(child, { recursive: true });
+      const [first, second] = childFirst ? [child, start] : [start, child];
+      const harness = grok.prompt.harness;
+      const cfg = resolveConfig({
+        ...rawConfig,
+        apiToken: "test-key",
+        resolveWorktrees,
+        apiHeadersCommand: { tenant: "synthetic" },
+      });
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      const produce = (cwd: string, sessionStart: boolean) =>
+        hookStorage(
+          { harness, defer: true, sessionStart },
+          { workspaceRoot: root },
+          { cfg, cwd, sessionId }
+        );
+      const stores = await Promise.all([produce(first, true), produce(second, false)]);
+      expect(readHeaders).toHaveBeenCalledTimes(2);
+      const bank = "coding-agent::" + basename(resolveWorktrees ? root : first);
+      for (const store of stores) {
+        expect.soft(store?.destination.sessionRoot).toBe(first);
+        expect.soft(store?.client.bank).toBe(bank);
+      }
+      stores[0]!.deliver("FIRST");
+      stores[1]!.deliver("SECOND");
+      const consume = () =>
+        takeToolContext(harness, { workspaceRoot: root }, { cfg, cwd: second, sessionId });
+      expect((await consume())?.split("\n\n").sort()).toEqual(["FIRST", "SECOND"]);
+      expect(await consume()).toBeFalsy();
+    }
+  );
+
+  it("leaves the first root open after a disabled bank or failed credentials", async () => {
+    const denied = join(root, "denied");
+    const approved = join(root, "approved");
+    mkdirSync(denied);
+    mkdirSync(approved);
+    rawConfig.resolveWorktrees = false;
+    rawConfig.banks = { "coding-agent::denied": { disabled: true } };
+    rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+    await prompt(denied, false, root);
+    expect(readHeaders).not.toHaveBeenCalled();
+    expect(rootFiles()).toEqual([]);
+    rawConfig.banks = {};
+    readHeaders.mockRejectedValueOnce(new Error("timeout")).mockResolvedValue({ tenant: "A" });
+    await prompt(denied, false, root);
+    expect(rootFiles()).toEqual([]);
+    await promptBank(approved, "OK_", root);
+    expect(await tool(approved, root)).toContain("OK_coding-agent::approved");
+    expect(readHeaders).toHaveBeenCalledTimes(3);
   });
 
   it("keeps both writers when a second prompt publishes during the first write", async () => {
