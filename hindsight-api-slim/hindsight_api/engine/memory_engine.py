@@ -675,11 +675,13 @@ class MentalModelRefreshError(Exception):
         outcome: "RefreshOperationOutcome",
         reason: "RefreshFailureReason",
         retryable: bool = True,
+        refused_version: bytes | None = None,
     ) -> None:
         super().__init__(message)
         self.outcome: RefreshOperationOutcome = outcome
         self.reason: RefreshFailureReason = reason
         self.retryable = retryable
+        self.refused_version = refused_version
 
 
 def validate_sql_schema(sql: str) -> None:
@@ -2777,33 +2779,48 @@ def _operation_details(operation_type: str, result_metadata: dict[str, Any]) -> 
 _CURATED_PREFERENCES = ("ai-hub", "user-preferences")
 
 
-def _preference_units(markdown: str) -> list[tuple[int, str]]:
-    """Ordered headings and whole blocks. Level zero distinguishes prose from headings."""
-    from .reflect.structured_doc import split_markdown
-
-    units: list[tuple[int, str]] = []
-    for section in split_markdown(markdown).sections:
-        if section.heading:
-            units.append((section.level, section.heading))
-        units.extend((0, block.text) for block in section.blocks)
+def _preference_units(document: StructuredDocument) -> list[tuple[int, str, str]]:
+    """Keep stored section and block boundaries, even when different structures render identically."""
+    units: list[tuple[int, str, str]] = []
+    for section in document.sections:
+        units.append((section.level, section.id, section.heading))
+        units.extend((0, block.id, block.text) for block in section.blocks)
     return units
 
 
 def _compatible_preferences(
-    current: str, query: str, candidate: str, approval: MentalModelAppendApproval | None
+    current: str,
+    query: str,
+    candidate: str,
+    approval: MentalModelAppendApproval | None,
+    *,
+    stored: dict | None,
+    proposed: StructuredDocument | None,
 ) -> bool:
-    """Keep the entire ordered prefix, including repeated headings and their scopes.
+    """Require both the literal Markdown prefix and its original structure."""
+    from .reflect.structured_doc import structured_document_from_stored
 
-    Even a pure append can revoke a rule. Only an independently reviewed transition
-    can establish compatibility. An ordinary validator's accept() cannot.
-    """
-    if _is_unwritten_body(current) or current == candidate:
+    if _is_unwritten_body(current):
         return True
-    before = _preference_units(current)
-    after = _preference_units(candidate)
-    if after == before:
-        return True
-    return after[: len(before)] == before and approval == MentalModelAppendApproval(query, current, candidate)
+    if proposed is None:
+        return False
+    original = structured_document_from_stored(stored, current)
+    if current == candidate:
+        return proposed == original
+
+    # Re-parsing the render would treat Unicode separators inside a heading as new sections.
+    boundary = "\n" if current.endswith("\n") else "\n\n"
+    if not candidate.startswith(current + boundary) or approval != MentalModelAppendApproval(query, current, candidate):
+        return False
+    before = _preference_units(original)
+    after = _preference_units(proposed)
+    return proposed.version == original.version and len(after) > len(before) and after[: len(before)] == before
+
+
+def _refresh_version(model: Mapping[str, Any] | ResultRow) -> bytes:
+    """Bind later failure writes to this edit without carrying private text in the exception."""
+    version = [_stored_text(model["content"]), model["source_query"], model["created_at"], model["last_refreshed_at"]]
+    return hashlib.sha256(json.dumps(version, default=datetime.isoformat).encode()).digest()
 
 
 def _delta_failure_reason(fallback: ModeFallbackReason | None) -> RefreshFailureReason:
@@ -21209,12 +21226,14 @@ class MemoryEngine(MemoryEngineInterface):
                 # ``refresh_skipped`` above is only readable until the next refresh
                 # overwrites the reflect_response. The history row is the durable
                 # copy, and the one a reader of the model's own timeline sees.
+                refused_version = _refresh_version(mental_model) if curated else None
                 await self._record_mental_model_refresh_failure(
                     bank_id,
                     mental_model_id,
                     outcome=outcome,
                     failure_reason=reason,
                     error_message=detail,
+                    refused_version=refused_version,
                 )
                 raise MentalModelRefreshError(
                     f"Refresh failed for mental_model_id={mental_model_id}: {detail} "
@@ -21222,6 +21241,7 @@ class MemoryEngine(MemoryEngineInterface):
                     outcome=outcome,
                     reason=reason,
                     retryable=retryable,
+                    refused_version=refused_version,
                 )
 
             if run.outcome == "refresh_failed_empty_candidate":
@@ -21244,7 +21264,13 @@ class MemoryEngine(MemoryEngineInterface):
                     ),
                 )
 
-            if curated and not _compatible_preferences(*baseline, run.final_content, approval):
+            if curated and not _compatible_preferences(
+                *baseline,
+                run.final_content,
+                approval,
+                stored=mental_model.get("structured_content"),
+                proposed=run.final_structured,
+            ):
                 rejected = ValidationResult.reject("unverified change to curated preferences")
 
             # Last check before readers get the document: the validator's verdict from
@@ -21875,6 +21901,25 @@ class MemoryEngine(MemoryEngineInterface):
                     max_entries,
                 )
 
+    @asynccontextmanager
+    async def _refresh_failure_connection(
+        self, bank_id: str, mental_model_id: str, refused_version: bytes | None
+    ) -> AsyncIterator[DatabaseConnection | None]:
+        """Hold the version check through the history insert or the worker's final pause."""
+        backend = await self._get_backend()
+        async with acquire_with_retry(backend) as conn:
+            if refused_version is None:
+                yield conn
+                return
+            async with conn.transaction():
+                row = await conn.fetchrow(
+                    f"SELECT content, source_query, created_at, last_refreshed_at FROM {fq_table('mental_models')} "
+                    "WHERE bank_id = $1 AND id = $2 FOR UPDATE",
+                    bank_id,
+                    mental_model_id,
+                )
+                yield conn if row is not None and _refresh_version(row) == refused_version else None
+
     async def _pause_automatic_refresh_after_final_failure(self, task_dict: dict[str, Any], e: Exception) -> None:
         """Pause a model's automatic refresh once its operation has failed for good.
 
@@ -21887,9 +21932,15 @@ class MemoryEngine(MemoryEngineInterface):
         """
         if is_transient_remote_error(e):
             return
-        await self._pause_automatic_refresh(task_dict.get("bank_id", ""), task_dict.get("mental_model_id", ""))
+        await self._pause_automatic_refresh(
+            task_dict.get("bank_id", ""),
+            task_dict.get("mental_model_id", ""),
+            refused_version=e.refused_version if isinstance(e, MentalModelRefreshError) else None,
+        )
 
-    async def _pause_automatic_refresh(self, bank_id: str, mental_model_id: str) -> None:
+    async def _pause_automatic_refresh(
+        self, bank_id: str, mental_model_id: str, *, refused_version: bytes | None = None
+    ) -> None:
         """Stamp ``last_refresh_failed_at``, which stops the automatic triggers.
 
         A failed refresh leaves ``last_refreshed_at`` behind, so the model still looks
@@ -21900,8 +21951,9 @@ class MemoryEngine(MemoryEngineInterface):
         to raise; losing this write must not also swallow that exception.
         """
         try:
-            backend = await self._get_backend()
-            async with acquire_with_retry(backend) as conn:
+            async with self._refresh_failure_connection(bank_id, mental_model_id, refused_version) as conn:
+                if conn is None:
+                    return
                 await conn.execute(
                     f"UPDATE {fq_table('mental_models')} SET last_refresh_failed_at = now() "
                     "WHERE bank_id = $1 AND id = $2",
@@ -21919,6 +21971,7 @@ class MemoryEngine(MemoryEngineInterface):
         outcome: "RefreshOperationOutcome",
         failure_reason: "RefreshFailureReason",
         error_message: str,
+        refused_version: bytes | None = None,
     ) -> None:
         """Record a refusal to write as a row in the model's history.
 
@@ -21947,8 +22000,9 @@ class MemoryEngine(MemoryEngineInterface):
             }
         )
         try:
-            backend = await self._get_backend()
-            async with acquire_with_retry(backend) as conn:
+            async with self._refresh_failure_connection(bank_id, mental_model_id, refused_version) as conn:
+                if conn is None:
+                    return
                 await self._insert_mental_model_history_row(
                     conn,
                     bank_id,
