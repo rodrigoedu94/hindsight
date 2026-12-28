@@ -2814,7 +2814,9 @@ def _preference_change(
     from .reflect.structured_doc import render_document
 
     original = _preference_baseline(stored, current)
-    if original is None or proposed is None or render_document(proposed) != candidate:
+    if original is None or proposed is None:
+        return "reject"
+    if render_document(proposed) != candidate:
         return "reject"
     if _is_unwritten_body(current):
         return "allow"
