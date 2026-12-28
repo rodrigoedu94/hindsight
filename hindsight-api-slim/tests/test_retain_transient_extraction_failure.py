@@ -20,7 +20,6 @@ only on the ``retain_extract_facts`` scope, and assert the operation is retried
 (reset to ``pending`` with ``retry_count`` bumped) rather than silently completed.
 """
 
-from hindsight_api.engine.response_models import TokenUsage
 import json
 import uuid
 
@@ -90,11 +89,11 @@ async def _run_retain_through_worker(memory, extraction_error: Exception, *, ret
         "contents": [{"content": "Alice moved to Berlin in March 2024 and joined Acme as a staff engineer."}],
         "_retry_count": retry_count,
     }
-    await pool.execute(
+    claim = await pool.fetchval(
         """
         INSERT INTO async_operations
             (operation_id, bank_id, operation_type, status, task_payload, retry_count, worker_id, claimed_at)
-        VALUES ($1, $2, 'retain', 'processing', $3::jsonb, $4, 'test-worker-1', now())
+        VALUES ($1, $2, 'retain', 'processing', $3::jsonb, $4, 'test-worker-1', now()) RETURNING claimed_at
         """,
         operation_id,
         bank_id,
@@ -107,7 +106,7 @@ async def _run_retain_through_worker(memory, extraction_error: Exception, *, ret
         worker_id="test-worker-1",
         executor=memory.execute_task,
     )
-    claimed = ClaimedTask(operation_id=str(operation_id), task_dict=task_payload, schema=None)
+    claimed = ClaimedTask(operation_id=str(operation_id), task_dict=task_payload, schema=None, claimed_at=claim)
     try:
         await poller.execute_task(claimed)
         completed = await poller.wait_for_active_tasks(timeout=30.0)

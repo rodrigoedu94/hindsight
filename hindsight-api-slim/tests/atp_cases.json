@@ -49,6 +49,8 @@
     "tests/test_oracle_session_replay.py::test_submission_keeps_persisted_and_dispatched_identity_in_sync[sync]",
     "tests/test_oracle_session_replay.py::test_submission_keeps_persisted_and_dispatched_identity_in_sync[broker]",
     "tests/test_oracle_session_replay.py::test_parent_retry_rejects_a_still_active_cancelled_child",
+    "tests/test_oracle_session_replay.py::test_defer_matches_each_processing_claim",
+    "tests/test_oracle_session_replay.py::test_partial_defer_replay_preserves_reclaimed_primary",
     "tests/test_oracle_session_replay.py::test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work",
     "tests/test_oracle_session_replay.py::test_concurrent_retries_and_worker_completion_only_requeue_missing_work",
     "tests/test_oracle_session_replay.py::test_interrupted_parent_retry_never_exposes_or_keeps_a_partial_requeue",

@@ -15,6 +15,7 @@ import json
 import os
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -31,6 +32,25 @@ async def _ensure_bank(pool, bank_id: str) -> None:
         bank_id,
         bank_id,
     )
+
+
+async def _claim_retain(pool, op_id: uuid.UUID, bank_id: str, payload: str):
+    from hindsight_api.worker.poller import ClaimedTask
+
+    claimed_at = await pool.fetchval(
+        """
+        INSERT INTO async_operations
+            (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
+        VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
+        ON CONFLICT (operation_id) DO UPDATE
+            SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
+        RETURNING claimed_at
+        """,
+        op_id,
+        bank_id,
+        payload,
+    )
+    return ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None, claimed_at=claimed_at)
 
 
 # Use loadgroup to ensure these tests run in the same worker
@@ -789,10 +809,10 @@ class TestWorkerPoller:
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "consolidation", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
             INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
-            VALUES ($1, $2, 'consolidation', 'processing', $3::jsonb, 'test-worker-1', now())
+            VALUES ($1, $2, 'consolidation', 'processing', $3::jsonb, 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
@@ -813,7 +833,7 @@ class TestWorkerPoller:
         )
 
         task_dict = json.loads(payload)
-        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None)
+        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None, claimed_at=claim)
         await poller.execute_task(claimed_task)
 
         completed = await poller.wait_for_active_tasks(timeout=5.0)
@@ -963,21 +983,12 @@ class TestWorkerPoller:
 
         from hindsight_api.worker import WorkerPoller
         from hindsight_api.worker.exceptions import DeferOperation
-        from hindsight_api.worker.poller import ClaimedTask
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "retain", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
-            """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
-            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
-            """,
-            op_id,
-            bank_id,
-            payload,
-        )
+        claimed_task = await _claim_retain(pool, op_id, bank_id, payload)
 
         defer_until = datetime.now(timezone.utc) + timedelta(minutes=5)
 
@@ -990,8 +1001,6 @@ class TestWorkerPoller:
             executor=deferring_executor,
         )
 
-        task_dict = json.loads(payload)
-        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None)
         await poller.execute_task(claimed_task)
 
         completed = await poller.wait_for_active_tasks(timeout=5.0)
@@ -1022,7 +1031,6 @@ class TestWorkerPoller:
         """
         from hindsight_api.engine.retain.types import ConcurrentAppendConflict
         from hindsight_api.worker import WorkerPoller
-        from hindsight_api.worker.poller import ClaimedTask
 
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         op_id = uuid.uuid4()
@@ -1042,19 +1050,7 @@ class TestWorkerPoller:
         poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=losing_executor)
 
         for expected_count in (1, 2):
-            await pool.execute(
-                """
-                INSERT INTO async_operations
-                    (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
-                VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
-                ON CONFLICT (operation_id) DO UPDATE
-                    SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
-                """,
-                op_id,
-                bank_id,
-                payload,
-            )
-            claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None)
+            claimed_task = await _claim_retain(pool, op_id, bank_id, payload)
             await poller.execute_task(claimed_task)
             assert await poller.wait_for_active_tasks(timeout=5.0), "Task did not complete within timeout"
 
@@ -1081,7 +1077,6 @@ class TestWorkerPoller:
         """
         from hindsight_api.worker import WorkerPoller
         from hindsight_api.worker import poller as poller_module
-        from hindsight_api.worker.poller import ClaimedTask
 
         monkeypatch.setattr(poller_module, "_STORE_BACKPRESSURE_MAX_DEFERS", 2)
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
@@ -1105,19 +1100,8 @@ class TestWorkerPoller:
         )
 
         async def run_once():
-            await pool.execute(
-                """
-                INSERT INTO async_operations
-                    (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
-                VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
-                ON CONFLICT (operation_id) DO UPDATE
-                    SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now()
-                """,
-                op_id,
-                bank_id,
-                payload,
-            )
-            await poller.execute_task(ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None))
+            claimed_task = await _claim_retain(pool, op_id, bank_id, payload)
+            await poller.execute_task(claimed_task)
             assert await poller.wait_for_active_tasks(timeout=5.0), "Task did not complete within timeout"
             return await pool.fetchrow(
                 "SELECT status, retry_count, error_message, result_metadata FROM async_operations "
@@ -1208,7 +1192,6 @@ class TestWorkerPoller:
             ValidationResult,
         )
         from hindsight_api.worker import WorkerPoller
-        from hindsight_api.worker.poller import ClaimedTask
 
         defer_until = datetime.now(timezone.utc) + timedelta(minutes=10)
 
@@ -1231,15 +1214,7 @@ class TestWorkerPoller:
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "retain", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
-            """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at, retry_count)
-            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now(), 0)
-            """,
-            op_id,
-            bank_id,
-            payload,
-        )
+        claimed_task = await _claim_retain(pool, op_id, bank_id, payload)
 
         async def executor_calling_validator(task_dict):
             ctx = RetainContext(
@@ -1255,8 +1230,6 @@ class TestWorkerPoller:
             executor=executor_calling_validator,
         )
 
-        task_dict = json.loads(payload)
-        claimed_task = ClaimedTask(operation_id=str(op_id), task_dict=task_dict, schema=None)
         await poller.execute_task(claimed_task)
 
         completed = await poller.wait_for_active_tasks(timeout=5.0)
@@ -6029,6 +6002,12 @@ class TestTerminalOperationRetention:
         assert backend._default_schema == "APP_USER"
 
 
+@dataclass(frozen=True)
+class CancelledOperation:
+    operation_id: uuid.UUID
+    claimed_at: datetime
+
+
 class TestCancelledStatusIsFinal:
     """`DELETE /operations/{id}` may now cancel a 'processing' row (issue #4131).
 
@@ -6039,20 +6018,20 @@ class TestCancelledStatusIsFinal:
     would put the cancelled work back on the queue to be re-claimed.
     """
 
-    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> uuid.UUID:
+    async def _cancelled_op(self, pool, op_type: str = "consolidation") -> CancelledOperation:
         bank_id = f"test-worker-{uuid.uuid4().hex[:8]}"
         op_id = uuid.uuid4()
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, worker_id)
-            VALUES ($1, $2, $3, 'cancelled', 'test-worker-1')
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, worker_id, claimed_at)
+            VALUES ($1, $2, $3, 'cancelled', 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
             op_type,
         )
-        return op_id
+        return CancelledOperation(operation_id=op_id, claimed_at=claim)
 
     def _poller(self, backend):
         from hindsight_api.worker import WorkerPoller
@@ -6061,24 +6040,29 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_mark_failed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
-        op_id = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
-        await self._poller(backend)._mark_failed(str(op_id), "boom", None)
+        await self._poller(backend)._mark_failed(str(operation.operation_id), "boom", None)
 
-        row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow(
+            "SELECT status, error_message FROM async_operations WHERE operation_id = $1", operation.operation_id
+        )
         assert row["status"] == "cancelled"
         assert row["error_message"] is None
 
     @pytest.mark.asyncio
     async def test_schedule_retry_does_not_requeue_cancelled(self, pool, backend, clean_operations):
         """The important one: without the guard the row goes back to 'pending' and is re-claimed."""
-        op_id = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
         retry_at = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._schedule_retry(str(op_id), retry_at, "transient", None)
+        await self._poller(backend)._schedule_retry(
+            str(operation.operation_id), retry_at, "transient", None, expected_claimed_at=operation.claimed_at
+        )
 
         row = await pool.fetchrow(
-            "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1", op_id
+            "SELECT status, retry_count, next_retry_at FROM async_operations WHERE operation_id = $1",
+            operation.operation_id,
         )
         assert row["status"] == "cancelled"
         assert (row["retry_count"] or 0) == 0
@@ -6086,22 +6070,24 @@ class TestCancelledStatusIsFinal:
 
     @pytest.mark.asyncio
     async def test_defer_does_not_requeue_cancelled(self, pool, backend, clean_operations):
-        op_id = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
         exec_date = datetime.now(UTC) + timedelta(seconds=60)
-        await self._poller(backend)._defer_operation(str(op_id), exec_date, "quota", None)
+        await self._poller(backend)._defer_operation(
+            str(operation.operation_id), exec_date, "quota", None, expected_claimed_at=operation.claimed_at
+        )
 
-        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", operation.operation_id)
         assert row["status"] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_mark_completed_does_not_overwrite_cancelled(self, pool, backend, clean_operations):
         """Already guarded on status='processing' — asserted here so it stays that way."""
-        op_id = await self._cancelled_op(pool)
+        operation = await self._cancelled_op(pool)
 
-        await self._poller(backend)._mark_completed(str(op_id), None)
+        await self._poller(backend)._mark_completed(str(operation.operation_id), None)
 
-        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", op_id)
+        row = await pool.fetchrow("SELECT status FROM async_operations WHERE operation_id = $1", operation.operation_id)
         assert row["status"] == "cancelled"
 
     @pytest.mark.asyncio
@@ -6156,10 +6142,10 @@ class TestCancelledStatusIsFinal:
         op_id = uuid.uuid4()
         payload = json.dumps({"type": "batch_retain", "operation_id": str(op_id), "bank_id": bank_id})
         await _ensure_bank(pool, bank_id)
-        await pool.execute(
+        claim = await pool.fetchval(
             """
-            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id)
-            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1')
+            INSERT INTO async_operations (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
+            VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now()) RETURNING claimed_at
             """,
             op_id,
             bank_id,
@@ -6178,7 +6164,7 @@ class TestCancelledStatusIsFinal:
         collector = MagicMock()
         with patch("hindsight_api.worker.poller.get_metrics_collector", return_value=collector):
             await poller._execute_task_inner(
-                ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None)
+                ClaimedTask(operation_id=str(op_id), task_dict=json.loads(payload), schema=None, claimed_at=claim)
             )
 
         row = await pool.fetchrow("SELECT status, error_message FROM async_operations WHERE operation_id = $1", op_id)

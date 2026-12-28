@@ -2632,13 +2632,18 @@ async def _run_as_worker(memory, poller, child: dict, retry_count: int) -> dict:
     from hindsight_api.worker.poller import ClaimedTask
 
     pool = await memory._get_pool()
-    await pool.execute(
+    claim = await pool.fetchval(
         "UPDATE async_operations SET status = 'processing', worker_id = 'kb-worker', claimed_at = now() "
-        "WHERE operation_id = $1",
+        "WHERE operation_id = $1 RETURNING claimed_at",
         uuid.UUID(child["operation_id"]),
     )
     await poller.execute_task(
-        ClaimedTask(operation_id=child["operation_id"], task_dict={**child, "_retry_count": retry_count}, schema=None)
+        ClaimedTask(
+            operation_id=child["operation_id"],
+            task_dict={**child, "_retry_count": retry_count},
+            schema=None,
+            claimed_at=claim,
+        )
     )
     assert await poller.wait_for_active_tasks(timeout=30.0)
     row = await pool.fetchrow(
