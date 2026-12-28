@@ -27,10 +27,10 @@ import { startBackgroundSeed } from "./seed";
 import { maybeAutoUpdate } from "./auto-update";
 import { syncCompanionSkill } from "./skill-sync";
 import { SURVEY_DOC_IDS, startCodebaseSurvey, type SurveyHarness } from "./survey";
-import { applyBankConfig, loadConfig, isLive } from "./config";
+import { loadConfig, isLive } from "./config";
 import { DAEMON_WAIT_SESSION_START_MS, ensureDaemon } from "./daemon";
 import type { Config } from "./config";
-import { bankProjectName, deriveBankIdOrSkip } from "./bank";
+import { bankProjectName } from "./bank";
 import { brandWord } from "./brand";
 import { diag, readHookEvent } from "./diag";
 import { setLogLevel } from "./log";
@@ -45,11 +45,9 @@ import {
   readSessionCache,
   resetSessionCache,
   sessionCacheFile,
-  sessionRootDir,
-  stashPendingContext,
   writeSessionCache,
 } from "./session-cache";
-import { commandHeaders } from "./header-command";
+import { hookStorage } from "./tool-context";
 
 /** Minimal client shape `buildSessionStartContext` needs. */
 interface SeedContextClient {
@@ -526,6 +524,7 @@ export async function runSessionStartHook(
     if (spec.accept && !spec.accept(ev)) return;
     const { harness } = spec;
     const { cwd: rawCwd, sessionId } = spec.parse(ev);
+    if (spec.deferContextToToolHook && !rawCwd) return;
     const cwd = rawCwd || process.cwd();
 
     // A compaction is a new session start (#6527): the model kept a summary and lost the memory
@@ -550,15 +549,16 @@ export async function runSessionStartHook(
     // Detached and rate-limited to once a day; the update lands for the NEXT session.
     void maybeAutoUpdate(cfg);
 
-    // Recorded HERE, on the session's first hook, so every later hook of this session resolves the
-    // same bank however far the agent navigates (#3563).
-    const sessionRoot = sessionRootDir(harness, sessionId, cwd);
-    const derived = deriveBankIdOrSkip(cfg, cwd, harness, sessionRoot);
-    if (derived === null) return; // repository unidentifiable: no bank, no seed, no injection
-    const resolved = applyBankConfig(cfg, derived, cwd);
-    cfg = resolved.cfg;
-    const bankId = resolved.bankId;
-    if (cfg.disabled) return; // per-bank opt-out (banks.<id> override)
+    const storage = await hookStorage(
+      { harness, defer: spec.deferContextToToolHook, sessionStart: true },
+      ev,
+      { cfg, cwd, sessionId }
+    );
+    if (!storage) return;
+    const { sessionRoot, bankId, derived } = storage.destination;
+    cfg = storage.destination.cfg;
+    if (spec.deferContextToToolHook && ev.source === "compact")
+      resetSessionCache(storage.cacheFile);
     // Memory is live HERE — the one point where registering the host's per-repo MCP access is
     // correct: the caller of an opt-out repo must not gain a config file it never asked for.
     const mcpHint = spec.ensureMcpRegistration?.(cwd);
@@ -566,26 +566,20 @@ export async function runSessionStartHook(
     // detached; we wait only briefly, so an already-running daemon is adopted immediately while a
     // cold one keeps coming up in the background and is picked up by a later turn.
     await ensureDaemon(cfg, harness, { waitMs: DAEMON_WAIT_SESSION_START_MS });
-    const client = makeClient({
-      apiUrl: cfg.apiUrl,
-      apiToken: cfg.apiToken,
-      headers: cfg.apiHeaders,
-      headersProvider: commandHeaders(cfg.apiHeadersCommand),
-      bank: bankId,
+    const options: ClientOpts = {
+      ...storage.client,
       // The repository the pages are scoped to, by the rule deepen.ts and the long-lived hosts use:
       // only a bank that is this repo's own, not one mapPathToBank or a `banks.<id>.bank` rename
       // points at (#4490). Named from the session root, as the bank id is. This client seeds the
       // pages whenever deepen does not run (#6932); without a project it wrote the shared-bank
       // scope sentence, deepen wrote this repo's back, and every flip re-queued a refresh of every
       // page (#7051).
-      project:
-        resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
-      maxParallelRetains: cfg.maxParallelRetains,
-      observationScopes: cfg.observationScopes,
+      project: bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
       // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so
       // without it a bank's own `pageScope` never reached those pages (#6526).
       pageScope: cfg.pageScope,
-    });
+    };
+    const client = makeClient(options);
 
     const out = await buildSessionStartContext({
       cwd,
@@ -600,16 +594,13 @@ export async function runSessionStartHook(
     // user-facing message as the legacy-plugin warning — the banner is the only visible channel.
     if (mcpHint)
       out.systemMessage = out.systemMessage ? `${out.systemMessage}\n${mcpHint}` : mcpHint;
-    if (spec.deferContextToToolHook && out.additionalContext && sessionId) {
-      stashPendingContext(harness, sessionId, out.additionalContext);
-      out.additionalContext = undefined;
-    }
+    out.additionalContext = storage.deliver(out.additionalContext);
     // What the prompt hook reads from this start: a new bank (defer one reflect), and whether the
     // preamble went out from here, so turn 1 need not send its tool guide again (#7222). Merged into
     // what is there: a resumed session keeps its turn count.
     const preambleDelivered = out.additionalContext ? true : undefined;
     if ((out.deferInitialReflect || preambleDelivered) && sessionId) {
-      const cacheFile = sessionCacheFile(harness, sessionId);
+      const { cacheFile } = storage;
       writeSessionCache(cacheFile, {
         ...readSessionCache(cacheFile),
         ...(out.deferInitialReflect ? { deferInitialReflect: true } : {}),

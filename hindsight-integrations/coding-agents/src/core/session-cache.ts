@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { sessionLock } from "./session-lock";
 import type { PageRef } from "./page-injection";
 import type { RetainCursor, RetainCursorStore } from "./retain-cursor";
 import type { UsageCursorStore } from "./usage";
@@ -92,9 +93,8 @@ export function resetSessionCache(cacheFile: string): void {
   }
 }
 
-/** Context a prompt hook could not deliver itself, waiting for the session's next tool hook (see
- *  HookSpec.toolHook). Its own file: `buildHookOutput` rewrites the session cache every turn. */
-function pendingContextFile(harness: string, sessionId: string): string {
+/** A separate file because the prompt hook rewrites the session cache every turn. */
+export function pendingContextFile(harness: string, sessionId: string): string {
   return join(tmpdir(), `hindsight-${harness}`, `${sessionId}.pending`);
 }
 
@@ -159,6 +159,44 @@ function sessionRootFile(harness: string, sessionId: string): string {
   return join(tmpdir(), `hindsight-${harness}`, `${sessionId}.root`);
 }
 
+/** Consumers may look up a producer's root, but must never establish one. */
+export function readSessionRoot(harness: string, sessionId: string): string | undefined {
+  try {
+    // The file holds a path verbatim. A trailing space can name a different directory.
+    return readFileSync(sessionRootFile(harness, sessionId), "utf8") || undefined;
+  } catch {
+    return;
+  }
+}
+
+/** The first successful producer chooses the root. Competing producers must see that
+ *  choice before resolving a bank or invoking a possibly different credential command. */
+export async function withSessionRoot<T>(
+  harness: string,
+  sessionId: string,
+  directory: string,
+  authorize: (root: string) => Promise<T | undefined>
+): Promise<T | undefined> {
+  const recorded = readSessionRoot(harness, sessionId);
+  if (recorded) return authorize(recorded);
+  const path = sessionRootFile(harness, sessionId);
+  mkdirSync(dirname(path), { recursive: true });
+  // Allow a cold producer's ten-second credential command to finish.
+  const lock = await sessionLock(path + ".lock", 12_000);
+  if (!lock) return;
+  try {
+    const winner = readSessionRoot(harness, sessionId);
+    if (winner) return authorize(winner);
+    const result = await authorize(directory);
+    if (result === undefined) return;
+    lock.check();
+    writeFileAtomic(path, directory);
+    return result;
+  } finally {
+    lock.release();
+  }
+}
+
 /**
  * The directory this session STARTED in: recorded the first time any of its hooks runs — normally
  * SessionStart — and returned unchanged for the rest of the session.
@@ -186,15 +224,10 @@ export function sessionRootDir(
   cwd: string
 ): string {
   if (!sessionId || !cwd) return cwd;
-  const file = sessionRootFile(harness, sessionId);
+  const recorded = readSessionRoot(harness, sessionId);
+  if (recorded) return recorded;
   try {
-    const recorded = readFileSync(file, "utf8").trim();
-    if (recorded) return recorded;
-  } catch {
-    /* not recorded yet — this hook is the session's first */
-  }
-  try {
-    writeFileAtomic(file, cwd);
+    writeFileAtomic(sessionRootFile(harness, sessionId), cwd);
   } catch {
     /* best-effort: an unrecorded root costs stability, never data */
   }

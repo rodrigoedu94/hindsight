@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The git LAYOUT probe is the seam, not `child_process`: resolution reads the repository layout
@@ -10,7 +11,12 @@ import { probeGitLayout } from "./git-layout";
 
 const mockProbe = vi.mocked(probeGitLayout);
 const inRepo = (commonDir: string, bare = false) =>
-  ({ status: "resolved", commonDir, bare }) as const;
+  ({
+    status: "resolved",
+    commonDir,
+    worktreeRoot: bare ? commonDir : dirname(commonDir),
+    bare,
+  }) as const;
 
 describe("deriveBankId", () => {
   beforeEach(() => {

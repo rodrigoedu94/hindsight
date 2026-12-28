@@ -1,3 +1,4 @@
+import { dirname } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Same seam as bank.test.ts: state what the repository layout probe says, assert what is derived.
@@ -9,7 +10,12 @@ import { pagesFor } from "./missions";
 
 const mockProbe = vi.mocked(probeGitLayout);
 const inRepo = (commonDir: string, bare = false) =>
-  ({ status: "resolved", commonDir, bare }) as const;
+  ({
+    status: "resolved",
+    commonDir,
+    worktreeRoot: bare ? commonDir : dirname(commonDir),
+    bare,
+  }) as const;
 
 /**
  * #4146: the seeded pages carry a scope sentence naming the repository they are about,
