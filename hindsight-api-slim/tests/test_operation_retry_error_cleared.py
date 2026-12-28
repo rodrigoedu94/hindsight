@@ -44,11 +44,11 @@ async def test_completed_after_retry_clears_error_message(memory, request_contex
         "bank_id": bank_id,
         "contents": [{"content": "Alice moved to Berlin in March 2024."}],
     }
-    await pool.execute(
+    initial_claim = await pool.fetchval(
         """
         INSERT INTO async_operations
             (operation_id, bank_id, operation_type, status, task_payload, worker_id, claimed_at)
-        VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now())
+        VALUES ($1, $2, 'retain', 'processing', $3::jsonb, 'test-worker-1', now()) RETURNING claimed_at
         """,
         operation_id,
         bank_id,
@@ -56,11 +56,12 @@ async def test_completed_after_retry_clears_error_message(memory, request_contex
     )
     poller = WorkerPoller(backend=backend, worker_id="test-worker-1", executor=memory.execute_task)
 
-    async def run_attempt(retry_count: int) -> None:
+    async def run_attempt(retry_count: int, claim) -> None:
         claimed = ClaimedTask(
             operation_id=str(operation_id),
             task_dict={**task_payload, "_retry_count": retry_count},
             schema=None,
+            claimed_at=claim,
         )
         await poller.execute_task(claimed)
         assert await poller.wait_for_active_tasks(timeout=30.0)
@@ -75,7 +76,7 @@ async def test_completed_after_retry_clears_error_message(memory, request_contex
 
     MockLLM.call = failing_call
     try:
-        await run_attempt(0)
+        await run_attempt(0, initial_claim)
     finally:
         MockLLM.call = original_call
 
@@ -84,12 +85,12 @@ async def test_completed_after_retry_clears_error_message(memory, request_contex
     assert "503" in pending["error_message"]
 
     # Attempt 2: the worker re-claims it and it succeeds.
-    await pool.execute(
+    next_claim = await pool.fetchval(
         "UPDATE async_operations SET status = 'processing', worker_id = 'test-worker-1', claimed_at = now() "
-        "WHERE operation_id = $1",
+        "WHERE operation_id = $1 RETURNING claimed_at",
         operation_id,
     )
-    await run_attempt(1)
+    await run_attempt(1, next_claim)
 
     status = await memory.get_operation_status(bank_id, str(operation_id), request_context=request_context)
     assert status["status"] == "completed"
