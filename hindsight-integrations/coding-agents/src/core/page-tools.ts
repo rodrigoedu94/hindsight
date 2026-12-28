@@ -1,3 +1,4 @@
+// Updated 2026-12-28 15:56 UTC by Codex Astra (LIN-656).
 /**
  * Page MCP tool specs — runtime SDK-free so this stays unit-testable without a real MCP
  * host.
@@ -23,6 +24,7 @@ import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
 import type { ZodRawShape } from "zod";
 import { REFLECT_SOURCE_MAX_CHARS, type HindsightClient } from "./hindsight";
 import { syncStatus } from "./status";
+import { resolveHostConfig } from "./host-client";
 import { applyBankConfig, DEFAULT_REFLECT_TOOL_TIMEOUT_MS, loadConfig } from "./config";
 import { diagFilePath } from "./diag";
 import { describeError } from "./log";
@@ -192,6 +194,11 @@ export function buildLiveTools(
   ];
 }
 
+function diagnosticConfig(bankId: string, harness?: string, repoDir?: string) {
+  if (repoDir) return resolveHostConfig(harness ?? "unknown", repoDir).cfg;
+  return applyBankConfig(loadConfig({ harness }), bankId).cfg;
+}
+
 /** Build the page + recall MCP tool specs, bound to one client/bank. */
 export function buildPageTools(
   client: HindsightClient,
@@ -254,11 +261,7 @@ export function buildPageTools(
         // Resolve through the SAME pipeline the host used — including the `banks.<id>` section for
         // the bank this client is bound to, which may carry its own apiToken/apiUrl. A bare
         // loadConfig() would report a mismatch for every per-bank credential.
-        const cfg = applyBankConfig(
-          loadConfig({ harness: opts.harness }),
-          bankId,
-          opts.repoDir
-        ).cfg;
+        const cfg = diagnosticConfig(bankId, opts.harness, opts.repoDir);
         return ok({
           bank_id: bankId,
           harness,

@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 import { z } from "zod";
 import { describe, expect, it, vi } from "vitest";
 import type { ToolSpec } from "../core/page-tools";
@@ -7,10 +8,9 @@ describe("pi extension adapter", () => {
   it("recalls on each prompt and adds the injection as a hidden message, not to the system prompt", async () => {
     // The block changes between turns, so a system prompt carrying it broke the provider's prefix
     // cache (#5914); returning a systemPrompt also dropped later extensions' sections (#4841).
-    const onPrompt = vi.fn(async () => {});
+    const onPrompt = vi.fn(async () => "<hindsight_memories>remember this</hindsight_memories>");
     const core = {
       onPrompt,
-      getInjection: vi.fn(() => "<hindsight_memories>remember this</hindsight_memories>"),
       onTranscript: vi.fn(async () => {}),
     };
     const hooks = createPiHooks(core as never, "pi");
@@ -39,7 +39,6 @@ describe("pi extension adapter", () => {
   it("injects nothing when the core has no injection for this turn", async () => {
     const core = {
       onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => undefined),
       onTranscript: vi.fn(async () => {}),
     };
     const hooks = createPiHooks(core as never, "pi");
@@ -59,7 +58,6 @@ describe("pi extension adapter", () => {
     const onPrompt = vi.fn(async () => {});
     const core = {
       onPrompt,
-      getInjection: vi.fn(() => undefined),
       onTranscript: vi.fn(async () => {}),
     };
     const hooks = createPiHooks(core as never, "pi");
@@ -84,7 +82,6 @@ describe("pi extension adapter", () => {
     });
     const core = {
       onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => undefined),
       onTranscript: vi.fn(async () => {}),
     };
     const hooks = createPiHooks(core as never, "pi", sessionStart);
@@ -101,7 +98,6 @@ describe("pi extension adapter", () => {
     const onTranscript = vi.fn(async () => {});
     const core = {
       onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => undefined),
       onTranscript,
     };
     const hooks = createPiHooks(core as never, "pi");
@@ -137,7 +133,7 @@ describe("pi extension adapter", () => {
   it("writes back the whole session branch, not just the latest run's messages (#4963)", async () => {
     const onTranscript = vi.fn(async () => {});
     const flush = vi.fn(async () => {});
-    const core = { onPrompt: vi.fn(), getInjection: vi.fn(), onTranscript, flush };
+    const core = { onPrompt: vi.fn(), onTranscript, flush };
     const hooks = createPiHooks(core as never, "pi");
     const msg = (role: string, text: string) => ({
       type: "message",
@@ -165,7 +161,6 @@ describe("pi extension adapter", () => {
     const onTranscript = vi.fn(async () => {});
     const core = {
       onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => undefined),
       onTranscript,
     };
     const hooks = createPiHooks(core as never, "pi");
@@ -208,7 +203,6 @@ describe("pi extension factory", () => {
       setNotifier: vi.fn((n: (title: string, message: string) => void) => (notify = n)),
       seedIfCold: vi.fn(async () => {}),
       onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => undefined),
       onTranscript: vi.fn(async () => {}),
       flush: vi.fn(async () => {}),
       toolSpecs: (): ToolSpec[] => [

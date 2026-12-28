@@ -6,9 +6,9 @@
  * what makes a runaway session unretainable rather than merely large. With one, a retain sends only
  * the turns added since the last successful write, using the server's `update_mode: "append"`.
  *
- * Append is only correct while our view of the document matches the server's, so this deliberately
- * falls back to a FULL REPLACE — which is idempotent by construction and therefore always safe —
- * whenever that cannot be established:
+ * A transcript shared across banks must keep an intact prefix in the same file. The caller
+ * rejects ambiguous changes before any request or replay. Within that boundary, a full
+ * replacement can rebuild the current bank's document in the following cases:
  *
  *   - no cursor          first write-back of the session, or the cache was evicted.
  *   - fingerprint drift  the transcript was REWRITTEN rather than extended (an edited or redacted
@@ -97,6 +97,10 @@ export interface RetainCursor {
    *  per hook invocation from that event's cwd — a session that moves between repos (#3133) keeps
    *  its id and changes bank, and the new bank holds no document to append to. */
   bank: string;
+  /** The last write may be owed to a different directory from the session root. */
+  directory?: string;
+  /** Fallback project of the original hook, never the project doing the retry. */
+  projectDir?: string;
   /** Which bank each stretch of the transcript went to, oldest first: a stretch runs from its
    *  `from` turn to the next one's. Absent means the whole transcript is in `bank`. A session that
    *  moves to another bank follows the folder FROM THAT TURN ON (#5812): the new bank's document
@@ -218,48 +222,81 @@ function hashTurns(
   return h.digest("hex");
 }
 
+function extendsPrefix(turns: TransportTurn[], cursor: RetainCursor): boolean {
+  return (
+    Number.isSafeInteger(cursor.turns) &&
+    cursor.turns > 0 &&
+    cursor.turns <= turns.length &&
+    (fingerprintTurns(turns, cursor.turns) === cursor.fingerprint ||
+      timestampedFingerprint(turns, cursor.turns) === cursor.fingerprint)
+  );
+}
+
+interface Destination {
+  bank: string;
+  path?: string;
+  segmented?: boolean;
+}
+
+type Boundary = "intact" | "continuation" | "rewrite" | "ambiguous";
+
+function spansBanks(cursor: RetainCursor, target: Destination): boolean {
+  return Boolean(target.segmented || cursor.segments?.length || cursor.bank !== target.bank);
+}
+
+/** Segments only identify owners in the file and prefix they were recorded against. */
+export function transcriptBoundary(
+  turns: TransportTurn[],
+  cursor: RetainCursor | undefined,
+  target: Destination
+): Boundary {
+  if (!cursor) return target.segmented ? "ambiguous" : "rewrite";
+  if (spansBanks(cursor, target)) {
+    // A stream has no per-bank document boundary. Never restart it in a different bank.
+    if (cursor.session) return "ambiguous";
+    const { paths = [] } = cursor;
+    if (paths.at(-1) !== target.path) return "ambiguous";
+    return extendsPrefix(turns, cursor) ? "intact" : "ambiguous";
+  }
+  if (extendsPrefix(turns, cursor)) return "intact";
+  return isContinuationFile(cursor, target) ? "continuation" : "rewrite";
+}
+
+// A new single-bank rollout may contain just the next turns (#4493). A file
+// that was already seen cannot start another continuation on a late hook.
+function isContinuationFile(cursor: RetainCursor, { path }: Destination): boolean {
+  const seen = cursor.paths ?? [];
+  return Boolean(path && seen.length && !seen.includes(path));
+}
+
 export type RetainPlan =
   | { mode: "replace" }
   | { mode: "append"; fromTurn: number }
   | { mode: "skip" };
 
-/**
- * Decide how to write `turns` given what we last wrote. See the module doc for why every uncertain
- * case resolves to "replace" — the expensive-but-correct option — rather than to an append.
- */
+interface RetainOptions extends Destination {
+  appendSupported: boolean;
+  now?: number;
+}
+
+function requiresReplace(cursor: RetainCursor, opts: RetainOptions): boolean {
+  if (!opts.appendSupported || cursor.dirty) return true;
+  if (!pendingReplayable(cursor, opts.now ?? Date.now())) return true;
+  // Returning to a bank appends to its own earlier stretches (#5812).
+  return cursor.bank !== opts.bank && !cursor.segments?.some((s) => s.bank === opts.bank);
+}
+
 export function planRetain(
   turns: TransportTurn[],
   cursor: RetainCursor | undefined,
-  opts: { appendSupported: boolean; bank: string; path?: string; now?: number }
+  opts: RetainOptions,
+  boundary = transcriptBoundary(turns, cursor, opts)
 ): RetainPlan {
-  if (!turns.length) return { mode: "skip" };
-  if (!opts.appendSupported || !cursor || cursor.dirty) return { mode: "replace" };
-  // Buffered appends we can no longer replay safely: replace subsumes them (and the caller drops
-  // them), so the document is rebuilt from the transcript rather than left with a gap.
-  if (!pendingReplayable(cursor, opts.now ?? Date.now())) return { mode: "replace" };
-  // A different bank the session has never written to holds no document for it yet: start one,
-  // and the caller renders only this bank's share of the transcript into it (see `segments`). A bank
-  // it is coming BACK to already holds its earlier stretch, so it falls through to the ordinary
-  // append of the turns since the last write-back — replacing would clobber that stretch.
-  if (cursor.bank !== opts.bank && !cursor.segments?.some((s) => s.bank === opts.bank))
-    return { mode: "replace" };
-  // A file we have NEVER written whose turns do not continue what we wrote is a continuation
-  // segment, not a rewrite (#4493): the earlier turns still exist, in the earlier file, and only
-  // this file's turns are missing from the document. Append them all rather than replacing the
-  // document with this segment alone. A resumed transcript that COPIES the earlier turns keeps a
-  // matching prefix and falls through to the ordinary append below, so it is not duplicated. A file
-  // already in `paths` is not a new segment however far the session has moved since, so a late hook
-  // for it replaces (as it did before #4493) instead of appending its turns a second time.
-  const seen = cursor.paths ?? [];
-  const newFile = Boolean(opts.path && seen.length && !seen.includes(opts.path));
-  const continues =
-    cursor.turns <= turns.length &&
-    (fingerprintTurns(turns, cursor.turns) === cursor.fingerprint ||
-      timestampedFingerprint(turns, cursor.turns) === cursor.fingerprint);
-  // Not a continuation of what we wrote — a shorter transcript, or a differing prefix — means the
-  // file was rewritten (an edited or redacted turn, a truncated rollout), so replace.
-  if (!continues) return newFile ? { mode: "append", fromTurn: 0 } : { mode: "replace" };
-  if (cursor.turns === turns.length) return { mode: "skip" }; // nothing new since the last write
+  if (boundary === "ambiguous" || !turns.length) return { mode: "skip" };
+  if (!cursor || boundary === "rewrite") return { mode: "replace" };
+  if (requiresReplace(cursor, opts)) return { mode: "replace" };
+  if (boundary === "continuation") return { mode: "append", fromTurn: 0 };
+  if (cursor.turns === turns.length) return { mode: "skip" };
   return { mode: "append", fromTurn: cursor.turns };
 }
 

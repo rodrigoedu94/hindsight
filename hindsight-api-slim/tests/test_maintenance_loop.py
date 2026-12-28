@@ -710,13 +710,24 @@ async def test_oracle_session_retention_respects_flags_and_interval(monkeypatch)
     assert not loop._any_job_enabled()
 
 
+def _default_tenant_engine(schema):
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.extensions.builtin.tenant import DefaultTenantExtension
+
+    engine = AsyncMock()
+    engine._tenant_extension = DefaultTenantExtension(config={"schema": schema})
+    engine._tenant_extension.list_tenants = AsyncMock(return_value=[])
+    return engine
+
+
 @pytest.mark.asyncio
 async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
     from unittest.mock import AsyncMock
 
     from hindsight_api.engine.maintenance import _current_schema
 
-    engine = AsyncMock()
+    engine = _default_tenant_engine("lab")
     engine._tenant_extension.list_tenants.side_effect = RuntimeError("unavailable")
     loop = MaintenanceLoop(engine)
     visited = []
@@ -733,6 +744,84 @@ async def test_oracle_retention_keeps_default_schema_when_discovery_fails():
 
 
 @pytest.mark.asyncio
+async def test_oracle_retention_uses_only_a_verified_tenant_window():
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.extensions.tenant import Tenant
+    from hindsight_api.schema_context import _current_schema
+
+    engine = AsyncMock()
+    tenants = [Tenant(schema=name, tenant_id=f"id-{name}") for name in ("archive", "broken", "invalid", "short")]
+    engine._tenant_extension.list_tenants.return_value = tenants
+
+    async def overrides(context):
+        assert context.internal and context.tenant_id == f"id-{_current_schema.get()}"
+        if context.tenant_id == "id-broken":
+            raise RuntimeError("config unavailable")
+        days = {"id-archive": 0, "id-invalid": False, "id-short": 3}
+        return {"HINDSIGHT_API_SESSION_RETENTION_DAYS": days[context.tenant_id]}
+
+    engine._tenant_extension.get_tenant_config.side_effect = overrides
+    retention = MaintenanceLoop(engine)._oracle_retention
+    retention._bank_days = AsyncMock(return_value={"custom": 5})
+    visited = []
+
+    async def purge(table, column, cutoff, window):
+        if table == "session_turns":
+            visited.append((_current_schema.get(), window.days, window.banks))
+
+    retention.purge = purge
+    before = _current_schema.get()
+    await retention.run(_tick_cfg(database_schema="archive"))
+    assert visited == [("archive", 5, ["custom"]), ("short", 3, None), ("short", 5, ["custom"])]
+    assert _current_schema.get() == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tenant_override", [False, True])
+async def test_postgres_discovers_expired_rows_before_a_cached_tenant_authenticates(tenant_override):
+    from unittest.mock import AsyncMock
+
+    engine = _default_tenant_engine("public")
+    extension = engine._tenant_extension
+    if tenant_override:
+        extension.get_tenant_config = AsyncMock(return_value={"session_retention_days": 0})
+    loop = MaintenanceLoop(engine)
+    loop._expired_session_schemas = AsyncMock(return_value={"user_dormant"})
+    loop._bank_session_retention = AsyncMock(return_value={"short": 2})
+    loop._purge_table_in_batches = AsyncMock(return_value=3)
+
+    removed = await loop._purge_expired_sessions("session_turns", "created_at", 0)
+    if tenant_override:
+        assert removed == 0
+        loop._purge_table_in_batches.assert_not_awaited()
+        extension.get_tenant_config.assert_not_awaited()
+    else:
+        assert removed == 3
+        loop._bank_session_retention.assert_awaited_once_with("user_dormant", 0)
+        table, _, _, window = loop._purge_table_in_batches.await_args.args
+        assert table == '"user_dormant".session_turns'
+        assert window.days == 2 and window.banks == ["short"]
+        assert await window.unchanged()
+
+
+@pytest.mark.asyncio
+async def test_retention_never_guesses_a_tenant_for_an_ambiguous_or_undiscovered_schema():
+    from unittest.mock import AsyncMock
+
+    from hindsight_api.engine.retention import session_policies
+    from hindsight_api.extensions.tenant import Tenant
+
+    extension = AsyncMock()
+    extension.get_tenant_config.return_value = {}
+    extension.list_tenants.return_value = [Tenant(schema="shared", tenant_id=key) for key in ("one", "two")]
+    assert await session_policies(extension, "shared", 7) == {}
+    extension.list_tenants.side_effect = RuntimeError("unavailable")
+    assert await session_policies(extension, "shared", 7) == {}
+    extension.get_tenant_config.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_oracle_retention_continues_after_one_table_fails(caplog):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -740,7 +829,8 @@ async def test_oracle_retention_continues_after_one_table_fails(caplog):
     from hindsight_api.schema_context import _current_schema
 
     engine = AsyncMock()
-    engine._tenant_extension.list_tenants.return_value = [SimpleNamespace(schema="second")]
+    engine._tenant_extension.list_tenants.return_value = [SimpleNamespace(schema="second", tenant_id=None)]
+    engine._tenant_extension.get_tenant_config.return_value = {}
     retention = MaintenanceLoop(engine)._oracle_retention
     visited = []
 
@@ -770,6 +860,7 @@ async def test_oracle_retention_deletes_nothing_when_bank_windows_cannot_be_read
 
     engine = AsyncMock()
     engine._tenant_extension.list_tenants.return_value = []
+    engine._tenant_extension.get_tenant_config.return_value = {}
     retention = MaintenanceLoop(engine)._oracle_retention
     retention._bank_days = AsyncMock(side_effect=RuntimeError("banks unavailable"))
     retention.purge = AsyncMock()

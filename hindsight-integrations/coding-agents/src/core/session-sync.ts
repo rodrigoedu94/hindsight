@@ -1,3 +1,4 @@
+// Updated 2026-12-28 15:57 UTC by Codex Astra (LIN-656).
 /**
  * The conversation as a Hindsight session (servers with `POST .../sessions/{id}`): the
  * plugin only streams the conversation and hands notes over. Saving the conversation into memory
@@ -14,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { messageParts } from "./session-boundaries";
 import { writeFileAtomic } from "./session-cache";
@@ -245,6 +247,9 @@ function loadState(file: string): SessionSyncState {
   }
 }
 
+export const sessionStateDir = (sessionId: string): string =>
+  join(tmpdir(), "hindsight-live", sessionId.replace(/[^\w-]/g, "_"));
+
 /** Whether this session already found the server without sessions (read without the lock). */
 export function sessionsUnsupported(dir: string, scope?: SessionScopeInput): boolean {
   if (!scope) return loadState(join(dir, "session.json")).unsupported;
@@ -437,18 +442,30 @@ function readNew(
   return { lines, offset };
 }
 
+function sessionAppend(
+  state: SessionSyncState,
+  options: () => SessionOptions,
+  messages: SessionMessage[],
+  { turnEnd, files }: { turnEnd: boolean; files?: FileChange[] }
+): SessionAppend {
+  const body: SessionAppend = { messages, acked_thought: state.ack };
+  if (turnEnd) body.turn_end = true;
+  if (files) body.state = { files };
+  if (!state.opened) {
+    body.state = { ...body.state, thought_query: THOUGHT_QUERY };
+    body.session = options();
+  }
+  return body;
+}
+
 function stopAppend(
   pending: PendingStop,
   reply: string,
   state: SessionSyncState,
   options: () => SessionOptions
 ): SessionAppend {
-  return {
-    messages: messageParts({ id: pending.id, role: "assistant", content: reply }),
-    turn_end: true,
-    acked_thought: state.ack,
-    ...(state.opened ? {} : { state: { thought_query: THOUGHT_QUERY }, session: options() }),
-  };
+  const parts = messageParts({ id: pending.id, role: "assistant", content: reply });
+  return sessionAppend(state, options, parts, { turnEnd: true });
 }
 
 function confirmStop(state: SessionSyncState, pending: PendingStop): void {
@@ -724,6 +741,20 @@ function* appendBatches(
   yield { messages: batch.concat(hooks), through: undefined };
 }
 
+function changedFiles(
+  lines: TranscriptEvents[],
+  state: SessionSyncState,
+  cwd: string,
+  filesOf = sourceFiles
+): FileChange[] | undefined {
+  if (!lines.some((line) => line.events.some((m) => m.tool_calls?.length))) return;
+  const files = filesOf(cwd);
+  const current = hash(JSON.stringify(files));
+  if (current === state.filesHash) return;
+  state.filesHash = current;
+  return files;
+}
+
 export interface SyncResult {
   /** Rendered notes to deliver, oldest first. */
   notes: string[];
@@ -749,6 +780,8 @@ export async function syncSession(
     /** Opaque account/credential scope on the endpoint; hashed before persisting. */
     account?: string;
     client: SessionClient;
+    /** A hook can revoke access while this sync waits on the lock or an earlier batch. */
+    canSend?: () => boolean;
     /** How the session is set up; built only for the append that opens it. */
     options: () => SessionOptions;
     prompt?: { text: string; eventId?: string };
@@ -813,6 +846,7 @@ export async function syncSession(
       });
       if (content) {
         lock.check();
+        if (args.canSend?.() === false) return none;
         const result = await args.client.appendSession(
           args.sessionId,
           stopAppend(pending, content, state, args.options),
@@ -848,7 +882,6 @@ export async function syncSession(
     const own = sessionLines(read.lines, state, args);
     const replyHash = reply ? textHash(reply) : undefined;
     const turn = reconcileTranscript(own, state, scope, replyHash);
-    const messages = own.flatMap((line) => line.events);
     const replayedExplicitStop = Boolean(args.stopId && state.stops?.includes(args.stopId));
     const said = replayedExplicitStop ? "" : stripInjectedMemory(args.prompt?.text ?? "");
     const prompt = preparePrompt(
@@ -861,7 +894,8 @@ export async function syncSession(
       state.turn = (state.turn ?? 0) + 1;
       delete state.lastReply;
     }
-    const stopKey = args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
+    const stopKey =
+      args.stopId ?? (replyHash ? syntheticStopId(replyHash, state.turn ?? 0) : undefined);
     const replayedStop =
       replayedExplicitStop ||
       isReplayedStop({
@@ -874,15 +908,7 @@ export async function syncSession(
     // The files changed so far ride along whenever any tool just ran and they moved: the server reads
     // them with the agent's work. Any tool, not the ones whose names say edit or shell (until
     // 2026-12-08): a harness names its tools as it likes, and the hash keeps an unchanged list unsent.
-    let filesState: { files: FileChange[] } | undefined;
-    if (messages.some((m) => m.tool_calls?.length)) {
-      const files = (args.files ?? sourceFiles)(args.cwd);
-      const h = hash(JSON.stringify(files));
-      if (h !== state.filesHash) {
-        filesState = { files };
-        state.filesHash = h;
-      }
-    }
+    const files = changedFiles(own, state, args.cwd, args.files);
     const alreadyInTranscript = replyAlreadyInTranscript({
       turn,
       state,
@@ -898,26 +924,16 @@ export async function syncSession(
     for (const batch of appendBatches(own, hookParts, state.through, args.sendTools)) {
       lock.check();
       const last = !batch.through;
-      if (last && hookReplyHash && !filesState && !batch.messages.length) break;
-      const append: SessionAppend = {
-        messages: batch.messages,
-        // The thought query goes with the session's first append; the server keeps it from then on.
-        ...((last && filesState) || !state.opened
-          ? {
-              state: {
-                ...(last ? filesState : {}),
-                ...(state.opened ? {} : { thought_query: THOUGHT_QUERY }),
-              },
-            }
-          : {}),
-        ...(last && args.turnEnd && !replayedStop && !hookReplyHash ? { turn_end: true } : {}),
-        acked_thought: state.ack,
-        ...(state.opened ? {} : { session: args.options() }),
-      };
+      if (last && hookReplyHash && !files && !batch.messages.length) break;
+      const append = sessionAppend(state, args.options, batch.messages, {
+        turnEnd: last && Boolean(args.turnEnd) && !replayedStop && !hookReplyHash,
+        files: last ? files : undefined,
+      });
       if (last && prompt) {
         const other = (checkpoint.pendingPrompts ?? []).filter((p) => p.id !== prompt.id);
         saveState(stateFile, { ...checkpoint, pendingPrompts: [...other, prompt].slice(-20) });
       }
+      if (args.canSend?.() === false) return none;
       const result = await args.client.appendSession(args.sessionId, append, APPEND_TIMEOUT_MS);
       lock.check();
       if (!result.supported) return unsupported();
@@ -947,6 +963,7 @@ export async function syncSession(
       state.pendingStop = stop;
       saveState(stateFile, state);
       lock.check();
+      if (args.canSend?.() === false) return none;
       const result = await args.client.appendSession(
         args.sessionId,
         stopAppend(stop, reply, state, args.options),

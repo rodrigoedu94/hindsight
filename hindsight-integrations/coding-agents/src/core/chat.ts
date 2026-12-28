@@ -1,8 +1,11 @@
+// Updated 2026-12-28 15:56 UTC by Codex Astra (LIN-788).
 /**
  * Harness-agnostic chat memory: the JSON user/assistant transcript schema shared by BOTH the
  * backfill (ingest past sessions) and the live runtime write-back. A leading `system` turn carries
  * the REF-ID tracer; every turn gets an ABSOLUTE timestamp.
  */
+import { isDeepStrictEqual } from "node:util";
+import { projectHint } from "./bank";
 import { diag } from "./diag";
 import { RateLimitedError, type HindsightClient } from "./hindsight";
 import { log } from "./log";
@@ -13,10 +16,12 @@ import {
   fingerprintTurns,
   MAX_CURSOR_OPS,
   planRetain,
+  transcriptBoundary,
   type RetainCursor,
   type RetainCursorStore,
 } from "./retain-cursor";
 import type { RetainStamp } from "./retain-stamp";
+import { blockAmbiguousTranscript, isTranscriptBlocked } from "./session-destination";
 import type { SessionOptions } from "./session-events";
 import { syncTurnSession } from "./session-turns";
 import { sendable } from "./transcript-util";
@@ -243,14 +248,15 @@ async function submitWithRetry(
  * decides whether the result is correct. Chaining the whole read-plan-send-confirm cycle is what
  * makes the cursor mean what it says: the second call sees the first call's CONFIRMED position.
  */
-const writeBacks = new WeakMap<RetainCursorStore, Map<string, Promise<void>>>();
+type WriteOutcome = void | "skipped";
+const writeBacks = new WeakMap<RetainCursorStore, Map<string, Promise<WriteOutcome>>>();
 
 function serialize(
   cursors: RetainCursorStore,
   sessionId: string,
-  write: () => Promise<void>
-): Promise<void> {
-  const perSession = writeBacks.get(cursors) ?? new Map<string, Promise<void>>();
+  write: () => Promise<WriteOutcome>
+): Promise<WriteOutcome> {
+  const perSession = writeBacks.get(cursors) ?? new Map<string, Promise<WriteOutcome>>();
   writeBacks.set(cursors, perSession);
   // Chain off the previous write-back whether it succeeded or failed — a failure leaves its payload
   // buffered on the cursor (or the cursor dirty), which the next call needs to see before it plans.
@@ -310,6 +316,69 @@ export function conversationDocument(
   };
 }
 
+interface LiveWrite {
+  client: HindsightClient;
+  sessionId: string;
+  turns: TransportTurn[];
+  startTs: string;
+  harness?: string;
+  opts: WriteOptions;
+}
+
+interface WriteOptions {
+  /** Wait for the daemon only after claiming this snapshot's place in the session queue. */
+  beforeWrite?: () => Promise<void>;
+  /** A replay was prepared for exactly this cursor, before fetching the transcript. */
+  replayCursor?: RetainCursor;
+  /** A repeat idle still has to validate the shared cursor before skipping the write. */
+  checkOnly?: (turns: TransportTurn[]) => boolean;
+  /** The hook saw more than one bank, even if the last move could not be written. */
+  segmented?: boolean;
+  directory?: string;
+  cursors?: RetainCursorStore;
+  stamp?: RetainStamp;
+  retryUntil?: number;
+  /** The transcript file the turns came from, when there is one — see RetainCursor.paths. */
+  transcriptPath?: string;
+  /** Set when this session may go through the sessions API (`sessionsApi`): how it is set up.
+   *  See core/session-turns.ts. */
+  session?: SessionOptions;
+  /** Whether the agent has finished the last turn: the session's turn ends with this write. */
+  turnEnd?: boolean;
+}
+
+// A failed host read leaves its bank without a watermark. Only a live snapshot from
+// that bank can fill the gap. Orphan replay has no authority to resolve it.
+const unread = new WeakMap<RetainCursorStore, Map<string, string>>();
+
+function verifiedRead(
+  { cursors, replayCursor }: WriteOptions,
+  ref: { harness: string; sessionId: string },
+  bank: string,
+  turns: TransportTurn[] | undefined
+): TransportTurn[] | undefined {
+  if (!cursors) return turns;
+  let pending = unread.get(cursors);
+  if (!pending) {
+    pending = new Map<string, string>();
+    unread.set(cursors, pending);
+  }
+  const previous = pending.get(ref.sessionId);
+  if (previous !== undefined) {
+    if (replayCursor) return;
+    if (previous !== bank) {
+      blockAmbiguousTranscript(ref);
+      pending.delete(ref.sessionId);
+      return;
+    }
+  }
+  if (!turns) pending.set(ref.sessionId, bank);
+  else if (turns.length) pending.delete(ref.sessionId);
+  return turns;
+}
+
+export type TranscriptSnapshot = TransportTurn[] | Promise<TransportTurn[] | undefined>;
+
 /**
  * Live write-back: upsert a running session under a stable document_id, sending only what is new.
  *
@@ -317,8 +386,7 @@ export function conversationDocument(
  * last successful write; the server concatenates them onto the stored document (with "\n", which is
  * why the transcript is JSONL) and re-chunks. Without one — first write, a rewritten transcript, an
  * unconfirmed previous write, or a server too old to be idempotent — it falls back to REPLACING the
- * whole document, which is what this always used to do. See core/retain-cursor.ts for why every
- * uncertain case resolves that way.
+ * current bank's share. An ambiguous cross-bank rewrite is skipped before any request or replay.
  *
  * Uses the same `conversation` strategy as backfilled chats — one strategy for all developer
  * conversations; the mission scales extraction to the substance. The content is a JSON transcript
@@ -328,132 +396,139 @@ export function conversationDocument(
 export async function retainLiveSession(
   client: HindsightClient,
   sessionId: string,
-  turns: TransportTurn[],
+  source: TranscriptSnapshot,
   startTs: string,
   harness?: string,
-  opts: {
-    cursors?: RetainCursorStore;
-    stamp?: RetainStamp;
-    retryUntil?: number;
-    /** The transcript file the turns came from, when there is one — see RetainCursor.paths. */
-    transcriptPath?: string;
-    /** Set when this session may go through the sessions API (`sessionsApi`): how it is set up.
-     *  See core/session-turns.ts. */
-    session?: SessionOptions;
-    /** Whether the agent has finished the last turn: the session's turn ends with this write. */
-    turnEnd?: boolean;
-  } = {}
-): Promise<void> {
-  const cursors = opts.cursors;
-  if (opts.session) {
-    const session = opts.session;
-    const viaSession = async (): Promise<boolean> => {
-      const cursor = cursors?.read(sessionId);
-      // A session that started on the per-turn write-back (a server without sessions, or a plugin
-      // from before them) stays there: the session would save its turns into the same document
-      // a second time.
-      if (cursor && cursor.turns > 0 && !cursor.session) return false;
-      const r = await syncTurnSession({
-        client,
-        sessionId,
-        turns,
-        options: session,
-        cursors,
-        stamp: opts.stamp,
-        turnEnd: opts.turnEnd !== false,
-      });
-      return r === "sent";
-    };
-    const write = async () => {
-      if (await viaSession()) return;
-      await writeSession(
-        client,
-        sessionId,
-        turns,
-        startTs,
-        harness,
-        opts.stamp,
-        cursors,
-        opts.retryUntil,
-        opts.transcriptPath
-      );
-    };
-    return cursors ? serialize(cursors, sessionId, write) : write();
-  }
-  if (!cursors)
-    return writeSession(
-      client,
-      sessionId,
-      turns,
-      startTs,
-      harness,
-      opts.stamp,
-      undefined,
-      opts.retryUntil,
-      opts.transcriptPath
+  opts: WriteOptions = {}
+): Promise<WriteOutcome> {
+  const write = async (): Promise<WriteOutcome> => {
+    // A host read can finish after the next transform. Consume it in event order.
+    const ref = { harness: harness ?? "", sessionId };
+    const turns = verifiedRead(
+      opts,
+      ref,
+      client.bank,
+      Array.isArray(source) ? source : await source
     );
-  // Serialised so the plan is made against the previous write-back's CONFIRMED cursor (see above).
-  return serialize(cursors, sessionId, () =>
-    writeSession(
-      client,
-      sessionId,
-      turns,
-      startTs,
-      harness,
-      opts.stamp,
-      cursors,
-      opts.retryUntil,
-      opts.transcriptPath
-    )
-  );
+    if (!turns) return "skipped";
+    const checkOnly = opts.checkOnly?.(turns) || !turns.length;
+    return applySnapshot({ client, sessionId, turns, startTs, harness, opts }, checkOnly);
+  };
+  return opts.cursors ? serialize(opts.cursors, sessionId, write) : write();
 }
 
-async function writeSession(
-  client: HindsightClient,
-  sessionId: string,
-  turns: TransportTurn[],
-  startTs: string,
-  harness?: string,
-  stamp?: RetainStamp,
-  cursors?: RetainCursorStore,
-  /** Absolute time this write-back may keep retrying until; the caller owns its own clock. */
-  retryUntil = Date.now() + DEFAULT_RETRY_WINDOW_MS,
-  transcriptPath?: string
-): Promise<void> {
-  if (!turns.length) return;
-  const doc = conversationDocument(sessionId, harness, stamp);
-  const refId = doc.documentId;
-  let cursor = cursors?.read(sessionId);
-  // A "yes" is remembered on the cursor: hook harnesses run a fresh process per Stop, so without it
-  // every turn re-asked, and one slow or failed probe turned that turn's append into a full replace
-  // (#4560). A "no" is not remembered — the server can be upgraded mid-session.
-  const probed = Boolean(cursors) && cursor?.appendSupported !== true;
-  const appendSupported =
-    Boolean(cursors) && (cursor?.appendSupported === true || (await supportsAppend(client)));
-  // The session followed its working folder into another bank (#5812): from here on its turns go
-  // there, and nothing the other bank's document holds or still owes is this bank's business.
-  const moved = Boolean(cursor && cursor.bank !== client.bank);
-  if (moved)
-    log.warn(harness ?? "", "session moved to another bank mid-session", {
-      session: sessionId,
-      from: cursor?.bank,
-      to: client.bank,
-      atTurn: cursor?.turns,
-    });
-  const segments = advanceSegments(cursor, client.bank);
-  // Only an append can build on a lost write; a replace already re-sends everything. The ops of a
-  // bank the session just left would be looked up in this one, so they are not checked.
-  let ops: string[] = [];
-  if (appendSupported && cursor?.ops?.length && !cursor.dirty && !moved)
-    ({ cursor, ops } = await settleOps(client, cursor));
-  const plan = planRetain(turns, cursor, {
-    appendSupported,
-    bank: client.bank,
-    path: transcriptPath,
+async function applySnapshot(write: LiveWrite, checkOnly: boolean): Promise<WriteOutcome> {
+  if (!checkOnly && write.opts.beforeWrite) await write.opts.beforeWrite();
+  const input = checkedSnapshot({
+    ...write,
+    startTs: write.turns[0]?.timestamp ?? write.startTs,
   });
+  if (!input || checkOnly) return "skipped";
+  if (await streamSession(input)) return;
+  return writeSession(input);
+}
+
+function checkedSnapshot(input: LiveWrite) {
+  const { client, sessionId, turns, harness, opts } = input;
+  const ref = { harness: harness ?? "", sessionId };
+  if (isTranscriptBlocked(ref)) return;
+  const previous = opts.cursors?.read(sessionId);
+  // The session may have resumed during the fetch. Its new cursor supersedes the old retry.
+  if (opts.replayCursor && !isDeepStrictEqual(previous, opts.replayCursor)) return;
+  const target = { bank: client.bank, path: opts.transcriptPath, segmented: opts.segmented };
+  const boundary = transcriptBoundary(turns, previous, target);
+  if (boundary === "ambiguous") {
+    blockAmbiguousTranscript(ref);
+    return;
+  }
+  return { ...input, previous, target, boundary };
+}
+
+type CheckedWrite = NonNullable<ReturnType<typeof checkedSnapshot>>;
+
+async function streamSession(input: CheckedWrite): Promise<boolean> {
+  const { client, sessionId, turns, opts, previous } = input;
+  const { cursors, session: options } = opts;
+  // A session already written per turn must never replay the full transcript through the API.
+  if (!options || opts.segmented || previous?.turns) return false;
+  const result = await syncTurnSession({
+    client,
+    sessionId,
+    turns,
+    options,
+    cursors,
+    context: replayContext(previous, opts),
+    turnEnd: opts.turnEnd !== false,
+  });
+  return result === "sent";
+}
+
+/** Another session can retry a write. Keep this session's project and document tags. */
+function replayContext(cursor: RetainCursor | undefined, opts: WriteOptions) {
+  const { stamp, directory = cursor?.directory } = opts;
+  const projectDir = cursor ? cursor.projectDir : projectHint();
+  return {
+    ...(directory ? { directory } : {}),
+    ...(projectDir ? { projectDir } : {}),
+    ...(stamp ? { stamp } : {}),
+  };
+}
+
+function warnIfBankChanged(
+  cursor: RetainCursor | undefined,
+  { client: { bank }, sessionId, harness }: LiveWrite
+) {
+  if (!cursor || cursor.bank === bank) return false;
+  log.warn(harness ?? "", "session moved to another bank mid-session", {
+    session: sessionId,
+    from: cursor.bank,
+    to: bank,
+    atTurn: cursor.turns,
+  });
+  return true;
+}
+
+// A fresh process handles each Stop. Cache a successful probe, but allow
+// an upgraded server to start accepting appends mid-session (#4560).
+async function appendCapability({ client, opts }: LiveWrite, cursor?: RetainCursor) {
+  if (!opts.cursors) return { probed: false, appendSupported: false };
+  if (cursor?.appendSupported === true) return { probed: false, appendSupported: true };
+  return { probed: true, appendSupported: await supportsAppend(client) };
+}
+
+function pendingDelivery(
+  client: HindsightClient,
+  cursor: RetainCursor | undefined,
+  { appendSupported, moved }: { appendSupported: boolean; moved: boolean }
+) {
+  // A replace subsumes older writes. Never look up operations in a different bank.
+  if (moved || !appendSupported) return { cursor, ops: [] };
+  if (!cursor?.ops?.length || cursor.dirty) return { cursor, ops: [] };
+  return settleOps(client, cursor);
+}
+
+async function prepareWrite(input: CheckedWrite) {
+  const { client, turns, harness, previous, target, boundary } = input;
+  const { probed, appendSupported } = await appendCapability(input, previous);
+  const moved = warnIfBankChanged(previous, input);
+  const { cursor, ops } = await pendingDelivery(client, previous, { appendSupported, moved });
+  const segments = advanceSegments(cursor, client.bank);
+  const plan = planRetain(turns, cursor, { ...target, appendSupported }, boundary);
   // Recorded whenever the probe ran, so a deployment where append never activates shows up in the
   // diag trail instead of only as oversized retains (#5286). A cached "yes" is not re-logged.
   if (probed) diag(harness ?? "", "retain_mode", { mode: plan.mode, appendSupported });
+  return { cursor, ops, moved, plan, segments, appendSupported };
+}
+
+async function writeSession(input: CheckedWrite): Promise<WriteOutcome> {
+  const { client, sessionId, turns, startTs, harness, opts } = input;
+  const { stamp, cursors, transcriptPath } = opts;
+  const retryUntil = opts.retryUntil ?? Date.now() + DEFAULT_RETRY_WINDOW_MS;
+  const prepared = await prepareWrite(input);
+  const { cursor, moved, plan, segments, appendSupported } = prepared;
+  let { ops } = prepared;
+  const doc = conversationDocument(sessionId, harness, stamp);
+  const refId = doc.documentId;
   // Which files the document holds after this write-back. A replace rebuilds it from THIS file
   // alone, so it forgets the others — which is what lets the file it dropped be appended back as a
   // segment on its next hook, rather than replacing again.
@@ -493,9 +568,7 @@ async function writeSession(
     ...(paths ? { paths } : {}),
     ...(segments ? { segments } : {}),
     ...(appendSupported ? { appendSupported: true } : {}),
-    // Kept so a write-back replayed from ANOTHER session (retain-hook's replayOrphanedSessions)
-    // stamps the document as this one did, instead of a replace that drops its configured tags.
-    ...(stamp ? { stamp } : {}),
+    ...replayContext(cursor, opts),
   };
   // The last write this session's document moved to, claimed or confirmed. Every new operation id
   // is derived from it, so an id names the whole chain of writes before it rather than only the

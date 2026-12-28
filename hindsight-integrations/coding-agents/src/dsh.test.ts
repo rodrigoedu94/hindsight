@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeCore } from "./core/runtime";
 import {
@@ -50,8 +51,7 @@ const enter = (messages: unknown[]) => async () => ({ kind: "enter" as const, me
 describe("dsh pre-step injection", () => {
   it("recalls on the human prompt and appends the memory as a sourced message", async () => {
     const core = {
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => "<hindsight_memory>past decision</hindsight_memory>"),
+      onPrompt: vi.fn(async () => "<hindsight_memory>past decision</hindsight_memory>"),
       seedIfCold: vi.fn(async () => {}),
     };
     const hooks = createDshHooks(() => fakeWorkspace(core));
@@ -79,8 +79,7 @@ describe("dsh pre-step injection", () => {
     // every turn stacked up as N identical copies (#5026).
     let block = "<hindsight_page_refresh>roster</hindsight_page_refresh>";
     const core = {
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => block),
+      onPrompt: vi.fn(async () => block),
       seedIfCold: vi.fn(async () => {}),
     };
     let hooks = createDshHooks(() => fakeWorkspace(core));
@@ -115,8 +114,7 @@ describe("dsh pre-step injection", () => {
 
   it("does not recall again on a tool continuation that claimed no new input", async () => {
     const core = {
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => "memory"),
+      onPrompt: vi.fn(async () => "memory"),
       seedIfCold: vi.fn(async () => {}),
     };
     const hooks = createDshHooks(() => fakeWorkspace(core));
@@ -132,8 +130,7 @@ describe("dsh pre-step injection", () => {
 
   it("recalls on a goal round's objective, not on its template (#7033)", async () => {
     const core = {
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => "<hindsight_memory>past decision</hindsight_memory>"),
+      onPrompt: vi.fn(async () => "<hindsight_memory>past decision</hindsight_memory>"),
       seedIfCold: vi.fn(async () => {}),
     };
     const hooks = createDshHooks(() => fakeWorkspace(core));
@@ -169,7 +166,7 @@ describe("dsh pre-step injection", () => {
     const dir = mkdtempSync(join(tmpdir(), "hs-dsh-diag-"));
     vi.stubEnv("HINDSIGHT_DIAG_FILE", join(dir, "diag.jsonl"));
     try {
-      const core = { onPrompt: vi.fn(async () => {}), getInjection: vi.fn(() => "memory") };
+      const core = { onPrompt: vi.fn(async () => "memory") };
       const hooks = createDshHooks(() => fakeWorkspace(core));
       const step = (id: string, messages: unknown[]) =>
         hooks.preStep(
@@ -199,7 +196,7 @@ describe("dsh pre-step injection", () => {
   });
 
   it("leaves a rejected step and an aborted step untouched", async () => {
-    const core = { onPrompt: vi.fn(async () => {}), getInjection: vi.fn(() => "memory") };
+    const core = { onPrompt: vi.fn(async () => "memory") };
     const hooks = createDshHooks(() => fakeWorkspace(core));
 
     const rejected = await hooks.preStep(
@@ -240,8 +237,7 @@ describe("dsh write-back", () => {
   it("skips subagent sessions the parent conversation already covers", async () => {
     const core = {
       onSessionIdle: vi.fn(async () => {}),
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => "memory"),
+      onPrompt: vi.fn(async () => "memory"),
       seedIfCold: vi.fn(async () => {}),
     };
     // The real resolver applies this rule; assert it rather than the fake, so the test still means

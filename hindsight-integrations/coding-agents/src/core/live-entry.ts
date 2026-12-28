@@ -17,13 +17,10 @@
  * the sde-bench watcher measured.
  */
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { deriveBankIdOrSkip } from "./bank";
 import {
-  applyBankConfig,
+  resolveSessionBank,
   loadConfig,
   isLive,
   type Config,
@@ -36,9 +33,11 @@ import { HindsightClient } from "./hindsight";
 import { describeError } from "./log";
 import { sessionRootDir, stashPendingContext, takePendingContext } from "./session-cache";
 import { sessionDecoder } from "./session-boundaries";
+import { accountScope, canResumeTranscript, isSegmented } from "./session-destination";
 import { SESSION_HARNESSES } from "./session-events";
 import {
   sessionOptions,
+  sessionStateDir,
   sessionsUnsupported,
   syncSession,
   type SessionScopeInput,
@@ -48,9 +47,7 @@ import { commandHeaders } from "./header-command";
 
 const EVENT_ENV = "HINDSIGHT_LIVE_EVENT";
 
-/** Where a session's sync state lives (the Stop hook reads it too). */
-export const sessionStateDir = (sessionId: string): string =>
-  join(tmpdir(), "hindsight-live", sessionId.replace(/[^\w-]/g, "_"));
+export { sessionStateDir };
 
 /** The pending-context slot the live session's notes wait in until a hook hands them over. */
 export const notesKey = (harness: string): string => `${harness}-live`;
@@ -78,24 +75,6 @@ interface LiveCall {
 
 /** How long a failed sync waits before it tries again, while it may retry. */
 const RETRY_EVERY_MS = 15_000;
-
-function sortedPairs(map: Record<string, string> | undefined): [string, string][] {
-  return Object.entries(map ?? {})
-    .map(([k, v]): [string, string] => [k.toLowerCase(), v])
-    .sort(([ak, av], [bk, bv]) => (ak < bk ? -1 : ak > bk ? 1 : av < bv ? -1 : av > bv ? 1 : 0));
-}
-
-function accountScope(cfg: Config): string {
-  return createHash("sha256")
-    .update(
-      JSON.stringify([
-        cfg.apiToken ?? null,
-        sortedPairs(cfg.apiHeaders),
-        sortedPairs(cfg.apiHeadersCommand),
-      ])
-    )
-    .digest("hex");
-}
 
 export function sessionScope(
   sessionId: string,
@@ -143,19 +122,26 @@ export function liveConfig(
   // asks for "thoughts" anywhere (globally, per bank or per path): exit before working out the
   // bank, which can run git, so a default install pays only for loading its config.
   if (!stopRetry && !asksForThoughts(base)) return null;
-  const resolved = sessionBank(base, { harness, ev });
+  const resolved = resolveSessionBank(base, {
+    harness,
+    sessionId: ev.session_id,
+    transcriptPath: ev.transcript_path,
+    cwd: ev.cwd ?? process.cwd(),
+  });
   if (!resolved || resolved.cfg.disabled) return null;
   // A failed Stop still owns the session write-back when live notes are off.
   const eligible = stopRetry ? usesSessionsApi : isLive;
   return eligible(resolved.cfg, harness) ? resolved : null;
 }
 
-function sessionBank(base: Config, { harness, ev }: LiveCall) {
-  const cwd = ev.cwd ?? process.cwd();
-  const sessionRoot = sessionRootDir(harness, ev.session_id, cwd);
-  const derived = deriveBankIdOrSkip(base, cwd, harness, sessionRoot);
-  if (derived === null) return null;
-  return applyBankConfig(base, derived, sessionRoot);
+function syncSource(harness: string, ev: LiveEvent, resolved: { cfg: Config; bankId: string }) {
+  const sessionId = ev.session_id;
+  if (!sessionId) return;
+  const ref = { harness, sessionId, transcriptPath: ev.transcript_path };
+  const canSend = () => !isSegmented(ref) && canResumeTranscript(ref, resolved);
+  if (!canSend()) return;
+  const eventsOf = sessionDecoder(harness, ev.transcript_path, resolved.cfg.skipOriginators);
+  if (eventsOf) return { sessionId, eventsOf, canSend };
 }
 
 /** The session's sync, or null when the server has no sessions (the plugin then writes back itself). */
@@ -165,9 +151,9 @@ export async function syncHarnessSession(
   resolved: { cfg: Config; bankId: string },
   turnEnd = false
 ): Promise<SyncResult | null> {
-  const eventsOf = sessionDecoder(harness, ev.transcript_path, resolved.cfg.skipOriginators);
-  const sessionId = ev.session_id;
-  if (!eventsOf || !sessionId) return null;
+  const source = syncSource(harness, ev, resolved);
+  if (!source) return null;
+  const { sessionId, eventsOf, canSend } = source;
   const cwd = ev.cwd ?? process.cwd();
   const { cfg, bankId } = resolved;
   const r = await syncSession({
@@ -179,6 +165,7 @@ export async function syncHarnessSession(
     bankId,
     endpoint: cfg.apiUrl,
     account: accountScope(cfg),
+    canSend,
     client: new HindsightClient({
       apiUrl: cfg.apiUrl,
       apiToken: cfg.apiToken,
@@ -255,7 +242,10 @@ function handleLiveEvent(call: LiveCall): string | null {
   const note = takePendingContext(notesKey(harness), ev.session_id);
   if (note) diag(harness, "live_delivered", { chars: note.length });
   // A server without sessions answered once: no sync per tool call for the rest of the session.
-  if (!sessionsUnsupported(sessionStateDir(ev.session_id), sessionScope(ev.session_id, resolved))) {
+  if (
+    !isSegmented({ harness, sessionId: ev.session_id }) &&
+    !sessionsUnsupported(sessionStateDir(ev.session_id), sessionScope(ev.session_id, resolved))
+  ) {
     startSync(harness, {
       session_id: ev.session_id,
       transcript_path: ev.transcript_path,

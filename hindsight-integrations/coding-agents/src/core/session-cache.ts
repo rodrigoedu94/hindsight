@@ -1,3 +1,4 @@
+// Updated 2026-12-28 05:36 UTC by Codex Astra (LIN-656).
 import {
   mkdirSync,
   readdirSync,
@@ -7,11 +8,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { sessionLock } from "./session-lock";
 import type { PageRef } from "./page-injection";
 import type { RetainCursor, RetainCursorStore } from "./retain-cursor";
+import type { DeliveryWindow } from "./scoped-memories";
 import type { UsageCursorStore } from "./usage";
 
 /** Process-shared state for hook harnesses. SessionStart and prompt hooks are separate Node
@@ -25,6 +28,10 @@ export interface SessionCache {
    *  HOOK_INJECT_ATTEMPTS). Named for reflect like `reflectAnswer` above, whose name also predates
    *  the other two sources. */
   reflectAttempts?: number;
+  /** The scoped retrieval budget belongs to one bank, checkout, task and date. */
+  recallScopeKey?: string;
+  scopedRequest?: string;
+  scopedDelivery?: string;
   /** The user turn the auto-inject source last ran on; `autoInjectEveryTurns` counts from here. */
   injectedAtTurn?: number;
   /** SessionStart saw a new/empty bank; consume this on prompt one, then allow reflect. */
@@ -129,6 +136,37 @@ export function takePendingContext(harness: string, sessionId: string): string |
   } finally {
     rmSync(claimed, { force: true });
   }
+}
+
+// Prompt and tool hooks can run in different processes. Mark the
+// in-flight request in the existing session file before starting I/O.
+export function startScopedRecall(cacheFile: string) {
+  const request = randomUUID();
+  writeSessionCache(cacheFile, { ...readSessionCache(cacheFile), scopedRequest: request });
+  return () => readSessionCache(cacheFile).scopedRequest === request;
+}
+
+export type ScopedDelivery = { id: string; scope: string; window: DeliveryWindow };
+
+export function validDelivery({ from, until }: DeliveryWindow, now: number) {
+  return Number.isFinite(from) && Number.isFinite(until) && from <= now && now < until;
+}
+
+export function matchesDelivery(
+  delivery: ScopedDelivery,
+  cached: SessionCache,
+  scope: string | undefined,
+  now: number
+) {
+  if (cached.scopedRequest || !scope) return false;
+  if (scope !== cached.recallScopeKey) return false;
+  if (!currentBlock(delivery, cached.scopedDelivery, scope)) return false;
+  return !!delivery.window && validDelivery(delivery.window, now);
+}
+
+function currentBlock(delivery: ScopedDelivery, id: string | undefined, scope: string) {
+  if (!delivery?.id) return false;
+  return delivery.id === id && delivery.scope === scope;
 }
 
 /**

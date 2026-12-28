@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * DeepSeek Harness (`dsh`) entrypoint — a native Cordis plugin.
  *
@@ -398,8 +399,7 @@ export function createDshHooks(resolve: (agent: DshAgent) => Workspace | undefin
         }
         return decision;
       }
-      await workspace.core.onPrompt(sessionId, prompt);
-      const injection = workspace.core.getInjection(sessionId);
+      const injection = await workspace.core.onPrompt(sessionId, prompt);
       if (!injection) {
         diag(HARNESS, "inject_empty", { session: sessionId });
         return decision;

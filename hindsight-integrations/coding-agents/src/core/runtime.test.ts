@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveConfig } from "./config";
 import type { HindsightClient } from "./hindsight";
+import { replayOrphanedSessions } from "./retain-hook";
 import { RuntimeCore } from "./runtime";
+import { fileCursorStore } from "./session-cache";
 
 // The replay builds its own client per orphan bank (core/retain-hook.ts); hand it this stub.
 const replayRetain = vi.hoisted(() => vi.fn(async (..._args: unknown[]) => {}));
@@ -77,6 +79,14 @@ describe("RuntimeCore", () => {
     expect(runtime.getInjection(a)).toContain("a memory");
     expect(runtime.getInjection(`session-b-${randomUUID()}`)).toBeUndefined();
 
+    await runtime.onPrompt(
+      a,
+      'Delegated task finished. Read the result with task_status {"taskId":"node:delegated-task:command%3Asample"}'
+    );
+    expect(runtime.getInjection(a)).toBeUndefined();
+    await runtime.onPrompt(a, "second prompt");
+    expect(runtime.getInjection(a)).toBeDefined();
+    expect(client.reflect).toHaveBeenCalledOnce();
     await runtime.onPrompt(a, "   ");
     expect(runtime.getInjection(a)).toBeUndefined();
   });
@@ -451,10 +461,10 @@ describe("RuntimeCore session-idle write-back", () => {
       Array.from({ length: n }, (_, i) => turn(i % 2 ? "assistant" : "user", `${tag}${i}`));
 
     /** An append-capable client recording each save's mode and the turn lines it carried. */
-    function appendClient() {
+    function appendClient(bank = "bank-1") {
       const sent: { mode: string; lines: string[] }[] = [];
       const client = {
-        bank: "bank-1",
+        bank,
         supportsAppendRetain: async () => true,
         retain: vi.fn(async (content: string, ...rest: unknown[]) => {
           const opts = rest[4] as { updateMode?: string };
@@ -472,6 +482,247 @@ describe("RuntimeCore session-idle write-back", () => {
       await runtime.onSessionIdle(session);
       await runtime.flush();
     }
+
+    function delivered({ sent }: ReturnType<typeof appendClient>) {
+      return sent.flatMap(({ lines }) => lines.map((line) => JSON.parse(line).content));
+    }
+
+    function delayedIdle(runtime: RuntimeCore, id: string) {
+      let finish!: (list: ReturnType<typeof turns>) => void;
+      let fail!: (error: Error) => void;
+      const snapshot = new Promise<ReturnType<typeof turns>>((resolve, reject) => {
+        finish = resolve;
+        fail = reject;
+      });
+      runtime.setTranscriptSource(() => snapshot);
+      return { finish, fail, done: runtime.onSessionIdle(id) };
+    }
+
+    it("keeps a slow idle before the next transform and final reply", async () => {
+      const cfg = resolveConfig({ sessionsApi: false });
+      const a = new RuntimeCore(appendClient().client, "bank-1", cfg);
+      const other = appendClient("bank-2");
+      const b = new RuntimeCore(other.client, "bank-2", cfg);
+      const id = randomUUID();
+      await idleWith(a, id, turns(2));
+      await idleWith(b, id, turns(4));
+      const idle = delayedIdle(b, id);
+      await b.onTranscript(id, turns(5), false);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      idle.finish(turns(4));
+      await idle.done;
+      await idleWith(b, id, turns(6));
+      expect(delivered(other)).toEqual(["t2", "t3", "t4", "t5"]);
+    });
+
+    it.each(["transform", "idle"])(
+      "orders idle reads before a faster %s across banks",
+      async (next) => {
+        const cfg = resolveConfig({ sessionsApi: false });
+        const first = appendClient();
+        const other = appendClient("bank-2");
+        const a = new RuntimeCore(first.client, "bank-1", cfg);
+        const b = new RuntimeCore(other.client, "bank-2", cfg);
+        const id = randomUUID();
+        const start = delayedIdle(a, id);
+        if (next === "idle") {
+          const later = delayedIdle(b, id);
+          later.finish(turns(4));
+          await later.done;
+        } else {
+          await b.onTranscript(id, turns(4), false);
+        }
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        start.finish(turns(2));
+        await start.done;
+        await Promise.all([a.flush(), b.flush()]);
+        expect(delivered(other)).toEqual(["t2", "t3"]);
+        expect(delivered(first)).toEqual(["t0", "t1"]);
+      }
+    );
+
+    it("keeps a failed idle read from exposing its turns to a different bank", async () => {
+      const cfg = resolveConfig({ sessionsApi: false });
+      const a = new RuntimeCore(appendClient().client, "bank-1", cfg);
+      const other = appendClient("bank-2");
+      const b = new RuntimeCore(other.client, "bank-2", cfg);
+      const id = randomUUID();
+      const idle = delayedIdle(a, id);
+      await b.onTranscript(id, turns(4), false);
+      idle.fail(new Error("host unavailable"));
+      await Promise.all([idle.done, a.flush(), b.flush()]);
+      expect(other.sent).toEqual([]);
+    });
+
+    it("releases a failed idle read so flush can finish the next reply", async () => {
+      const { client, sent } = appendClient();
+      const core = new RuntimeCore(client, "bank-1", resolveConfig({ sessionsApi: false }));
+      const id = randomUUID();
+      const idle = delayedIdle(core, id);
+      const last = delayedIdle(core, id);
+      last.finish(turns(2));
+      idle.fail(new Error("host unavailable"));
+      await Promise.all([idle.done, last.done, core.flush()]);
+      expect(sent).toHaveLength(1);
+      expect(sent[0].lines.at(-1)).toContain("t1");
+    });
+
+    it("orders a session before daemon readiness across runtimes", async () => {
+      const cfg = resolveConfig({ serverMode: "daemon", sessionsApi: true });
+      const appendA = vi.fn().mockResolvedValue({ supported: true, thoughts: [] });
+      const appendB = vi.fn().mockResolvedValue({ supported: true, thoughts: [] });
+      const a = new RuntimeCore(
+        Object.assign(appendClient().client, { appendSession: appendA }),
+        "bank-1",
+        cfg
+      );
+      const b = new RuntimeCore(
+        Object.assign(appendClient("bank-2").client, { appendSession: appendB }),
+        "bank-2",
+        cfg
+      );
+      const id = randomUUID();
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      daemonSpy.mockImplementationOnce(() => waiting);
+      await a.onTranscript(id, turns(2), true);
+      await b.onTranscript(id, turns(4), true);
+      // Give the second health check a full event loop turn to overtake the first.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      release();
+      await Promise.all([a.flush(), b.flush()]);
+      expect(appendB).not.toHaveBeenCalled();
+      expect(appendA).toHaveBeenCalledTimes(1);
+      expect(fileCursorStore("opencode").read(id)?.bank).toBe("bank-1");
+    });
+
+    it.each(["confirmed", "queued"])(
+      "discards an obsolete replay after a %s write",
+      async (state) => {
+        const cfg = resolveConfig({ sessionsApi: false, apiToken: "test-key" });
+        const a = new RuntimeCore(appendClient().client, "bank-1", cfg);
+        const other = appendClient("bank-2");
+        const b = new RuntimeCore(other.client, "bank-2", cfg);
+        const id = randomUUID();
+        const cursors = fileCursorStore("opencode");
+        await idleWith(a, id, turns(2));
+        await idleWith(b, id, turns(4));
+        const cursor = { ...cursors.read(id)!, dirty: true };
+        cursors.write(id, cursor);
+        const replay = appendClient("bank-2");
+        await replayOrphanedSessions({
+          harness: "opencode",
+          currentSessionId: "fresh",
+          cfg,
+          orphans: [{ sessionId: id, cursor }],
+          deadline: Date.now() + 60000,
+          makeClient: () => replay.client,
+          fetchTurns: async () => {
+            if (state === "queued") {
+              daemonSpy.mockImplementationOnce(
+                () => new Promise<void>((resolve) => setImmediate(resolve))
+              );
+              await b.onTranscript(id, turns(6), true);
+              expect(cursors.read(id)?.turns).toBe(4);
+            } else {
+              await idleWith(b, id, turns(6));
+              expect(cursors.read(id)?.turns).toBe(6);
+            }
+            return turns(6);
+          },
+        });
+        expect(replay.sent).toEqual([]);
+        expect(cursors.read(id)?.turns).toBe(6);
+        await idleWith(b, id, turns(8));
+        expect(cursors.read(id)?.turns).toBe(8);
+        expect(other.sent.at(-1)?.lines.map((line) => JSON.parse(line).content)).toEqual([
+          "t6",
+          "t7",
+        ]);
+      }
+    );
+
+    it.each(["edit", "intact", "empty"])(
+      "blocks switching banks in a streamed session before any fallback (%s)",
+      async (mode) => {
+        const first = appendClient();
+        const other = appendClient("bank-2");
+        const appendA = vi.fn().mockResolvedValue({ supported: true, thoughts: [] });
+        const appendB = vi.fn().mockResolvedValue({ supported: mode === "edit", thoughts: [] });
+        const cfg = resolveConfig({ sessionsApi: true });
+        const a = new RuntimeCore(
+          Object.assign(first.client, { appendSession: appendA }),
+          "bank-1",
+          cfg
+        );
+        const b = new RuntimeCore(
+          Object.assign(other.client, { appendSession: appendB }),
+          "bank-2",
+          cfg
+        );
+        const id = randomUUID();
+        const start = [turn("user", "private A"), turn("assistant", "answer A")];
+        const next = [...start, turn("user", "private B")];
+        if (mode === "edit") next[1] = turn("assistant", "changed");
+        await idleWith(a, id, start);
+        await idleWith(a, id, start);
+        expect(appendA).toHaveBeenCalledTimes(1);
+        await idleWith(b, id, mode === "empty" ? [] : next);
+        await idleWith(a, id, [...start, turn("user", "private B"), turn("user", "back")]);
+        expect(appendB).not.toHaveBeenCalled();
+        expect(appendA).toHaveBeenCalledTimes(1);
+        expect(other.sent).toEqual([]);
+        expect(first.sent).toEqual([]);
+      }
+    );
+
+    it.each([true, false])(
+      "checks the shared cursor before idle deduplication (truncate %s)",
+      async (truncate) => {
+        const first = appendClient();
+        const other = appendClient("bank-2");
+        const cfg = resolveConfig({ sessionsApi: false });
+        const a = new RuntimeCore(first.client, "bank-1", cfg);
+        const b = new RuntimeCore(other.client, "bank-2", cfg);
+        const id = randomUUID();
+        await idleWith(a, id, turns(2));
+        await idleWith(b, id, turns(4));
+        if (truncate) await idleWith(a, id, turns(2));
+        await idleWith(a, id, turns(6));
+        await idleWith(a, id, turns(6));
+        expect(other.sent).toHaveLength(1);
+        expect(other.sent[0].lines.map((line) => JSON.parse(line).content)).toEqual(["t2", "t3"]);
+        expect(first.sent).toHaveLength(truncate ? 1 : 2);
+        if (!truncate)
+          expect(first.sent[1].lines.map((line) => JSON.parse(line).content)).toEqual(["t4", "t5"]);
+      }
+    );
+
+    it.each(["edit", "empty idle", "empty turn"])(
+      "rejects a restored transcript across runtimes after %s",
+      async (change) => {
+        const { client, sent } = appendClient();
+        const other = appendClient("bank-2");
+        const cfg = resolveConfig({ sessionsApi: false });
+        const a = new RuntimeCore(client, "bank-1", cfg);
+        const b = new RuntimeCore(other.client, "bank-2", cfg);
+        const id = randomUUID();
+        await idleWith(a, id, turns(2));
+        if (change === "empty turn") {
+          await b.onTranscript(id, [], true);
+          await b.flush();
+        } else {
+          await idleWith(b, id, change === "edit" ? turns(3, "edited") : []);
+        }
+        await idleWith(new RuntimeCore(client, "bank-1", cfg), id, turns(4));
+        expect(other.sent).toHaveLength(0);
+        expect(sent).toHaveLength(1);
+        await idleWith(a, randomUUID(), turns(1));
+        expect(sent).toHaveLength(2);
+      }
+    );
 
     it("keeps writing after a compaction: replaces once, then appends again", async () => {
       const { client, sent } = appendClient();

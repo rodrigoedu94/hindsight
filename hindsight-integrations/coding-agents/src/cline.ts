@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * Cline CLI's native plugin entrypoint.
  *
@@ -91,7 +92,7 @@ function sessionId(snapshot: ClineSnapshot, configuredSessionId?: string): strin
   return snapshot.conversationId ?? configuredSessionId ?? snapshot.agentId;
 }
 
-async function settleWithinHookBudget(work: Promise<void>): Promise<boolean> {
+async function settleWithinHookBudget(work: Promise<unknown>): Promise<boolean> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
@@ -119,43 +120,51 @@ export function createClineHooks(
   sessionStart?: Promise<void>
 ) {
   const injectedPrompts = new Set<string>();
+  const latest = new Map<string, { key: string; ready: boolean }>();
   let sessionStartAwaited = false;
+
+  async function preparePrompt(id: string, user: ClineMessage, key: string) {
+    if (injectedPrompts.has(key)) return;
+    injectedPrompts.add(key);
+    const turn = { key, ready: false };
+    latest.set(id, turn);
+    if (!sessionStartAwaited) {
+      sessionStartAwaited = true;
+      // `seedIfCold` sets the shared new-bank marker before the first prompt. Awaiting it here,
+      // rather than racing plugin setup, preserves the invariant that a brand-new bank skips its
+      // first auto-reflect instead of spending that one synthesis before it has any knowledge.
+      // Bounded by the same budget as onPrompt below: seedIfCold now also waits for a cold local
+      // daemon (up to DAEMON_WAIT_SESSION_START_MS), and this is the one host that awaits it
+      // inside an RPC the sandbox aborts at 3s. It stays running either way, so a start that
+      // outlasts the budget just lands for a later turn.
+      await settleWithinHookBudget(sessionStart ?? Promise.resolve());
+    }
+    if (latest.get(id) !== turn) return;
+    const prompt = user.content
+      .filter((part) => part.type === "text" && part.text)
+      .map((part) => part.text!)
+      .join("\n")
+      .trim();
+    if (!prompt) return;
+    const completed = await settleWithinHookBudget(core.onPrompt(id, prompt));
+    // After timeout, a later model call for this same user message
+    // can still consume the result, unless a newer turn replaced it.
+    turn.ready = true;
+    if (!completed) diag(HARNESS, "inject_deferred_sandbox_budget", { session: id });
+  }
+
   return {
     async beforeModel({
       snapshot,
       request,
     }: ClineBeforeModelContext): Promise<{ messages: ClineMessage[] } | undefined> {
-      if (!sessionStartAwaited) {
-        sessionStartAwaited = true;
-        // `seedIfCold` sets the shared new-bank marker before the first prompt. Awaiting it here,
-        // rather than racing plugin setup, preserves the invariant that a brand-new bank skips its
-        // first auto-reflect instead of spending that one synthesis before it has any knowledge.
-        // Bounded by the same budget as onPrompt below: seedIfCold now also waits for a cold local
-        // daemon (up to DAEMON_WAIT_SESSION_START_MS), and this is the one host that awaits it
-        // inside an RPC the sandbox aborts at 3s. It stays running either way, so a start that
-        // outlasts the budget just lands for a later turn.
-        await settleWithinHookBudget(sessionStart ?? Promise.resolve());
-      }
       const user = latestUserMessage(snapshot.messages);
       if (!user) return undefined;
       const id = sessionId(snapshot, configuredSessionId);
-      const promptKey = `${id}:${user.id}`;
-      if (!injectedPrompts.has(promptKey)) {
-        injectedPrompts.add(promptKey);
-        const prompt = user.content
-          .filter((part) => part.type === "text" && part.text)
-          .map((part) => part.text!)
-          .join("\n")
-          .trim();
-        if (prompt) {
-          const completed = await settleWithinHookBudget(core.onPrompt(id, prompt));
-          if (!completed) {
-            // Keep the shared operation alive in the sandbox: a subsequent model call or user turn
-            // can consume the completed injection, while this first call remains safely fail-open.
-            diag(HARNESS, "inject_deferred_sandbox_budget", { session: id });
-          }
-        }
-      }
+      const key = JSON.stringify([id, user.id]);
+      await preparePrompt(id, user, key);
+      const delivery = latest.get(id);
+      if (!delivery?.ready || delivery.key !== key) return;
       const context = core.getInjection(id);
       if (!context) {
         diag(HARNESS, "inject_empty", { session: id });

@@ -1,17 +1,18 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { deriveBankId } from "./bank";
 import type { TransportTurn } from "./chat";
-import { type RawConfig, resolveConfig } from "./config";
+import { type RawConfig, resolveConfig, resolveSessionBank } from "./config";
 import type { HindsightClient } from "./hindsight";
 import { buildRetain, replayOrphanedSessions, runRetainHook } from "./retain-hook";
 import { HOOK_HARNESSES } from "../harness/hook-lifecycle";
 import { NOTE_LEAD } from "./live";
 import { notesKey, startSync } from "./live-entry";
-import { takePendingContext } from "./session-cache";
+import { fileCursorStore, sessionRootDir, takePendingContext } from "./session-cache";
 import { fingerprintTurns, memoryCursorStore, type RetainCursorStore } from "./retain-cursor";
 import { readClaudeTranscript } from "./transcript";
 import { readCodexTranscript } from "./transcript-codex";
@@ -649,6 +650,22 @@ describe("buildRetain", () => {
     expect(parsed.at(-1)).toMatchObject({ role: "assistant", content: "done" });
   });
 
+  it("preserves an unflushed reply that repeats the user's exact words", async () => {
+    const parsed = await retainedTurns({
+      harness: "dcode",
+      sessionId: "sess-echo",
+      transcriptPath: file,
+      client: undefined as never,
+      retainSpy: vi.fn().mockResolvedValue(undefined),
+      readTranscript: () => [{ role: "user", content: "OK" }],
+      lastAssistantMessage: "OK",
+    });
+    expect(parsed.slice(1).map(({ role, content }) => [role, content])).toEqual([
+      ["user", "OK"],
+      ["assistant", "OK"],
+    ]);
+  });
+
   it("does not duplicate the final reply when Dcode's transcript already flushed it", async () => {
     // The branch the lag recovery has to not break: on runs where the store flushed in time the
     // reply is in BOTH the transcript and the Stop event, and must be retained exactly once.
@@ -988,6 +1005,87 @@ describe("replayOrphanedSessions (#6097)", () => {
       orphans: sessionIds.map((sessionId) => ({ sessionId, cursor: cursors.read(sessionId)! })),
     });
 
+  it.each([false, true])(
+    "replays with the ended session's project hint (original hint: %s)",
+    async (hadProject) => {
+      const cursors = memoryCursorStore();
+      const repo = join(root, "repo");
+      const cwd = hadProject ? join(root, "notes") : repo;
+      const app = join(root, "app");
+      mkdirSync(cwd);
+      execFileSync("git", ["init", "-q", app]);
+      if (hadProject) execFileSync("git", ["init", "-q", repo]);
+      try {
+        vi.stubEnv("CLAUDE_PROJECT_DIR", hadProject ? repo : undefined);
+        const cfg = resolveConfig({ apiToken: "test-key", sessionsApi: false });
+        const ref = { harness: "codex", sessionId: "ended", cwd, transcriptPath: file };
+        expect(resolveSessionBank(cfg, ref)?.bankId).toBe("coding-agent::repo");
+        await failedSession(cursors);
+        vi.stubEnv("CLAUDE_PROJECT_DIR", app);
+        const client = stubClient();
+        await replay(cursors, client);
+        expect(client.retain).toHaveBeenCalledTimes(1);
+        expect(cursors.read("ended")?.dirty).toBeFalsy();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    }
+  );
+
+  it.each(["verified", "legacy", "missing root", "account changed"])(
+    "only retries a dirty transcript with proven path credentials (%s)",
+    async (kind) => {
+      const cursors = memoryCursorStore();
+      await failedSession(cursors);
+      const cfg = resolveConfig({
+        apiToken: "global",
+        paths: { [root]: { apiToken: "local" } },
+        bankId: "coding-agent::repo",
+      });
+      const ref = { harness: "codex", sessionId: "ended", cwd: root, transcriptPath: file };
+      if (kind === "legacy") sessionRootDir("codex", "ended", root);
+      if (["verified", "account changed"].includes(kind)) {
+        expect(resolveSessionBank(cfg, ref)!.cfg.apiToken).toBe("local");
+      }
+      if (kind === "account changed") cfg.paths[root] = { apiToken: "replacement" };
+      const client = stubClient();
+      const makeClient = vi.fn(() => client as unknown as HindsightClient);
+      await replayOrphanedSessions({
+        harness: ref.harness,
+        currentSessionId: "new",
+        cfg,
+        makeClient,
+        cursors,
+        deadline: Date.now() + 60_000,
+        orphans: [{ sessionId: "ended", cursor: cursors.read("ended")! }],
+      });
+      if (kind !== "verified") {
+        expect(makeClient).not.toHaveBeenCalled();
+        expect(cursors.read("ended")?.dirty).toBe(true);
+        if (kind === "legacy")
+          expect(readdirSync(join(root, "hindsight-codex"))).toEqual(["ended.root"]);
+        return;
+      }
+      expect(makeClient).toHaveBeenCalledWith(expect.objectContaining({ apiToken: "local" }));
+      expect(client.retain).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it("does not reread a dirty transcript after the session crossed a disabled directory", async () => {
+    const cursors = memoryCursorStore();
+    await failedSession(cursors);
+    const cfg = resolveConfig({
+      apiToken: "test-key",
+      bankId: "coding-agent::repo",
+      paths: { [root]: { disabled: true } },
+    });
+    resolveSessionBank(cfg, { harness: "codex", sessionId: "ended", cwd: root });
+    const client = stubClient();
+    await replay(cursors, client);
+    expect(client.retain).not.toHaveBeenCalled();
+    expect(cursors.read("ended")?.dirty).toBe(true);
+  });
+
   it("never writes an orphan whose originator is in skipOriginators (#5507)", async () => {
     const cursors = memoryCursorStore();
     await failedSession(cursors);
@@ -1206,6 +1304,145 @@ describe("runRetainHook honors retainSessions", () => {
     return { retain, makeClient };
   };
 
+  it.each([
+    { mode: "allowed", harness: spec.harness, writes: 3 },
+    { mode: "unsupported", harness: "qwen-code", writes: 3 },
+    { mode: "other account", harness: spec.harness, writes: 1 },
+    { mode: "not approved", harness: spec.harness, writes: 1 },
+    { mode: "missing cursor", harness: spec.harness, writes: 0 },
+  ])("segments per-turn writes across a bank change ($mode)", async ({ mode, harness, writes }) => {
+    const first = join(root, "first");
+    const other = join(root, "other");
+    for (const dir of [first, other]) execFileSync("git", ["init", "-q", dir]);
+    const appendSession = vi.fn(async () => ({ supported: false }));
+    rawConfig = {
+      autoInject: "reflect",
+      sessionsApi: mode === "unsupported",
+      optInOnly: true,
+      optInPaths: mode === "not approved" ? [first] : [first, other],
+      paths: mode === "other account" ? { [other]: { apiToken: "different" } } : {},
+    };
+    const sent: [string, string][] = [];
+    const stop = async (cwd: string) => {
+      stdin = JSON.stringify({ ...event(), cwd });
+      await runRetainHook({ ...spec, harness }, ({ bank }) => ({
+        bank,
+        appendSession,
+        retain: vi.fn(async (content: string) => {
+          sent.push([bank, content]);
+        }),
+        supportsAppendRetain: async () => false,
+      }));
+    };
+    const turn = (content: string) =>
+      JSON.stringify({ type: "user", message: { role: "user", content } });
+    const a = turn("first-only");
+    const b = turn("other-only");
+    const c = turn("back-again");
+    writeFileSync(file, a);
+    if (mode === "missing cursor") {
+      sessionRootDir(spec.harness, event().session_id, first);
+    } else {
+      await stop(first);
+      expect(sent[0]).toEqual(["coding-agent::first", expect.stringContaining("first-only")]);
+    }
+    writeFileSync(file, [a, b].join("\n"));
+    await stop(other);
+    writeFileSync(file, [a, b, c].join("\n"));
+    await stop(first);
+    expect(sent).toHaveLength(writes);
+    if (writes !== 3) return;
+    expect(sent[1]).toEqual(["coding-agent::other", expect.stringContaining("other-only")]);
+    expect(sent[1][1]).not.toContain("first-only");
+    expect(sent[2]).toEqual(["coding-agent::first", expect.stringContaining("back-again")]);
+    expect(sent[2][1]).toContain("first-only");
+    expect(sent[2][1]).not.toContain("other-only");
+
+    if (mode === "unsupported") {
+      expect(appendSession).toHaveBeenCalledTimes(1);
+      return;
+    }
+    const streaming = resolveConfig({ ...rawConfig, apiToken: "test-key", sessionsApi: true });
+    const ref = {
+      harness: spec.harness,
+      sessionId: event().session_id,
+      cwd: first,
+      transcriptPath: file,
+    };
+    expect(resolveSessionBank(streaming, ref)?.cfg.disabled).toBe(true);
+  });
+
+  it.each(["global", "paths", "restored"])("retries only intact prefixes (%s)", async (mode) => {
+    const first = join(root, "first");
+    const other = join(root, "other");
+    for (const dir of [first, other]) execFileSync("git", ["init", "-q", dir]);
+    rawConfig = {
+      apiToken: mode === "global" ? "test-key" : undefined,
+      paths:
+        mode !== "global" ? { [first]: { apiToken: "local" }, [other]: { apiToken: "local" } } : {},
+      sessionsApi: false,
+      autoInject: "reflect",
+      optInOnly: true,
+      optInPaths: [first, other],
+    };
+    const ref = event();
+    const client = (bank: string, retain: HindsightClient["retain"]) => ({
+      bank,
+      retain,
+      supportsAppendRetain: async () => false,
+    });
+    stdin = JSON.stringify({ ...ref, cwd: first });
+    await runRetainHook(spec, ({ bank }) => client(bank, vi.fn()));
+    const added = JSON.stringify({
+      type: "user",
+      message: { role: "user", content: "only-other" },
+    });
+    writeFileSync(file, readFileSync(file, "utf8") + "\n" + added);
+    stdin = JSON.stringify({ ...ref, cwd: other });
+    await runRetainHook(spec, ({ bank }) =>
+      client(bank, vi.fn().mockRejectedValue(new Error("lost")))
+    );
+    const cursors = fileCursorStore(spec.harness);
+    const cursor = cursors.read(ref.session_id)!;
+    expect(cursor.dirty).toBe(true);
+    // The host has returned to the first bank without firing another Stop.
+    const back = JSON.stringify({ type: "user", message: { role: "user", content: "back-first" } });
+    writeFileSync(file, readFileSync(file, "utf8") + "\n" + back);
+    const sent: [string, string][] = [];
+    const replay = (cfg: RawConfig) =>
+      replayOrphanedSessions({
+        harness: spec.harness,
+        cfg: resolveConfig(cfg),
+        currentSessionId: "fresh",
+        deadline: Date.now() + 60000,
+        orphans: [{ sessionId: ref.session_id, cursor }],
+        makeClient: ({ bank }) =>
+          client(bank, async (content) => {
+            sent.push([bank, content]);
+          }),
+      });
+    await replay({ ...rawConfig, optInPaths: [first] });
+    await replay({ ...rawConfig, optInPaths: [other] });
+    await replay({ ...rawConfig, paths: { [other]: { apiToken: "other-key" } } });
+    expect(sent).toEqual([]);
+    if (mode === "restored") {
+      const intact = readFileSync(file, "utf8");
+      writeFileSync(file, intact.replace("only-other", "edited"));
+      await replay(rawConfig);
+      writeFileSync(file, intact);
+      await replay(rawConfig);
+      expect(sent).toEqual([]);
+      expect(cursors.read(ref.session_id)).toEqual(cursor);
+      return;
+    }
+    await replay(rawConfig);
+    expect(sent).toEqual([["coding-agent::other", expect.stringContaining("only-other")]]);
+    expect(sent[0][1]).not.toContain("zod");
+    expect(sent[0][1]).not.toContain("back-first");
+    expect(cursors.read(ref.session_id)?.turns).toBe(cursor.turns);
+    expect(cursors.read(ref.session_id)?.dirty).toBeFalsy();
+  });
+
   it("writes the transcript back by default", async () => {
     const { retain, makeClient } = stubClient();
     await runRetainHook(spec, makeClient);
@@ -1249,6 +1486,34 @@ describe("runRetainHook honors retainSessions", () => {
       session: event().session_id,
     });
   });
+
+  it.each(["away", "back"])(
+    "records local usage across a no-retain directory (%s)",
+    async (stop) => {
+      vi.stubEnv("TMPDIR", root);
+      const usageFile = join(root, "usage.jsonl");
+      vi.stubEnv("HINDSIGHT_USAGE_FILE", usageFile);
+      const other = mkdtempSync(join(root, "local-"));
+      rawConfig = {
+        bankId: "shared",
+        optInOnly: true,
+        optInPaths: [root],
+        paths: { [other]: { retainSessions: false } },
+      };
+      const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
+      const ref = { harness: spec.harness, sessionId: event().session_id, transcriptPath: file };
+      expect(resolveSessionBank(cfg, { ...ref, cwd: root })?.cfg.retainSessions).toBe(true);
+      expect(resolveSessionBank(cfg, { ...ref, cwd: other })?.cfg.retainSessions).toBe(false);
+      stdin = JSON.stringify({ ...event(), cwd: stop === "away" ? other : root });
+      const { makeClient } = stubClient();
+      await runRetainHook(spec, makeClient);
+      expect(makeClient).not.toHaveBeenCalled();
+      expect(JSON.parse(readFileSync(usageFile, "utf8"))).toMatchObject({
+        session: ref.sessionId,
+        harness: spec.harness,
+      });
+    }
+  );
 
   it("a banks.<id> override opts one repo out while the global default still writes", async () => {
     const bankId = deriveBankId(resolveConfig(), root, spec.harness, root);

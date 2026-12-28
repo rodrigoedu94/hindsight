@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * opencode harness adapter — full v2 parity with the hook harnesses (Claude Code / Codex).
  *
@@ -113,8 +114,7 @@ function createRuntime(core: RuntimeCore) {
       input: { sessionID: string },
       output: { message: { id: string }; parts: Part[] }
     ) => {
-      await core.onPrompt(input.sessionID, textOf(output.parts));
-      const inj = core.getInjection(input.sessionID);
+      const inj = await core.onPrompt(input.sessionID, textOf(output.parts));
       // unshift, and an id with `prt-` rather than the host's `prt_`: the host orders a message's
       // parts by id when it reads them back, so this keeps the block first in the live list and
       // the stored one alike.

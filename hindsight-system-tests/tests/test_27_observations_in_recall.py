@@ -97,3 +97,35 @@ async def test_source_facts_are_absent_unless_asked_for(client, observed_bank):
     response = await client.arecall(bank_id=observed_bank, query=QUERY, types=["observation"])
 
     assert response.source_facts is None
+
+
+# Updated 2026-12-27 11:56 UTC by Codex Astra (LIN-656).
+async def test_an_untagged_observation_preserves_the_scope_of_its_evidence(client, llm, bank_id, settled):
+    """A shared bank can rank a summary before the original issue-specific decision."""
+    decision = "O procedimento Goldfish vale para delegar nesta tarefa"
+    metadata = {
+        "project": "ai-hub",
+        "repository": "example/ai-hub",
+        "issue": "LIN-494",
+        "decision_id": "A",
+        "decision_kind": "decision",
+        "valid_from": "2020-12-11",
+    }
+    llm.on_step("extract_facts").returns(extracted(fact(decision, entities=["Goldfish"])))
+    llm.on_step("consolidate").answers_with(observes(decision))
+    await client.aretain(bank_id=bank_id, content=decision, document_id="chat:delegation", metadata=metadata)
+    await settled(bank_id)
+
+    response = await client.arecall(
+        bank_id=bank_id, query="Como devo delegar nesta tarefa?", prefer_observations=True, include_source_facts=True
+    )
+
+    assert [item.text for item in response.results] == [decision]
+    observation = response.results[0]
+    assert observation.type == "observation"
+    assert not observation.tags
+    assert response.source_facts_truncated is False
+    assert len(observation.source_fact_ids) == observation.proof_count == 1
+    source = response.source_facts[observation.source_fact_ids[0]]
+    assert source.document_id == "chat:delegation"
+    assert source.metadata == metadata

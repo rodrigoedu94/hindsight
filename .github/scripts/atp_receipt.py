@@ -135,13 +135,38 @@ def verify(raw, trust: Trust, required, *, scope="release"):
         _expect(receipt[field], build[field])
     _validate_database(receipt, trust.target)
     _validate_cases(receipt, required)
-    if scope != "release":
+    if scope == "all":
+        for suite in FULL_SUITES:
+            _validate_full_suite(receipt, suite)
+    elif scope != "release":
         _validate_full_suite(receipt, scope)
     return receipt
 
 
 def _git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL, timeout=45).strip()
+
+
+def _case_names(names):
+    if not isinstance(names, list) or not names:
+        raise ValueError("Invalid ATP case list")
+    unique = {_match(r".+", name) for name in names}
+    if len(names) != len(unique):
+        raise ValueError("Duplicate ATP case name")
+    return unique
+
+
+def candidate_cases(sha):
+    """Read the candidate as data. The trusted checkout sets the minimum coverage."""
+    path = CASES.relative_to(ROOT).as_posix()
+    manifest = parse(_git("cat-file", "blob", f"{_match(SHA, sha)}:{path}"))
+    if not isinstance(manifest, dict):
+        raise ValueError("Invalid ATP manifest")
+    suites = {suite: _case_names(names) for suite, names in manifest.items()}
+    for suite, names in parse(CASES.read_bytes()).items():
+        if not _case_names(names).issubset(suites.get(suite, set())):
+            raise ValueError("Candidate reduced required ATP coverage")
+    return manifest
 
 
 def verify_head():
@@ -152,7 +177,7 @@ def verify_head():
     result = verify(
         raw,
         Trust(os.environ["ATP_TRUSTED_KEY"], os.environ["ATP_TARGET_FINGERPRINT"], sha, tree),
-        parse(CASES.read_bytes()),
+        candidate_cases(sha),
         scope=os.environ["ATP_SCOPE"],
     )
     print(f"Verified ATP | {sha} | {result['image_digest']} | {result['engine']} {result['version']}")

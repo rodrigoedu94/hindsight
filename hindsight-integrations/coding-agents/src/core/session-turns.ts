@@ -109,7 +109,7 @@ export async function syncTurnSession(args: {
   turns: TransportTurn[];
   options: SessionOptions;
   cursors?: RetainCursorStore;
-  stamp?: RetainStamp;
+  context?: { stamp?: RetainStamp; directory?: string; projectDir?: string };
   turnEnd: boolean;
 }): Promise<TurnSyncResult> {
   const { client, sessionId, turns, cursors } = args;
@@ -127,7 +127,7 @@ export async function syncTurnSession(args: {
     turns: 0,
     fingerprint: "",
     bank: client.bank,
-    ...(args.stamp ? { stamp: args.stamp } : {}),
+    ...args.context,
     session: { sent, fingerprint: fingerprintTurns(turns, sent) },
   });
   // Owed until the append is confirmed: a host that exits mid-request leaves it for a replay.

@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * opencode2 (opencode v2) harness adapter — full parity with the v1 opencode plugin.
  *
@@ -215,8 +216,7 @@ export async function wireOpencode2Runtime(
   // (#5914).
   await ctx.session.hook("prompt", async (input) => {
     ownSessions.set(input.sessionID, true);
-    await core.onPrompt(input.sessionID, input.prompt?.text ?? "");
-    const inj = core.getInjection(input.sessionID);
+    const inj = await core.onPrompt(input.sessionID, input.prompt?.text ?? "");
     if (!inj) {
       diag(harness, "inject_empty", { chars: 0 });
       return;

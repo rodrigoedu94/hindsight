@@ -1,0 +1,74 @@
+# Updated 2026-12-28 06:41 UTC by Codex Astra (LIN-784).
+# Only the default branch runs here. The candidate commit is never checked out.
+name: Trusted ATP verdict
+
+on:
+  pull_request_target:
+    branches: [deploy/v1.3.2-26ai, main]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
+
+permissions: {}
+
+env:
+  ATP_REQUIRED_SCOPE: ${{ github.base_ref == 'main' && 'all' || 'release' }}
+
+concurrency:
+  group: trusted-atp-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify candidate from trusted code
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout for evidence verification
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Verify signed Autonomous ATP build and acceptance
+        env:
+          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: ${{ env.ATP_REQUIRED_SCOPE }}
+        run: |
+          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
+          /usr/bin/python3 -I .github/scripts/atp_receipt.py
+
+  publish:
+    name: Publish the verdict on the exact candidate
+    needs: verify
+    if: ${{ always() && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: hindsight-atp-status
+      deployment: false
+    steps:
+      - name: Mint a status-only token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HINDSIGHT_ATP_STATUS_CLIENT_ID }}
+          private-key: ${{ secrets.HINDSIGHT_ATP_STATUS_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Report the trusted result
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          VERDICT: ${{ needs.verify.result }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            const pr = context.payload.pull_request
+            const scope = process.env.ATP_REQUIRED_SCOPE === "all" ? "full" : "release"
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: pr.head.sha,
+              state: process.env.VERDICT === "success" ? "success" : "failure",
+              context: "Hindsight ATP / " + scope,
+              target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
+            })

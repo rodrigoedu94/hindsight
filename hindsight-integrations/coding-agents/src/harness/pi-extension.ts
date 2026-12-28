@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * Shared entrypoint factory for the pi EXTENSION host. Its fork Prime Agent loaded the same shape
  * up to 0.9; 0.10 dropped extensions, and its runtime now lives in src/prime-agent.ts.
@@ -145,7 +146,7 @@ export function toPiTool(
  * calls Hindsight directly.
  */
 export function createPiHooks(
-  core: Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush" | "onCompacted">,
+  core: Pick<RuntimeCore, "onPrompt" | "onTranscript" | "flush" | "onCompacted">,
   harness: string,
   sessionStart?: Promise<void>
 ) {
@@ -164,8 +165,10 @@ export function createPiHooks(
       }
       // Called on an empty prompt too, so the core drops the previous turn's block (see onPrompt).
       // A custom-message run has no prompt, and its message is not the user's words (#5592).
-      await core.onPrompt(sessionId, typeof event.prompt === "string" ? event.prompt.trim() : "");
-      const injection = core.getInjection(sessionId);
+      const injection = await core.onPrompt(
+        sessionId,
+        typeof event.prompt === "string" ? event.prompt.trim() : ""
+      );
       if (!injection) {
         diag(harness, "inject_empty", { session: sessionId });
         return undefined;

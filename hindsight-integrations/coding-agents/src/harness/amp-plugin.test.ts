@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,8 +36,9 @@ function threadOf(id: string, count: number): AmpThread & { calls: unknown[] } {
 
 function fakeCore() {
   return {
-    onPrompt: vi.fn(async () => {}),
-    getInjection: vi.fn((): string | undefined => "<hindsight_memories>m</hindsight_memories>"),
+    onPrompt: vi.fn(
+      async (): Promise<string | undefined> => "<hindsight_memories>m</hindsight_memories>"
+    ),
     onTranscript: vi.fn(async () => {}),
     flush: vi.fn(async () => {}),
   };
@@ -84,7 +86,7 @@ describe("amp hooks", () => {
 
   it("injects nothing when there is nothing to inject", async () => {
     const core = fakeCore();
-    core.getInjection.mockReturnValue(undefined);
+    core.onPrompt.mockResolvedValue(undefined);
     const hooks = createAmpHooks(core as never, "amp");
     expect(await hooks.agentStart({ thread: { id: "T-1" }, message: "hi" })).toBeUndefined();
   });
