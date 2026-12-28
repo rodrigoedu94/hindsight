@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from hindsight_api.engine import memory_engine
+from hindsight_api.engine.mental_model_refresh import RefreshMode
 from hindsight_api.engine.reflect import agent as reflect_agent
 from hindsight_api.engine.reflect.models import StructuredOutputResult
 from hindsight_api.engine.reflect.structured_doc import document_from_sections, render_document, split_markdown
@@ -16,6 +17,7 @@ from hindsight_api.extensions.operation_validator import MentalModelAppendApprov
 from hindsight_api.models import RequestContext
 from hindsight_api.worker.exceptions import DeferOperation
 from tests.conftest import stub_refresh_has_sources
+from tests.snapshots import RefreshSnapshot
 from tests.test_refresh_outcome_metadata import _FACTS, _SCHEMA, _CandidateValidator, _patch_delta_llm
 from tests.test_refresh_outcome_metadata import bank_with_model as bank_with_model
 
@@ -30,8 +32,9 @@ _REPAIRED = split_markdown(_BODY).model_dump()
 class _Page:
     memory: memory_engine.MemoryEngine
     bank: str
-    before: dict[str, Any]
+    before: RefreshSnapshot
     context: RequestContext
+    trigger_mode: RefreshMode
 
 
 @pytest.fixture(params=["full", "delta"])
@@ -54,7 +57,7 @@ async def page(
     )
     assert render_document(_COLLAPSED) == _BODY
     assert before is not None
-    return _Page(memory, bank, before, request_context)
+    return _Page(memory, bank, RefreshSnapshot.from_model(before), request_context, before["trigger"]["mode"])
 
 
 @pytest.mark.parametrize("change", ["stable", "manual", "structure", "resave", "budget"])
@@ -62,10 +65,10 @@ async def test_approved_append_checks_the_locked_snapshot(
     page: _Page, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     memory, bank, before, request_context = page.memory, page.bank, page.before, page.context
-    model = before["id"]
+    model = before.id
     proposed = document_from_sections({"sections": [{**_HEADING, "blocks": ["Keep C."]}]})
     assert render_document(proposed) == _APPEND
-    approval = MentalModelAppendApproval(before["source_query"], _BODY, _APPEND)
+    approval = MentalModelAppendApproval(before.source_query, _BODY, _APPEND)
     validator = _CandidateValidator([ValidationResult(allowed=True, append_approval=approval)])
     monkeypatch.setattr(memory, "_operation_validator", validator)
     reply = ReflectResult(text=_APPEND, document=proposed, based_on={"observation": _FACTS})
@@ -89,30 +92,33 @@ async def test_approved_append_checks_the_locked_snapshot(
             "budget": {"max_tokens": 512},
         }
         embed = memory._mental_model_embedding_vector
-        edited: dict[str, Any] = {}
+        edited: RefreshSnapshot | None = None
 
         async def edit_during_embedding(*args: str) -> list[float] | None:
+            nonlocal edited
             monkeypatch.setattr(memory, "_mental_model_embedding_vector", embed)
             row = await memory.update_mental_model(bank, model, **edits[change], request_context=request_context)
             assert row is not None
-            edited.update(row)
+            edited = RefreshSnapshot.from_model(row)
             return await embed(*args)
 
         monkeypatch.setattr(memory, "_mental_model_embedding_vector", edit_during_embedding)
         with pytest.raises(DeferOperation):
             await memory.refresh_mental_model(bank, model, request_context=request_context)
         after = await memory.get_mental_model(bank, model, request_context=request_context)
-        assert after is not None
-        assert after["content"] == edited["content"] == _BODY
-        for key in ("structured_content", "reflect_response", "last_refreshed_at", "last_memory_seen_at"):
-            assert after[key] == edited[key]
-    assert [ctx.refresh_mode for ctx in validator.seen] == [before["trigger"]["mode"]]
+        assert after is not None and edited is not None
+        assert after["content"] == edited.content == _BODY
+        assert after["structured_content"] == edited.structured_content
+        assert after["reflect_response"] == edited.reflect_response
+        assert after["last_refreshed_at"] == edited.last_refreshed_at
+        assert after["last_memory_seen_at"] == edited.last_memory_seen_at
+    assert [ctx.refresh_mode for ctx in validator.seen] == [page.trigger_mode]
 
 
 @pytest.mark.parametrize("outcome", ["unchanged", "no_facts", "rejected", "empty", "extraction"])
 async def test_structure_edit_defers_initial_write(page: _Page, monkeypatch: pytest.MonkeyPatch, outcome: str) -> None:
     memory, bank, before, request_context = page.memory, page.bank, page.before, page.context
-    model = before["id"]
+    model = before.id
     if outcome == "no_facts":
         monkeypatch.setattr(memory, "_siblings_are_a_source", AsyncMock(return_value=False))
     if outcome == "extraction":
@@ -150,8 +156,11 @@ async def test_structure_edit_defers_initial_write(page: _Page, monkeypatch: pyt
     after = await memory.get_mental_model(bank, model, request_context=request_context)
     assert after is not None
     assert after["structured_content"] == _REPAIRED
-    for key in ("content", "reflect_response", "last_refreshed_at", "last_memory_seen_at", "last_refresh_failed_at"):
-        assert after[key] == before[key]
+    assert after["content"] == before.content
+    assert after["reflect_response"] == before.reflect_response
+    assert after["last_refreshed_at"] == before.last_refreshed_at
+    assert after["last_memory_seen_at"] == before.last_memory_seen_at
+    assert after["last_refresh_failed_at"] == before.last_refresh_failed_at
     assert await memory.get_mental_model_history(bank, model, request_context=request_context) == history
 
 
@@ -169,7 +178,7 @@ async def test_failure_before_candidate_uses_attempt_version(
     page: _Page, monkeypatch: pytest.MonkeyPatch, edit: bool, failure: type[BaseException]
 ) -> None:
     memory, bank, before, request_context = page.memory, page.bank, page.before, page.context
-    model = before["id"]
+    model = before.id
     task = {"type": "refresh_mental_model", "bank_id": bank, "mental_model_id": model}
     history = await memory.get_mental_model_history(bank, model, request_context=request_context)
 
@@ -204,7 +213,7 @@ async def test_structure_repair_after_refusal_stops_remaining_writes(
     page: _Page, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
     memory, bank, before, request_context = page.memory, page.bank, page.before, page.context
-    model = before["id"]
+    model = before.id
     monkeypatch.setattr(
         memory, "reflect_async", AsyncMock(return_value=ReflectResult(text="Loss.", based_on={"observation": _FACTS}))
     )
@@ -236,10 +245,10 @@ async def test_structure_repair_after_refusal_stops_remaining_writes(
 
 async def test_timeout_before_read_cannot_fail_a_curated_page(page: _Page) -> None:
     memory, bank, before, request_context = page.memory, page.bank, page.before, page.context
-    task = {"type": "refresh_mental_model", "bank_id": bank, "mental_model_id": before["id"]}
-    history = await memory.get_mental_model_history(bank, before["id"], request_context=request_context)
+    task = {"type": "refresh_mental_model", "bank_id": bank, "mental_model_id": before.id}
+    history = await memory.get_mental_model_history(bank, before.id, request_context=request_context)
     await memory.on_task_wall_timeout(task, None, "timeout", "starting")
-    after = await memory.get_mental_model(bank, before["id"], request_context=request_context)
+    after = await memory.get_mental_model(bank, before.id, request_context=request_context)
     assert after is not None
     assert after["last_refresh_failed_at"] is None
-    assert await memory.get_mental_model_history(bank, before["id"], request_context=request_context) == history
+    assert await memory.get_mental_model_history(bank, before.id, request_context=request_context) == history

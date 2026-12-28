@@ -14,6 +14,7 @@ from hindsight_api.extensions.operation_validator import (
     ValidationResult,
 )
 from hindsight_api.models import RequestContext
+from tests.snapshots import RefreshSnapshot
 from tests.test_refresh_outcome_metadata import _FACTS, _CandidateValidator, _patch_reflect
 from tests.test_refresh_outcome_metadata import bank_with_model as bank_with_model
 
@@ -26,7 +27,7 @@ _APPEND = _BODY + "\nKeep C.\n"
 class _Page:
     memory: memory_engine.MemoryEngine
     bank: str
-    before: dict[str, Any]
+    before: RefreshSnapshot
 
 
 @pytest.fixture
@@ -42,7 +43,7 @@ async def curated(
     )
     assert before is not None
     _patch_reflect(monkeypatch, memory, text=_A, facts=_FACTS)
-    return _Page(memory, bank, before)
+    return _Page(memory, bank, RefreshSnapshot.from_model(before))
 
 
 @pytest.mark.parametrize("stored", [None, {"version": 1, "sections": []}])
@@ -56,14 +57,15 @@ async def test_invalid_structure_cannot_be_replaced_from_markdown(
     curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     memory, bank, before = curated.memory, curated.bank, curated.before
-    stored = before["structured_content"]
+    stored = before.structured_content
+    assert stored is not None
     stored["sections"][0].update(id="time", unknown=True)
-    await memory.update_mental_model(bank, before["id"], structured_content=stored, request_context=request_context)
+    await memory.update_mental_model(bank, before.id, structured_content=stored, request_context=request_context)
     _patch_reflect(monkeypatch, memory, text=_BODY, facts=_FACTS)
     with pytest.raises(memory_engine.MentalModelRefreshError) as exc:
-        await memory.refresh_mental_model(bank, before["id"], request_context=request_context)
+        await memory.refresh_mental_model(bank, before.id, request_context=request_context)
     assert exc.value.reason == "candidate_rejected"
-    page = await memory.get_mental_model(bank, before["id"], request_context=request_context)
+    page = await memory.get_mental_model(bank, before.id, request_context=request_context)
     assert page is not None and page["structured_content"] == stored
 
 
@@ -85,12 +87,12 @@ async def test_reviewer_cannot_edit_the_approved_append(
     curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     memory, bank, before = curated.memory, curated.bank, curated.before
-    approval = MentalModelAppendApproval(before["source_query"], _BODY, _APPEND)
+    approval = MentalModelAppendApproval(before.source_query, _BODY, _APPEND)
     validator = _MutatingValidator([ValidationResult(allowed=True, append_approval=approval)])
     monkeypatch.setattr(memory, "_operation_validator", validator)
     _patch_reflect(monkeypatch, memory, text=_APPEND, facts=_FACTS)
-    await memory.refresh_mental_model(bank, before["id"], request_context=request_context)
-    page = await memory.get_mental_model(bank, before["id"], request_context=request_context)
+    await memory.refresh_mental_model(bank, before.id, request_context=request_context)
+    page = await memory.get_mental_model(bank, before.id, request_context=request_context)
     assert page is not None and page["content"] == _APPEND
     assert page["structured_content"] == split_markdown(_APPEND).model_dump()
 
@@ -104,7 +106,7 @@ async def test_preview_does_not_request_publication_review(
     monkeypatch.setattr(memory, "_operation_validator", validator)
     candidate, warning = case
     _patch_reflect(monkeypatch, memory, text=candidate, facts=_FACTS)
-    preview = await memory.dry_run_refresh_mental_model(bank, before["id"], request_context=request_context)
+    preview = await memory.dry_run_refresh_mental_model(bank, before.id, request_context=request_context)
     assert preview is not None and preview.would_persist == (candidate == _BODY)
     assert preview.preview_content == preview.current_content == _BODY
     assert warning in " ".join(preview.warnings)
@@ -144,7 +146,7 @@ async def test_timeout_uses_only_the_committed_refusal(
     curated: _Page, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
     memory, bank, before = curated.memory, curated.bank, curated.before
-    model = before["id"]
+    model = before.id
     task = {"type": "refresh_mental_model", "bank_id": bank, "mental_model_id": model}
     history = await memory.get_mental_model_history(bank, model, request_context=request_context)
     with monkeypatch.context() as patch:
@@ -154,7 +156,7 @@ async def test_timeout_uses_only_the_committed_refusal(
 
     committed = await memory.get_mental_model(bank, model, request_context=request_context)
     assert committed is not None
-    assert (committed["reflect_response"] == before["reflect_response"]) == (phase == "rollback")
+    assert (committed["reflect_response"] == before.reflect_response) == (phase == "rollback")
     if phase == "edit":
         await memory.update_mental_model(bank, model, content=_APPEND, request_context=request_context)
         history = await memory.get_mental_model_history(bank, model, request_context=request_context)

@@ -23,6 +23,7 @@ from hindsight_api.engine.response_models import ReflectResult
 from hindsight_api.models import RequestContext
 from hindsight_api.worker.exceptions import DeferOperation
 from tests.conftest import stub_refresh_has_sources
+from tests.snapshots import RefreshSnapshot
 from tests.test_refresh_outcome_metadata import bank_with_model as bank_with_model
 
 ORIGINAL = "# Team\n\nAlice leads platform.\n"
@@ -147,13 +148,14 @@ async def test_refresh_compare_and_set_scope(
         "outer_space": {"content": " " + ORIGINAL + "\n", "structured_content": structure.model_dump()},
         "content": {"content": EDITED},
     }
-    edited: dict[str, Any] = {}
+    edited: RefreshSnapshot | None = None
     history_at_edit: list[dict[str, Any]] = []
 
     async def edit_during_refresh(*args: Any, **kwargs: Any) -> bool:
+        nonlocal edited
         row = await memory.update_mental_model(bank, model, **edits[edit], request_context=context)
         assert row is not None
-        edited.update(row)
+        edited = RefreshSnapshot.from_model(row)
         history_at_edit.extend(await memory.get_mental_model_history(bank, model, request_context=context) or [])
         return answer is not None
 
@@ -165,16 +167,14 @@ async def test_refresh_compare_and_set_scope(
             await refresh
         after = await memory.get_mental_model(bank, model, request_context=context)
         assert after is not None
-        for key in (
-            "content",
-            "structured_content",
-            "source_query",
-            "reflect_response",
-            "last_refreshed_at",
-            "last_memory_seen_at",
-            "last_refresh_failed_at",
-        ):
-            assert after[key] == edited[key]
+        assert edited is not None
+        assert after["content"] == edited.content
+        assert after["structured_content"] == edited.structured_content
+        assert after["source_query"] == edited.source_query
+        assert after["reflect_response"] == edited.reflect_response
+        assert after["last_refreshed_at"] == edited.last_refreshed_at
+        assert after["last_memory_seen_at"] == edited.last_memory_seen_at
+        assert after["last_refresh_failed_at"] == edited.last_refresh_failed_at
         assert await memory.get_mental_model_history(bank, model, request_context=context) == history_at_edit
     elif answer == "":
         with pytest.raises(MentalModelRefreshError) as error:
@@ -182,11 +182,13 @@ async def test_refresh_compare_and_set_scope(
         assert error.value.reason == "empty_candidate"
         after = await memory.get_mental_model(bank, model, request_context=context)
         assert after is not None
-        assert after["content"] == edited["content"]
+        assert edited is not None
+        assert after["content"] == edited.content
         assert after["reflect_response"]["refresh_skipped"] == "empty_candidate"
     else:
         after = await refresh
         assert after is not None
-        assert after["content"] == (edited["content"] if answer is None else answer.rstrip() + "\n")
-        assert after["last_refreshed_at"] != edited["last_refreshed_at"]
-    assert after["source_query"] == edited["source_query"]
+        assert edited is not None
+        assert after["content"] == (edited.content if answer is None else answer.rstrip() + "\n")
+        assert after["last_refreshed_at"] != edited.last_refreshed_at
+    assert after["source_query"] == edited.source_query
