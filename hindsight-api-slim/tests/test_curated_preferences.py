@@ -26,6 +26,8 @@ from tests.test_refresh_outcome_metadata import (
     bank_with_model as bank_with_model,
 )
 
+_BankWithModel = tuple[memory_engine.MemoryEngine, str, dict[str, Any]]
+
 
 @pytest.mark.parametrize(
     "candidate",
@@ -70,7 +72,9 @@ def test_approved_append_needs_a_new_block_and_a_blank_line(suffix: str, allowed
 
 
 @pytest.mark.parametrize("mode", ["full", "delta"])
-async def test_curated_append_requires_exact_review(bank_with_model, request_context, monkeypatch, mode: str) -> None:
+async def test_curated_append_requires_exact_review(
+    bank_with_model: _BankWithModel, request_context: RequestContext, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
     memory, bank_id, mm = bank_with_model
     monkeypatch.setattr(memory_engine, "_CURATED_PREFERENCES", (bank_id, mm["id"]))
     before = await memory.update_mental_model(
@@ -87,6 +91,7 @@ async def test_curated_append_requires_exact_review(bank_with_model, request_con
         await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context)
     assert error.value.reason == "candidate_rejected" and not error.value.retryable
     after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+    assert before is not None and after is not None
     for key in ("content", "structured_content", "last_memory_seen_at", "last_refreshed_at"):
         assert after[key] == before[key]
     assert "Bob" not in str(error.value) and "Bob" not in str(after["reflect_response"])
@@ -99,7 +104,10 @@ async def test_curated_append_requires_exact_review(bank_with_model, request_con
 
 @pytest.mark.parametrize("change_query", [False, True])
 async def test_curated_loss_without_validator(
-    bank_with_model, request_context, monkeypatch, change_query: bool
+    bank_with_model: _BankWithModel,
+    request_context: RequestContext,
+    monkeypatch: pytest.MonkeyPatch,
+    change_query: bool,
 ) -> None:
     """A successful delta replacement and a short full fallback both lose the last rule."""
 
@@ -125,13 +133,12 @@ async def test_curated_loss_without_validator(
         await memory.refresh_mental_model(bank_id, mm["id"], request_context=request_context)
     assert error.value.reason == "candidate_rejected"
     after = await memory.get_mental_model(bank_id, mm["id"], request_context=request_context)
+    assert after is not None
     assert after["content"] == current
     history = await memory.get_mental_model_history(bank_id, mm["id"], request_context=request_context)
+    assert history is not None
     assert history[0]["failure_reason"] == "candidate_rejected"
     assert history[0]["previous_content"] is None
-
-
-_BankWithModel = tuple[memory_engine.MemoryEngine, str, dict[str, Any]]
 
 
 @pytest.fixture(params=["full", "delta"])
@@ -197,7 +204,7 @@ async def test_curated_refusal_belongs_to_rejected_version(
     _patch_delta_llm(monkeypatch, memory, returns=[_VALID_OP])
     history_at_edit: list[dict[str, Any]] = []
 
-    async def edit_after_commit(*args, **kwargs):
+    async def edit_after_commit(*args: Any, **kwargs: Any) -> dict[str, Any] | None:
         result = await update(*args, **kwargs)
         if edit:
             await asyncio.create_task(
@@ -245,7 +252,7 @@ async def test_edit_after_failure_history_prevents_stale_pause(
     reached_pause = asyncio.Event()
     edited = asyncio.Event()
 
-    async def wait_for_edit(task, error):
+    async def wait_for_edit(task: dict[str, Any], error: Exception) -> None:
         reached_pause.set()
         await edited.wait()
         await pause(task, error)
