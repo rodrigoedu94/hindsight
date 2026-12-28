@@ -161,7 +161,8 @@ function sessionRootFile(harness: string, sessionId: string): string {
 /** Consumers may look up a producer's root, but must never establish one. */
 export function readSessionRoot(harness: string, sessionId: string): string | undefined {
   try {
-    return readFileSync(sessionRootFile(harness, sessionId), "utf8").trim() || undefined;
+    // The file holds a path verbatim. A trailing space can name a different directory.
+    return readFileSync(sessionRootFile(harness, sessionId), "utf8") || undefined;
   } catch {
     return;
   }

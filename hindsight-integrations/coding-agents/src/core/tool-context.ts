@@ -1,4 +1,4 @@
-// Updated 2026-12-28 00:47 UTC by Codex (LIN-905).
+// Updated 2026-12-28 01:04 UTC by Codex (LIN-905).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -68,9 +68,7 @@ function removeTemporary(path: string) {
   }
 }
 
-function checkoutScope({ cwd }: HookLocation, workspaceRoot: unknown) {
-  const directory = canonicalDirectory(cwd);
-  if (!directory) return;
+function checkoutScope(directory: string, workspaceRoot: unknown) {
   const repo = probeGitLayout(directory);
   if (repo.status === "failed") return;
   const workspace = canonicalDirectory(
@@ -105,11 +103,10 @@ function authorizedDestination(
 }
 
 function clientOptions(
-  { harness, sessionStart, defer }: HookSource,
-  destination: Destination
+  { cfg, bankId }: Destination,
+  read?: ReturnType<typeof readOptions>
 ): ClientOpts {
-  const { cfg, bankId, cwd, sessionRoot, sessionId } = destination;
-  const options = {
+  return {
     apiUrl: cfg.apiUrl,
     apiToken: cfg.apiToken,
     headers: cfg.apiHeaders,
@@ -117,10 +114,12 @@ function clientOptions(
     bank: bankId,
     maxParallelRetains: cfg.maxParallelRetains,
     observationScopes: cfg.observationScopes,
+    ...read,
   };
-  if (sessionStart && !defer) return options;
+}
+
+function readOptions(harness: string, { cfg, bankId, cwd, sessionRoot, sessionId }: Destination) {
   return {
-    ...options,
     pageSearchLimit: cfg.pageSearchLimit,
     pageSearchMinScores: cfg.pageSearchMinScores,
     recallOptions: cfg.recallOptions,
@@ -146,22 +145,59 @@ function scopeKey(parts: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 }
 
+// Use the cache's own read scope to compare aliases before invoking a header provider.
+function readScope(
+  source: HookSource,
+  location: HookLocation,
+  sessionRoot: string,
+  sessionId: string
+) {
+  const destination = authorizedDestination(source, location, sessionRoot);
+  if (!destination) return;
+  const { cfg } = destination;
+  const read = readOptions(source.harness, destination);
+  const scope = scopeKey([
+    sessionScope(sessionId, destination),
+    cfg.serverMode,
+    cfg.serverMode === "daemon" ? cfg.daemonProfile : undefined,
+    cfg.autoInject,
+    cfg.sessionContext,
+    cfg.apiHeaders,
+    read,
+  ]);
+  return { destination, read, scope };
+}
+
 // The checkout bounds the session but need not be the directory it started in (#3563).
 // Keep that first directory per checkout so a different workspace cannot name this bank.
+function deferredSession(source: HookSource, ev: Record<string, unknown>, location: HookLocation) {
+  const { sessionId } = location;
+  const directory = canonicalDirectory(location.cwd);
+  if (!directory || !sessionId) return;
+  const checkout = checkoutScope(directory, ev.workspaceRoot);
+  if (!checkout) return;
+  const rootId = scopeKey([sessionId, checkout]);
+  const recorded = readSessionRoot(source.harness, rootId);
+  const sessionRoot = recorded ? canonicalDirectory(recorded) : directory;
+  if (!sessionRoot || !containsDirectory(checkout.root, sessionRoot)) return;
+  return { directory, rootId, sessionRoot, sessionId };
+}
+
 function deferredDestination(
   source: HookSource,
   ev: Record<string, unknown>,
   location: HookLocation
 ) {
-  const { sessionId } = location;
-  const checkout = checkoutScope(location, ev.workspaceRoot);
-  if (!checkout || !sessionId) return;
-  const rootId = scopeKey([sessionId, checkout]);
-  const root = readSessionRoot(source.harness, rootId) ?? location.cwd;
-  const sessionRoot = canonicalDirectory(root);
-  if (!sessionRoot || !containsDirectory(checkout.root, sessionRoot)) return;
-  const destination = authorizedDestination(source, location, sessionRoot);
-  if (destination) return { destination, rootId, sessionId };
+  const session = deferredSession(source, ev, location);
+  if (!session) return;
+  const { directory, rootId, sessionRoot, sessionId } = session;
+  const logical = readScope(source, location, sessionRoot, sessionId);
+  if (!logical) return;
+  if (directory !== location.cwd) {
+    const physical = readScope(source, { ...location, cwd: directory }, sessionRoot, sessionId);
+    if (physical?.scope !== logical.scope) return;
+  }
+  return { ...logical, rootId };
 }
 
 // Resolve once after authorization. Even a retry must use the credentials that keyed the cache.
@@ -174,25 +210,11 @@ async function deferredContext(
   try {
     const resolved = deferredDestination(source, ev, location);
     if (!resolved) return;
-    const { destination, rootId, sessionId } = resolved;
-    const { cfg } = destination;
-    const client = clientOptions(source, destination);
-    const headers = await pinHeaders(client, cfg);
+    const { destination, rootId, read, scope } = resolved;
+    const client = clientOptions(destination, read);
+    const headers = await pinHeaders(client, destination.cfg);
     if (!headers) return;
-    const key = scopeKey([
-      harness,
-      sessionScope(sessionId, destination),
-      rootId,
-      cfg.serverMode,
-      cfg.serverMode === "daemon" ? cfg.daemonProfile : undefined,
-      cfg.autoInject,
-      cfg.sessionContext,
-      client.headers,
-      headers,
-      client.recallTags,
-      client.recallTagsMatch,
-      client.recallOptions,
-    ]);
+    const key = scopeKey([harness, rootId, scope, headers]);
     return { key, client, destination, rootId, path: pendingContextFile(harness, key) };
   } catch {
     return;
@@ -287,7 +309,10 @@ export async function hookStorage(
     if (!destination) return;
     return {
       destination,
-      client: clientOptions(source, destination),
+      client: clientOptions(
+        destination,
+        source.sessionStart ? undefined : readOptions(harness, destination)
+      ),
       cacheFile: sessionCacheFile(harness, destination.sessionId || "no-session"),
       deliver: (text) => text,
     };

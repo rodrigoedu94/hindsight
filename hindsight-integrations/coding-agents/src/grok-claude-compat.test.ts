@@ -449,6 +449,95 @@ describe("Grok deferred context isolation", () => {
     expect(await tool(alias, child)).toContain(marker);
   });
 
+  const aliasFixture = () => {
+    const good = join(root, "good");
+    const off = join(root, "off");
+    const alias = join(good, "alias");
+    mkdirSync(good);
+    mkdirSync(off);
+    symlinkSync(off, alias, "junction");
+    rawConfig = { ...rawConfig, bankId: "A", apiHeadersCommand: { tenant: "synthetic" } };
+    readHeaders.mockResolvedValue({ tenant: "allowed" });
+    return { good, off, alias };
+  };
+
+  it.each([false, true])(
+    "a link cannot bypass a disabled or remapped target (Git=%s)",
+    async (git) => {
+      if (!git) rmSync(join(root, ".git"), { recursive: true });
+      const { good, off, alias } = aliasFixture();
+      await promptBank(good, "MARK-", root);
+      rawConfig.paths = { [off]: { disabled: true } };
+      expect.soft(await tool(alias, root)).toBe("");
+      rawConfig.paths = {};
+      rawConfig.mapPathToBank = { [off]: "B" };
+      expect.soft(await tool(alias, root)).toBe("");
+      await prompt(alias, true, root);
+      expect.soft(readHeaders).toHaveBeenCalledTimes(1);
+      expect.soft(await tool(good, root)).toContain("MARK-A");
+      expect(await tool(good, root)).toBe("");
+      await promptBank(off, "MARK-", root);
+      expect(await tool(alias, root)).toBe("");
+      expect(await tool(off, root)).toContain("MARK-B");
+    }
+  );
+
+  it.each([
+    { apiToken: "synthetic-other" },
+    { apiHeadersCommand: { tenant: "other-command" } },
+    { recallTags: ["private"], recallTagsMatch: "all_strict" as const },
+    { autoInject: "none" as const },
+  ])("checks the target's effective scope before fetching credentials %j", async (override) => {
+    const { good, off, alias } = aliasFixture();
+    rawConfig.paths = { [off]: override };
+    const makeClient = vi.fn();
+    stdin = grokEvent("session_start", "SessionStart", { cwd: alias });
+    await captured(() => runSessionStartHook(grok.sessionStart, makeClient));
+    expect.soft(makeClient).not.toHaveBeenCalled();
+    expect.soft(rootFiles()).toEqual([]);
+    await prompt(good, false, root);
+    expect.soft(await tool(alias, root)).toBe("");
+    expect.soft(readHeaders).toHaveBeenCalledTimes(1);
+    expect(await tool(good, root)).toContain(marker);
+  });
+
+  it("checks the resolved recall tags even when both paths use the same template", async () => {
+    const { alias } = aliasFixture();
+    rawConfig.recallTags = ["project:{project}"];
+    await prompt(alias, false, root);
+    expect(readHeaders).not.toHaveBeenCalled();
+    expect(rootFiles()).toEqual([]);
+  });
+
+  it("keeps a logical opt-out and resolves credentials once for an allowed alias", async () => {
+    const { good, off, alias } = aliasFixture();
+    rawConfig.paths = { [alias]: { disabled: true } };
+    await prompt(off, false, root);
+    expect(await tool(alias, root)).toBe("");
+    expect(readHeaders).toHaveBeenCalledTimes(1);
+    rawConfig.paths = {};
+    readHeaders.mockRejectedValueOnce(new Error("synthetic timeout"));
+    expect(await tool(alias, root)).toBe("");
+    expect(await tool(alias, root)).toContain(marker);
+    expect(readHeaders).toHaveBeenCalledTimes(3);
+    expect(await tool(good, root)).toBe("");
+  });
+
+  it.runIf(process.platform === "linux").each([false, true])(
+    "keeps the exact trailing space in the session root (sibling exists=%s)",
+    async (sibling) => {
+      const plain = join(root, "project");
+      const spaced = plain + " ";
+      mkdirSync(spaced);
+      if (sibling) mkdirSync(plain);
+      rawConfig.resolveWorktrees = false;
+      rawConfig.bankIdTemplate = "test::{gitProject}:end";
+      await promptBank(spaced, "MARK-", root);
+      expect(await tool(spaced, root)).toContain("MARK-test::project :end");
+      expect(await tool(spaced, root)).toBe("");
+    }
+  );
+
   it.runIf(process.platform === "linux")("resolves links before parent components", async () => {
     rmSync(join(root, ".git"), { recursive: true });
     rmSync(join(other, ".git"), { recursive: true });
