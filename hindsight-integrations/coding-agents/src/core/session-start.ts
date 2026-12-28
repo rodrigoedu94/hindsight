@@ -49,7 +49,6 @@ import {
   writeSessionCache,
 } from "./session-cache";
 import { hookStorage } from "./tool-context";
-import { commandHeaders } from "./header-command";
 
 /** Minimal client shape `buildSessionStartContext` needs. */
 interface SeedContextClient {
@@ -526,6 +525,7 @@ export async function runSessionStartHook(
     if (spec.accept && !spec.accept(ev)) return;
     const { harness } = spec;
     const { cwd: rawCwd, sessionId } = spec.parse(ev);
+    if (spec.deferContextToToolHook && !rawCwd) return;
     const cwd = rawCwd || process.cwd();
 
     // A compaction is a new session start (#6527): the model kept a summary and lost the memory
@@ -559,8 +559,12 @@ export async function runSessionStartHook(
     cfg = resolved.cfg;
     const bankId = resolved.bankId;
     if (cfg.disabled) return; // per-bank opt-out (banks.<id> override)
-    const location = { ...resolved, cwd, sessionId };
-    const storage = hookStorage({ harness, defer: spec.deferContextToToolHook }, ev, location);
+    const location = { ...resolved, cwd, sessionId, sessionRoot };
+    const storage = await hookStorage(
+      { harness, defer: spec.deferContextToToolHook, sessionStart: true },
+      ev,
+      location
+    );
     if (!storage) return;
     if (spec.deferContextToToolHook && ev.source === "compact")
       resetSessionCache(storage.cacheFile);
@@ -571,12 +575,8 @@ export async function runSessionStartHook(
     // detached; we wait only briefly, so an already-running daemon is adopted immediately while a
     // cold one keeps coming up in the background and is picked up by a later turn.
     await ensureDaemon(cfg, harness, { waitMs: DAEMON_WAIT_SESSION_START_MS });
-    const client = makeClient({
-      apiUrl: cfg.apiUrl,
-      apiToken: cfg.apiToken,
-      headers: cfg.apiHeaders,
-      headersProvider: commandHeaders(cfg.apiHeadersCommand),
-      bank: bankId,
+    const options: ClientOpts = {
+      ...storage.client,
       // The repository the pages are scoped to, by the rule deepen.ts and the long-lived hosts use:
       // only a bank that is this repo's own, not one mapPathToBank or a `banks.<id>.bank` rename
       // points at (#4490). Named from the session root, as the bank id is. This client seeds the
@@ -585,12 +585,11 @@ export async function runSessionStartHook(
       // page (#7051).
       project:
         resolved.bankId === derived ? bankProjectName(cfg, cwd, sessionRoot, harness) : undefined,
-      maxParallelRetains: cfg.maxParallelRetains,
-      observationScopes: cfg.observationScopes,
       // Seeds the pages itself when deepen does not run (no git history, gitIngest "none"), so
       // without it a bank's own `pageScope` never reached those pages (#6526).
       pageScope: cfg.pageScope,
-    });
+    };
+    const client = makeClient(options);
 
     const out = await buildSessionStartContext({
       cwd,

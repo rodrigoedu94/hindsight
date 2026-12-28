@@ -669,8 +669,8 @@ describe("runSessionStartHook preamble marker", () => {
     const harness = "grok-build";
     const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
     const target = { cwd: repo, sessionId, cfg, bankId: deriveBankId(cfg, repo, harness) };
-    const storage = hookStorage({ harness, defer: true }, {}, target);
-    expect(takeToolContext(harness, {}, target)).toContain("<hindsight_pages>");
+    const storage = await hookStorage({ harness, defer: true }, {}, target);
+    expect(await takeToolContext(harness, {}, target)).toContain("<hindsight_pages>");
     expect(readSessionCache(storage!.cacheFile).preambleDelivered).toBeUndefined();
   });
 });

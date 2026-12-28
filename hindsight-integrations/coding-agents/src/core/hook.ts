@@ -52,10 +52,8 @@ import {
   type SessionCache,
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
-import { resolveRecallTags } from "./retain-stamp";
 import { hookStorage, takeToolContext, type HookStorage } from "./tool-context";
 import { notesKey, startSync } from "./live-entry";
-import { commandHeaders } from "./header-command";
 
 export interface HookEventFields {
   prompt?: string;
@@ -567,7 +565,11 @@ export async function buildHookOutput(args: BuildHookArgs): Promise<HookOutput> 
   return { context, notice, pages, turns };
 }
 
-function pendingToolOutput(spec: HookSpec, ev: Record<string, unknown>, fields: HookEventFields) {
+async function pendingToolOutput(
+  spec: HookSpec,
+  ev: Record<string, unknown>,
+  fields: HookEventFields
+) {
   const { sessionId, cwd } = fields;
   if (!sessionId || typeof cwd !== "string") return;
   const cfg = readEnabledConfig(spec);
@@ -576,25 +578,26 @@ function pendingToolOutput(spec: HookSpec, ev: Record<string, unknown>, fields: 
   if (bank) return takeToolContext(spec.harness, ev, { ...bank, cwd, sessionId });
 }
 
-function handleToolHook(
+async function handleToolHook(
   spec: HookSpec,
   ev: Record<string, unknown>,
   fields: HookEventFields
-): boolean {
+): Promise<boolean> {
   if (!spec.toolHook?.accept(ev)) return false;
-  const pending = pendingToolOutput(spec, ev, fields);
+  const pending = await pendingToolOutput(spec, ev, fields);
   if (pending) process.stdout.write(JSON.stringify(spec.toolHook.emit(pending)));
   return true;
 }
 
-function readPromptFields(
+async function readPromptFields(
   spec: HookSpec,
   ev: Record<string, unknown>
-): { prompt: string; cwd: string; sessionId?: string } | undefined {
+): Promise<{ prompt: string; cwd: string; sessionId?: string } | undefined> {
   const fields = spec.parse(ev);
-  if (handleToolHook(spec, ev, fields)) return undefined;
+  if (await handleToolHook(spec, ev, fields)) return;
   const { prompt: rawPrompt, cwd: rawCwd, sessionId } = fields;
-  if (spec.requireCwd && !rawCwd) return undefined;
+  const requireCwd = spec.requireCwd || spec.toolHook;
+  if (requireCwd && !rawCwd) return undefined;
   const prompt = stripInjectedMemory(rawPrompt || "").trim();
   if (!prompt) return undefined;
   return { prompt, cwd: rawCwd || process.cwd(), sessionId };
@@ -647,10 +650,10 @@ function readAcceptedEvent(spec: HookSpec): Record<string, unknown> | undefined 
   return ev;
 }
 
-function resolveHookContext(spec: HookSpec): HookContext | undefined {
+async function resolveHookContext(spec: HookSpec): Promise<HookContext | undefined> {
   const ev = readAcceptedEvent(spec);
   if (!ev) return undefined;
-  const fields = readPromptFields(spec, ev);
+  const fields = await readPromptFields(spec, ev);
   if (!fields) return undefined;
   const cfg = readEnabledConfig(spec);
   if (!cfg) return undefined;
@@ -658,7 +661,7 @@ function resolveHookContext(spec: HookSpec): HookContext | undefined {
   const bank = resolveBankForHook(cfg, spec, fields);
   if (!bank) return undefined;
   const ctx = { spec, ev, ...fields, ...bank };
-  const storage = hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, ctx);
+  const storage = await hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, ctx);
   if (storage) return { ...ctx, storage };
 }
 
@@ -677,38 +680,6 @@ function maybeStartLiveSync(ctx: HookContext): string | undefined {
     prompt: ctx.prompt,
   });
   return takePendingContext(notesKey(ctx.spec.harness), ctx.sessionId);
-}
-
-function createHookClient(
-  ctx: HookContext,
-  makeClient: (opts: ClientOpts) => HookClient
-): HookClient {
-  const { cfg, spec, bankId, cwd, sessionRoot, sessionId } = ctx;
-  return makeClient({
-    apiUrl: cfg.apiUrl,
-    apiToken: cfg.apiToken,
-    headers: cfg.apiHeaders,
-    headersProvider: commandHeaders(cfg.apiHeadersCommand),
-    bank: bankId,
-    maxParallelRetains: cfg.maxParallelRetains,
-    observationScopes: cfg.observationScopes,
-    pageSearchLimit: cfg.pageSearchLimit,
-    pageSearchMinScores: cfg.pageSearchMinScores,
-    recallOptions: cfg.recallOptions,
-    recallTags: resolveRecallTags(
-      cfg.recallTags,
-      {
-        directory: cwd,
-        sessionRoot,
-        harness: spec.harness,
-        bankId,
-        sessionId,
-      },
-      cfg.recallTagGroups,
-      cfg.recallTagsMatch
-    ),
-    recallTagsMatch: cfg.recallTagsMatch,
-  });
 }
 
 function maybeSeedHookBank(ctx: HookContext, cacheFile: string): void {
@@ -734,10 +705,10 @@ export async function runHook(
   spec: HookSpec,
   makeClient: (opts: ClientOpts) => HookClient = (o) => new HindsightClient(o)
 ): Promise<void> {
-  const ctx = resolveHookContext(spec);
+  const ctx = await resolveHookContext(spec);
   if (!ctx) return;
   const liveNotes = maybeStartLiveSync(ctx);
-  const client = createHookClient(ctx, makeClient);
+  const client = makeClient(ctx.storage.client);
   const { cacheFile } = ctx.storage;
   maybeSeedHookBank(ctx, cacheFile);
 

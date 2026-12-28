@@ -8,18 +8,33 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { ClientOpts } from "./core/hindsight";
 import { runHook } from "./core/hook";
 import { runRetainHook } from "./core/retain-hook";
 import { runSessionStartHook } from "./core/session-start";
 import { pendingContextFile } from "./core/session-cache";
-import type { RawConfig } from "./core/config";
+import { hookStorage, takeToolContext } from "./core/tool-context";
+import { deriveBankId } from "./core/bank";
+import { resolveConfig, type RawConfig } from "./core/config";
 import { HOOK_HARNESSES } from "./harness/hook-lifecycle";
 
 let stdin = "";
+let beforeWrite: (() => void) | undefined;
+const readHeaders = vi.fn<() => Promise<Record<string, string>>>();
+vi.mock("./core/header-command", () => ({
+  commandHeaders: (commands: Record<string, string>) =>
+    Object.keys(commands).length ? readHeaders : undefined,
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
     ...actual,
+    writeFileSync: (...args: Parameters<typeof actual.writeFileSync>) => {
+      const pause = beforeWrite;
+      beforeWrite = undefined;
+      pause?.();
+      actual.writeFileSync(...args);
+    },
     readFileSync: (target: unknown, ...rest: unknown[]) =>
       target === 0 ? stdin : (actual.readFileSync as (...a: unknown[]) => unknown)(target, ...rest),
   };
@@ -195,6 +210,7 @@ describe("Grok deferred context isolation", () => {
   let other: string;
 
   beforeEach(() => {
+    readHeaders.mockReset().mockResolvedValue({});
     other = mkdtempSync(join(tmpdir(), "hs-grok-other-"));
     execFileSync("git", ["init", "-q", other]);
     vi.stubEnv("TMPDIR", root);
@@ -205,10 +221,10 @@ describe("Grok deferred context isolation", () => {
 
   afterEach(() => rmSync(other, { recursive: true, force: true }));
 
-  const prompt = async (cwd = root, timeout = false) => {
+  const prompt = async (cwd = root, timeout = false, workspaceRoot: string | null = cwd) => {
     stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", {
       cwd,
-      workspaceRoot: cwd,
+      workspaceRoot: workspaceRoot ?? undefined,
       prompt: "which parser?",
     });
     const client = {
@@ -220,8 +236,11 @@ describe("Grok deferred context isolation", () => {
     return captured(() => runHook(grok.prompt, () => client));
   };
 
-  const tool = async (cwd = root, workspaceRoot = cwd) => {
-    stdin = grokEvent("post_tool_use", "PostToolUse", { cwd, workspaceRoot });
+  const tool = async (cwd = root, workspaceRoot: string | null = cwd) => {
+    stdin = grokEvent("post_tool_use", "PostToolUse", {
+      cwd,
+      workspaceRoot: workspaceRoot ?? undefined,
+    });
     const makeClient = vi.fn();
     const result = await captured(() => runHook(grok.prompt, makeClient));
     expect(makeClient).not.toHaveBeenCalled();
@@ -276,6 +295,7 @@ describe("Grok deferred context isolation", () => {
 
   it.each([
     { disabled: true },
+    { recallTags: ["B"], recallTagsMatch: "all_strict" as const },
     { autoInject: "none" as const },
     { optInPaths: [] },
     { banks: { shared: { disabled: true } } },
@@ -295,24 +315,186 @@ describe("Grok deferred context isolation", () => {
     expect(await tool()).toBe("");
   });
 
+  it("isolates a rotated header and the timeout fallback even when the command is unchanged", async () => {
+    rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+    rawConfig.pageRefreshEveryTurns = 1;
+    readHeaders.mockResolvedValue({ tenant: "A" });
+    await prompt();
+    readHeaders.mockResolvedValue({ tenant: "B" });
+    await prompt(root, true);
+    const result = await tool();
+    expect(result).toContain("<hindsight_page_refresh>");
+    expect(result).not.toMatch(/SYNTHETIC_CONTEXT_A|1 (Hindsight )?page covers/);
+    readHeaders.mockResolvedValue({ tenant: "A" });
+    expect(await tool()).toContain(marker);
+    expect(await tool()).toBe("");
+    expect(readHeaders).toHaveBeenCalledTimes(5);
+  });
+
+  it.each(["prompt", "start"])(
+    "pins one header snapshot for %s and rejects unresolved credentials",
+    async (event) => {
+      rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+      readHeaders.mockResolvedValueOnce({ tenant: "A" }).mockResolvedValue({ tenant: "B" });
+      const client = vi.fn((_opts: ClientOpts) => ({
+        ...promptClient()(),
+        reflect: async () => marker,
+        listDocumentIds: async () => new Set<string>(),
+      }));
+      if (event === "prompt") {
+        stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", { prompt: "which parser?" });
+        await captured(() => runHook(grok.prompt, client));
+      } else {
+        stdin = grokEvent("session_start", "SessionStart");
+        await captured(() => runSessionStartHook(grok.sessionStart, client));
+      }
+      const [[opts]] = client.mock.calls;
+      for (const refresh of [false, true]) {
+        expect({ ...opts.headers, ...(await opts.headersProvider?.(refresh)) }).toMatchObject({
+          tenant: "A",
+        });
+      }
+      expect(readHeaders).toHaveBeenCalledTimes(1);
+      expect(await tool(other)).toBe("");
+      expect(readHeaders).toHaveBeenCalledTimes(1);
+      expect(await tool()).toBe("");
+      readHeaders.mockResolvedValue({});
+      expect(await tool()).toBe("");
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      expect(await tool()).toContain(event === "prompt" ? marker : "<hindsight_pages>");
+    }
+  );
+
+  it.each([true, false])(
+    "isolates linked worktrees with a shared workspace field present=%s",
+    async (present) => {
+      const admin = join(root, ".git", "worktrees", "linked");
+      mkdirSync(admin, { recursive: true });
+      writeFileSync(join(admin, "commondir"), "../..");
+      rmSync(join(other, ".git"), { recursive: true });
+      writeFileSync(join(other, ".git"), "gitdir: " + admin);
+      rawConfig.bankId = "shared";
+      const workspace = present ? root : null;
+      await prompt(root, false, workspace);
+      expect(await tool(other, workspace)).toBe("");
+      await prompt(other, true, workspace);
+      const fallback = await tool(other, workspace);
+      expect(fallback).toContain("<hindsight_page_refresh>");
+      expect(fallback).not.toMatch(/SYNTHETIC_CONTEXT_A|1 (Hindsight )?page covers/);
+      expect(await tool(root, workspace)).toContain(marker);
+    }
+  );
+
+  it("binds resolved tag placeholders, match mode and groups before using the cache", async () => {
+    rawConfig.recallTags = ["team:{user}"];
+    rawConfig.recallTagsMatch = "all_strict";
+    vi.stubEnv("HINDSIGHT_USER_ID", "A");
+    await prompt();
+    vi.stubEnv("HINDSIGHT_USER_ID", "B");
+    expect(await tool()).toBe("");
+    await prompt(root, true);
+    expect(await tool()).not.toMatch(/1 (Hindsight )?page covers/);
+    vi.stubEnv("HINDSIGHT_USER_ID", "A");
+    rawConfig.recallTagsMatch = "any";
+    expect(await tool()).toBe("");
+    await prompt();
+    rawConfig.recallTagGroups = [["team:A", "team:B"]];
+    expect(await tool()).toBe("");
+    rawConfig.recallTagsMatch = "all_strict";
+    expect(await tool()).toContain(marker);
+  });
+
+  it.each([{ cwd: undefined }, { sessionId: undefined }, { workspaceRoot: "relative" }])(
+    "requires a known origin before resolving credentials %j",
+    async (change) => {
+      rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      const makeClient = vi.fn();
+      stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", {
+        prompt: "which parser?",
+        ...change,
+      });
+      await captured(() => runHook(grok.prompt, makeClient));
+      stdin = grokEvent("session_start", "SessionStart", change);
+      await captured(() => runSessionStartHook(grok.sessionStart, makeClient));
+      expect(makeClient).not.toHaveBeenCalled();
+      expect(readHeaders).not.toHaveBeenCalled();
+    }
+  );
+
+  it("fails closed before any client call when credentials are incomplete", async () => {
+    rawConfig.apiHeadersCommand = { tenant: "synthetic", scope: "synthetic" };
+    readHeaders.mockResolvedValue({ tenant: "A" });
+    const makeClient = vi.fn();
+    stdin = grokEvent("user_prompt_submit", "UserPromptSubmit", { prompt: "which parser?" });
+    await captured(() => runHook(grok.prompt, makeClient));
+    expect(makeClient).not.toHaveBeenCalled();
+    readHeaders.mockRejectedValue(new Error("synthetic failure"));
+    expect(await tool()).toBe("");
+    rawConfig.disabled = true;
+    expect(await tool()).toBe("");
+    expect(readHeaders).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([299999, 300000])("expires each unique block at five minutes (%i ms)", async (age) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const harness = grok.prompt.harness;
+      const cfg = resolveConfig(rawConfig);
+      const target = { cfg, cwd: root, sessionId, bankId: deriveBankId(cfg, root, harness) };
+      const store = await hookStorage({ harness, defer: true }, {}, target);
+      const at = Date.now();
+      store!.deliver(marker);
+      vi.setSystemTime(at + 1000);
+      store!.deliver(marker);
+      store!.deliver("LATER");
+      vi.setSystemTime(at + age);
+      const outputs = await Promise.all(
+        Array.from({ length: 4 }, () => takeToolContext(harness, {}, target))
+      );
+      expect(outputs.filter(Boolean)).toEqual([age < 300000 ? marker + "\n\nLATER" : "LATER"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps both writers when a second prompt publishes during the first write", async () => {
+    const harness = grok.prompt.harness;
+    const cfg = resolveConfig(rawConfig);
+    const target = { cfg, cwd: root, sessionId, bankId: deriveBankId(cfg, root, harness) };
+    const first = await hookStorage({ harness, defer: true }, {}, target);
+    const second = await hookStorage({ harness, defer: true }, {}, target);
+    beforeWrite = () => second!.deliver("SECOND");
+    first!.deliver("FIRST");
+    const result = await takeToolContext(harness, {}, target);
+    expect(result?.split("\n\n").sort()).toEqual(["FIRST", "SECOND"]);
+    expect(await takeToolContext(harness, {}, target)).toBeFalsy();
+  });
+
   it("keeps global configuration working in a subdirectory without exposing credentials", async () => {
     rawConfig = {
       ...rawConfig,
       optInOnly: false,
       apiToken: "synthetic-private",
       apiHeaders: { x: "synthetic-header" },
+      apiHeadersCommand: { tenant: "synthetic", scope: "synthetic" },
     };
+    readHeaders
+      .mockResolvedValueOnce({ tenant: "synthetic-dynamic", scope: "A" })
+      .mockResolvedValue({ scope: "A", tenant: "synthetic-dynamic" });
     await prompt();
     const dir = join(tmpdir(), "hindsight-grok-build");
-    const files = readdirSync(dir).filter((name) => name.endsWith(".pending"));
+    const files = readdirSync(dir)
+      .filter((name) => name.endsWith(".pending"))
+      .flatMap((batch) => readdirSync(join(dir, batch)).map((name) => join(batch, name)));
     expect(files.length).toBeGreaterThan(0);
     for (const name of files) {
       expect(name + readFileSync(join(dir, name), "utf8")).not.toMatch(
-        /synthetic-private|synthetic-header/
+        /synthetic-private|synthetic-header|synthetic-dynamic/
       );
     }
     expect(readFileSync(join(root, "diag.log"), "utf8")).not.toMatch(
-      /synthetic-private|synthetic-header/
+      /synthetic-private|synthetic-header|synthetic-dynamic/
     );
     const sub = join(root, "src");
     mkdirSync(sub);

@@ -33,6 +33,7 @@ describe("git layout resolution", () => {
 
   it("reports the repository's own git directory for a checkout", () => {
     expect(probeGitLayout(repo)).toEqual({
+      worktreeRoot: realpathSync(repo),
       status: "resolved",
       commonDir: join(realpathSync(repo), ".git"),
       bare: false,
@@ -41,6 +42,7 @@ describe("git layout resolution", () => {
 
   it("follows a linked worktree to the MAIN worktree's git directory", () => {
     expect(probeGitLayout(worktree)).toEqual({
+      worktreeRoot: realpathSync(worktree),
       status: "resolved",
       commonDir: join(realpathSync(repo), ".git"),
       bare: false,
