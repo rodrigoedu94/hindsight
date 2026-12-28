@@ -1,3 +1,4 @@
+// Updated 2026-12-28 15:56 UTC by Codex Astra (LIN-788).
 /**
  * Shared runtime for the Claude Code `Stop` hook: when a session ends, read its transcript,
  * normalize it, and write it back into the bank so the session compounds into memory. The retain
@@ -15,13 +16,7 @@
  */
 import { existsSync } from "node:fs";
 import { REQUEST_BUDGET_MS, retainLiveSession } from "./chat";
-import {
-  applyBankConfig,
-  loadConfig,
-  resolveBankAt,
-  resolveSessionBank,
-  usesSessionsApi,
-} from "./config";
+import { loadConfig, resolveSessionBank, usesSessionsApi } from "./config";
 import { DAEMON_WAIT_RETAIN_MS, ensureDaemon } from "./daemon";
 import { diag, readHookEvent } from "./diag";
 import { commandHeaders } from "./header-command";
@@ -29,18 +24,18 @@ import { describeError, log, setLogLevel } from "./log";
 import type { Config } from "./config";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient } from "./hindsight";
-import type { RetainCursor, RetainCursorStore } from "./retain-cursor";
+import type { RetainCursorStore } from "./retain-cursor";
+import { replayDestination, type ReplayRef } from "./replay-destination";
 import { buildRetainStamp, type RetainStamp } from "./retain-stamp";
 import {
   fileCursorStore,
   fileUsageCursorStore,
   orphanedCursors,
-  readSessionRoot,
   stashPendingContext,
   takePendingContext,
   type OrphanedCursor,
 } from "./session-cache";
-import { canResumeTranscript, compatibleCapture, isSegmented } from "./session-destination";
+import { canResumeTranscript, isSegmented } from "./session-destination";
 import { SESSION_HARNESSES, type SessionOptions } from "./session-events";
 import { sessionsUnsupported, type SyncResult } from "./session-sync";
 import { turnSessionOptions } from "./session-turns";
@@ -237,37 +232,6 @@ const ORPHAN_IDLE_MS = 30 * 60 * 1000;
 /** Past this a failed session is given up on: its transcript is likely gone. */
 const ORPHAN_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 
-function replayWithoutRoot(cfg: Config, bank: string, transcriptPath?: string) {
-  const needsLocation = cfg.optInOnly || cfg.requireGitRepo || Object.keys(cfg.paths).length > 0;
-  if (transcriptPath && needsLocation) return;
-  return applyBankConfig(cfg, bank);
-}
-
-function replayFromRoot(
-  base: Config,
-  { bank, projectDir, directory }: RetainCursor,
-  harness: string,
-  first: string
-) {
-  const root = { directory: first, projectDir };
-  const target = resolveBankAt(base, harness, directory ?? first, root);
-  if (target?.bankId !== bank) return;
-  if (!directory || directory === first) return target;
-  const start = resolveBankAt(base, harness, first, root);
-  if (start?.cfg.retainSessions && compatibleCapture(target.cfg, start.cfg)) return target;
-}
-
-function replayDestination(base: Config, cursor: RetainCursor, ref: ReplayRef) {
-  const first = readSessionRoot(ref.harness, ref.sessionId);
-  if (cursor.directory && !first) return;
-  // A retry can check an existing binding, never establish one for an old cursor.
-  const target = first
-    ? replayFromRoot(base, cursor, ref.harness, first)
-    : replayWithoutRoot(base, cursor.bank, ref.transcriptPath);
-  if (!target?.cfg.retainSessions) return;
-  if (canResumeTranscript(ref, target, { requireBinding: Boolean(first) })) return target;
-}
-
 interface ReplayOptions {
   harness: string;
   /** The session this Stop is for: its own write-back already ran. */
@@ -288,18 +252,19 @@ interface ReplayOptions {
   cursors?: RetainCursorStore;
 }
 
-interface ReplayRef {
-  harness: string;
-  sessionId: string;
-  transcriptPath?: string;
+function excludedOriginator(
+  cfg: Config,
+  spec: Pick<RetainHookSpec, "originator">,
+  transcriptPath: string
+) {
+  if (!cfg.skipOriginators.length) return;
+  const originator = spec.originator?.(transcriptPath);
+  if (originator && cfg.skipOriginators.includes(originator)) return originator;
 }
 
 async function readOrphan(args: ReplayOptions, ref: ReplayRef, cfg: Config) {
   const { harness, sessionId, transcriptPath } = ref;
-  if (transcriptPath && cfg.skipOriginators.length) {
-    const originator = args.originator?.(transcriptPath);
-    if (originator && cfg.skipOriginators.includes(originator)) return;
-  }
+  if (transcriptPath && excludedOriginator(cfg, args, transcriptPath)) return;
   try {
     if (!transcriptPath) return await args.fetchTurns?.(sessionId);
     return (args.readTranscript ?? readClaudeTranscript)(transcriptPath);
@@ -399,7 +364,7 @@ function canStreamStop(
 ): boolean {
   if (!SESSION_HARNESSES[spec.harness] || !usesSessionsApi(target.cfg, spec.harness)) return false;
   if (isSegmented({ harness: spec.harness, sessionId })) return false;
-  if (target.cfg.skipOriginators.includes(spec.originator?.(transcriptPath) ?? "")) return false;
+  if (excludedOriginator(target.cfg, spec, transcriptPath)) return false;
   return !sessionsUnsupported(sessionStateDir(sessionId), sessionScope(sessionId, target));
 }
 
@@ -532,13 +497,10 @@ export async function runRetainHook(
   // daemon start below: a session that writes nothing has no reason to bring a server up. It still
   // reads the transcript, because usage is recorded either way — it is a local file (#5391).
   let client: RetainClient | undefined;
-  const originator =
-    cfg.retainSessions && cfg.skipOriginators.length
-      ? spec.originator?.(transcriptPath)
-      : undefined;
+  const originator = cfg.retainSessions && excludedOriginator(cfg, spec, transcriptPath);
   if (!cfg.retainSessions) {
     diag(spec.harness, "retain_disabled", { bank: bankId, session: sessionId });
-  } else if (originator && cfg.skipOriginators.includes(originator)) {
+  } else if (originator) {
     diag(spec.harness, "retain_skipped_originator", {
       bank: bankId,
       session: sessionId,

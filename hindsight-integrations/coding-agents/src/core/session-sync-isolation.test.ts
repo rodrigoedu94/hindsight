@@ -1,3 +1,4 @@
+// Updated 2026-12-28 15:55 UTC by Codex Astra (LIN-656).
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +12,22 @@ import {
 } from "./session-sync-test-helpers";
 
 describe("syncSession", () => {
+  it("stops when access is revoked between batches and resumes after the last confirmation", async () => {
+    const s = createSessionFixture();
+    const { client, appends } = createMockServer();
+    const args = baseSyncArgs(s, client);
+    const ids = Array.from({ length: 201 }, (_, i) => `u${i}`);
+    writeFileSync(s.transcript, ids.map((uuid) => promptLine({ uuid, text: uuid })).join(""));
+    const canSend = vi.fn(() => false).mockReturnValueOnce(true);
+
+    await syncSession({ ...args, canSend });
+    expect(appends).toHaveLength(1);
+    expect(appends[0].messages).toHaveLength(200);
+    await syncSession({ ...args, canSend: () => true });
+    expect(appends[1].session).toBeUndefined();
+    expect(appends.flatMap((a) => a.messages.map((m) => m.id))).toEqual(ids.map((id) => `${id}:0`));
+  });
+
   it.each(["bankId", "endpoint"] as const)(
     "does not replay an unconfirmed prompt into a different %s",
     async (key) => {

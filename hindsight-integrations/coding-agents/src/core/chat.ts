@@ -1,4 +1,4 @@
-// Updated 2026-12-28 06:13 UTC by Codex (LIN-788).
+// Updated 2026-12-28 15:56 UTC by Codex Astra (LIN-788).
 /**
  * Harness-agnostic chat memory: the JSON user/assistant transcript schema shared by BOTH the
  * backfill (ingest past sessions) and the live runtime write-back. A leading `system` turn carries
@@ -358,21 +358,22 @@ function verifiedRead(
   turns: TransportTurn[] | undefined
 ): TransportTurn[] | undefined {
   if (!cursors) return turns;
-  const pending = unread.get(cursors);
-  const previous = pending?.get(ref.sessionId);
-  if (previous !== undefined && replayCursor) return;
-  if (previous !== undefined && previous !== bank) {
-    blockAmbiguousTranscript(ref);
-    pending?.delete(ref.sessionId);
-    return;
+  let pending = unread.get(cursors);
+  if (!pending) {
+    pending = new Map<string, string>();
+    unread.set(cursors, pending);
   }
-  if (!turns) {
-    const banks = pending ?? new Map<string, string>();
-    banks.set(ref.sessionId, bank);
-    unread.set(cursors, banks);
-  } else if (turns.length) {
-    pending?.delete(ref.sessionId);
+  const previous = pending.get(ref.sessionId);
+  if (previous !== undefined) {
+    if (replayCursor) return;
+    if (previous !== bank) {
+      blockAmbiguousTranscript(ref);
+      pending.delete(ref.sessionId);
+      return;
+    }
   }
+  if (!turns) pending.set(ref.sessionId, bank);
+  else if (turns.length) pending.delete(ref.sessionId);
   return turns;
 }
 
@@ -411,20 +412,20 @@ export async function retainLiveSession(
     );
     if (!turns) return "skipped";
     const checkOnly = opts.checkOnly?.(turns) || !turns.length;
-    if (!checkOnly && opts.beforeWrite) await opts.beforeWrite();
-    const input = checkedSnapshot({
-      client,
-      sessionId,
-      turns,
-      startTs: turns[0]?.timestamp ?? startTs,
-      harness,
-      opts,
-    });
-    if (!input || checkOnly) return "skipped";
-    if (await streamSession(input)) return;
-    return writeSession(input);
+    return applySnapshot({ client, sessionId, turns, startTs, harness, opts }, checkOnly);
   };
   return opts.cursors ? serialize(opts.cursors, sessionId, write) : write();
+}
+
+async function applySnapshot(write: LiveWrite, checkOnly: boolean): Promise<WriteOutcome> {
+  if (!checkOnly && write.opts.beforeWrite) await write.opts.beforeWrite();
+  const input = checkedSnapshot({
+    ...write,
+    startTs: write.turns[0]?.timestamp ?? write.startTs,
+  });
+  if (!input || checkOnly) return "skipped";
+  if (await streamSession(input)) return;
+  return writeSession(input);
 }
 
 function checkedSnapshot(input: LiveWrite) {
