@@ -15,7 +15,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, join, parse, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ClientOpts } from "./core/hindsight";
 import { runHook } from "./core/hook";
@@ -365,6 +365,102 @@ describe("Grok deferred context isolation", () => {
       expect(await tool(b)).toBe("");
     }
   );
+
+  it.runIf(process.platform === "linux").each([false, true])(
+    "distinct NFC and NFD directories cannot consume each other's context (Git=%s)",
+    async (git) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      rawConfig.bankId = "global";
+      const a = join(root, "caf\u00e9");
+      const b = join(root, "cafe\u0301");
+      for (const dir of [a, b]) {
+        mkdirSync(dir);
+        if (git) mkdirSync(join(dir, ".git"));
+      }
+      await promptBank(a, "A_");
+      expect.soft(await tool(b, a)).toBe("");
+      await promptBank(b, "B_");
+      expect.soft(await tool(a, b)).toBe("");
+      expect.soft(await tool(a)).toContain("A_global");
+      expect.soft(await tool(b)).toContain("B_global");
+      expect(await tool(a)).toBe("");
+      expect(await tool(b)).toBe("");
+    }
+  );
+
+  it.runIf(process.platform === "linux").each([false, true])(
+    "revalidates the recorded session root after a link redirects it to an NFD sibling (Git=%s)",
+    async (git) => {
+      rmSync(join(root, ".git"), { recursive: true });
+      rawConfig.bankId = "global";
+      const workspace = join(root, "caf\u00e9");
+      const sibling = join(root, "cafe\u0301");
+      const start = join(workspace, "start");
+      mkdirSync(start, { recursive: true });
+      mkdirSync(sibling);
+      if (git) mkdirSync(join(workspace, ".git"));
+      await prompt(start, false, workspace);
+      rmSync(start, { recursive: true });
+      symlinkSync(sibling, start, "dir");
+      expect.soft(await tool(workspace)).toBe("");
+      rmSync(start);
+      mkdirSync(start);
+      expect(await tool(workspace)).toContain(marker);
+    }
+  );
+
+  it.each([false, true])(
+    "requires real directories before auth and delivery (Git=%s)",
+    async (git) => {
+      if (!git) rmSync(join(root, ".git"), { recursive: true });
+      rawConfig.bankId = "global";
+      rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+      readHeaders.mockResolvedValue({ tenant: "A" });
+      const file = join(root, "file");
+      writeFileSync(file, "fixture");
+      for (const invalid of [file, join(root, "missing")]) {
+        await prompt(root, false, invalid);
+        await prompt(invalid, false, root);
+      }
+      expect.soft(readHeaders).not.toHaveBeenCalled();
+      const start = join(root, "start");
+      mkdirSync(start);
+      await prompt(start, false, root);
+      rmSync(start, { recursive: true });
+      expect(await tool(root)).toBe("");
+      writeFileSync(start, "fixture");
+      expect.soft(await tool(root)).toBe("");
+      rmSync(start);
+      mkdirSync(start);
+      expect(await tool(root)).toContain(marker);
+    }
+  );
+
+  it("accepts volume roots, directory links and children starting with two dots", async () => {
+    rmSync(join(root, ".git"), { recursive: true });
+    const child = join(root, "..cache");
+    const alias = join(root, "alias");
+    mkdirSync(child);
+    symlinkSync(child, alias, "junction");
+    const volume = parse(root).root;
+    await prompt(root, false, volume);
+    expect(await tool(child, volume)).toContain(marker);
+    await prompt(child, false, alias);
+    expect(await tool(alias, child)).toContain(marker);
+  });
+
+  it.runIf(process.platform === "linux")("resolves links before parent components", async () => {
+    rmSync(join(root, ".git"), { recursive: true });
+    rmSync(join(other, ".git"), { recursive: true });
+    rawConfig.bankId = "global";
+    const outside = join(other, "target");
+    mkdirSync(outside);
+    const link = join(root, "link");
+    symlinkSync(outside, link, "dir");
+    await prompt();
+    expect.soft(await tool(link + sep + "..", root)).toBe("");
+    expect(await tool()).toContain(marker);
+  });
 
   it.each([true, false])("preserves a session started in a subdirectory (Git=%s)", async (git) => {
     if (!git) rmSync(join(root, ".git"), { recursive: true });

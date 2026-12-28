@@ -1,4 +1,4 @@
-// Updated 2026-12-28 00:41 UTC by Codex (LIN-905).
+// Updated 2026-12-28 00:47 UTC by Codex (LIN-905).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -8,10 +8,11 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
-import { deriveBankIdOrSkip, isWithin } from "./bank";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { deriveBankIdOrSkip } from "./bank";
 import { applyBankConfig, type Config } from "./config";
 import { log } from "./log";
 import { probeGitLayout } from "./git-layout";
@@ -47,7 +48,16 @@ interface Destination extends HookLocation {
 }
 
 function canonicalDirectory(path: unknown): string | undefined {
-  if (typeof path === "string" && isAbsolute(path)) return realpathSync(path);
+  if (typeof path !== "string" || !isAbsolute(path)) return;
+  // Resolve symlinks before "..", as the filesystem does when entering a directory.
+  const directory = realpathSync.native(path);
+  if (statSync(directory).isDirectory()) return directory;
+}
+
+// Bank names normalize Unicode. Distinct on-disk directories can have the same NFC name.
+function containsDirectory(root: string, directory: string): boolean {
+  const fromRoot = relative(root, directory);
+  return !isAbsolute(fromRoot) && fromRoot.split(sep, 1)[0] !== "..";
 }
 
 function removeTemporary(path: string) {
@@ -71,7 +81,7 @@ function checkoutScope({ cwd }: HookLocation, workspaceRoot: unknown) {
     return { commonDir: repo.commonDir, root: repo.worktreeRoot, workspace };
   }
   // A plain workspace has no Git boundary. Only a real descendant can use its root.
-  if (isWithin(directory, workspace)) return { root: workspace, workspace };
+  if (containsDirectory(workspace, directory)) return { root: workspace, workspace };
 }
 
 function authorizedDestination(
@@ -149,7 +159,7 @@ function deferredDestination(
   const rootId = scopeKey([sessionId, checkout]);
   const root = readSessionRoot(source.harness, rootId) ?? location.cwd;
   const sessionRoot = canonicalDirectory(root);
-  if (!sessionRoot || !isWithin(sessionRoot, checkout.root)) return;
+  if (!sessionRoot || !containsDirectory(checkout.root, sessionRoot)) return;
   const destination = authorizedDestination(source, location, sessionRoot);
   if (destination) return { destination, rootId, sessionId };
 }
