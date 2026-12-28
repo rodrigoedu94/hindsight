@@ -208,11 +208,12 @@ export interface RawConfig {
    *    "reflect" — one low-budget reflect synthesis (falls back to pages, then recall, on timeout/5xx)
    *    "pages"   — the pages matching the prompt by search (retrieval only, no LLM)
    *    "recall"  — the bank's memories recalled for the prompt (`recallOptions`; no LLM)
+   *    "scoped-recall" — inject only memories with matching repository, task and effective dates
    *    "none"    — nothing; the tool guide routes new goals through pages before optional reflection
    *    "thoughts" — nothing up front: Hindsight follows the session live in the background and
    *                speaks only when memory holds what the agent must hear (Claude Code, Codex; core/session-sync.ts) */
   autoInject?: AutoInject;
-  /** Run a `"recall"` or `"pages"` auto-inject again every N user turns, with the CURRENT prompt as
+  /** Run a `"recall"`, `"scoped-recall"` or `"pages"` auto-inject again every N user turns, with the CURRENT prompt as
    *  the query (default 0 = first prompt only). For long sessions whose topic moves on, where the
    *  first prompt's memory no longer fits. Ignored for `"reflect"`: an LLM call per turn (#5713). */
   autoInjectEveryTurns?: number;
@@ -812,8 +813,15 @@ function resolveInjectQueryStrip(raw: unknown): string[] {
 }
 
 /** Apply defaults to a raw (file) config. Pure — the single place the defaults live. */
-export type AutoInject = "reflect" | "pages" | "recall" | "none" | "thoughts";
-const AUTO_INJECT_MODES: readonly AutoInject[] = ["reflect", "pages", "recall", "none", "thoughts"];
+export type AutoInject = "reflect" | "pages" | "recall" | "scoped-recall" | "none" | "thoughts";
+const AUTO_INJECT_MODES: readonly AutoInject[] = [
+  "reflect",
+  "pages",
+  "recall",
+  "scoped-recall",
+  "none",
+  "thoughts",
+];
 
 /** The harnesses whose PostToolUse hook runs the live session (core/live-entry.ts): the ones
  *  whose transcript the plugin reads into a session. */

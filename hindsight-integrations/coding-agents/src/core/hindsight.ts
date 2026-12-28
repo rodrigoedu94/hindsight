@@ -1,3 +1,4 @@
+// Updated 2026-12-27 13:39 UTC by Codex Astra (LIN-656).
 /**
  * Harness-agnostic Hindsight HTTP client (raw fetch, no SDK dep).
  *
@@ -24,6 +25,7 @@ import {
 } from "./missions";
 import { version as PKG_VERSION } from "../../package.json";
 import { pool, semverGte, sleep } from "./util";
+import type { RecallData } from "./scoped-memories";
 import type { RetainStamp } from "./retain-stamp";
 import type { AppendResult, SessionAppend, SessionThought } from "./session-events";
 
@@ -694,6 +696,7 @@ export class HindsightClient {
   /** Cleared once the server refused the floors (a bank whose pages an external store searches). */
   private pageSearchMinScores?: PageSearchMinScores;
   readonly recallOptions: Record<string, unknown>;
+  private readonly evidenceTypes: unknown;
   /** The tag filter recall and reflect send: `{}` when no recallTags are configured. */
   private readonly tagFilter: { tags?: string[]; tags_match?: TagsMatch };
   private readonly rateLimitPatienceMs: number;
@@ -712,10 +715,8 @@ export class HindsightClient {
     this.observationScopes = o.observationScopes ?? DEFAULT_OBSERVATION_SCOPES;
     this.pageSearchLimit = o.pageSearchLimit || DEFAULT_PAGE_SEARCH_LIMIT;
     this.pageSearchMinScores = o.pageSearchMinScores;
-    // Merged once here, not per call, and copied rather than aliased: the default is a
-    // module-level object, and handing every client the same reference makes one caller's
-    // mutation everyone's.
     this.recallOptions = { ...DEFAULT_RECALL_OPTIONS, ...o.recallOptions };
+    this.evidenceTypes = o.recallOptions?.types ?? null;
     this.tagFilter = o.recallTags?.length
       ? { tags: o.recallTags, tags_match: o.recallTagsMatch ?? "any" }
       : {};
@@ -1394,6 +1395,53 @@ export class HindsightClient {
     return { supported: true, thoughts: data.thoughts ?? [], checking: data.checking === true };
   }
 
+  private async recallData(
+    query: string,
+    timeoutMs: number,
+    options: Record<string, unknown>,
+    filter = this.tagFilter
+  ): Promise<RecallData> {
+    const r = await this.req(
+      "POST",
+      this.bankUrl("/memories/recall"),
+      // `query` is applied AFTER the spread: everything else is the caller's to override, but a
+      // config that could replace the goal with a fixed string would silently recall for the
+      // wrong question on every turn.
+      // The tag filter wins over a `tags` in recallOptions: recallTags is the setting that also
+      // narrows reflect, and two settings answering differently would be a silent split.
+      // `query_timestamp` goes BEFORE the spread so a pinned one in recallOptions still wins.
+      { query_timestamp: localIsoTimestamp(), ...options, ...filter, query },
+      [],
+      timeoutMs
+    );
+    if (r.status === 404) return {};
+    return (await r.json()) as RecallData;
+  }
+
+  /** Keep provenance until automatic recall has checked every source and replacement. */
+  async recallEvidence(
+    query: string,
+    opts: { timeoutMs: number; tags?: string[]; tagsMatch?: TagsMatch }
+  ): Promise<RecallData> {
+    // A persistent host can change branches without rebuilding its client.
+    const filter = opts.tags?.length
+      ? { tags: opts.tags, tags_match: opts.tagsMatch ?? this.tagFilter.tags_match }
+      : this.tagFilter;
+    // A replacement may still be a direct fact while its predecessor is an observation.
+    const include = this.recallOptions.include as Record<string, unknown> | undefined;
+    return this.recallData(
+      query,
+      opts.timeoutMs,
+      {
+        prefer_observations: true,
+        ...this.recallOptions,
+        types: this.evidenceTypes,
+        include: { ...include, source_facts: include?.source_facts ?? {} },
+      },
+      filter
+    );
+  }
+
   /**
    * Raw recall with no LLM in the loop, so it still answers when reflect's synthesis times out or
    * 5xxs. The body is `recallOptions` (consolidated observations by default) — a bank that grows
@@ -1405,21 +1453,7 @@ export class HindsightClient {
    * importers for a cosmetic gain. The doc above is the contract, not the name.
    */
   async recallObservations(query: string, opts: { timeoutMs: number }): Promise<string[]> {
-    const r = await this.req(
-      "POST",
-      this.bankUrl("/memories/recall"),
-      // `query` is applied AFTER the spread: everything else is the caller's to override, but a
-      // config that could replace the goal with a fixed string would silently recall for the
-      // wrong question on every turn.
-      // The tag filter wins over a `tags` in recallOptions: recallTags is the setting that also
-      // narrows reflect, and two settings answering differently would be a silent split.
-      // `query_timestamp` goes BEFORE the spread so a pinned one in recallOptions still wins.
-      { query_timestamp: localIsoTimestamp(), ...this.recallOptions, ...this.tagFilter, query },
-      [],
-      opts.timeoutMs
-    );
-    if (r.status === 404) return [];
-    const j = (await r.json()) as { results?: { text?: string; proof_count?: number | null }[] };
+    const j = await this.recallData(query, opts.timeoutMs, this.recallOptions);
     // How many facts back an observation, so the agent can tell one restated fact from knowledge
     // merged from many (#5078). Servers before #6966 send no count, and the line stays as it was.
     return (j.results ?? [])

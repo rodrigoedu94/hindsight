@@ -1,3 +1,4 @@
+// Updated 2026-12-28 05:36 UTC by Codex Astra (LIN-656).
 /**
  * Host adapter runtime for PERSISTENT-PLUGIN harnesses (opencode, opencode2, Kilo, Cline, dsh, pi,
  * Prime Agent — every host that loads us once and keeps us). It delegates SessionStart and
@@ -7,8 +8,8 @@
  * A harness adapter feeds it three normalized events and reads two values back:
  *   - seedIfCold(repoPath)          : plugin load -> cold-check auto-seed (the page preamble is
  *                                     NOT computed here; onPrompt builds it per session)
- *   - onPrompt(sessionId, prompt)   : each user turn -> recall + build this turn's injection
- *   - getInjection(sessionId)       : the text to inject into this turn's user message (or undefined)
+ *   - onPrompt(sessionId, prompt)   : each user turn -> recall and return only this turn's injection
+ *   - getInjection(sessionId)       : read the latest block again for repeated Cline model calls
  *   - toolSpecs()                   : the hindsight_* page/recall tools to register natively
  *   - onTranscript(sessionId, turns, lastTurnComplete): full transcript -> write back (on by default)
  *   - onSessionIdle(sessionId)      : assistant finished -> refetch + write back the completed
@@ -30,17 +31,19 @@ import { buildPageTrigger } from "./missions";
 import { retainLiveSession, type TranscriptSnapshot, type TransportTurn } from "./chat";
 import { fingerprintTurns, type RetainCursorStore } from "./retain-cursor";
 import { memoryUsageCursorStore, recordUsage } from "./usage";
-import { buildRetainStamp } from "./retain-stamp";
+import { buildRetainStamp, resolveRecallTags } from "./retain-stamp";
 import { turnSessionOptions } from "./session-turns";
 import { buildSessionStartContext } from "./session-start";
 import { syncCompanionSkill } from "./skill-sync";
-import { buildHookOutput } from "./hook";
-import { promptQuery, stripInjectedMemory } from "./transcript-util";
+import { buildHookOutput, type HookOutput } from "./hook";
+import { recallScope, scopeKey } from "./recall-scope";
+import { userPrompt } from "./host-notice";
 import {
   fileCursorStore,
   readSessionCache,
   resetSessionCache,
   sessionCacheFile,
+  validDelivery,
   writeSessionCache,
 } from "./session-cache";
 
@@ -61,8 +64,14 @@ interface SessionState {
   retainedFingerprint?: string;
 }
 
+type Injection = { preamble: string; context?: string; guard?: HookOutput["deferredScope"] };
+
+function injectionText({ preamble, context }: Injection) {
+  return [preamble, context].filter(Boolean).join("\n\n") || undefined;
+}
+
 export class RuntimeCore {
-  private readonly injection = new Map<string, string>(); // sessionId -> this turn's injection block
+  private readonly injection = new Map<string, Injection>();
   private readonly sessionState = new Map<string, SessionState>();
   /** Write-back cursors, on disk like the hook harnesses': a write that fails before the host exits
    *  stays marked as owed, so a later process can replay it (see replayOrphans). */
@@ -95,6 +104,29 @@ export class RuntimeCore {
   ) {
     setLogLevel(cfg.logLevel);
     this.cursors = fileCursorStore(harness);
+  }
+
+  private scopedTags() {
+    const { cfg, projectDir: directory, harness, bankId } = this;
+    if (cfg.autoInject !== "scoped-recall") return;
+    return resolveRecallTags(
+      cfg.recallTags,
+      { directory, harness, bankId },
+      cfg.recallTagGroups,
+      cfg.recallTagsMatch
+    );
+  }
+
+  private liveScopeKey() {
+    const { cfg, client, projectDir: directory, harness } = this;
+    const scope = recallScope({ cfg, client, harness, directory, prompt: "" });
+    return scopeKey(cfg, client.bank, scope, { recallTags: this.scopedTags() });
+  }
+
+  private currentDelivery(guard: HookOutput["deferredScope"]) {
+    if (!guard) return "ready";
+    if (this.liveScopeKey() !== guard.scope) return "changed";
+    return validDelivery(guard.window, Date.now()) ? "ready" : "expired";
   }
 
   setNotifier(notify: (title: string, message: string) => void): void {
@@ -207,18 +239,23 @@ export class RuntimeCore {
    * intentionally replaces the old in-memory reflect/page state, keeping lifecycle behavior
    * identical across hosts while this adapter retains only delivery-specific state.
    */
-  async onPrompt(sessionId: string | undefined, rawPrompt: string): Promise<void> {
+  async onPrompt(sessionId: string | undefined, rawPrompt: string): Promise<string | void> {
     if (process.env.HINDSIGHT_DISABLE_HOOKS) return; // anti-recursion (see seedIfCold)
     if (!sessionId) return;
     // Same cleaning as the hook harnesses' runHook: a host's tagged block ahead of the user's
     // words would otherwise become the reflect goal and the length-capped recall query (#6488).
-    const prompt = stripInjectedMemory(rawPrompt).trim();
+    const prompt = userPrompt(rawPrompt);
     // No prompt text means no recall, so no block for this turn either: the previous turn's block
     // must not be handed out again, since every host now persists it into the user message.
     if (!prompt) {
       this.injection.delete(sessionId);
       return;
     }
+    // Cline may start another turn before the previous recall settles.
+    // A new prompt and a compaction both replace the pending entry.
+    const pending = { preamble: "" };
+    this.injection.set(sessionId, pending);
+    const isCurrent = () => this.injection.get(sessionId) === pending;
     const cacheFile = sessionCacheFile(this.harness, sessionId);
     if (this.deferInitialReflect) {
       // `seedIfCold` has no session id. Transfer its SessionStart decision to the first concrete
@@ -229,15 +266,24 @@ export class RuntimeCore {
       writeSessionCache(cacheFile, { ...readSessionCache(cacheFile), deferInitialReflect: true });
     }
     const output = await buildHookOutput({
+      recallTags: this.scopedTags(),
+      currentScope: () => this.liveScopeKey(),
+      isCurrent,
       harness: this.harness,
-      // Same query cleaning as runHook (#7063).
-      prompt: promptQuery(prompt, this.cfg.injectQueryStrip),
+      directory: this.projectDir,
+      prompt,
       cfg: this.cfg,
       client: this.client,
       cacheFile,
       preambleOnFirstTurn: true,
     });
 
+    if (!isCurrent()) return;
+    const blocks = await this.sessionPreamble(output);
+    if (isCurrent()) return this.storeInjection(sessionId, blocks, output);
+  }
+
+  private async sessionPreamble(output: HookOutput) {
     const blocks: string[] = [];
     // The SessionStart-equivalent preamble, injected once on the first turn (later turns get the
     // periodic refresh below). Built HERE, from this session's own roster, rather than reused from
@@ -252,17 +298,28 @@ export class RuntimeCore {
       const pinned = await loadSessionContext(this.client, this.cfg.sessionContext, this.harness);
       if (pinned) blocks.push(pinned);
     }
-    if (output.context) blocks.push(output.context);
+    return blocks;
+  }
+
+  private storeInjection(sessionId: string, blocks: string[], output: HookOutput) {
+    const delivery = this.currentDelivery(output.deferredScope);
+    if (delivery === "changed") {
+      this.injection.delete(sessionId);
+      return;
+    }
+    const context = delivery === "ready" ? output.context : undefined;
     // OpenCode has no user-message hook channel; use its native toast instead of stderr, which
     // renders inside the TUI input line. The shared output owns when a notice exists.
-    if (output.notice) {
+    if (delivery === "ready" && output.notice) {
       // Plain text: buildHookOutput only paints the notice when asked to (#6257, #6502).
       const preview = output.notice.replace(/\s+/g, " ").trim().slice(0, 140);
       log.info(this.harness, "reflect goal", { preview });
       this.notify?.("Hindsight · recalled past decisions", preview);
     }
-    const block = blocks.filter(Boolean).join("\n\n");
-    this.injection.set(sessionId, block);
+    const preamble = blocks.filter(Boolean).join("\n\n");
+    const entry = { preamble, context, guard: output.deferredScope };
+    this.injection.set(sessionId, entry);
+    return injectionText(entry);
   }
 
   /**
@@ -289,7 +346,16 @@ export class RuntimeCore {
    * way any more.
    */
   getInjection(sessionId: string): string | undefined {
-    return this.injection.get(sessionId) || undefined;
+    const entry = this.injection.get(sessionId);
+    if (!entry) return;
+    const delivery = this.currentDelivery(entry.guard);
+    if (delivery === "changed") {
+      this.injection.delete(sessionId);
+      return;
+    }
+    // Pinned pages are independent of the validity window of a recalled fact.
+    if (delivery === "expired") entry.context = undefined;
+    return injectionText(entry);
   }
 
   /**

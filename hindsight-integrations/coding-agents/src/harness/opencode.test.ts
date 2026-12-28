@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * The opencode adapter's `config` hook: it teaches the host about the survey agent, so the recipe
  * in core/survey.ts (`opencode run --agent hindsight-survey`) needs nothing in the user's
@@ -59,8 +60,7 @@ describe("opencode per-turn injection", () => {
     const core = {
       harness: "opencode",
       toolSpecs: () => [],
-      onPrompt: vi.fn(async () => {}),
-      getInjection: vi.fn(() => injection),
+      onPrompt: vi.fn(async () => injection),
     };
     const runtime = opencodeAdapter.createRuntime(core as unknown as RuntimeCore) as Record<
       string,

@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * Adapter for Amp's plugin API (`amp`, npm `@sourcegraph/amp`; types in `@ampcode/plugin`).
  *
@@ -89,7 +90,7 @@ export interface AmpPluginAPI {
   onDispose?(callback: () => Promise<void> | void): unknown;
 }
 
-type AmpCore = Pick<RuntimeCore, "onPrompt" | "getInjection" | "onTranscript" | "flush">;
+type AmpCore = Pick<RuntimeCore, "onPrompt" | "onTranscript" | "flush">;
 type AmpTurns = ReturnType<typeof readAmpMessages>;
 type PackagedSkill = ReturnType<typeof readPackagedSkills>[number];
 
@@ -229,8 +230,7 @@ export function createAmpHooks(core: AmpCore, harness: string, sessionStart?: Pr
     async agentStart(event: AgentStartEvent) {
       await waitForSeed(sessionStart);
       const threadId = event.thread.id;
-      await core.onPrompt(threadId, normalizePrompt(event.message));
-      const injection = core.getInjection(threadId);
+      const injection = await core.onPrompt(threadId, normalizePrompt(event.message));
       if (!injection) {
         diag(harness, "inject_empty", { session: threadId });
         return undefined;

@@ -1,3 +1,4 @@
+// Updated 2026-12-28 05:57 UTC by Codex Astra (LIN-656).
 /**
  * Updated 2026-12-27 14:09 UTC by Codex Astra (LIN-788).
  * Shared runtime for HOOK-based harnesses (Claude Code, Codex, Cursor CLI, ...).
@@ -24,6 +25,7 @@
  * in `buildHookOutput` (client + cache file in, injection string out) so it's unit-testable
  * without stdin/stdout; `runHook` is thin plumbing around it, with a `makeClient` seam for tests.
  */
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import type { Config } from "./config";
 import { loadConfig, isLive } from "./config";
@@ -31,7 +33,15 @@ import { transcriptPathOf } from "./session-destination";
 import { diag, diagFilePath, readHookEvent } from "./diag";
 import { describeError, log, setLogLevel } from "./log";
 import { startBackgroundSeed } from "./seed";
-import { promptQuery, stripInjectedMemory } from "./transcript-util";
+import { userPrompt } from "./host-notice";
+import { recallScope, scopeKey } from "./recall-scope";
+import {
+  deliveryWindow,
+  scopedMemories,
+  type DeliveryWindow,
+  type RecallScope,
+} from "./scoped-memories";
+import { promptQuery } from "./transcript-util";
 import type { ClientOpts } from "./hindsight";
 import { HindsightClient, ReflectError } from "./hindsight";
 import { brandWord } from "./brand";
@@ -48,11 +58,14 @@ import { buildRosterRefresh, parsePageList, toolGuideOpts } from "./page-injecti
 import {
   readSessionCache,
   takePendingContext,
+  startScopedRecall,
+  validDelivery,
   writeSessionCache,
   type SessionCache,
+  type ScopedDelivery,
 } from "./session-cache";
 import { appendJournalTurn, journalPath } from "./turn-journal";
-import { hookStorage, takeToolContext, type HookStorage } from "./tool-context";
+import { cancelScopedRecall, hookStorage, takeToolContext, type HookStorage } from "./tool-context";
 import { notesKey, startSync } from "./live-entry";
 
 export interface HookEventFields {
@@ -108,6 +121,7 @@ interface HookClient {
     opts?: { limit?: number; timeoutMs?: number }
   ): Promise<{ id: string; name: string; snippet: string }[]>;
   recallObservations(query: string, opts: { timeoutMs: number }): Promise<string[]>;
+  recallEvidence?: HindsightClient["recallEvidence"];
   pagesSupported?: boolean;
   /** Recorded on reflect failures so the diag trail says which bank to look at server-side. */
   readonly bank?: string;
@@ -180,25 +194,40 @@ async function injectPages(
   }
 }
 
+type Retrieval = {
+  harness: string;
+  query: string;
+  client: HookClient;
+  timeoutMs: number;
+  scope?: RecallScope;
+  tags?: string[];
+  tagsMatch?: Config["recallTagsMatch"];
+};
+
 /** Raw recall over the bank (what it asks for is the client's `recallOptions`), formatted for
  *  injection; same contract as `injectPages`. */
-async function injectRecall(
-  harness: string,
-  prompt: string,
-  client: HookClient,
-  timeoutMs: number,
-  event: string,
-  lead?: string
-): Promise<string | null | undefined> {
+type RecallResult = { body?: string | null; window?: DeliveryWindow };
+
+async function recallItems({ client, timeoutMs, scope, query, tags, tagsMatch }: Retrieval) {
+  const bounded = boundRecallQuery(query);
+  if (!scope) return { observations: await client.recallObservations(bounded, { timeoutMs }) };
+  const data = (await client.recallEvidence?.(bounded, { timeoutMs, tags, tagsMatch })) ?? {};
+  const now = Date.now();
+  return {
+    observations: scopedMemories(data, scope, now),
+    window: deliveryWindow(data, scope, now),
+  };
+}
+
+async function injectRecall(args: Retrieval, event: string, lead?: string): Promise<RecallResult> {
   const t0 = Date.now();
   try {
-    // What is asked for — types, token budget, everything — is the client's `recallOptions`.
-    const observations = await client.recallObservations(boundRecallQuery(prompt), { timeoutMs });
-    diag(harness, event, { ms: Date.now() - t0, count: observations.length });
-    return observations.length ? formatRecallFallback(observations, lead) : null;
+    const { observations, window } = await recallItems(args);
+    diag(args.harness, event, { ms: Date.now() - t0, count: observations.length });
+    return { body: observations.length ? formatRecallFallback(observations, lead) : null, window };
   } catch (e) {
-    diag(harness, `${event}_failed`, { ms: Date.now() - t0, error: describeError(e) });
-    return undefined;
+    diag(args.harness, `${event}_failed`, { ms: Date.now() - t0, error: describeError(e) });
+    return {};
   }
 }
 
@@ -223,11 +252,18 @@ async function reflectFallback(
     (await injectPages(harness, prompt, client, remaining(), "reflect_fallback_pages")) ??
     // Event name predates the `injectRecall` rename and is kept: it is a logged contract that
     // other tools read, so renaming it would silently break them.
-    (await injectRecall(harness, prompt, client, remaining(), "reflect_fallback_observations"))
+    (
+      await injectRecall(
+        { harness, query: prompt, client, timeoutMs: remaining() },
+        "reflect_fallback_observations"
+      )
+    ).body
   );
 }
 
 export interface HookOutput {
+  /** Only the injection produced by this prompt can be deferred under this key. */
+  deferredScope?: ScopedDelivery;
   /** The model-facing injection block, or undefined when there's nothing to inject. */
   context?: string;
   /** User-facing line(s) — set only on the reflect turn (its goal + result preview). */
@@ -261,6 +297,11 @@ function needsSeed(cfg: Config, harness: string, client: HookClient, pages: Page
 }
 
 interface BuildHookArgs {
+  isCurrent?: () => boolean;
+  currentScope?: () => string | undefined;
+  epoch?: string;
+  recallTags?: string[];
+  directory?: string;
   harness: string;
   prompt: string;
   cfg: Config;
@@ -278,6 +319,7 @@ interface RosterOutcome {
 }
 
 interface InjectState {
+  window?: DeliveryWindow;
   answer?: string;
   attempts: number;
   ranThisTurn: boolean;
@@ -349,32 +391,41 @@ function initInjectState(cfg: Config, cached: SessionCache, turns: number): Inje
   };
 }
 
+const SCOPED_LEAD = "Reference only. Check the scope, effective dates and source before acting.";
+
+function retrievalSource(mode: Config["autoInject"], args: Retrieval) {
+  if (mode === "pages" || mode === "recall") return mode;
+  if (mode !== "scoped-recall") return;
+  if (args.scope && args.client.recallEvidence) return mode;
+  diag(args.harness, "inject_scoped_recall_unavailable", {});
+}
+
 async function runRetrievalInject(
-  source: "pages" | "recall",
-  args: { harness: string; query: string; client: HookClient; timeoutMs: number },
+  source: "pages" | "recall" | "scoped-recall",
+  args: Retrieval,
   attempts: number
 ): Promise<Partial<InjectState>> {
-  const got =
+  const { body: got, window }: RecallResult =
     source === "pages"
-      ? await injectPages(
-          args.harness,
-          args.query,
-          args.client,
-          args.timeoutMs,
-          "inject_pages",
-          PAGE_INJECT_LEAD
-        )
+      ? {
+          body: await injectPages(
+            args.harness,
+            args.query,
+            args.client,
+            args.timeoutMs,
+            "inject_pages",
+            PAGE_INJECT_LEAD
+          ),
+        }
       : await injectRecall(
-          args.harness,
-          args.query,
-          args.client,
-          args.timeoutMs,
-          "inject_recall",
-          RECALL_INJECT_LEAD
+          args,
+          args.scope ? "inject_scoped_recall" : "inject_recall",
+          args.scope ? SCOPED_LEAD : RECALL_INJECT_LEAD
         );
   return {
     ranThisTurn: true,
     attempts,
+    window,
     failed: got === undefined,
     answer: resolveInjection(got, attempts),
   };
@@ -435,9 +486,10 @@ async function runReflectInject(
 }
 
 async function runAutoInject(
-  args: { harness: string; prompt: string; query: string; cfg: Config; client: HookClient },
+  args: BuildHookArgs & { query: string },
   cached: SessionCache,
-  turns: number
+  turns: number,
+  scope?: RecallScope
 ): Promise<InjectState> {
   const state = initInjectState(args.cfg, cached, turns);
   if (cached.deferInitialReflect === true) {
@@ -447,18 +499,18 @@ async function runAutoInject(
   if (state.answer !== undefined) return state;
   const attempts = state.attempts + 1;
   const mode = args.cfg.autoInject;
-  if (mode === "pages" || mode === "recall") {
-    const patch = await runRetrievalInject(
-      mode,
-      {
-        harness: args.harness,
-        query: args.query,
-        client: args.client,
-        timeoutMs: args.cfg.injectTimeoutMs,
-      },
-      attempts
-    );
-    return { ...state, ...patch };
+  const request = {
+    harness: args.harness,
+    query: args.query,
+    client: args.client,
+    timeoutMs: args.cfg.injectTimeoutMs,
+    tags: args.recallTags,
+    tagsMatch: args.cfg.recallTagsMatch,
+    scope,
+  };
+  const source = retrievalSource(mode, request);
+  if (source) {
+    return { ...state, ...(await runRetrievalInject(source, request, attempts)) };
   }
   if (mode === "reflect") {
     return { ...state, ...(await runReflectInject(args, attempts)) };
@@ -553,26 +605,66 @@ function formatHookNotice(
   return undefined;
 }
 
+function sessionForScope(cacheFile: string, key?: string) {
+  const cached = readSessionCache(cacheFile);
+  if (key === cached.recallScopeKey) return cached;
+  delete cached.reflectAnswer;
+  delete cached.reflectAttempts;
+  delete cached.injectedAtTurn;
+  delete cached.scopedDelivery;
+  delete cached.pages;
+  return cached;
+}
+
+function stillApplicable(args: BuildHookArgs, key: string, window?: DeliveryWindow) {
+  if (window && !validDelivery(window, Date.now())) return false;
+  if (args.currentScope) return args.currentScope() === key;
+  return scopeKey(args.cfg, args.client.bank, recallScope(args), args) === key;
+}
+
+function deliveryScope(scope: string | undefined, { answer, window }: InjectState) {
+  if (!answer) return;
+  if (scope && window) return { id: randomUUID(), scope, window };
+}
+
+function cachedAnswer(answer?: string, scope?: RecallScope) {
+  // Scoped text is consumed on this turn only. Keep just the cadence marker.
+  return scope && answer ? "" : answer;
+}
+
 /**
  * Pure hook logic: auto-inject on the first prompt (cached; again every autoInjectEveryTurns for
  * recall/pages); the roster refresh on its cadence. Returns the injection plus a per-turn user-facing notice.
  */
 export async function buildHookOutput(args: BuildHookArgs): Promise<HookOutput> {
-  const { harness, prompt, cfg, client, cacheFile } = args;
+  const { harness, cfg, client, cacheFile } = args;
+  // Search filters can remove the line that names another task. Scope
+  // checks must see the full user request, including at delivery time.
+  const scope = recallScope(args);
+  const prompt = promptQuery(args.prompt, cfg.injectQueryStrip);
   const query = truncateQuery(prompt, cfg.injectQueryMaxChars);
-  const cached = readSessionCache(cacheFile);
+  const recallScopeKey = scopeKey(cfg, client.bank, scope, args);
+  const cached = sessionForScope(cacheFile, recallScopeKey);
   const turns = (cached.turns ?? 0) + 1;
   const preambleOnFirstTurn = hasPreambleOnFirstTurn(args, cached);
   const live = isLive(cfg, harness);
   const cadence = cfg.pageRefreshEveryTurns;
   const stale = shouldRefreshRoster(live, cached, turns, cadence);
   const roster = startRosterFetch(client, cfg.injectTimeoutMs, stale);
-  const inject = await runAutoInject({ harness, prompt, query, cfg, client }, cached, turns);
+  const inject = await runAutoInject({ ...args, prompt, query }, cached, turns, scope);
   const pages = await resolveRoster(cached, roster, harness, client);
+  if (args.isCurrent?.() === false) return { turns, pages: [] };
+  if (recallScopeKey && !stillApplicable(args, recallScopeKey, inject.window)) {
+    writeSessionCache(cacheFile, { turns });
+    return { turns, pages: [] };
+  }
 
+  const deferredScope = deliveryScope(recallScopeKey, inject);
   writeSessionCache(cacheFile, {
     turns,
-    reflectAnswer: inject.answer,
+    recallScopeKey,
+    scopedDelivery: inject.ranThisTurn ? deferredScope?.id : cached.scopedDelivery,
+    reflectAnswer: cachedAnswer(inject.answer, scope),
     reflectAttempts: inject.attempts,
     injectedAtTurn: inject.ranThisTurn ? turns : cached.injectedAtTurn,
     pages: rosterCache(cached, pages, turns, stale, live),
@@ -580,7 +672,7 @@ export async function buildHookOutput(args: BuildHookArgs): Promise<HookOutput> 
 
   const context = buildContextBlocks({ cfg, pages, live, turns, preambleOnFirstTurn }, inject);
   const notice = formatHookNotice({ prompt, cfg, color: args.color === true }, inject);
-  return { context, notice, pages, turns };
+  return { context, notice, pages, turns, deferredScope };
 }
 
 async function pendingToolOutput(
@@ -606,18 +698,29 @@ async function handleToolHook(
   return true;
 }
 
+function promptDirectory(spec: HookSpec, cwd?: string): string | undefined {
+  if (cwd) return cwd;
+  if (spec.requireCwd || spec.toolHook) return;
+  return process.cwd();
+}
+
 async function readPromptFields(
   spec: HookSpec,
   ev: Record<string, unknown>
 ): Promise<{ prompt: string; cwd: string; sessionId?: string } | undefined> {
   const fields = spec.parse(ev);
   if (await handleToolHook(spec, ev, fields)) return;
-  const { prompt: rawPrompt, cwd: rawCwd, sessionId } = fields;
-  const requireCwd = spec.requireCwd || spec.toolHook;
-  if (requireCwd && !rawCwd) return undefined;
-  const prompt = stripInjectedMemory(rawPrompt || "").trim();
-  if (!prompt) return undefined;
-  return { prompt, cwd: rawCwd || process.cwd(), sessionId };
+  const cwd = promptDirectory(spec, fields.cwd);
+  if (!cwd) return;
+  const prompt = userPrompt(fields.prompt || "", ev);
+  if (!prompt) {
+    cancelScopedRecall({ harness: spec.harness, defer: !!spec.toolHook }, ev, {
+      cwd,
+      sessionId: fields.sessionId,
+    });
+    return;
+  }
+  return { prompt, cwd, sessionId: fields.sessionId };
 }
 
 function readEnabledConfig(spec: HookSpec): Config | undefined {
@@ -651,12 +754,17 @@ async function resolveHookContext(spec: HookSpec): Promise<HookContext | undefin
   if (!fields) return undefined;
   const cfg = readEnabledConfig(spec);
   if (!cfg) return undefined;
-  maybeJournalPrompt(spec, fields);
-  const storage = await hookStorage({ harness: spec.harness, defer: !!spec.toolHook }, ev, {
-    cfg,
-    ...fields,
-  });
-  if (storage) return { spec, ev, ...fields, ...storage.destination, storage };
+  const storage = await hookStorage(
+    { harness: spec.harness, defer: !!spec.toolHook, prompt: fields.prompt },
+    ev,
+    {
+      cfg,
+      ...fields,
+    }
+  );
+  if (!storage) return;
+  if (storage.destination.cfg.retainSessions) maybeJournalPrompt(spec, fields);
+  return { spec, ev, ...fields, ...storage.destination, storage };
 }
 
 function shouldStartLiveSync(ctx: HookContext): boolean {
@@ -687,7 +795,7 @@ function deliverHookOutput(
   output: HookOutput
 ): void {
   const joined = [liveNotes, output.context].filter(Boolean).join("\n\n") || undefined;
-  const context = ctx.storage.deliver(joined);
+  const context = ctx.storage.deliver(joined, output.deferredScope);
   if (context || output.notice) {
     process.stdout.write(JSON.stringify(ctx.spec.emit(context ?? "", output.notice, ctx.ev)));
   }
@@ -706,8 +814,13 @@ export async function runHook(
   maybeSeedHookBank(ctx, cacheFile);
 
   const output = await buildHookOutput({
+    isCurrent: ctx.cfg.autoInject === "scoped-recall" ? startScopedRecall(cacheFile) : undefined,
+    currentScope: ctx.storage.currentScope,
+    epoch: ctx.storage.epoch,
+    recallTags: ctx.storage.client.recallTags,
     harness: spec.harness,
-    prompt: promptQuery(ctx.prompt, ctx.cfg.injectQueryStrip),
+    directory: ctx.cwd,
+    prompt: ctx.prompt,
     cfg: ctx.cfg,
     client,
     cacheFile,

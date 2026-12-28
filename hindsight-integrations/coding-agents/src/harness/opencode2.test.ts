@@ -1,3 +1,4 @@
+// Updated 2026-12-27 14:58 UTC by Codex Astra (LIN-656).
 /**
  * The opencode2 adapter's hook wiring, driven against a fake plugin context.
  *
@@ -122,8 +123,7 @@ function fakeCore(overrides: Partial<Record<string, unknown>> = {}) {
     harness: "opencode2",
     toolSpecs: () => [spec],
     setTranscriptSource: vi.fn(),
-    onPrompt: vi.fn(async () => {}),
-    getInjection: vi.fn(() => "<hindsight_memories>remember</hindsight_memories>"),
+    onPrompt: vi.fn(async () => "<hindsight_memories>remember</hindsight_memories>"),
     onSessionIdle: vi.fn(async () => {}),
     onCompacted: vi.fn(),
     flush: vi.fn(async () => {}),
@@ -202,7 +202,7 @@ describe("opencode2 adapter", () => {
     const core = fakeCore();
     await wireOpencode2Runtime(core, fake.ctx);
     await fake.prompt()({ sessionID: "ses_1", prompt: { text: "why do we retry?" } });
-    expect(core.getInjection).toHaveBeenCalledWith("ses_1");
+    expect(core.onPrompt).toHaveBeenCalledExactlyOnceWith("ses_1", "why do we retry?");
     expect(fake.synthetics).toEqual([
       {
         sessionID: "ses_1",
@@ -216,7 +216,7 @@ describe("opencode2 adapter", () => {
 
   it("adds no message when there is nothing to inject", async () => {
     const fake = fakeContext();
-    await wireOpencode2Runtime(fakeCore({ getInjection: () => undefined }), fake.ctx);
+    await wireOpencode2Runtime(fakeCore({ onPrompt: async () => undefined }), fake.ctx);
     await fake.prompt()({ sessionID: "ses_1", prompt: { text: "hi" } });
     expect(fake.synthetics).toEqual([]);
   });

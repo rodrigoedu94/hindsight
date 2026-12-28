@@ -79,6 +79,14 @@ describe("RuntimeCore", () => {
     expect(runtime.getInjection(a)).toContain("a memory");
     expect(runtime.getInjection(`session-b-${randomUUID()}`)).toBeUndefined();
 
+    await runtime.onPrompt(
+      a,
+      'Delegated task finished. Read the result with task_status {"taskId":"node:delegated-task:command%3Asample"}'
+    );
+    expect(runtime.getInjection(a)).toBeUndefined();
+    await runtime.onPrompt(a, "second prompt");
+    expect(runtime.getInjection(a)).toBeDefined();
+    expect(client.reflect).toHaveBeenCalledOnce();
     await runtime.onPrompt(a, "   ");
     expect(runtime.getInjection(a)).toBeUndefined();
   });

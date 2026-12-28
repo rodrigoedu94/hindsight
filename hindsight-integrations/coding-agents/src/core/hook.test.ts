@@ -1115,8 +1115,12 @@ describe("runHook prompt cleaning (#6488)", () => {
     ]);
   });
 
-  it("a prompt made only of injected tags is skipped", async () => {
-    const client = await run("<system-reminder>only host text</system-reminder>");
+  it.each([
+    "<system-reminder>only host text</system-reminder>",
+    '<system-reminder>host text</system-reminder>\nDelegated task finished. Read the result with task_status {"taskId":"node:delegated-task:command%3Asample"}',
+  ])("skips a host-only prompt before journaling or recalling (%#)", async (prompt) => {
+    const client = await run(prompt);
+    expect(client.listPages).not.toHaveBeenCalled();
     expect(existsSync(journalPath(spec.harness, "s1"))).toBe(false);
     expect(client.reflect).not.toHaveBeenCalled();
   });

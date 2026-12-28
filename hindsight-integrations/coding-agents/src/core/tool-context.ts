@@ -1,4 +1,4 @@
-// Updated 2026-12-28 01:21 UTC by Codex (LIN-905).
+// Updated 2026-12-28 06:47 UTC by Codex Astra (LIN-656).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { withVerifiedCheckout, type BankConfig } from "./bank";
-import { resolveBankAt, resolveSessionBank, type Config } from "./config";
+import { loadConfig, resolveBankAt, resolveSessionBank, type Config } from "./config";
 import { hookLocation } from "./session-destination";
 import { log } from "./log";
 import { diag } from "./diag";
@@ -21,13 +21,19 @@ import { probeGitLayout, type GitLayout } from "./git-layout";
 import { commandHeaders } from "./header-command";
 import type { ClientOpts } from "./hindsight";
 import { sessionScope } from "./live-entry";
+import { recallScope, scopeKey as recallKey } from "./recall-scope";
 import { resolveRecallTags } from "./retain-stamp";
 import {
+  matchesDelivery,
   pendingContextFile,
+  readSessionCache,
+  writeFileAtomic,
+  type ScopedDelivery,
   readSessionRoot,
   resetSessionCache,
   sessionCacheFile,
   sessionRootDir,
+  startScopedRecall,
   withSessionRoot,
 } from "./session-cache";
 
@@ -37,6 +43,8 @@ interface HookSource {
   harness: string;
   defer: boolean | undefined;
   sessionStart?: boolean;
+  notice?: boolean;
+  prompt?: string;
 }
 
 interface HookLocation {
@@ -163,9 +171,17 @@ function readScope(
   const resolved = resolveBankAt(location.cfg, source.harness, location.cwd, sessionRoot);
   const destination = authorizedDestination(source, location, resolved);
   if (!destination) return;
-  const { cfg } = destination;
   const read = readOptions(source.harness, destination);
-  const scope = scopeKey([
+  return { destination, read, scope: readIdentity(sessionId, destination, read) };
+}
+
+function readIdentity(
+  sessionId: string,
+  destination: Destination,
+  read: ReturnType<typeof readOptions>
+) {
+  const { cfg } = destination;
+  return scopeKey([
     sessionScope(sessionId, destination),
     cfg.serverMode,
     cfg.serverMode === "daemon" ? cfg.daemonProfile : undefined,
@@ -174,7 +190,6 @@ function readScope(
     cfg.apiHeaders,
     read,
   ]);
-  return { destination, read, scope };
 }
 
 // The checkout bounds the session but need not be the directory it started in (#3563).
@@ -192,6 +207,10 @@ function deferredSession(ev: Record<string, unknown>, location: HookLocation) {
 
 type DeferredSession = NonNullable<ReturnType<typeof deferredSession>>;
 
+function taskScope(harness: string, { cfg, cwd, bankId }: Destination, prompt = "") {
+  return recallScope({ cfg, directory: cwd, harness, prompt, client: { bank: bankId } });
+}
+
 function deferredDestination(
   source: HookSource,
   location: HookLocation,
@@ -207,25 +226,160 @@ function deferredDestination(
     const physical = readScope(source, { ...location, cwd: directory }, sessionRoot, sessionId);
     if (physical?.scope !== logical.scope) return;
   }
-  return logical;
+  // A branch may change tasks without changing banks or recall tags. A tool
+  // must not claim the other task's batch just to reject its contents.
+  const scope =
+    logical.destination.cfg.autoInject === "scoped-recall"
+      ? scopeKey([logical.scope, taskScope(source.harness, logical.destination)])
+      : logical.scope;
+  const identity = scopeKey([source.harness, session.rootId, scope]);
+  return { ...logical, scope, identity };
 }
 
-// Resolve once after authorization. Even a retry must use the credentials that keyed the cache.
-async function authorizedContext(
+function scopedReader(source: HookSource, ev: Record<string, unknown>, location: HookLocation) {
+  const session = deferredSession(ev, location);
+  if (!session) return;
+  // A notice can cancel the first prompt while it authenticates. Only a
+  // committed session root can authorize delivery.
+  const root =
+    readSessionRoot(source.harness, session.rootId) ??
+    (source.notice ? session.directory : undefined);
+  if (!root) return;
+  const verified = { ...location, cfg: withVerifiedCheckout(location.cfg, session.layout) };
+  return deferredDestination(source, verified, session, root);
+}
+
+// A host notice ends a scoped exchange without retrieving credentials or claiming a batch.
+// Keep this marker outside the cache a concurrent retrieval is about to replace.
+function noticeFile(harness: string, identity: string) {
+  return sessionCacheFile(harness, identity) + ".notice";
+}
+
+function noticeEpoch(harness: string, identity: string) {
+  try {
+    return readFileSync(noticeFile(harness, identity), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "";
+    throw error;
+  }
+}
+
+// Re-read an existing route without claiming a root, a transcript or credentials.
+function currentReader(
   source: HookSource,
-  location: HookLocation,
-  session: DeferredSession,
-  root: string
+  ev: Record<string, unknown>,
+  location: Omit<HookLocation, "cfg">
 ) {
-  const resolved = deferredDestination(source, location, session, root);
-  if (!resolved) return;
-  const { destination, read, scope } = resolved;
+  const { harness } = source;
+  const cfg = loadConfig({ harness });
+  if (cfg.disabled) return;
+  if (source.defer) return scopedReader(source, ev, { ...location, cfg });
+  const { sessionId, cwd } = location;
+  const root = sessionId ? (readSessionRoot(harness, sessionId) ?? cwd) : cwd;
+  const direct = readScope(source, { ...location, cfg }, root, sessionId || "no-session");
+  if (direct) return { ...direct, identity: direct.scope };
+}
+
+export function cancelScopedRecall(
+  source: HookSource,
+  ev: Record<string, unknown>,
+  location: Omit<HookLocation, "cfg">
+) {
+  try {
+    const context = currentReader({ ...source, notice: true }, ev, location);
+    if (context?.destination.cfg.autoInject === "scoped-recall")
+      writeFileAtomic(noticeFile(source.harness, context.identity), randomUUID());
+  } catch {
+    // A malformed or inaccessible checkout cannot affect another scope.
+  }
+}
+
+function currentReadScope(
+  source: HookSource,
+  ev: Record<string, unknown>,
+  original: Destination,
+  identity: string
+) {
+  try {
+    const current = currentReader(source, ev, { cwd: original.cwd, sessionId: original.sessionId });
+    if (current?.identity !== identity) return;
+    const { destination, read } = current;
+    const scope = taskScope(source.harness, destination);
+    return recallKey(destination.cfg, destination.bankId, scope, {
+      recallTags: read.recallTags,
+      epoch: noticeEpoch(source.harness, identity),
+    });
+  } catch {
+    return;
+  }
+}
+
+function promptOrder({ harness, prompt }: HookSource, destination: Destination, identity: string) {
+  if (destination.cfg.autoInject !== "scoped-recall") return;
+  if (!prompt) return { epoch: noticeEpoch(harness, identity) };
+
+  // Authentication can complete out of order. Record arrival on the verified
+  // route before the credential-specific delivery key is available.
+  const latest = startScopedRecall(sessionCacheFile(harness, identity));
+  if (!taskScope(harness, destination, prompt))
+    writeFileAtomic(noticeFile(harness, identity), randomUUID());
+  const epoch = noticeEpoch(harness, identity);
+  return { identity, epoch, current: () => latest() && epoch === noticeEpoch(harness, identity) };
+}
+
+type DeferredRoute = NonNullable<ReturnType<typeof deferredDestination>>;
+type PromptOrder = ReturnType<typeof promptOrder>;
+
+function canAuthenticate(
+  source: HookSource,
+  { destination, identity }: DeferredRoute,
+  pending: PromptOrder
+) {
+  if (!source.prompt) return true;
+  if (!pending) return destination.cfg.autoInject !== "scoped-recall";
+  if (pending.identity !== identity) return false;
+  return pending.current?.() === true;
+}
+
+async function authenticateRoute(
+  source: HookSource,
+  rootId: string,
+  route: DeferredRoute,
+  pending: PromptOrder
+) {
+  const { harness, prompt } = source;
+  const { destination, read, scope, identity } = route;
+  if (!canAuthenticate(source, route, pending)) return;
+  const order = prompt ? pending : promptOrder(source, destination, identity);
   const client = clientOptions(destination, read);
   const headers = await pinHeaders(client, destination.cfg);
-  if (!headers) return;
-  const { harness } = source;
-  const key = scopeKey([harness, session.rootId, scope, headers]);
-  return { key, client, destination, path: pendingContextFile(harness, key) };
+  if (!headers || order?.current?.() === false) return;
+  const key = scopeKey([harness, rootId, scope, headers]);
+  return {
+    key,
+    client,
+    destination,
+    identity,
+    epoch: order?.epoch,
+    path: pendingContextFile(harness, key),
+  };
+}
+
+// Register scoped producers before any asynchronous boundary, including the
+// first-root election. Only the winner's route may run a credential command.
+function routeAuthorization(source: HookSource, location: HookLocation, session: DeferredSession) {
+  const { harness, prompt } = source;
+  const { rootId, directory } = session;
+  const resolve = (root: string) => deferredDestination(source, location, session, root);
+  const recorded = readSessionRoot(harness, rootId);
+  const arrival = prompt ? resolve(recorded ?? directory) : undefined;
+  const pending = arrival && promptOrder(source, arrival.destination, arrival.identity);
+
+  return async (root: string) => {
+    const resolved = arrival && recorded === root ? arrival : resolve(root);
+    if (!resolved) return;
+    return authenticateRoute(source, rootId, resolved, pending);
+  };
 }
 
 async function deferredContext(
@@ -239,7 +393,7 @@ async function deferredContext(
     if (!session) return;
     const { rootId, directory } = session;
     const verified = { ...location, cfg: withVerifiedCheckout(location.cfg, session.layout) };
-    const authorize = (root: string) => authorizedContext(source, verified, session, root);
+    const authorize = routeAuthorization(source, verified, session);
     if (role === "consumer")
       return await authorize(readSessionRoot(source.harness, rootId) ?? directory);
     return await withSessionRoot(source.harness, rootId, directory, authorize);
@@ -254,6 +408,7 @@ interface Batch {
 }
 
 interface Block {
+  delivery?: ScopedDelivery;
   at: number;
   text: string;
 }
@@ -296,10 +451,13 @@ function readBlock({ path, key }: Batch, name: string): Block[] {
   return [];
 }
 
-function freshBlocks(batch: Batch): string {
+type Guard = (delivery: ScopedDelivery) => boolean;
+
+function freshBlocks(batch: Batch, allow: Guard): string {
   const now = Date.now();
   const blocks = readdirSync(batch.path)
     .flatMap((name) => readBlock(batch, name))
+    .filter((block) => !("delivery" in block) || (!!block.delivery && allow(block.delivery)))
     .sort((a, b) => a.at - b.at);
   return uniqueBlocks(blocks, now);
 }
@@ -321,7 +479,9 @@ export interface HookStorage {
   destination: Destination;
   client: ClientOpts;
   cacheFile: string;
-  deliver(text?: string): string | undefined;
+  epoch?: string;
+  currentScope?: () => string | undefined;
+  deliver(text?: string, delivery?: ScopedDelivery): string | undefined;
 }
 
 function directHookStorage(
@@ -333,15 +493,20 @@ function directHookStorage(
   const resolved = resolveSessionBank(location.cfg, hookLocation(harness, ev, location));
   const destination = authorizedDestination(source, location, resolved);
   if (!destination) return;
-  return {
+  const read = source.sessionStart ? undefined : readOptions(harness, destination);
+  const sessionId = destination.sessionId || "no-session";
+  const storage: HookStorage = {
     destination,
-    client: clientOptions(
-      destination,
-      source.sessionStart ? undefined : readOptions(harness, destination)
-    ),
-    cacheFile: sessionCacheFile(harness, destination.sessionId || "no-session"),
+    client: clientOptions(destination, read),
+    cacheFile: sessionCacheFile(harness, sessionId),
     deliver: (text) => text,
   };
+  if (read && destination.cfg.autoInject === "scoped-recall") {
+    const identity = readIdentity(sessionId, destination, read);
+    storage.epoch = noticeEpoch(harness, identity);
+    storage.currentScope = () => currentReadScope(source, ev, destination, identity);
+  }
+  return storage;
 }
 
 export async function hookStorage(
@@ -366,8 +531,10 @@ export async function hookStorage(
     destination,
     client,
     cacheFile,
-    deliver(text) {
-      if (text) stashToolContext(context, { at: Date.now(), text });
+    epoch: context.epoch,
+    currentScope: () => currentReadScope(source, ev, destination, context.identity),
+    deliver(text, delivery) {
+      if (text) stashToolContext(context, { at: Date.now(), text, delivery });
       return undefined;
     },
   };
@@ -380,10 +547,24 @@ export async function takeToolContext(
 ): Promise<string | undefined> {
   const context = await deferredContext({ harness, defer: true }, ev, location, "consumer");
   if (!context) return;
-  return claimBatch(context);
+  const source = { harness, defer: true };
+  // Awaiting a credential command can span a checkout or permission change.
+  // Check the route before the destructive rename, even for preamble-only batches.
+  if (context.epoch !== undefined) {
+    try {
+      if (currentReader(source, ev, location)?.identity !== context.identity) return;
+    } catch {
+      return;
+    }
+  }
+  return claimBatch(context, (delivery) => {
+    const scope = currentReadScope(source, ev, context.destination, context.identity);
+    const cache = readSessionCache(sessionCacheFile(harness, context.key));
+    return matchesDelivery(delivery, cache, scope, Date.now());
+  });
 }
 
-function claimBatch({ path, key }: Batch): string | undefined {
+function claimBatch({ path, key }: Batch, allow: Guard): string | undefined {
   const claimed = path + "." + randomUUID() + ".claim";
   try {
     renameSync(path, claimed);
@@ -391,7 +572,7 @@ function claimBatch({ path, key }: Batch): string | undefined {
     return;
   }
   try {
-    return freshBlocks({ path: claimed, key });
+    return freshBlocks({ path: claimed, key }, allow);
   } catch {
     return;
   } finally {
