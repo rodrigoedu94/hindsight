@@ -32,7 +32,14 @@
 import { applyTemplate, type Resolvers } from "./template";
 import type { TagsMatch } from "./hindsight";
 import { log } from "./log";
-import { BankResolutionError, nfc, originResolvers, projectNameOf, projectOrigin } from "./bank";
+import {
+  BankResolutionError,
+  nfc,
+  originResolvers,
+  projectNameOf,
+  projectOrigin,
+  type ProjectRoot,
+} from "./bank";
 import { gitBranch } from "./git";
 import { basename } from "node:path";
 
@@ -45,6 +52,8 @@ export interface RetainStampContext {
   /** Where the session started, when known. {gitProject} must name the same project the bank id
    *  does, so it falls back to this exactly as bank resolution does (see core/bank.ts). */
   sessionRoot?: string;
+  /** Match the repository used to authorize this read, including a verified absence. */
+  verifiedProject?: ProjectRoot;
   harness: string;
   bankId: string;
   /** Agent session when the document comes from one; absent for non-session documents. */
@@ -83,7 +92,7 @@ function resolversFor(ctx: RetainStampContext, branchOf: () => string | null): R
   return {
     // Worktree-aware like the bank id, so every linked worktree of a repo stamps the SAME name —
     // otherwise a shared bank ends up with `project:app` and `project:app-wt2` for one repository.
-    gitProject: () => projectNameOf(ctx.directory, ctx.sessionRoot),
+    gitProject: () => projectNameOf(ctx.directory, ctx.sessionRoot, ctx.verifiedProject),
     project: () => (ctx.directory ? nfc(basename(ctx.directory)) : "unknown"),
     harness: () => ctx.harness,
     bankId: () => ctx.bankId,
@@ -96,7 +105,7 @@ function resolversFor(ctx: RetainStampContext, branchOf: () => string | null): R
     // like {branch}, instead of failing the write.
     ...originResolvers(() => {
       try {
-        return projectOrigin(ctx.directory, ctx.sessionRoot);
+        return projectOrigin(ctx.directory, ctx.sessionRoot, ctx.verifiedProject);
       } catch (error) {
         if (error instanceof BankResolutionError) return null;
         throw error;

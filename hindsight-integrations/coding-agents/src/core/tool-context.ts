@@ -1,4 +1,4 @@
-// Updated 2026-12-28 01:11 UTC by Codex (LIN-905).
+// Updated 2026-12-28 01:21 UTC by Codex (LIN-905).
 import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
@@ -12,10 +12,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
-import { deriveBankIdOrSkip, withNativePaths } from "./bank";
+import { deriveBankIdOrSkip, withVerifiedCheckout, type BankConfig } from "./bank";
 import { applyBankConfig, type Config } from "./config";
 import { log } from "./log";
-import { probeGitLayout } from "./git-layout";
+import { probeGitLayout, type GitLayout } from "./git-layout";
 import { commandHeaders } from "./header-command";
 import type { ClientOpts } from "./hindsight";
 import { sessionScope } from "./live-entry";
@@ -37,7 +37,7 @@ interface HookSource {
 }
 
 interface HookLocation {
-  cfg: Config;
+  cfg: Config & BankConfig;
   cwd: string;
   sessionId?: string;
 }
@@ -69,8 +69,7 @@ function removeTemporary(path: string) {
   }
 }
 
-function checkoutScope(directory: string, workspaceRoot: unknown) {
-  const repo = probeGitLayout(directory);
+function checkoutScope(directory: string, workspaceRoot: unknown, repo: GitLayout) {
   if (repo.status === "failed") return;
   const workspace = canonicalDirectory(
     workspaceRoot ?? (repo.status === "resolved" ? repo.worktreeRoot : directory)
@@ -126,7 +125,14 @@ function readOptions(harness: string, { cfg, bankId, cwd, sessionRoot, sessionId
     recallOptions: cfg.recallOptions,
     recallTags: resolveRecallTags(
       cfg.recallTags,
-      { directory: cwd, sessionRoot, harness, bankId, sessionId },
+      {
+        directory: cwd,
+        sessionRoot,
+        harness,
+        bankId,
+        sessionId,
+        verifiedProject: cfg.verifiedProject,
+      },
       cfg.recallTagGroups,
       cfg.recallTagsMatch
     ),
@@ -175,10 +181,11 @@ function deferredSession(ev: Record<string, unknown>, location: HookLocation) {
   const { sessionId } = location;
   const directory = canonicalDirectory(location.cwd);
   if (!directory || !sessionId) return;
-  const checkout = checkoutScope(directory, ev.workspaceRoot);
+  const layout = probeGitLayout(directory);
+  const checkout = checkoutScope(directory, ev.workspaceRoot, layout);
   if (!checkout) return;
   const rootId = scopeKey([sessionId, checkout]);
-  return { directory, rootId, checkoutRoot: checkout.root, sessionId };
+  return { directory, rootId, checkoutRoot: checkout.root, sessionId, layout };
 }
 
 type DeferredSession = NonNullable<ReturnType<typeof deferredSession>>;
@@ -229,8 +236,8 @@ async function deferredContext(
     const session = deferredSession(ev, location);
     if (!session) return;
     const { rootId, directory } = session;
-    const native = { ...location, cfg: withNativePaths(location.cfg) };
-    const authorize = (root: string) => authorizedContext(source, native, session, root);
+    const verified = { ...location, cfg: withVerifiedCheckout(location.cfg, session.layout) };
+    const authorize = (root: string) => authorizedContext(source, verified, session, root);
     if (role === "consumer")
       return await authorize(readSessionRoot(source.harness, rootId) ?? directory);
     return await withSessionRoot(source.harness, rootId, directory, authorize);

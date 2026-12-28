@@ -35,12 +35,14 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, normalize, sep } from "node:path";
 import { diag } from "./diag";
-import { probeGitLayout } from "./git-layout";
+import { probeGitLayout, type GitLayout } from "./git-layout";
 import { gitOrigin, type RepoRemote } from "./git-remote";
 import { log } from "./log";
 import { applyTemplate } from "./template";
 
 export interface BankConfig {
+  /** A checkout already probed for this event. An absent repository is a final answer. */
+  verifiedProject?: ProjectRoot;
   /** Internal path policy. Bank names always keep their normal Unicode spelling. */
   matchesPath?: typeof isWithin;
   bankId?: string;
@@ -86,7 +88,10 @@ export class BankResolutionError extends Error {
 /** Main-worktree root for a directory inside a git repo (worktree- and bare-repo-aware). */
 export function resolveProjectRoot(directory: string): ProjectRoot {
   if (!directory) return { status: "absent" };
-  const layout = probeGitLayout(directory);
+  return projectRootFromLayout(probeGitLayout(directory));
+}
+
+function projectRootFromLayout(layout: GitLayout): ProjectRoot {
   if (layout.status !== "resolved") return layout;
   const commonDir = layout.commonDir;
   // Clones + `git worktree add`: common-dir is `<main root>/.git`.
@@ -106,8 +111,12 @@ export function resolveProjectRoot(directory: string): ProjectRoot {
 /** Worktree-aware repo name for DOCUMENT IDS (gitlog:<name>, commit context): all worktrees of a
  *  repo must produce the SAME name, or each worktree writes its own gitlog document into the
  *  shared bank (seen in the wild: gitlog:hindsight-wt7 next to gitlog:memory-poc). */
-export function projectNameOf(directory: string, sessionRoot?: string): string {
-  return gitProjectName(directory, true, sessionRoot);
+export function projectNameOf(
+  directory: string,
+  sessionRoot?: string,
+  verifiedProject?: ProjectRoot
+): string {
+  return gitProjectName(directory, { verifiedProject }, sessionRoot);
 }
 
 /**
@@ -173,11 +182,15 @@ export function nfc(s: string): string {
  * be named after a repo it was not allowed to be remembered for.
  *
  * The directory itself comes first (via the walk, a no-op when it exists), so anything git can
- * still resolve keeps its historical answer and no existing bank moves. The session root and the
- * exported roots are a last rescue, not a new source of truth — and both name the CURRENT
- * session's own project, so neither can reach a repo this session was not already working in.
+ * still resolve keeps its historical answer. Hooks with a verified checkout already know
+ * the answer. An exported root can belong to a different harness in the parent process.
  */
-function mainWorktreeRoot(directory: string, sessionRoot = ""): ProjectRoot {
+function mainWorktreeRoot(
+  directory: string,
+  sessionRoot = "",
+  verifiedProject?: ProjectRoot
+): ProjectRoot {
+  if (verifiedProject) return verifiedProject;
   const candidates = [
     nearestExistingDir(directory),
     sessionRoot,
@@ -201,8 +214,12 @@ function mainWorktreeRoot(directory: string, sessionRoot = ""): ProjectRoot {
  * null when there is no repository or no origin. A failed probe or an unreadable config throws
  * BankResolutionError, as `{gitProject}` does: a bank id must not quietly become `unknown`.
  */
-export function projectOrigin(directory: string, sessionRoot = ""): RepoRemote | null {
-  const projectRoot = mainWorktreeRoot(directory, sessionRoot);
+export function projectOrigin(
+  directory: string,
+  sessionRoot = "",
+  verifiedProject?: ProjectRoot
+): RepoRemote | null {
+  const projectRoot = mainWorktreeRoot(directory, sessionRoot, verifiedProject);
   if (projectRoot.status === "failed")
     throw new BankResolutionError(
       `git probe failed for ${directory} (${projectRoot.reason}) — refusing to guess its origin`
@@ -229,9 +246,9 @@ export function originResolvers(
   return { gitOwner: field("owner"), gitRepoFullName: field("fullName"), repoUrl: field("url") };
 }
 
-function gitProjectName(directory: string, resolveWorktrees: boolean, sessionRoot = ""): string {
-  if (resolveWorktrees) {
-    const projectRoot = mainWorktreeRoot(directory, sessionRoot);
+function gitProjectName(directory: string, config: BankConfig, sessionRoot = ""): string {
+  if (config.resolveWorktrees ?? true) {
+    const projectRoot = mainWorktreeRoot(directory, sessionRoot, config.verifiedProject);
     if (projectRoot.status === "resolved") return nfc(basename(projectRoot.root));
     // The fallback below is right for a directory outside any repository and WRONG for a failed
     // probe inside one — for a linked worktree it names the worktree instead of the repo, forking
@@ -282,8 +299,12 @@ function matchesPathPrefix(
 
 /** Deferred hooks authorize actual directories. On Linux two NFC-equivalent paths
  *  can be different directories. Keep the existing macOS path and bank-name rules. */
-export function withNativePaths<T extends BankConfig>(cfg: T): T {
-  return process.platform === "darwin" ? cfg : { ...cfg, matchesPath: matchesPathPrefix };
+export function withVerifiedCheckout<T extends BankConfig>(cfg: T, layout: GitLayout) {
+  return {
+    ...cfg,
+    verifiedProject: projectRootFromLayout(layout),
+    matchesPath: process.platform === "darwin" ? isWithin : matchesPathPrefix,
+  };
 }
 
 /** Longest-prefix match of `directory` against the map's absolute paths (exact or ancestor). */
@@ -313,7 +334,7 @@ function lookupDirectories(config: BankConfig, directory: string, sessionRoot = 
   if (config.resolveWorktrees ?? true) {
     // Deliberately failure-tolerant, unlike bank naming: approval and mapping fall back to the
     // literal directory, which can only ever be narrower than the repo-wide answer.
-    const projectRoot = mainWorktreeRoot(directory, sessionRoot);
+    const projectRoot = mainWorktreeRoot(directory, sessionRoot, config.verifiedProject);
     const normalizedRoot = projectRoot.status === "resolved" ? normalize(projectRoot.root) : "";
     if (normalizedRoot && normalizedRoot !== directories[0]) directories.push(normalizedRoot);
   }
@@ -354,8 +375,11 @@ export function isOptedIn(config: BankConfig, directory: string): boolean {
 }
 
 /** Whether a directory is inside a git repository: "unknown" when the probe could not tell. */
-export function gitRepoStatus(directory: string): "repo" | "none" | "unknown" {
-  const projectRoot = mainWorktreeRoot(directory);
+export function gitRepoStatus(
+  directory: string,
+  verifiedProject?: ProjectRoot
+): "repo" | "none" | "unknown" {
+  const projectRoot = mainWorktreeRoot(directory, "", verifiedProject);
   if (projectRoot.status === "resolved") return "repo";
   return projectRoot.status === "absent" ? "none" : "unknown";
 }
@@ -374,7 +398,7 @@ export function meetsGitRepoRequirement(config: BankConfig, directory: string): 
   if (!config.requireGitRepo) return true;
   if (config.mapPathToBank && directory && mapLookup(config, config.mapPathToBank, directory))
     return true;
-  return gitRepoStatus(directory) !== "none";
+  return gitRepoStatus(directory, config.verifiedProject) !== "none";
 }
 
 /** The `paths.<prefix>` section for a directory, if any: longest prefix, checked against the
@@ -426,9 +450,9 @@ export function deriveBankId(
   const resolvers: Record<string, () => string> = {
     harness: () => harness,
     project: () => dirName(directory),
-    gitProject: () => gitProjectName(directory, config.resolveWorktrees ?? true, sessionRoot),
+    gitProject: () => gitProjectName(directory, config, sessionRoot),
     ...originResolvers(
-      () => projectOrigin(directory, sessionRoot),
+      () => projectOrigin(directory, sessionRoot, config.verifiedProject),
       (v) => v.replaceAll("/", ":")
     ),
     channel: () => process.env.HINDSIGHT_CHANNEL_ID || "default",
@@ -474,7 +498,7 @@ export function bankProjectName(
   try {
     // The IDENTICAL call `deriveBankId` makes for the placeholder, `resolveWorktrees` and
     // `sessionRoot` included — a second, subtly different derivation is the bug being fixed.
-    const name = gitProjectName(directory, config.resolveWorktrees ?? true, sessionRoot);
+    const name = gitProjectName(directory, config, sessionRoot);
     // A bank other directories are ALSO sent to is shared even when this one reaches it natively:
     // answering here would make the native repo write its own scope sentence and the mapped one the
     // shared sentence, re-queueing every page on each switch between them (#7058). Only consulted

@@ -366,6 +366,121 @@ describe("Grok deferred context isolation", () => {
     }
   );
 
+  const plainSiblings = () => {
+    rmSync(join(root, ".git"), { recursive: true });
+    const a = join(root, "a");
+    const b = join(root, "b");
+    mkdirSync(a);
+    mkdirSync(b);
+    rawConfig.optInPaths = [a, other];
+    rawConfig.apiHeadersCommand = { tenant: "synthetic" };
+    readHeaders.mockResolvedValue({ tenant: "A" });
+    return { a, b };
+  };
+
+  it.each([true, false])(
+    "a plain sibling cannot use Claude's approval (inherited=%s)",
+    async (inherited) => {
+      const { a, b } = plainSiblings();
+      vi.stubEnv("CLAUDE_PROJECT_DIR", inherited ? other : undefined);
+      await prompt(a, false, root);
+      expect(readHeaders).toHaveBeenCalledTimes(1);
+      expect.soft(await tool(b, root)).toBe("");
+      expect.soft(readHeaders).toHaveBeenCalledTimes(1);
+      expect(await tool(a, root)).toContain(marker);
+      expect(await tool(a, root)).toBe("");
+    }
+  );
+
+  it.each(["optInPaths", "mapPathToBank", "requireGitRepo"])(
+    "Claude's root cannot satisfy %s for a producer",
+    async (gate) => {
+      const { b } = plainSiblings();
+      vi.stubEnv("CLAUDE_PROJECT_DIR", other);
+      if (gate === "mapPathToBank") {
+        rawConfig.optInPaths = [];
+        rawConfig.mapPathToBank = { [other]: "outside" };
+      }
+      if (gate === "requireGitRepo") {
+        rawConfig.optInOnly = false;
+        rawConfig.requireGitRepo = true;
+        rawConfig.resolveWorktrees = false;
+      }
+      await prompt(b, false, root);
+      expect.soft(readHeaders).not.toHaveBeenCalled();
+      expect(rootFiles()).toEqual([]);
+    }
+  );
+
+  it("keeps Claude's checkout out of the bank, page project, tags and path overrides", async () => {
+    const { a } = plainSiblings();
+    vi.stubEnv("CLAUDE_PROJECT_DIR", other);
+    execFileSync(
+      "git",
+      ["config", "remote.origin.url", "https://example.invalid/team/outside.git"],
+      { cwd: other }
+    );
+    rawConfig.bankIdTemplate = "bank::{gitProject}::{gitOwner}::{gitRepoFullName}";
+    rawConfig.recallTags = ["project:{gitProject}", "owner:{gitOwner}", "repo:{repoUrl}"];
+    rawConfig.paths = { [other]: { apiToken: "wrong-tenant" } };
+    const client = vi.fn((_opts: ClientOpts) => ({
+      listPages: async () => ({ items: [] }),
+      listDocumentIds: async () => new Set<string>(),
+    }));
+    stdin = grokEvent("session_start", "SessionStart", { cwd: a });
+    await captured(() => runSessionStartHook(grok.sessionStart, client));
+    expect.soft(client.mock.calls[0]?.[0]).toMatchObject({
+      bank: "bank::a::unknown::unknown",
+      project: "a",
+      apiToken: "test-key",
+      recallTags: ["project:a", "owner:unknown", "repo:unknown"],
+    });
+    expect(process.env.CLAUDE_PROJECT_DIR).toBe(other);
+    vi.stubEnv("CLAUDE_PROJECT_DIR", undefined);
+    expect(await tool(a, root)).toContain("<hindsight_pages>");
+  });
+
+  it("isolates deferred mapping without changing Claude's exported root fallback", async () => {
+    const { a } = plainSiblings();
+    vi.stubEnv("CLAUDE_PROJECT_DIR", other);
+    rawConfig.mapPathToBank = { [other]: "claude-bank" };
+    await promptBank(a, "GROK_", root);
+    expect.soft(await tool(a, root)).toContain("GROK_coding-agent::a");
+    const cfg = resolveConfig({ apiToken: "test-key", ...rawConfig });
+    const claude = await hookStorage(
+      { harness: "claude-code", defer: false },
+      {},
+      { cfg, cwd: a, sessionId }
+    );
+    expect(claude?.client.bank).toBe("claude-bank");
+  });
+
+  it("keeps approval and mapping from a real linked checkout", async () => {
+    vi.stubEnv("CLAUDE_PROJECT_DIR", root);
+    const linked = join(root, "linked");
+    execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "seed",
+        "--allow-empty",
+      ],
+      { cwd: other }
+    );
+    execFileSync("git", ["worktree", "add", "-q", "--detach", linked], { cwd: other });
+    rawConfig.optInPaths = [other];
+    rawConfig.requireGitRepo = true;
+    rawConfig.mapPathToBank = { [other]: "linked-bank" };
+    await promptBank(linked, "REAL_");
+    expect(await tool(linked)).toContain("REAL_linked-bank");
+    expect(await tool(linked)).toBe("");
+  });
+
   const unicodeSiblings = () => {
     const a = join(root, "café");
     const b = a.normalize("NFD");
