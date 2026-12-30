@@ -16,7 +16,7 @@ from hindsight_system_tests.waiting import wait_until_settled
 pytestmark = pytest.mark.asyncio
 
 MARKER = "ghp_" + "Z" * 36
-REFUSED_VALUES = (MARKER, "A" * 40, ";fixture-password", "fixture-bearer")
+REFUSED_VALUES = (MARKER, "A" * 40, ";fixture-password", "fixture-bearer", "abc[123]xy")
 
 
 def _split_conversation(**fields: str) -> list[dict[str, str]]:
@@ -44,6 +44,8 @@ def _refused_requests(text: str):
         ([*empty_id, document, document], ["lab"]),
         ([{**document, "content": json.dumps(turn)}], ["lab"]),
         ([{**document, "content": "notes: " + json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": 'Monitor 15" notes: ' + json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": "postgresql://test:" + "abc[123]xy" + "@db.invalid/test"}], ["lab"]),
         ([{**document, "content": json.dumps(turn, indent=2)}], ["lab"]),
         ([{**document, "content": '{"session":123}\n' + json.dumps(turn)}], ["lab"]),
         ([{**document, "content": first + "\n" + json.dumps(turn)}], ["lab"]),
@@ -89,7 +91,9 @@ def guarded_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Ite
 async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, deferred):
     client = Hindsight(base_url=guarded_server.url)
     bank = f"guard-{uuid4().hex}"
-    text = "The password policy was discussed in Lisbon. notes: " + json.dumps({"content": "Digite sua senha:"})
+    text = 'The password policy was discussed in Lisbon. Monitor 15" notes: ' + json.dumps(
+        {"content": "Digite sua senha:"}
+    )
     operation_id = str(uuid4()) if deferred else None
     try:
         await client.acreate_bank(bank_id=bank)

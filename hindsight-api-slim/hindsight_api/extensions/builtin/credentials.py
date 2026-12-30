@@ -29,15 +29,11 @@ _SEPARATOR = r"""["']?\s*[:=]\s*"""
 _VALUE = r"""(?:"[^"]|'[^']|[^\s"'])"""
 _ASSIGNMENT = re.compile(rf"{_START}{_FIELD_NAME}{_SEPARATOR}{_VALUE}", re.IGNORECASE)
 _AUTHORIZATION = re.compile(rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+\S""", re.IGNORECASE)
-_PATTERNS = (_ASSIGNMENT, _AUTHORIZATION, *CREDENTIAL_PATTERNS)
+_PATTERNS = (_AUTHORIZATION, *CREDENTIAL_PATTERNS)
 
 
 def _text(value: object) -> str:
     return (sanitize_text(value) or "") if isinstance(value, str) else ""
-
-
-def _matches(text: str) -> bool:
-    return any(pattern.search(text) for pattern in _PATTERNS)
 
 
 def _sensitive_field(key: object, value: object) -> bool:
@@ -54,7 +50,26 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 
 
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
-_RECORD_START = re.compile(r'[{\["]')
+_RECORD_START = re.compile(r"[{\[]")
+
+
+def _sensitive_string_literals(text: str) -> bool:
+    # Escaped string literals can themselves encode a JSON document. Only look
+    # for these outside records so an inch mark cannot consume an object's key.
+    offset = 0
+    while (start := text.find('"', offset)) >= 0:
+        try:
+            decoded, offset = _JSON.raw_decode(text, start)
+        except json.JSONDecodeError:
+            offset = start + 1
+            continue
+        if _sensitive(decoded):
+            return True
+    return False
+
+
+def _sensitive_prose(text: str) -> bool:
+    return bool(_ASSIGNMENT.search(text)) or ("\\" in text and _sensitive_string_literals(text))
 
 
 def _sensitive_json(text: str) -> bool:
@@ -70,20 +85,15 @@ def _sensitive_json(text: str) -> bool:
             continue
         if _sensitive(record):
             return True
-        # Objects (via _json_fields) and arrays have already been checked.
-        # Keep surrounding prose separate from the punctuation of each record.
-        if not isinstance(record, list):
-            continue
-        if _matches(text[plain_start : start.end()]):
+        if _sensitive_prose(text[plain_start : start.end()]):
             return True
         plain_start = offset
-    return _matches(text[plain_start:])
+    return _sensitive_prose(text[plain_start:])
 
 
 def _sensitive_text(text: str) -> bool:
-    if any(c in text for c in ("{", "[", "\\")):
-        return _sensitive_json(text)
-    return _matches(text)
+    # A URI can contain a valid JSON fragment. Match the whole text first.
+    return any(pattern.search(text) for pattern in _PATTERNS) or _sensitive_json(text)
 
 
 def _sensitive(value: object) -> bool:
