@@ -14,8 +14,6 @@ class CoverageTest(unittest.TestCase):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
         db.executescript("""
-            CREATE TABLE dual(dummy);
-            INSERT INTO dual VALUES(1);
             CREATE TABLE memory_units(id PRIMARY KEY, bank_id, fact_type, embedding);
             CREATE TABLE memory_links(from_unit_id, to_unit_id, link_type, bank_id);
         """)

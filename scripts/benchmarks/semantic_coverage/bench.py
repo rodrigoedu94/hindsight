@@ -61,7 +61,7 @@ def reference(conn):
 def show_plan(conn, sql):
     with conn.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY")
-        cur.execute(sql.replace("/*+ NO_PARALLEL */", "/*+ GATHER_PLAN_STATISTICS NO_PARALLEL */"))
+        cur.execute(sql.replace("/*+ NO_PARALLEL", "/*+ GATHER_PLAN_STATISTICS NO_PARALLEL"))
         verify_fixture(cur.fetchall())
         cur.execute("""SELECT plan_table_output FROM TABLE(
             dbms_xplan.display_cursor(NULL,NULL,'ALLSTATS LAST -PREDICATE -PROJECTION'))""")
