@@ -2,6 +2,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import pytest_asyncio
@@ -37,6 +38,23 @@ def _encoded_texts(text: str) -> list[str]:
         json.dumps([text]),
         json.dumps([{"content": text}]),
     ]
+
+
+def test_unterminated_literal_is_scanned_once(guard):
+    from hindsight_api.extensions.builtin.credentials import _JSON
+
+    text = "notes " + r'\"' * 256
+    with patch.object(_JSON, "raw_decode", wraps=_JSON.raw_decode) as decode:
+        guard.check_retain_input(text)
+        assert decode.call_count == 1
+
+
+@pytest.mark.parametrize("separator", ["\n", r"\q", r"\uZZZZ"])
+def test_invalid_escape_does_not_hide_the_next_literal(guard, separator):
+    text = "notes " + r'\"' * 64 + separator + json.dumps("abc\n" + MARKER)
+    with pytest.raises(OperationValidationError) as refused:
+        guard.check_retain_input(text)
+    assert refused.value.status_code == 422
 
 
 @pytest.mark.asyncio

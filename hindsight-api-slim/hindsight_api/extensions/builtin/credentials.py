@@ -61,8 +61,12 @@ def _sensitive_string_literals(text: str, offset: int, stop: int) -> bool:
     while (start := text.find('"', offset, stop)) >= 0:
         try:
             decoded, offset = _JSON.raw_decode(text, start)
-        except json.JSONDecodeError:
-            offset = start + 1
+        except json.JSONDecodeError as error:
+            # An unterminated string reports its opening quote. All later
+            # quotes were escaped. Otherwise resume at the invalid escape.
+            if error.pos == start:
+                return False
+            offset = error.pos
             continue
         if "\\" in text[start:offset] and _sensitive(decoded):
             return True
