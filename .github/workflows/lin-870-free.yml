@@ -1,0 +1,31 @@
+name: LIN-870 Oracle Free
+on:
+  push:
+    branches: [t3/lin-870-hindsight-preparar-a-contagem-e]
+    paths:
+      - .github/workflows/lin-870-free.yml
+      - scripts/benchmarks/semantic_coverage/**
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Start disposable Oracle Free
+        run: |
+          export ORACLE_PASSWORD="Free$(openssl rand -hex 12)"
+          echo "::add-mask::$ORACLE_PASSWORD"
+          echo "ORACLE_PASSWORD=$ORACLE_PASSWORD" >> "$GITHUB_ENV"
+          docker run --detach --name free --publish 127.0.0.1:1521:1521 --env ORACLE_PASSWORD \
+            gvenzl/oracle-free@sha256:188ff1612d2abe1f33a8999aa9a5495a372031fc71b68fca8f375315f28e065d
+          python3 -m pip install --quiet oracledb==3.4.2
+          timeout 300 bash -c 'until docker exec free healthcheck.sh >/dev/null 2>&1; do sleep 5; done'
+      - name: Compare totals and executed plans
+        run: |
+          uptime
+          nproc
+          python3 -u scripts/benchmarks/semantic_coverage/bench.py
