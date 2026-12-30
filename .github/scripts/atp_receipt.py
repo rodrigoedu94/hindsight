@@ -1,5 +1,6 @@
 """Offline verifier for the two signed statements issued by the trusted ATP runner."""
 
+import argparse
 import base64
 import json
 import os
@@ -118,6 +119,7 @@ class Trust:
     sha: str
     tree: str
     digest: str | None = None
+    vm_sha: str | None = None
 
 
 def verify(raw, trust: Trust, required, *, scope="release"):
@@ -130,6 +132,8 @@ def verify(raw, trust: Trust, required, *, scope="release"):
     _match(DIGEST, build["image_digest"])
     if trust.digest is not None:
         _expect(build["image_digest"], _match(DIGEST, trust.digest))
+    if trust.vm_sha is not None:
+        _expect(build["vm_sha"], _match(SHA, trust.vm_sha))
     receipt = _signed(envelope, key, "acceptance")
     for field in ("sha", "tree", "image_digest", "vm_sha"):
         _expect(receipt[field], build[field])
@@ -169,23 +173,50 @@ def candidate_cases(sha):
     return manifest
 
 
-def verify_head():
+class MissingNote(ValueError):
+    pass
+
+
+def _note_id(sha: str) -> str:
+    _git("fetch", "--no-tags", "--no-recurse-submodules", "origin", f"{NOTES}:{NOTES}")
+    try:
+        return _match(SHA, _git("notes", f"--ref={NOTES}", "list", sha).decode("ascii"))
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == 1:
+            raise MissingNote(f"Sem nota ATP para {sha} em {NOTES}.") from exc
+        raise
+
+
+def verify_head(*, vm_sha: str | None = None, digest: str | None = None) -> None:
     sha = _match(SHA, os.environ["ATP_HEAD_SHA"])
     tree = _git("rev-parse", "--verify", f"{sha}^{{tree}}").decode("ascii")
-    _git("fetch", "--no-tags", "origin", f"{NOTES}:{NOTES}")
-    raw = _git("notes", f"--ref={NOTES}", "show", sha)
+    trust = Trust(os.environ["ATP_TRUSTED_KEY"], os.environ["ATP_TARGET_FINGERPRINT"], sha, tree, digest, vm_sha)
+    note = _note_id(sha)
     result = verify(
-        raw,
-        Trust(os.environ["ATP_TRUSTED_KEY"], os.environ["ATP_TARGET_FINGERPRINT"], sha, tree),
+        _git("cat-file", "blob", note),
+        trust,
         candidate_cases(sha),
         scope=os.environ["ATP_SCOPE"],
     )
     print(f"Verified ATP | {sha} | {result['image_digest']} | {result['engine']} {result['version']}")
+    print(f"Árvore {tree} | ai-vm {result['vm_sha']} | nota {note}")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument(
+        "--integrated",
+        nargs=2,
+        metavar=("VM_SHA", "IMAGE_DIGEST"),
+        default=(None, None),
+        help="Exigir a revisão do ai-vm e o digest OCI escolhidos para o commit integrado.",
+    )
+    vm_sha, digest = parser.parse_args().integrated
     try:
-        verify_head()
+        verify_head(vm_sha=vm_sha, digest=digest)
+    except MissingNote as exc:
+        print(f"::error::{exc}", file=sys.stderr)
+        sys.exit(1)
     except (OSError, subprocess.SubprocessError, InvalidSignature, ValueError, KeyError, TypeError) as exc:
         print(
             f"::error::ATP release blocked ({type(exc).__name__}). Check trusted build and acceptance evidence.",
