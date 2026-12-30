@@ -254,6 +254,9 @@ REDACTION_LABELS: frozenset[str] = frozenset(label for label, _ in _REDACTION_PA
 _COMPILED_REDACTIONS: list[tuple[str, re.Pattern]] = [
     (label, re.compile(pattern)) for label, pattern in _REDACTION_PATTERNS
 ]
+CREDENTIAL_PATTERNS = tuple(
+    pattern for label, pattern in _COMPILED_REDACTIONS if label not in {"credit_card", "ssn_us"}
+)
 _UUID_PATTERN = re.compile(_ascii_token_pattern(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"))
 
 

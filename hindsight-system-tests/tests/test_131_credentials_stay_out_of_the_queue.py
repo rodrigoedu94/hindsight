@@ -1,0 +1,95 @@
+"""Credential checks precede queued and direct text retains."""
+
+import asyncio
+from collections.abc import Iterator
+from uuid import uuid4
+
+import pytest
+from hindsight_client import Hindsight
+from hindsight_client_api.exceptions import ApiException
+
+from hindsight_system_tests.payloads import consolidation, extracted, fact
+from hindsight_system_tests.server import DATABASE_URL, HindsightServer, start_hindsight_server
+from hindsight_system_tests.waiting import wait_until_settled
+
+pytestmark = pytest.mark.asyncio
+
+MARKER = "ghp_" + "Z" * 36
+REFUSED_VALUES = (MARKER, "A" * 40, ";fixture-password", "fixture-bearer")
+
+
+@pytest.fixture(scope="module")
+def guarded_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[HindsightServer]:
+    database = (
+        {"HINDSIGHT_API_DATABASE_BACKEND": "oracle"}
+        if DATABASE_URL.startswith("oracle")
+        else {"HINDSIGHT_API_DATABASE_SCHEMA": "systest_credentials"}
+    )
+    server = start_hindsight_server(
+        stub_url=stub_server.url,
+        log_path=tmp_path_factory.mktemp("guarded-server") / "server.log",
+        extra_env={
+            "HINDSIGHT_API_ACCESS_LOG": "true",
+            **database,
+            "HINDSIGHT_API_OPERATION_VALIDATOR_EXTENSION": "hindsight_api.extensions.builtin.credentials:CredentialGuard",
+        },
+    )
+    try:
+        yield server
+    finally:
+        server.stop()
+        logs = server.log_path.read_text()
+        assert '/memories HTTP/1.1" 422' in logs
+        assert not any(value in logs for value in REFUSED_VALUES)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, deferred):
+    client = Hindsight(base_url=guarded_server.url)
+    bank = f"guard-{uuid4().hex}"
+    text = "The password policy was discussed in Lisbon."
+    operation_id = str(uuid4()) if deferred else None
+    try:
+        await client.acreate_bank(bank_id=bank)
+        await client.banks.update_bank_config(bank, {"updates": {"audit_log_enabled": True}})
+        refused = [
+            ({"content": MARKER}, ["lab"]),
+            ({"content": text}, [MARKER]),
+            ({"content": text, "metadata": {"aws_secret_access_key": "A" * 40}}, ["lab"]),
+            ({"content": 'password=";fixture-password"'}, ["lab"]),
+            ({"content": "凭证为Authorization: Bearer fixture-bearer"}, ["lab"]),
+        ]
+        for item, tags in refused:
+            with pytest.raises(ApiException) as error:
+                await client.aretain_batch(
+                    bank_id=bank,
+                    items=[{**item, "document_id": "agenda"}],
+                    document_tags=tags,
+                    retain_async=deferred,
+                    operation_id=operation_id,
+                )
+            assert error.value.status == 422
+            assert not any(value in str(error.value) for value in REFUSED_VALUES)
+            assert (await client.operations.list_operations(bank)).total == 0
+
+        llm.on_step("extract_facts").returns(extracted(fact(text, entities=["Lisbon"])))
+        llm.on_step("consolidate").returns(consolidation())
+        await client.aretain(
+            bank_id=bank, content=text, document_id="agenda", retain_async=deferred, operation_id=operation_id
+        )
+        await wait_until_settled(client, bank)
+        assert (await client.documents.get_document(bank, "agenda")).original_text == text
+
+        for _ in range(50):
+            events = await client.audit.list_audit_logs(bank, action="retain")
+            if events.total == len(refused) + 1:
+                break
+            await asyncio.sleep(0.1)
+        assert len(events.items) == len(refused) + 1
+        for event in events.items:
+            entry = await client.audit.get_audit_log(bank, event.id)
+            assert entry.request is None and entry.response is None
+            assert not any(value in str(entry) for value in REFUSED_VALUES)
+    finally:
+        await client.banks.delete_bank(bank)
+        await client.aclose()

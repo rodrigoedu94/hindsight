@@ -195,6 +195,9 @@ class RetainContext:
     #: before this hook runs — the async path cannot carry megabytes of base64
     #: through its operation row — and are reclaimed when validation rejects.
     attachments: list[RetainAttachmentInfo] = field(default_factory=list)
+    #: Batch fields are separate from per-item tags and strategies at submission time.
+    document_tags: list[str] | None = None
+    strategy: str | None = None
 
 
 @dataclass
@@ -1037,6 +1040,9 @@ class OperationValidatorExtension(Extension, ABC):
     hook's own argument (``ctx.bank_id``, ``ctx.request_context``), never from the context
     or other shared engine state.
     """
+
+    # Audit wrappers capture arguments before validation, including rejected requests.
+    omit_retain_audit_bodies: bool = False
 
     # =========================================================================
     # Pre-body-parse hook (optional - default no-op)

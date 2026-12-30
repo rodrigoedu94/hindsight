@@ -3996,6 +3996,7 @@ class MemoryEngine(MemoryEngineInterface):
             allowed_actions=config.audit_log_actions,
             # Late-bound: the ConfigResolver is built in initialize(), after this.
             bank_enabled_resolver=self._resolve_bank_audit_enabled,
+            omit_retain_bodies=getattr(operation_validator, "omit_retain_audit_bodies", False) is True,
         )
 
         # Per-bank LLM request tracer (on by default). Registered as a
@@ -7737,6 +7738,8 @@ class MemoryEngine(MemoryEngineInterface):
                     document_id=document_id or _shared_document_id(contents_copy),
                     fact_type_override=fact_type_override,
                     attachments=attachment_info,
+                    document_tags=list(document_tags) if document_tags is not None else None,
+                    strategy=strategy,
                 )
                 result = await self._validate_operation(self._operation_validator.validate_retain(ctx))
                 if result and result.contents is not None:
@@ -25221,6 +25224,8 @@ class MemoryEngine(MemoryEngineInterface):
                     request_context=request_context,
                     document_id=_shared_document_id(contents_copy),
                     attachments=attachment_info,
+                    document_tags=list(document_tags) if document_tags is not None else None,
+                    strategy=strategy,
                 )
                 result = await self._validate_operation(self._operation_validator.validate_retain(ctx))
                 if result and result.contents is not None:

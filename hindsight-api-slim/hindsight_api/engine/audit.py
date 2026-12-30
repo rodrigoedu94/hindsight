@@ -167,6 +167,7 @@ class AuditLogger:
         enabled: bool,
         allowed_actions: list[str],
         bank_enabled_resolver: Callable[[str, RequestContext | None], Awaitable[bool]] | None = None,
+        omit_retain_bodies: bool = False,
     ) -> None:
         self._pool_getter = pool_getter
         self._schema_getter = schema_getter
@@ -176,6 +177,7 @@ class AuditLogger:
         # (env -> tenant -> bank). None means "no per-bank resolution wired",
         # in which case the global value alone decides.
         self._bank_enabled_resolver = bank_enabled_resolver
+        self.omit_retain_bodies = omit_retain_bodies
         self._writes = PendingWrites("audit log write")
 
     def action_allowed(self, action: str) -> bool:
@@ -259,6 +261,8 @@ class AuditLogger:
         """
         if not self.action_allowed(entry.action):
             return
+        if self.omit_retain_bodies and entry.action in {"retain", "sync_retain", "batch_retain"}:
+            entry.request = entry.response = entry.response_json = None
         self._writes.schedule(self._safe_log(entry))
 
     async def drain(self) -> None:

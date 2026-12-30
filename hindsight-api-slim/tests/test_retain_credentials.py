@@ -1,0 +1,174 @@
+"""Text retain validation with synthetic credentials."""
+
+import pytest
+
+from hindsight_api.engine.audit import AuditEntry
+from hindsight_api.extensions import RetainContext
+
+
+@pytest.fixture
+def guard():
+    from hindsight_api.extensions.builtin.credentials import CredentialGuard
+
+    return CredentialGuard({})
+
+
+MARKER = "ghp_" + "Z" * 36
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"content": MARKER},
+        {"content": "sk-ant-" + "X" * 40},
+        {"content": "-----BEGIN " + "PRIVATE KEY-----"},
+        {"content": "Authorization: Bearer fixture-value"},
+        {"content": "authorization: Basic YWJjOmRlZg=="},
+        {"content": "senha = 'fixture-value'"},
+        {"content": '{"password": "fixture-value"}'},
+        {"content": "API_KEY=fixture-value"},
+        {"content": MARKER[:8] + "\x00" + MARKER[8:]},
+        {"content": "ordinary note", "context": MARKER},
+        {"content": "ordinary note", "metadata": {"nested": {"password": "fixture-value"}}},
+        {"content": "ordinary note", "metadata": {MARKER: "fixture"}},
+        {"content": "ordinary note", "tags": [MARKER]},
+        {"content": "ordinary note", "entities": [{"text": MARKER}]},
+        {"content": "ordinary note", "observation_scopes": [["one", MARKER]]},
+        {"content": "ordinary note", "document_id": MARKER},
+        {"content": "ordinary note", "metadata": {"Authorization": "Bearer fixture-value"}},
+        {"content": "ordinary note", "metadata": {"Proxy-Authorization": "Basic YWJjOmRlZg=="}},
+        {"content": "api-key: fixture-value"},
+        {"content": "DB_PASSWORD=fixture-value"},
+        {"content": "pAsSwOrD=fixture-value"},
+        {"content": "PASSWORD = 'two words'"},
+        {"content": "clientSecret: fixture-value"},
+        {"content": "token=fixture-value"},
+        {"content": "refreshToken=fixture-value"},
+        {"content": "auth_token=fixture-value"},
+        {"content": "ordinary note", "metadata": {"aws_secret_access_key": "A" * 40}},
+        {"content": "AWS_SECRET_ACCESS_KEY=" + "A" * 40},
+        {"content": 'password=";fixture"'},
+        {"content": 'password="[fixture]"'},
+        {"content": "senha='{fixture}'"},
+        {"content": "凭证为Authorization: Bearer fixture"},
+        {"content": "键为API_KEY=fixture"},
+        {"content": "密碼password=fixture"},
+    ],
+)
+async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, request_context, item):
+    ctx = RetainContext("lab", [{"content": "ordinary note"}, item], request_context)
+    result = await guard.validate_retain(ctx)
+    assert not result.allowed
+    assert result.status_code == 422
+    assert result.reason == "Credentials are not allowed in retain requests"
+    assert result.contents is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Tuesday's meeting starts at 09:00.",
+        "Password rotation, API keys and tokens are on the agenda.",
+        "Definir senha depois da reunião.",
+        "password=",
+        "Use a password manager.",
+        "The basic form names the bearer of a document.",
+        "API_KEY_COUNT=3",
+        "The token count is not a credential.",
+        "GRANT_TYPE=client_credentials",
+        "https://example.invalid/find?token_count=12",
+        "Authorization to represent a client is pending.",
+        "password = ''",
+        'password = ""',
+        "mytoken=counter",
+        "API key rotation month: January",
+        "0" * 40,
+        "version 1.4.1",
+        "A calendar event at 2026-12-28T10:00:00Z",
+    ],
+)
+async def test_guard_leaves_ordinary_text_unchanged(guard, request_context, text):
+    ctx = RetainContext("lab", [{"content": text}], request_context)
+    result = await guard.validate_retain(ctx)
+    assert result.allowed
+    assert result.contents is None
+    assert ctx.contents == [{"content": text}]
+
+
+@pytest.fixture
+def guarded_api(api_client, memory, monkeypatch, guard):
+    assert memory._operation_validator is None
+    monkeypatch.setattr(memory, "_operation_validator", guard)
+    monkeypatch.setattr(memory.audit_logger, "omit_retain_bodies", guard.omit_retain_audit_bodies)
+    return api_client
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [True, False])
+@pytest.mark.parametrize("in_tags", [True, False])
+async def test_guard_rejects_before_writes(guarded_api, deferred, in_tags):
+    bank = f"lab-credential-{int(deferred)}-{int(in_tags)}"
+    path = f"/v1/default/banks/{bank}"
+    response = await guarded_api.put(path, json={})
+    assert response.status_code == 200
+    items = [{"content": "ordinary note"}, {"content": "second note" if in_tags else MARKER}]
+    payload = {"items": items, "async": deferred, "document_tags": [MARKER] if in_tags else ["lab"]}
+    reply = await guarded_api.post(path + "/memories", json=payload)
+    assert reply.status_code == 422
+    assert "Credentials are not allowed" in reply.text
+    assert MARKER not in reply.text
+    for resource in ("/operations", "/memories/list"):
+        response = await guarded_api.get(path + resource)
+        assert response.status_code == 200
+        assert response.json()["total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [True, False])
+async def test_guard_preserves_audit_event_without_the_refused_request(guarded_api, memory, deferred):
+    path = f"/v1/default/banks/credential-audit-{int(deferred)}"
+    assert (await guarded_api.put(path, json={})).status_code == 200
+    policy = await guarded_api.patch(path + "/config", json={"updates": {"audit_log_enabled": True}})
+    assert policy.status_code == 200
+    reply = await guarded_api.post(path + "/memories", json={"items": [{"content": MARKER}], "async": deferred})
+    assert reply.status_code == 422
+    await memory.audit_logger.drain()
+    entries = await guarded_api.get(path + "/audit-logs", params={"action": "retain"})
+    assert entries.status_code == 200
+    [event] = entries.json()["items"]
+    detail = await guarded_api.get(path + "/audit-logs/" + event["id"])
+    assert detail.status_code == 200
+    assert detail.json()["request"] is None
+    assert MARKER not in detail.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transport, action",
+    [("mcp", "retain"), ("mcp", "sync_retain"), ("system", "batch_retain"), ("http", "recall")],
+)
+async def test_guard_only_omits_retain_bodies(guarded_api, memory, transport, action):
+    bank = f"audit-{action.replace('_', '-')}"
+    path = f"/v1/default/banks/{bank}"
+    assert (await guarded_api.put(path, json={})).status_code == 200
+    audit = memory.audit_logger
+    payload = {"value": "sample"}
+    audit.log_fire_and_forget(
+        AuditEntry(
+            action=action,
+            transport=transport,
+            bank_id=bank,
+            request=payload,
+            response=payload,
+            response_json='{"value":"sample"}',
+            metadata={"sequence": 1},
+        )
+    )
+    await audit.drain()
+    entries = await guarded_api.get(path + "/audit-logs", params={"action": action})
+    [event] = entries.json()["items"]
+    detail = (await guarded_api.get(path + "/audit-logs/" + event["id"])).json()
+    assert detail["metadata"] == {"sequence": 1}
+    assert detail["request"] == detail["response"] == (payload if action == "recall" else None)
