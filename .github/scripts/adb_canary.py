@@ -8,7 +8,6 @@ import sys
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from adb_runtime import restore
 
@@ -39,22 +38,6 @@ class StageInput:
     revision: str | None = None
 
 
-@dataclass(frozen=True)
-class Checkouts:
-    candidate: Path
-    baseline: Path
-
-
-def _validate_target(url: str, owner: str) -> None:
-    try:
-        target = urlsplit(url)
-        valid = target.scheme in ("oracle", "oracle+oracledb") and target.username and target.password
-    except ValueError:
-        valid = False
-    if not valid or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_$#]{0,127}", owner):
-        raise ValueError("Canary requires an Oracle URL and an unquoted schema owner")
-
-
 def _run_stage(stage: str, root: Path, payload: StageInput) -> str:
     env = {key: os.environ[key] for key in _RUNTIME_ENV if key in os.environ}
     env["PYTHONPATH"] = os.pathsep.join(map(str, (root, _SCRIPTS)))
@@ -78,7 +61,7 @@ def _run_stage(stage: str, root: Path, payload: StageInput) -> str:
     return result.stdout.rstrip(b"\n").decode("ascii")
 
 
-def _checkouts() -> Checkouts:
+def run(url: str, owner: str, emit: Callable[[str], None]) -> None:
     candidate = Path.cwd()
     baseline = Path(os.environ.get("ADB_BASELINE", ""))
     if not baseline.is_absolute():
@@ -88,14 +71,8 @@ def _checkouts() -> Checkouts:
         not (root / "hindsight_api" / "__init__.py").is_file() for root in (candidate, baseline)
     ):
         raise ValueError("Canary requires distinct candidate and baseline API checkouts")
-    return Checkouts(candidate, baseline)
-
-
-def run(url: str, owner: str, emit: Callable[[str], None]) -> None:
-    _validate_target(url, owner)
-    roots = _checkouts()
     payload = StageInput(url, owner.upper())
-    for stage, root in (("baseline", roots.baseline), ("candidate", roots.candidate), ("rollback", roots.baseline)):
+    for stage, root in (("baseline", baseline), ("candidate", candidate), ("rollback", baseline)):
         stage_revision = _run_stage(stage, root, payload)
         if stage == "rollback" and stage_revision != payload.revision:
             raise RuntimeError("Oracle canary rollback changed the candidate revision")

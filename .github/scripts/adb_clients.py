@@ -4,7 +4,7 @@ import asyncio
 import ipaddress
 import shutil
 import socket
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import urlsplit
@@ -37,7 +37,7 @@ def _loopback_url(url):
     raise RuntimeError("Client canary requires a numeric loopback HTTP origin with a port")
 
 
-def _require(condition, message):
+def require(condition, message):
     if not condition:
         raise RuntimeError(message)
 
@@ -58,7 +58,7 @@ async def _verify_python(root, base_url, fixture):
 
         for package in (hindsight_client, hindsight_client_api):
             source = root / "hindsight-clients" / "python" / package.__name__ / "__init__.py"
-            _require(Path(package.__file__).resolve() == source, "Python SDK origin differs")
+            require(Path(package.__file__).resolve() == source, "Python SDK origin differs")
 
     client = hindsight_client.Hindsight(base_url=base_url, max_attempts=1, timeout=_TIMEOUT)
     try:
@@ -69,19 +69,26 @@ async def _verify_python(root, base_url, fixture):
         await client.aclose()
 
 
+def check_document(row, bank, document, content):
+    require(
+        (row.bank_id, row.id, row.original_text) == (bank, document, content) and row.memory_unit_count > 0,
+        "Document fields differ",
+    )
+
+
+def check_recall(recalled, document, content):
+    require(
+        any(item.document_id == document and content in item.text for item in recalled.results),
+        "Synthetic item absent from recall",
+    )
+
+
 async def _check_python_document(client, bank, document, content):
     with _check_call("Python SDK document check failed"):
-        row = await client.documents.get_document(bank, document)
-        _require(
-            (row.bank_id, row.id, row.original_text) == (bank, document, content) and row.memory_unit_count > 0,
-            "Document fields differ",
-        )
+        check_document(await client.documents.get_document(bank, document), bank, document, content)
     with _check_call("Python SDK recall check failed"):
         recalled = await client.arecall(bank, content, types=["world", "experience"])
-        _require(
-            any(item.document_id == document and content in item.text for item in recalled.results),
-            "Synthetic item absent from recall",
-        )
+        check_recall(recalled, document, content)
 
 
 async def _check_python_session(sessions, request_model, bank, content):
@@ -95,17 +102,17 @@ async def _check_python_session(sessions, request_model, bank, content):
         )
         for _ in range(2):
             ack = await sessions.append_session(bank, session_id, request)
-            _require(isinstance(ack.thoughts, list) and type(ack.checking) is bool, "Invalid session acknowledgement")
+            require(isinstance(ack.thoughts, list) and type(ack.checking) is bool, "Invalid session acknowledgement")
         detail = await sessions.get_session(bank, session_id)
-        _require(
+        require(
             (detail.session_id, detail.message_count, detail.turn_count) == (session_id, 1, 1),
             "Unexpected session counts",
         )
-        _require(detail.settings.thoughts is False and detail.settings.document is False, "Settings changed")
+        require(detail.settings.thoughts is False and detail.settings.document is False, "Settings changed")
         page = await sessions.list_session_turns(bank, session_id, from_seq=1, limit=2)
-        _require(len(page.items) == 1 and not page.more, "Unexpected turns")
+        require(len(page.items) == 1 and not page.more, "Unexpected turns")
         turn = page.items[0].actual_instance
-        _require((turn.seq, turn.id, turn.role, turn.content) == (1, _MESSAGE_ID, "user", content), "Turn differs")
+        require((turn.seq, turn.id, turn.role, turn.content) == (1, _MESSAGE_ID, "user", content), "Turn differs")
 
 
 @asynccontextmanager
@@ -122,17 +129,13 @@ async def _node_process(command, *, cwd, env):
         yield child
     finally:
         if child.returncode is None:
-            try:
+            with suppress(ProcessLookupError):
                 child.terminate()
-            except ProcessLookupError:
-                pass
         try:
             await asyncio.wait_for(child.wait(), timeout=5)
         except TimeoutError:
-            try:
+            with suppress(ProcessLookupError):
                 child.kill()
-            except ProcessLookupError:
-                pass
             await child.wait()
 
 
@@ -158,9 +161,9 @@ async def _verify_panel(node, root, base_url):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), trust_env=False) as http:
             async with asyncio.timeout(_TIMEOUT):
                 health = await _panel_health(http, child, url)
-        _require(health.status == "ok" and health.service == "hindsight-control-plane", "Panel identity differs")
+        require(health.status == "ok" and health.service == "hindsight-control-plane", "Panel identity differs")
         dataplane = health.dataplane
-        _require(dataplane.status == "connected" and dataplane.url == base_url, "Panel dataplane differs")
+        require(dataplane.status == "connected" and dataplane.url == base_url, "Panel dataplane differs")
 
 
 async def _panel_health(http, child, url):
@@ -170,7 +173,7 @@ async def _panel_health(http, child, url):
     while child.returncode is None:
         try:
             async with http.get(url, allow_redirects=False) as response:
-                _require(response.status == 200, "Panel returned an unexpected health status")
+                require(response.status == 200, "Panel returned an unexpected health status")
                 return PanelHealth.model_validate(await response.json(), strict=True)
         except ClientConnectorError:
             await asyncio.sleep(0.1)
@@ -182,13 +185,13 @@ async def verify(base_url: str, bank: str, document: str, content: str) -> None:
     base_url = _loopback_url(base_url)
     root = Path.cwd().resolve().parent
     executable = shutil.which("node")
-    _require(executable is not None, "Client canary requires Node.js on PATH")
+    require(executable is not None, "Client canary requires Node.js on PATH")
     node = Path(executable).absolute()
 
     fixture = _Fixture(bank, document, content)
     await _verify_python(root, base_url, fixture)
     with _check_call("TypeScript SDK check failed"):
         async with _node_process((node, _SCRIPT, base_url, *fixture), cwd=root, env={}) as child:
-            _require(await asyncio.wait_for(child.wait(), _TIMEOUT) == 0, "TypeScript SDK exited with an error")
+            require(await asyncio.wait_for(child.wait(), _TIMEOUT) == 0, "TypeScript SDK exited with an error")
     with _check_call("Control plane health check failed"):
         await _verify_panel(node, root, base_url)

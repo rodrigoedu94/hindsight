@@ -19,11 +19,9 @@ if TYPE_CHECKING:
 SUITES = ("sessions", "backend", "indexes", "storage", "smoke", "canary")
 
 
-@dataclass(frozen=True)
-class Configuration:
-    suite: str
-    sha: str
-    path: Path
+def pytest_configure(config):
+    # The shared ATP launcher uses -x. Diagnostics need every outcome, including after a failure.
+    config.option.maxfail = 0
 
 
 @dataclass(frozen=True)
@@ -73,8 +71,6 @@ def _run_cases(suite: str, url: str, owner: str, results: dict[str, str]) -> boo
         HINDSIGHT_API_LLM_PROVIDER="mock",
         HINDSIGHT_API_RETAIN_LLM_PROVIDER="mock",
         HINDSIGHT_API_WORKER_ENABLED="false",
-        PYTHON_DOTENV_DISABLED="1",
-        PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
     )
     from hindsight_api.config import clear_config_cache
 
@@ -87,6 +83,7 @@ def _run_cases(suite: str, url: str, owner: str, results: dict[str, str]) -> boo
 
     from tests.oracle_atp_sessions import required_cases, run
 
+    os.environ["PYTEST_PLUGINS"] = "adb_suite"
     cases = CaseResults(required_cases(suite), results)
     return run(url, owner, cases.atp_event, suite) == 0 and cases.passed_all()
 
@@ -166,19 +163,6 @@ def _check_test_environment() -> None:
         raise ValueError("Unexpected pytest settings")
 
 
-def _configuration(arguments: Sequence[str]) -> Configuration:
-    if len(arguments) != 1 or arguments[0] not in SUITES:
-        raise ValueError("Expected one suite")
-    sha = os.environ.get("ADB_SHA", "")
-    if not re.fullmatch(r"[0-9a-f]{40}", sha):
-        raise ValueError("Expected a complete commit SHA")
-    result_path = Path(os.environ.get("ADB_RESULT", ""))
-    if not result_path.is_absolute():
-        raise ValueError("Expected an absolute result path")
-    _check_test_environment()
-    return Configuration(arguments[0], sha, result_path)
-
-
 def _run_quietly(suite: str, results: dict[str, str], output: TextIO) -> bool:
     previous = logging.root.manager.disable
     try:
@@ -194,25 +178,22 @@ def _run_quietly(suite: str, results: dict[str, str], output: TextIO) -> bool:
 
 
 def main(arguments: Sequence[str]) -> int:
-    try:
-        config = _configuration(arguments)
-    except ValueError:
-        print("Invalid ADB Free runner configuration", file=sys.stderr)
-        return 2
-    output = sys.stderr
+    sha = os.environ.get("ADB_SHA", "")
+    path = Path(os.environ.get("ADB_RESULT", ""))
+    if (
+        len(arguments) != 1
+        or arguments[0] not in SUITES
+        or not re.fullmatch(r"[0-9a-f]{40}", sha)
+        or not path.is_absolute()
+    ):
+        raise ValueError("Expected one group, a complete SHA and an absolute report path")
+    _check_test_environment()
+    suite = arguments[0]
     results: dict[str, str] = {}
-    complete = _run_quietly(config.suite, results, output)
-
-    result = Report(config.sha, config.suite, results, complete, "adb-free")
-    try:
-        config.path.write_text(json.dumps(asdict(result), sort_keys=True) + "\n", encoding="utf-8")
-    except OSError:
-        print("ADB Free result could not be written", file=output)
-        return 2
-    if not complete:
-        print("ADB Free suite incomplete", file=output)
-        return 1
-    return 0
+    complete = _run_quietly(suite, results, sys.stderr)
+    report = Report(sha, suite, results, complete, "adb-free")
+    path.write_text(json.dumps(asdict(report), sort_keys=True) + "\n", encoding="utf-8")
+    return 0 if complete else 1
 
 
 if __name__ == "__main__":
