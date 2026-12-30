@@ -2,6 +2,7 @@
 
 import os
 import statistics
+from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
 
@@ -9,10 +10,12 @@ import oracledb
 from semantic_count import SQL, measure
 
 REFERENCE = Path(__file__).with_name("reference.sql").read_text()
+CUTOFF = datetime(2026, 1, 1, tzinfo=UTC)
 DDL = (
     """CREATE TABLE memory_units (
         id RAW(16) PRIMARY KEY, bank_id VARCHAR2(256) NOT NULL,
-        fact_type VARCHAR2(64) NOT NULL, embedding VECTOR(384, FLOAT32)) TABLESPACE users""",
+        fact_type VARCHAR2(64) NOT NULL, embedding VECTOR(384, FLOAT32),
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL) TABLESPACE users""",
     """CREATE TABLE memory_links (
         from_unit_id RAW(16) NOT NULL, to_unit_id RAW(16) NOT NULL,
         link_type VARCHAR2(64) NOT NULL, bank_id VARCHAR2(256), weight BINARY_DOUBLE DEFAULT 1) TABLESPACE users""",
@@ -34,7 +37,9 @@ def populate(cur):
            SELECT HEXTORAW(LPAD(TO_CHAR(LEVEL),32,'0')),
                   CASE WHEN LEVEL <= 80000 THEN 'a' ELSE 'b' END,
                   CASE MOD(LEVEL,4) WHEN 0 THEN 'experience' WHEN 1 THEN 'observation' ELSE 'world' END,
-                  CASE WHEN MOD(LEVEL,17) <> 0 THEN TO_VECTOR(:v,384,FLOAT32) END
+                  CASE WHEN MOD(LEVEL,17) <> 0 THEN TO_VECTOR(:v,384,FLOAT32) END,
+                  FROM_TZ(TIMESTAMP '2026-01-01 00:00:00', 'UTC')
+                    - NUMTODSINTERVAL(CASE WHEN LEVEL <= 75000 AND MOD(LEVEL,8) < 4 THEN 1 ELSE 0 END, 'SECOND')
            FROM dual CONNECT BY LEVEL <= 90000""",
         v=str([1] * 384),
     )
@@ -58,10 +63,10 @@ def reference(conn):
         return cur.fetchall()
 
 
-def show_plan(conn, sql):
+def show_plan(conn, sql, **binds):
     with conn.cursor() as cur:
         cur.execute("SET TRANSACTION READ ONLY")
-        cur.execute(sql.replace("/*+ NO_PARALLEL", "/*+ GATHER_PLAN_STATISTICS NO_PARALLEL"))
+        cur.execute(sql.replace("/*+ NO_PARALLEL", "/*+ GATHER_PLAN_STATISTICS NO_PARALLEL"), **binds)
         verify_fixture(cur.fetchall())
         cur.execute("""SELECT plan_table_output FROM TABLE(
             dbms_xplan.display_cursor(NULL,NULL,'ALLSTATS LAST -PREDICATE -PROJECTION'))""")
@@ -72,18 +77,18 @@ def show_plan(conn, sql):
     conn.rollback()
 
 
-def timed(conn, query, samples):
+def timed(conn, query, samples, *args):
     start = perf_counter()
-    rows = query(conn)
+    rows = query(conn, *args)
     samples.append(round((perf_counter() - start) * 1000, 2))
     conn.rollback()
     conn.call_timeout = 0
     return rows
 
 
-def verify_fixture(rows):
-    totals = [sum(row[i] for row in rows) for i in (2, 3, 8, 9)]
-    if totals != [90000, 30000, 240000, 240000]:
+def verify_fixture(rows, columns=(2, 3, 8, 9), expected=(90000, 30000, 240000, 240000)):
+    totals = tuple(sum(row[i] for row in rows) for i in columns)
+    if totals != expected:
         raise ValueError(totals)
 
 
@@ -91,14 +96,15 @@ def compare(conn):
     times = {reference: [], measure: []}
     for _ in range(5):
         expected = timed(conn, reference, times[reference])
-        rows = timed(conn, measure, times[measure])
-        if rows != expected:
+        rows = timed(conn, measure, times[measure], CUTOFF)
+        if [row[:10] for row in rows] != expected:
             raise ValueError("Aggregate mismatch")
+        verify_fixture(rows, columns=(10, 11), expected=(37500, 7500))
         verify_fixture(rows)
     print("totals", rows)
     for query, values in times.items():
         print(query.__name__, "ms", values, "median", statistics.median(values))
-    show_plan(conn, SQL)
+    show_plan(conn, SQL, cutoff=CUTOFF.isoformat(timespec="microseconds"))
     show_plan(conn, REFERENCE)
 
 

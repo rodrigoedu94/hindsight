@@ -1,5 +1,6 @@
 """Run once on a fresh, dedicated read-only Oracle connection. Return aggregates or fail."""
 
+from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic
 
@@ -18,6 +19,8 @@ def _check_groups(rows):
     for row in rows:
         if row[2] != sum(row[3:7]) or row[7] > row[2] - row[3]:
             raise ValueError("Inconsistent coverage groups")
+        if row[11] > min(row[3], row[10]) or row[10] - row[11] > row[2] - row[3]:
+            raise ValueError("Inconsistent historical counts")
 
 
 def _check_totals(rows, units):
@@ -26,7 +29,10 @@ def _check_totals(rows, units):
         raise ValueError("Inconsistent unit or edge totals")
 
 
-def measure(conn):
+def measure(conn, cutoff: datetime):
+    if cutoff.utcoffset() is None:
+        raise ValueError("Deployment cutoff requires a time zone")
+    instant = cutoff.astimezone(UTC).isoformat(timespec="microseconds")
     deadline = monotonic() + 3
     with conn.cursor() as cur:
         cur.prefetchrows = 10
@@ -40,7 +46,7 @@ def measure(conn):
             if counts[table] > cap:
                 raise OverflowError(f"Coverage cap exceeded for {table}")
         conn.call_timeout = _remaining(deadline)
-        cur.execute(SQL)
+        cur.execute(SQL, cutoff=instant)
         rows = cur.fetchall()
         _remaining(deadline)
         _check_totals(rows, counts["memory_units"])
