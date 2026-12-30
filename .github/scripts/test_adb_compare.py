@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import adb_compare
@@ -13,14 +14,14 @@ class CompareTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
-        self.receipt = {"sha": "a" * 40, "suites": {"backend": {"case": "passed"}}, "scenarios": {"read": "passed"}}
+        self.receipt = adb_compare.VerifiedResults("a" * 40, {"backend": {"case": "passed"}}, {"read": "passed"})
         self.write("canary", {"read": "passed"})
         self.write("backend", {"case": "passed"})
         self.enterContext(redirect_stdout(io.StringIO()))
 
     def write(self, name, results, **changes):
-        report = dict(kind="adb-free", sha=self.receipt["sha"], suite=name, results=results, complete=True)
-        (self.directory / f"{name}.json").write_text(json.dumps(report | changes))
+        report = adb_compare.Report(self.receipt.sha, name, results, True, "adb-free")
+        (self.directory / f"{name}.json").write_text(json.dumps(asdict(replace(report, **changes))))
 
     def test_only_exact_results_match(self):
         self.assertTrue(adb_compare.compare(self.receipt, self.directory))
@@ -41,8 +42,8 @@ class CompareTest(unittest.TestCase):
     def test_session_scenario_needs_both_actual_replays(self):
         name = "tests/test_oracle_session_replay.py::test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn"
         cases = {f"{name}[failed]": "passed", f"{name}[cancelled]": "passed"}
-        self.receipt["scenarios"]["session.fail_retry_once"] = "passed"
-        self.receipt["suites"]["sessions"] = cases
+        self.receipt.scenarios["session.fail_retry_once"] = "passed"
+        self.receipt.suites["sessions"] = cases
         self.write("sessions", cases)
         self.assertTrue(adb_compare.compare(self.receipt, self.directory))
         self.write("sessions", {f"{name}[failed]": "passed"})
