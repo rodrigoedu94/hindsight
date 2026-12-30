@@ -273,7 +273,7 @@ def test_no_picture_is_shown_without_vision_or_to_a_model_that_takes_none():
 
 
 @pytest.mark.parametrize("flag", ["HINDSIGHT_API_LLM_SEND_BANK_AS_USER", "HINDSIGHT_API_RERANKER_SEND_BANK_AS_HEADER"])
-@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini"])
+@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini", "systemone"])
 async def test_every_decision_request_names_its_bank_when_attribution_is_on(monkeypatch, provider, flag):
     """A gateway books decision-model spend per bank like the LLM's and the reranker's (#6554):
     any request (here a plain ask, as triage and the page gate send) carries the bank header
@@ -388,6 +388,97 @@ async def test_openai_and_gemini_take_no_images(provider):
             scope="decision_test",
             assets={"img-0": DecisionAsset(format="jpg", data_base64="aGk=")},
         )
+
+
+@pytest.mark.parametrize("model", ["gemini-decision-2", "gateway/team/gemini-decision-2"])
+async def test_system_one_uses_the_served_models_limits_at_either_endpoint(monkeypatch, model: str):
+    first = _Upstream(reply=_SYSTEM_ONE_ANSWERS)
+    second = _Upstream(reply=_SYSTEM_ONE_ANSWERS)
+    async with stub_server(first.handle) as url, stub_server(second.handle) as other:
+        config = _config(
+            monkeypatch,
+            {
+                "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "systemone",
+                "HINDSIGHT_API_DECISION_MODEL_API_KEY": "gateway-key",
+                "HINDSIGHT_API_DECISION_MODEL_BASE_URL": url,
+                "HINDSIGHT_API_DECISION_MODEL_MODEL": model,
+                "HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL": other,
+                "HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER": "none",
+            },
+        )
+        assert config.decision_model_config("recall") is None
+        for operation in ("reflect", "consolidation"):
+            setup = config.decision_model_config(operation)
+            assert setup is not None
+            assert setup.tokenizer is None
+            assert setup.max_request_tokens == 220_000
+            client = DecisionModel.from_config(setup)
+            assert await client.ask("q", _QUESTIONS, scope="decision_test") == _EXPECTED
+
+    for server in (first, second):
+        assert server.paths == ["/v1/systemone"]
+        assert server.auth == ["Bearer gateway-key"]
+        assert "x-goog-api-key" not in server.headers[0]
+        assert server.bodies == [{"model": model, "state": "q", "questions": _SYSTEM_ONE_QUESTIONS}]
+
+
+async def test_system_one_does_not_fall_back_to_a_direct_endpoint_on_auth_failure():
+    async def refuse(request: web.Request) -> web.Response:
+        return web.json_response({"error": "invalid gateway key"}, status=401)
+
+    async with stub_server(refuse) as url:
+        with pytest.raises(UpstreamHTTPError) as exc:
+            await _client("systemone", url, "gemini-decision-2").ask("q", _QUESTIONS, scope="decision_test")
+    assert exc.value.status_code == 401
+    assert exc.value.url == f"{url}/v1/systemone"
+
+
+def test_system_one_settings_follow_each_operations_model(monkeypatch):
+    env = {
+        "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "systemone",
+        "HINDSIGHT_API_DECISION_MODEL_API_KEY": "k",
+        "HINDSIGHT_API_DECISION_MODEL_BASE_URL": "https://gateway.invalid",
+        "HINDSIGHT_API_DECISION_MODEL_MODEL": "gemini/gemini-decision-2",
+        "HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_MODEL": "jev-latest",
+        "HINDSIGHT_API_RECALL_DECISION_MODEL_MODEL": "custom-gemini-decision-2",
+    }
+    config = _config(monkeypatch, env)
+    jev = config.decision_model_config("consolidation")
+    unknown = config.decision_model_config("recall")
+    assert jev is not None and unknown is not None
+    assert jev.tokenizer == "jev" and jev.max_request_tokens == 26_000
+    assert unknown.tokenizer is None and unknown.max_request_tokens == 26_000
+    config = _config(
+        monkeypatch,
+        {
+            **env,
+            "HINDSIGHT_API_DECISION_MODEL_TOKENIZER": "o200k_base",
+            "HINDSIGHT_API_DECISION_MODEL_MAX_REQUEST_TOKENS": "40000",
+            "HINDSIGHT_API_DECISION_MODEL_MAX_QUESTIONS": "25",
+        },
+    )
+    for operation in ("reflect", "consolidation"):
+        explicit = config.decision_model_config(operation)
+        assert explicit is not None
+        assert explicit.tokenizer == "o200k_base"
+        assert explicit.max_request_tokens == 40_000
+        assert explicit.max_questions == 25
+
+
+@pytest.mark.parametrize("missing", ["MODEL", "API_KEY", "BASE_URL"])
+def test_system_one_requires_its_own_endpoint_model_and_key(monkeypatch, missing: str):
+    env = {
+        "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "systemone",
+        "HINDSIGHT_API_DECISION_MODEL_API_KEY": "k",
+        "HINDSIGHT_API_DECISION_MODEL_BASE_URL": "https://gateway.invalid",
+        "HINDSIGHT_API_DECISION_MODEL_MODEL": "gemini-decision-2",
+        "HINDSIGHT_API_LLM_PROVIDER": "gemini",
+        "HINDSIGHT_API_LLM_API_KEY": "direct-key",
+    }
+    field = f"HINDSIGHT_API_DECISION_MODEL_{missing}"
+    del env[field]
+    with pytest.raises(ValueError, match=field):
+        _config(monkeypatch, env).decision_model_config("reflect")
 
 
 async def test_gemini_posts_system_one_questions_to_the_decisions_api_and_reads_its_answers():
