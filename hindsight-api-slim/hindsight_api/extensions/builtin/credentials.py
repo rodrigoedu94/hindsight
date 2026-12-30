@@ -55,6 +55,7 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
 _AFTER_KEY = re.compile(r"\s*[:=]")
+_QUOTED_BODY = re.compile(r'(?:[^"\\]|\\[\s\S])*"')
 
 
 def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, int, str]]:
@@ -64,12 +65,16 @@ def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, i
         try:
             decoded, offset = _JSON.raw_decode(text, start)
         except json.JSONDecodeError as error:
-            # An unterminated string reports its opening quote. All later
-            # quotes were escaped. Otherwise resume at the invalid escape.
+            # Shell escapes need not be valid JSON. Keep the raw contents
+            # and their closing quote together, or the next assignment
+            # could be mistaken for the inside of a string.
             if error.pos == start:
                 return
-            offset = error.pos
-            continue
+            body = _QUOTED_BODY.match(text, start + 1)
+            if not body:
+                return
+            offset = body.end()
+            decoded = text[start + 1 : offset - 1]
         yield start, offset, decoded
         # A quote in prose (e.g. inches) can pair with the real opening quote.
         offset -= 1
