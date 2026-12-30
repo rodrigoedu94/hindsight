@@ -93,7 +93,7 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
     client = Hindsight(base_url=guarded_server.url)
     bank = f"guard-{uuid4().hex}"
     text = 'The password policy was discussed in Lisbon. Monitor 15" notes: ' + json.dumps(
-        {"content": "Digite sua senha:"}
+        {"content": "Digite sua senha:", "notes": "postgresql://localhost:5432\nsupport@example.invalid"}
     )
     operation_id = str(uuid4()) if deferred else None
     try:

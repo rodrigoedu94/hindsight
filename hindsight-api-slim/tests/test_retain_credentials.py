@@ -23,6 +23,7 @@ def guard():
 
 MARKER = "ghp_" + "Z" * 36
 TURN = {"role": "user", "content": "abc\n" + MARKER}
+LOCAL_CONTACT = "postgresql://localhost:5432\nsupport@example.invalid"
 
 
 def _encoded_texts(text: str) -> list[str]:
@@ -55,6 +56,7 @@ def _encoded_texts(text: str) -> list[str]:
         {"content": json.dumps(json.dumps(TURN))},
         {"content": json.dumps("abc[123]\n" + MARKER)},
         {"content": "postgresql://test:" + "abc[123]xy" + "@db.invalid/test"},
+        {"content": json.dumps({"content": LOCAL_CONTACT}) + " mysql://test:" + "abc[123]xy" + "@db.invalid/test"},
         {"content": "notes [draft] " + json.dumps(TURN)},
         {"content": "notes {} then " + json.dumps([TURN])},
         {"content": json.dumps({"nested": json.dumps(TURN)})},
@@ -138,6 +140,10 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "The token count is not a credential.",
         "GRANT_TYPE=client_credentials",
         "https://example.invalid/find?token_count=12",
+        LOCAL_CONTACT,
+        "mysql://localhost:3306\tsupport@example.invalid",
+        "mongodb://localhost:27017\nsupport@example.invalid",
+        '{"db":"postgresql://localhost:5432","email":"support@example.invalid"}',
         "Authorization to represent a client is pending.",
         "Authorization: Bearer ",
         "Authorization: Basic ",
@@ -365,14 +371,14 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
                 await bank.append_turn("s1", [bad], options)
             assert refused.value.status_code == 422
             assert not saved and await bank.save_plan("s1") is None
-        prompts = ["Digite sua senha:", "Authorization: Bearer ", "Authorization: Basic "]
+        prompts = ["Digite sua senha:", "Authorization: Bearer ", "Authorization: Basic ", LOCAL_CONTACT]
         clean = [
             SessionMessage(id=key, role="user", content=value)
-            for key, value in zip(("first", "second", "third"), prompts, strict=True)
+            for key, value in zip(("first", "second", "third", "fourth"), prompts, strict=True)
         ]
         await bank.append_turn("s1", clean, options)
         assert len(saved) == 1 and MARKER not in saved[0]
-        assert all(prompt in saved[0] for prompt in prompts)
+        assert all(json.dumps(prompt, ensure_ascii=False)[1:-1] in saved[0] for prompt in prompts)
         assert await bank.save_plan("s1") is None
 
 

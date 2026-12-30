@@ -2,6 +2,7 @@
 
 import json
 import re
+from bisect import bisect_right
 
 from hindsight_api.config import get_config
 from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
@@ -76,11 +77,26 @@ def _sensitive_prose(text: str, start: int, stop: int) -> bool:
     return _sensitive_string_literals(text, start, stop)
 
 
+def _matches_outside_records(text: str, records: list[tuple[int, int]]) -> bool:
+    # A URI can span a bracketed number. Search across records, but inspect
+    # matches starting inside one only in its decoded fields, where escapes
+    # and adjacent values cannot turn a host and an email into a credential.
+    for pattern in CREDENTIAL_PATTERNS:
+        offset = 0
+        while match := pattern.search(text, offset):
+            index = bisect_right(records, match.start(), key=lambda span: span[0]) - 1
+            if index < 0 or match.start() >= records[index][1]:
+                return True
+            offset = records[index][1]
+    return False
+
+
 def _sensitive_json(text: str) -> bool:
     # Records can follow prose or another record on the same line. Let the decoder
     # find the end, since even a line separator can occur inside a JSON string.
     offset = 0
     plain_start = 0
+    records = []
     while start := _RECORD_START.search(text, offset):
         try:
             record, offset = _JSON.raw_decode(text, start.start())
@@ -91,8 +107,9 @@ def _sensitive_json(text: str) -> bool:
             return True
         if _sensitive_prose(text, plain_start, start.end()):
             return True
+        records.append((start.start(), offset))
         plain_start = offset
-    return _sensitive_prose(text, plain_start, len(text))
+    return _sensitive_prose(text, plain_start, len(text)) or _matches_outside_records(text, records)
 
 
 def _decode_string(text: str) -> str | None:
@@ -105,9 +122,6 @@ def _decode_string(text: str) -> str | None:
 
 
 def _sensitive_text(text: str) -> bool:
-    # A URI can contain a valid JSON fragment. Match the whole text first.
-    if any(pattern.search(text) for pattern in CREDENTIAL_PATTERNS):
-        return True
     literal = _decode_string(text)
     return _sensitive(literal) if literal is not None else _sensitive_json(text)
 
