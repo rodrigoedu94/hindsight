@@ -882,6 +882,7 @@ from .retain.attachment_content import (
 from .retain.embedding_processing import format_readable_date
 from .retain.fact_storage import _normalize_scopes
 from .retain.fold import FoldMemberRef
+from .retain.grouping import document_ids, group_by_document
 from .retain.scan import reads_whole_document
 from .retain.types import RetainBatchResult, RetainContentDict, merge_processed_content_tokens
 from .search.reranking import CrossEncoderReranker, apply_combined_scoring
@@ -1255,25 +1256,6 @@ class _SubBatch:
     chunk_count: int
     index: int  # 1-based, for logging and the is-first-batch decision
     is_last: bool
-
-
-@dataclass
-class _RetainGroup:
-    """One document's slice of a retain batch.
-
-    ``retain_batch_async`` folds items that share an explicit ``document_id``
-    into a single document. Grouping is done up front (not left to the
-    orchestrator) so the token splitter and its per-document ``chunk_index``
-    bookkeeping only ever see one document at a time — they assume a split never
-    interleaves two documents. ``origins`` records the indices the items
-    occupied in the submitted batch so per-input results merge back in order.
-    ``document_id`` is ``None`` for an item that carried no explicit id (each
-    such item is its own group and its own document).
-    """
-
-    document_id: str | None
-    origins: list[int]
-    contents: list[RetainContentDict]
 
 
 @dataclass
@@ -7822,10 +7804,7 @@ class MemoryEngine(MemoryEngineInterface):
         # SINGLE item, whose slices all replay the same full body). The
         # orchestrator streams a large document chunk-batch by chunk-batch on its
         # own, so a single pass stays memory-bounded.
-        # Walrus so the value TESTED is the value kept; reading `document_id` twice left the list
-        # typed `list[str | None]` even though the filter had just excluded None.
-        explicit_doc_ids = [doc_id for item in contents if (doc_id := item.get("document_id"))]
-        has_shared_document = len(explicit_doc_ids) != len(set(explicit_doc_ids))
+        explicit_doc_ids, has_shared_document = document_ids(contents)
 
         # Where these documents' attachments are stored, before this retain rewrites
         # them. One the new text drops loses its row on the rewrite, and unless the
@@ -7857,20 +7836,7 @@ class MemoryEngine(MemoryEngineInterface):
             # Group in first-appearance order: each shared document_id becomes one
             # group, and each item without an explicit document_id becomes its own
             # group (its own document).
-            groups: list[_RetainGroup] = []
-            groups_by_doc_id: dict[str, _RetainGroup] = {}
-            for idx, item in enumerate(contents):
-                item_doc_id = item.get("document_id")
-                existing = groups_by_doc_id.get(item_doc_id) if item_doc_id is not None else None
-                if existing is not None:
-                    existing.origins.append(idx)
-                    existing.contents.append(item)
-                    continue
-                group = _RetainGroup(document_id=item_doc_id, origins=[idx], contents=[item])
-                groups.append(group)
-                if item_doc_id is not None:
-                    groups_by_doc_id[item_doc_id] = group
-
+            groups = group_by_document(contents)
             from .memories import get_memories as _get_memories_for_groups
 
             store_owned = _get_memories_for_groups().store_owned_for(bank_id)

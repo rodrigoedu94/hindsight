@@ -208,7 +208,8 @@ class ExcludeNoneRoute(APIRoute):
         super().__init__(*args, **kwargs)
 
 
-from hindsight_api.config import ConfigLike, HindsightConfig, StaticConfigProxy, get_config
+from hindsight_api.api.retain_content import canonicalize_item_content, referenced_documents, validate_original_text
+from hindsight_api.config import HindsightConfig, StaticConfigProxy, get_config
 from hindsight_api.engine.bank_templates import (
     BANK_TEMPLATE_CURRENT_VERSION,
     BankTemplateConfig,
@@ -258,14 +259,10 @@ from hindsight_api.engine.response_models import (
     check_mental_model_id,
 )
 from hindsight_api.engine.retain.attachment_content import (
-    CanonicalContent,
     Content,
-    ContentValidationError,
     TextContentBlock,
-    contains_placeholder_like,
     iter_placeholder_ids,
     short_attachment_id,
-    validate_and_canonicalize_content,
 )
 from hindsight_api.engine.retain.attachment_store import StoredAttachment
 from hindsight_api.engine.search.tags import TagGroup, TagsMatch
@@ -309,7 +306,11 @@ def _parse_tag_groups_query(raw: str | None, tags: list[str] | None) -> list[Tag
 from hindsight_api.engine.stored_dates import is_placeholder_date
 from hindsight_api.engine.structured_output import validate_response_schema
 from hindsight_api.engine.time_filter import DocumentTimeField, MemoryTimeField
-from hindsight_api.extensions import HttpExtension, OperationValidationError, load_extension
+from hindsight_api.extensions import (
+    HttpExtension,
+    OperationValidationError,
+    load_extension,
+)
 from hindsight_api.liveness import LivenessResponse, liveness_response
 from hindsight_api.metrics import (
     create_metrics_collector,
@@ -1297,40 +1298,6 @@ async def _attach_to_recall_results(
         records = by_unit.get(str(result.id))
         if records:
             result.attachments = [_attachment_model(bank_id, record) for record in records]
-
-
-def canonicalize_item_content(
-    content: Content,
-    *,
-    item_index: int,
-    config: ConfigLike,
-    allowed_attachment_ids: "set[str] | None" = None,
-) -> CanonicalContent:
-    """Flatten a retain item's content to the canonical text the pipeline stores.
-
-    A plain string passes through untouched, so nothing about the text-only path
-    changes. A block list becomes one body with an atomic placeholder standing in
-    for each attachment, plus the decoded attachments themselves — which the
-    caller persists content-addressed before the retain is submitted.
-
-    Raises ``HTTPException(400)`` for anything wrong with the caller's
-    attachments: these are request errors, and the caller needs to know which item
-    and which block to fix. What the *model* can read is deliberately not checked
-    here — any well-formed media type is accepted and the provider's rejection is
-    what fails the retain.
-    """
-    try:
-        return validate_and_canonicalize_content(
-            content,
-            max_attachment_count=config.retain_attachment_max_count,
-            max_attachment_size_bytes=config.retain_attachment_max_size_bytes,
-            max_attachment_size_mb=config.retain_attachment_max_size_mb,
-            allowed_attachment_ids=allowed_attachment_ids,
-            path_prefix=f"items[{item_index}].content",
-            attachment_limit_path=f"items[{item_index}]",
-        )
-    except ContentValidationError as e:
-        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 class MemoryItem(BaseModel):
@@ -10755,11 +10722,8 @@ def _register_routes(app: FastAPI):
             # when the caller actually wrote something placeholder-shaped.
             allowed_by_document: dict[str, set[str]] = {}
             names_by_document: dict[str, dict[str, str]] = {}
-            revisited = {
-                item.document_id
-                for item in request.items
-                if item.document_id and isinstance(item.content, str) and contains_placeholder_like(item.content)
-            }
+            validate_original_text(request.items, getattr(app.state.memory, "_operation_validator", None))
+            revisited = referenced_documents(request.items)
             if revisited:
                 existing = await app.state.memory.attachments_for_documents(bank_id, sorted(revisited), request_context)
                 allowed_by_document = {

@@ -1044,6 +1044,14 @@ class OperationValidatorExtension(Extension, ABC):
     # Audit wrappers capture arguments before validation, including rejected requests.
     omit_retain_audit_bodies: bool = False
 
+    def check_retain_input(self, value: object) -> None:
+        """Optionally raise OperationValidationError before an input transformation.
+
+        Receives original HTTP text before placeholder removal or block concatenation,
+        or a session append before turn storage. validate_retain still runs on the
+        canonical batch. Binary blocks are never passed to this hook.
+        """
+
     # =========================================================================
     # Pre-body-parse hook (optional - default no-op)
     # =========================================================================

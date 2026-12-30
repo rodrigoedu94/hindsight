@@ -26,6 +26,39 @@ def _split_conversation(**fields: str) -> list[dict[str, str]]:
     ]
 
 
+def _refused_requests(text: str):
+    document = {"document_id": "agenda", "content": text}
+    anonymous = [{"content": "password:"}, {"content": ";fixture-password"}]
+    turn = {"role": "user", "content": "abc\n" + MARKER}
+    first = json.dumps({"content": "one\u2028two"}, ensure_ascii=False)
+    scan = [{"content": first}, {"content": "ordinary " * 10_010 + "password:"}, {"content": ";fixture-password"}]
+    empty_id = [
+        {"document_id": "\x00", "content": "password:"},
+        {"document_id": "\x00", "content": ";fixture-password"},
+    ]
+    return [
+        ([{**document, "content": MARKER}], ["lab"]),
+        ([{"content": "page1⟦hs-att:000000000000⟧" + MARKER}], ["lab"]),
+        ([{"content": [{"type": "text", "text": "page1"}, {"type": "text", "text": MARKER}]}], ["lab"]),
+        ([{**document, "content": "page1\f" + MARKER}], ["lab"]),
+        ([*empty_id, document, document], ["lab"]),
+        ([{**document, "content": json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": json.dumps(turn, indent=2)}], ["lab"]),
+        ([{**document, "content": '{"session":123}\n' + json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": first + "\n" + json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": first + "\u2028" + json.dumps(turn)}], ["lab"]),
+        (scan, ["lab"]),
+        ([document], [MARKER]),
+        ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
+        ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
+        ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
+        (anonymous, ["lab"]),
+        (_split_conversation(), ["lab"]),
+        (_split_conversation(document_id="agenda"), ["lab"]),
+        ([*anonymous, {"document_id": "other", "content": "unrelated " * 12_000}], ["lab"]),
+    ]
+
+
 @pytest.fixture(scope="module")
 def guarded_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[HindsightServer]:
     database = (
@@ -60,34 +93,7 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
     try:
         await client.acreate_bank(bank_id=bank)
         await client.banks.update_bank_config(bank, {"updates": {"audit_log_enabled": True}})
-        document = {"document_id": "agenda", "content": text}
-        anonymous = [{"content": "password:"}, {"content": ";fixture-password"}]
-        turn = {"role": "user", "content": "abc\n" + MARKER}
-        first = json.dumps({"content": "one\u2028two"}, ensure_ascii=False)
-        scan = [{"content": first}, {"content": "ordinary " * 10_010 + "password:"}, {"content": ";fixture-password"}]
-        empty_id = [
-            {"document_id": "\x00", "content": "password:"},
-            {"document_id": "\x00", "content": ";fixture-password"},
-        ]
-        refused = [
-            ([{**document, "content": MARKER}], ["lab"]),
-            ([{**document, "content": "page1\f" + MARKER}], ["lab"]),
-            ([*empty_id, document, document], ["lab"]),
-            ([{**document, "content": json.dumps(turn)}], ["lab"]),
-            ([{**document, "content": json.dumps(turn, indent=2)}], ["lab"]),
-            ([{**document, "content": '{"session":123}\n' + json.dumps(turn)}], ["lab"]),
-            ([{**document, "content": first + "\n" + json.dumps(turn)}], ["lab"]),
-            ([{**document, "content": first + "\u2028" + json.dumps(turn)}], ["lab"]),
-            (scan, ["lab"]),
-            ([document], [MARKER]),
-            ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
-            ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
-            ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
-            (anonymous, ["lab"]),
-            (_split_conversation(), ["lab"]),
-            (_split_conversation(document_id="agenda"), ["lab"]),
-            ([*anonymous, {"document_id": "other", "content": "unrelated " * 12_000}], ["lab"]),
-        ]
+        refused = _refused_requests(text)
         for items, tags in refused:
             with pytest.raises(ApiException) as error:
                 await client.aretain_batch(

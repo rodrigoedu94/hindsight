@@ -6,9 +6,11 @@ import re
 from hindsight_api.config import get_config
 from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
 from hindsight_api.engine.memory_engine import _split_contents_into_async_children
+from hindsight_api.engine.retain.grouping import document_ids, group_by_document
 from hindsight_api.engine.retain.orchestrator import join_document_parts
 from hindsight_api.engine.retain.types import RetainContentDict
 from hindsight_api.extensions import (
+    OperationValidationError,
     OperationValidatorExtension,
     RecallContext,
     ReflectContext,
@@ -76,7 +78,7 @@ def _sensitive_json(text: str) -> bool:
 
 
 def _sensitive_text(text: str) -> bool:
-    return _matches(text) or ("\\" in text and _sensitive_json(text))
+    return _matches(text) or (any(c in text for c in ("{", "[", "\\")) and _sensitive_json(text))
 
 
 def _sensitive(value: object) -> bool:
@@ -109,17 +111,20 @@ def _sensitive_anonymous_batch(contents: list[RetainContentDict]) -> bool:
     return False
 
 
+def _combined_matches(items: list[RetainContentDict]) -> bool:
+    return len(items) > 1 and _sensitive_document([item.get("content") or "" for item in items])
+
+
 def _sensitive_documents(ctx: RetainContext) -> bool:
-    contents = sanitize_value(ctx.contents)
-    parts: dict[str | None, list[str]] = {}
-    for item in contents:
-        document = item.get("document_id", ctx.document_id)
-        parts.setdefault(document, []).append(item.get("content") or "")
-    # Shared-document grouping distinguishes an explicit empty ID from a missing one.
-    missing = parts.pop(None, [])
-    if len(missing) + len(parts.get("", [])) > 1 and _sensitive_anonymous_batch(contents):
-        return True
-    return any(_sensitive_document(group) for group in parts.values() if len(group) > 1)
+    contents: list[RetainContentDict] = sanitize_value(ctx.contents)
+    if ctx.document_id:
+        contents = [{"document_id": ctx.document_id, **item} for item in contents]
+    ids, shared = document_ids(contents)
+    if shared:
+        return any(_combined_matches(group.contents) for group in group_by_document(contents))
+    if ctx.document_id:
+        return _combined_matches(contents)
+    return len(contents) - len(ids) > 1 and _sensitive_anonymous_batch(contents)
 
 
 class CredentialGuard(OperationValidatorExtension):
@@ -132,6 +137,13 @@ class CredentialGuard(OperationValidatorExtension):
     """
 
     omit_retain_audit_bodies = True
+
+    def check_retain_input(self, value: object) -> None:
+        try:
+            if _sensitive(value):
+                raise OperationValidationError("Credentials are not allowed in retain requests", 422)
+        except (RecursionError, ValueError):
+            raise OperationValidationError("Cannot inspect retain request", 422) from None
 
     async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
         try:

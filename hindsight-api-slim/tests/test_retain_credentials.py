@@ -3,9 +3,12 @@
 import json
 
 import pytest
+import pytest_asyncio
 
 from hindsight_api.engine.audit import AuditEntry
-from hindsight_api.extensions import RetainContext
+from hindsight_api.engine.sessions.models import SessionMessage, SessionOptions
+from hindsight_api.extensions import OperationValidationError, RetainContext
+from tests.session_regression_helpers import complete_stub_retain, set_env, temp_bank, use_queue
 
 
 @pytest.fixture
@@ -24,6 +27,8 @@ TURN = {"role": "user", "content": "abc\n" + MARKER}
     "item",
     [
         {"content": MARKER},
+        {"content": json.dumps({"Authorization": "Token fixture"})},
+        {"content": json.dumps({"Authorization": "Token fixture", "other": "a\nb"})},
         {"content": json.dumps(TURN)},
         {"content": json.dumps(TURN, indent=2)},
         {"content": '{"session":123}\n' + json.dumps(TURN)},
@@ -126,12 +131,17 @@ def guarded_api(api_client, memory, monkeypatch, guard):
     return api_client
 
 
+@pytest_asyncio.fixture
+async def bank_id(memory, request_context):
+    async with temp_bank(memory, request_context, "lab-credential") as bank:
+        yield bank.bank_id
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deferred", [True, False])
 @pytest.mark.parametrize("in_tags", [True, False])
-async def test_guard_rejects_before_writes(guarded_api, deferred, in_tags):
-    bank = f"lab-credential-{int(deferred)}-{int(in_tags)}"
-    path = f"/v1/default/banks/{bank}"
+async def test_guard_rejects_before_writes(guarded_api, bank_id, deferred, in_tags):
+    path = f"/v1/default/banks/{bank_id}"
     response = await guarded_api.put(path, json={})
     assert response.status_code == 200
     items = [{"content": "ordinary note"}, {"content": "second note" if in_tags else MARKER}]
@@ -148,8 +158,8 @@ async def test_guard_rejects_before_writes(guarded_api, deferred, in_tags):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deferred", [True, False])
-async def test_guard_preserves_audit_event_without_the_refused_request(guarded_api, memory, deferred):
-    path = f"/v1/default/banks/credential-audit-{int(deferred)}"
+async def test_guard_preserves_audit_event_without_the_refused_request(guarded_api, bank_id, memory, deferred):
+    path = f"/v1/default/banks/{bank_id}"
     assert (await guarded_api.put(path, json={})).status_code == 200
     policy = await guarded_api.patch(path + "/config", json={"updates": {"audit_log_enabled": True}})
     assert policy.status_code == 200
@@ -167,12 +177,12 @@ async def test_guard_preserves_audit_event_without_the_refused_request(guarded_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "transport, action",
+    "event_spec",
     [("mcp", "retain"), ("mcp", "sync_retain"), ("system", "batch_retain"), ("http", "recall")],
 )
-async def test_guard_only_omits_retain_bodies(guarded_api, memory, transport, action):
-    bank = f"audit-{action.replace('_', '-')}"
-    path = f"/v1/default/banks/{bank}"
+async def test_guard_only_omits_retain_bodies(guarded_api, bank_id, memory, event_spec):
+    transport, action = event_spec
+    path = f"/v1/default/banks/{bank_id}"
     assert (await guarded_api.put(path, json={})).status_code == 200
     audit = memory.audit_logger
     payload = {"value": "sample"}
@@ -180,7 +190,7 @@ async def test_guard_only_omits_retain_bodies(guarded_api, memory, transport, ac
         AuditEntry(
             action=action,
             transport=transport,
-            bank_id=bank,
+            bank_id=bank_id,
             request=payload,
             response=payload,
             response_json='{"value":"sample"}',
@@ -211,8 +221,8 @@ async def test_guard_checks_the_combined_body_only_for_a_shared_document(guard, 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("document_id,deferred", [("shared", False), (None, False), (None, True)])
-async def test_retain_refuses_a_password_split_across_document_parts(guarded_api, document_id, deferred):
-    path = f"/v1/default/banks/guard-shared-{document_id}-{int(deferred)}".lower()
+async def test_retain_refuses_a_password_split_across_document_parts(guarded_api, bank_id, document_id, deferred):
+    path = f"/v1/default/banks/{bank_id}"
     assert (await guarded_api.put(path, json={})).status_code == 200
     items = [{"document_id": document_id, "content": text} for text in ("password:", "fixture-value")]
     response = await guarded_api.post(path + "/memories", json={"items": items, "async": deferred})
@@ -236,11 +246,12 @@ async def test_json_records_follow_the_conversation_line_boundaries(guard, reque
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("document_id", ["", "\x00", None])
-async def test_empty_document_id_is_distinct_from_missing_in_a_shared_batch(guard, request_context, document_id):
+@pytest.mark.parametrize("other_count", [1, 2])
+async def test_empty_id_is_grouped_only_in_a_shared_batch(guard, request_context, document_id, other_count):
     items = [{"document_id": document_id, "content": text} for text in ("password:", "fixture-value")]
-    items.extend({"document_id": "other", "content": "ordinary"} for _ in range(2))
+    items.extend({"document_id": "other", "content": "ordinary"} for _ in range(other_count))
     result = await guard.validate_retain(RetainContext("lab", items, request_context))
-    assert result.allowed is (document_id is None)
+    assert result.allowed is (document_id is None or other_count == 1)
 
 
 @pytest.mark.asyncio
@@ -263,8 +274,8 @@ async def test_anonymous_items_share_a_document_only_in_an_anonymous_batch(guard
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deferred", [False, True])
-async def test_split_batch_rejects_anonymous_child_before_writes(guarded_api, deferred):
-    path = f"/v1/default/banks/guard-split-{int(deferred)}"
+async def test_split_batch_rejects_anonymous_child_before_writes(guarded_api, bank_id, deferred):
+    path = f"/v1/default/banks/{bank_id}"
     assert (await guarded_api.put(path, json={})).status_code == 200
     items = [
         {"content": "password:"},
@@ -275,3 +286,35 @@ async def test_split_batch_rejects_anonymous_child_before_writes(guarded_api, de
     assert response.status_code == 422
     assert (await guarded_api.get(path + "/operations")).json()["total"] == 0
     assert (await guarded_api.get(path + "/documents")).json()["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_batch_document_takes_precedence_before_dispatch(guard, request_context):
+    items = [{"content": "password:"}, {"content": "fixture", "document_id": "b"}]
+    result = await guard.validate_retain(RetainContext("lab", items, request_context, document_id="a"))
+    assert not result.allowed and result.status_code == 422
+    assert "document_id" not in items[0]
+
+
+@pytest.mark.asyncio
+async def test_refused_session_turn_is_correctable_before_save(guarded_api, memory, request_context, monkeypatch):
+    set_env(monkeypatch, "HINDSIGHT_API_SESSION_SAVE_EVERY_TURNS", "1")
+    use_queue(memory, monkeypatch)
+    saved = []
+
+    async def submit(bank_id, contents, *, operation_id, **kwargs):
+        saved.append(contents[0]["content"])
+        return await complete_stub_retain(memory, bank_id, contents, operation_id)
+
+    monkeypatch.setattr(memory, "submit_async_retain", submit)
+    async with temp_bank(memory, request_context) as bank:
+        await bank.set_document_text(True)
+        options = SessionOptions(document=True, thoughts=False)
+        bad = SessionMessage(id="first", role="user", content=MARKER)
+        with pytest.raises(OperationValidationError) as refused:
+            await bank.append_turn("s1", [bad], options)
+        assert refused.value.status_code == 422
+        assert not saved and await bank.save_plan("s1") is None
+        await bank.append_turn("s1", [bad.model_copy(update={"content": "corrected"})], options)
+        assert len(saved) == 1 and "corrected" in saved[0] and MARKER not in saved[0]
+        assert await bank.save_plan("s1") is None
