@@ -28,7 +28,8 @@ _FIELD_NAME = (
 )
 _FIELD = re.compile(rf"{_START}(?:{_FIELD_NAME}|authorization)\s*$", re.IGNORECASE)
 _SEPARATOR = r"""["']?\s*[:=]\s*"""
-_VALUE = r"""(?:"[^"]|'[^']|[^\s"'])"""
+# Empty quoted shell segments can prefix a nonempty value in the same word.
+_VALUE = r"""(?:(?:""|'')+(?![;|&()<>]))?(?:"[^"]|'[^']|[^\s"'])"""
 _ASSIGNMENT = re.compile(rf"{_START}{_FIELD_NAME}{_SEPARATOR}{_VALUE}", re.IGNORECASE)
 _AUTHORIZATION = re.compile(
     rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+(?:["'][ \t]*)?[^\s"']""", re.IGNORECASE
@@ -80,12 +81,11 @@ def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, i
         offset -= 1
 
 
-def _literal_in_prose(text: str, left: int, right: int) -> bool:
-    # Adjacent quoted values also expose a pair of quotes around the
-    # intervening prose. Do not hide an assignment between those values.
+def _literal_start(text: str, left: int) -> bool:
+    # A suffix can be concatenated to the closing quote. The suffix does
+    # not turn that quote into the opening of a new literal.
     before = text[max(0, left - 1) : left]
-    after = text[right : right + 1]
-    return before.strip() in ("", ":", "=", "(", "[", ",") and after.strip() in ("", ".", ",", ";", ")", "]")
+    return before.strip() in ("", ":", "=", "(", "[", ",")
 
 
 def _inside_last_record(records: list[tuple[int, int]], start: int) -> bool:
@@ -100,10 +100,14 @@ def _inspect_literals(text: str, start: int, stop: int, records: list[tuple[int,
         # time to exempt the text between two values from the raw scan.
         if _inside_last_record(records, left):
             continue
-        # A quoted field name can be followed by an assignment in prose.
-        if _literal_in_prose(text, left, right) and not _AFTER_KEY.match(text, right):
+        if _literal_start(text, left):
             records.append((left, right))
     return False
+
+
+def _quoted_key(text: str, span: tuple[int, int]) -> bool:
+    left, right = span
+    return text[left] == '"' and bool(_AFTER_KEY.match(text, right))
 
 
 def _matches_outside_records(text: str, records: list[tuple[int, int]]) -> bool:
@@ -115,6 +119,8 @@ def _matches_outside_records(text: str, records: list[tuple[int, int]]) -> bool:
         while match := pattern.search(text, offset):
             index = bisect_right(records, match.start(), key=lambda span: span[0]) - 1
             if index < 0 or match.start() >= records[index][1]:
+                return True
+            if _quoted_key(text, records[index]):
                 return True
             offset = records[index][1]
     return False

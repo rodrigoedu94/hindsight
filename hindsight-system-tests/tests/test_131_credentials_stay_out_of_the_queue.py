@@ -16,7 +16,7 @@ from hindsight_system_tests.waiting import wait_until_settled
 pytestmark = pytest.mark.asyncio
 
 MARKER = "ghp_" + "Z" * 36
-REFUSED_VALUES = (MARKER, "A" * 40, ";fixture-password", "fixture-bearer", "abc[123]xy")
+REFUSED_VALUES = (MARKER, "A" * 40, "fixture-password", "fixture-bearer", "abc[123]xy")
 
 
 def _split_conversation(**fields: str) -> list[dict[str, str]]:
@@ -57,6 +57,9 @@ def _refused_requests(text: str):
         ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
         ([{**document, "content": 'export PROMPT="> " PASSWORD=";fixture-password"'}], ["lab"]),
         ([{**document, "content": r'export PS1="\$ " PASSWORD=";fixture-password"'}], ["lab"]),
+        ([{**document, "content": 'export GREETING="Hello "$USER PASSWORD=";fixture-password"'}], ["lab"]),
+        ([{**document, "content": 'export PASSWORD=""fixture-password'}], ["lab"]),
+        ([{**document, "content": "export PASSWORD=''fixture-password"}], ["lab"]),
         ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
         (anonymous, ["lab"]),
         (_split_conversation(), ["lab"]),
