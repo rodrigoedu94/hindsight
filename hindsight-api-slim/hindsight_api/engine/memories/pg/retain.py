@@ -567,6 +567,6 @@ async def unit_embeddings(
     )
     # Oracle drops the ::text casts. Normalize the UUID but preserve the native vector.
     return [
-        StoredUnitEmbedding(unit_id=str(row["id"]), embedding=row["embedding"], fact_type=row["fact_type"])
+        StoredUnitEmbedding(unit_id=row["id"], embedding=row["embedding"], fact_type=row["fact_type"])
         for row in rows
     ]
