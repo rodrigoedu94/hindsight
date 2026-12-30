@@ -1,0 +1,64 @@
+name: LIN-870 synthetic pilot
+on:
+  push:
+    branches: ['diagnostic/LIN-870-pilot32*']
+permissions:
+  contents: read
+env:
+  IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
+  STATE: ${{ github.workspace }}/../adb-free
+jobs:
+  pilot:
+    if: github.repository == 'rodrigoedu94/hindsight' && !github.event.repository.private
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      -
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+
+      -
+        name: Pull image
+        run: |
+          (cd hindsight-api-slim && uv venv -q --python 3.12 "$STATE-venv" && uv pip install -q --torch-backend cpu --python "$STATE-venv" -e '.[oracle,local-ml,test]') &
+          docker pull -q "$IMAGE"
+          wait $!
+
+      -
+        name: Start database
+        run: |
+          umask 077; mkdir -p "$STATE"
+          for name in ADMIN WALLET OWNER; do
+            value="Hs9$(openssl rand -hex 11)"; echo "::add-mask::$value"; echo "$value" > "$STATE/$name"
+          done
+          printf 'WORKLOAD_TYPE=ATP\nADMIN_PASSWORD=%s\nWALLET_PASSWORD=%s\n' "$(cat "$STATE/ADMIN")" "$(cat "$STATE/WALLET")" > "$STATE/env"
+          docker run -d --name adb-free --cpus 4 --memory 8g --cap-add SYS_ADMIN --device /dev/fuse \
+            -p 127.0.0.1:1521:1522 -p 127.0.0.1:1522:1522 --env-file "$STATE/env" "$IMAGE"
+
+      - name: Wait for the local database
+        working-directory: .github/scripts
+        run: '"$STATE-venv/bin/python" -c "from adb_free_check import report_capacity; report_capacity()" 2>/dev/null'
+      - name: Pilot, disconnect, resume, replay and undo twice
+        working-directory: hindsight-api-slim
+        env:
+          ADB_FREE_STATE: ${{ env.STATE }}
+          HINDSIGHT_API_LLM_PROVIDER: mock
+          PYTHON_DOTENV_DISABLED: '1'
+        run: |
+          umask 077
+          export PYTHONPATH="$PWD"
+          log="$RUNNER_TEMP/lin870.log"
+          trap 'rm -f "$log"' EXIT
+          rc=0
+          "$STATE-venv/bin/python" ../.github/scripts/lin870.py > "$log" 2>&1 || rc=$?
+          grep -E '^(dry run:|interrupt exit=|confirmed |apply affected |undo affected |PASS )' "$log" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if [ "$rc" -ne 0 ]; then
+            grep -Eo '(ORA|DPY|DPI)-[0-9]+|[A-Za-z_0-9]+[.]py", line [0-9]+|^[A-Za-z_.]+(Error|Exception):' "$log" | tail -25 || true
+            exit "$rc"
+          fi
+          grep -qx 'PASS owner removed by name and ID' "$log"
+      - name: Remove disposable database
+        if: always()
+        run: docker rm -f adb-free
