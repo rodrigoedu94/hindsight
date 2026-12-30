@@ -10,6 +10,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from adb_canary import StageInput
+from adb_clients import check_document, check_recall, require, verify
 
 _BANK = "adb-canary"
 _API = f"/v1/default/banks/{_BANK}"
@@ -21,15 +22,10 @@ _CONTENT = {
 }
 
 
-def _require(condition, message):
-    if not condition:
-        raise RuntimeError(message)
-
-
 def _package_root():
     expected = Path.cwd() / "hindsight_api" / "__init__.py"
     spec = importlib.util.find_spec("hindsight_api")
-    _require(spec is not None and spec.origin and Path(spec.origin).resolve() == expected, "Wrong API origin")
+    require(spec is not None and spec.origin and Path(spec.origin).resolve() == expected, "Wrong API origin")
     return expected.parent
 
 
@@ -39,7 +35,7 @@ def _check_drained(cursor):
         "SELECT COUNT(*) FROM sessions WHERE save_plan IS NOT NULL",
         "SELECT COUNT(*) FROM documents WHERE original_text IS NULL OR LENGTH(original_text) = 0",
     ):
-        _require(cursor.execute(sql).fetchone() == (0,), "Unsafe application rollback")
+        require(cursor.execute(sql).fetchone() == (0,), "Unsafe application rollback")
 
 
 def _check_schema(url, owner, *, empty=False, drained=False):
@@ -50,21 +46,21 @@ def _check_schema(url, owner, *, empty=False, drained=False):
         cursor.execute(
             "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual"
         )
-        _require(cursor.fetchone() == (owner, owner), "Unexpected Oracle schema owner")
+        require(cursor.fetchone() == (owner, owner), "Unexpected Oracle schema owner")
         cursor.execute(
             "SELECT JSON_VALUE(cloud_identity, '$.DATABASE_OCID') FROM sys.v_$pdbs "
             "WHERE con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))"
         )
-        _require(cursor.fetchall() == [(None,)], "Refusing a database with a cloud identity")
+        require(cursor.fetchall() == [(None,)], "Refusing a database with a cloud identity")
         if empty:
             cursor.execute("SELECT COUNT(*) FROM user_tables")
-            _require(cursor.fetchone() == (0,), "Baseline requires an empty Oracle schema")
+            require(cursor.fetchone() == (0,), "Baseline requires an empty Oracle schema")
             return None
         if drained:
             _check_drained(cursor)
         cursor.execute("SELECT version_num FROM alembic_version")
         revisions = cursor.fetchall()
-        _require(len(revisions) == 1, "Expected one Oracle Alembic revision")
+        require(len(revisions) == 1, "Expected one Oracle Alembic revision")
         return revisions[0][0]
 
 
@@ -88,12 +84,12 @@ async def _retain(client, document, *, queued=False):
     )
     response.raise_for_status()
     body = RetainResponse.model_validate_json(response.content, strict=True, by_name=False)
-    _require(
+    require(
         body.success is True and body.is_async is queued and body.items_count == 1 and body.bank_id == _BANK,
         "Retain did not acknowledge the synthetic item",
     )
     if queued:
-        _require(body.operation_id == operation_id, "Worker operation identity changed")
+        require(body.operation_id == operation_id, "Worker operation identity changed")
         return body.operation_id
     return None
 
@@ -105,16 +101,11 @@ async def _recall(client, document):
     stored.raise_for_status()
     content = _CONTENT[document]
     row = DocumentResponse.model_validate_json(stored.content, strict=True)
-    _require((row.bank_id, row.id) == (_BANK, document), "Unexpected document")
-    _require(row.original_text == content and row.memory_unit_count > 0, "Stored content changed")
+    check_document(row, _BANK, document, content)
 
     recalled = await client.post(f"{_API}/memories/recall", json={"query": content, "types": ["world", "experience"]})
     recalled.raise_for_status()
-    memories = RecallResponse.model_validate_json(recalled.content, strict=True)
-    _require(
-        any(result.document_id == document and content in result.text for result in memories.results),
-        "Recall did not return the synthetic item",
-    )
+    check_recall(RecallResponse.model_validate_json(recalled.content, strict=True), document, content)
 
 
 async def _wait_for_worker(client, operation):
@@ -125,9 +116,9 @@ async def _wait_for_worker(client, operation):
             response = await client.get(f"{_API}/operations/{operation}")
             response.raise_for_status()
             task = OperationStatusResponse.model_validate_json(response.content, strict=True)
-            _require(task.operation_id == operation, "Operation acknowledgment did not match")
+            require(task.operation_id == operation, "Operation acknowledgment did not match")
             if task.status == "completed":
-                _require(
+                require(
                     task.started_at
                     and task.completed_at
                     and "error_message" in task.model_fields_set
@@ -135,7 +126,7 @@ async def _wait_for_worker(client, operation):
                     "Worker completion evidence is incomplete",
                 )
                 return
-            _require(task.status in ("pending", "processing"), "Worker failed to complete the operation")
+            require(task.status in ("pending", "processing"), "Worker failed to complete the operation")
             await asyncio.sleep(1)
 
 
@@ -156,7 +147,7 @@ def _memory_engine(url):
         run_migrations=False,
         skip_llm_verification=True,
     )
-    _require(isinstance(memory._task_backend, BrokerTaskBackend), "Expected a queued operation")
+    require(isinstance(memory._task_backend, BrokerTaskBackend), "Expected a queued operation")
     return memory
 
 
@@ -172,7 +163,7 @@ async def _exercise_candidate(client):
     response = await client.post(f"{_API}/reflect", json={"query": _CONTENT["worker"], "budget": "low"})
     response.raise_for_status()
     answer = ReflectResponse.model_validate_json(response.content, strict=True)
-    _require(answer.text.strip() and not answer.abstained, "Reflect failed")
+    require(answer.text.strip() and not answer.abstained, "Reflect failed")
 
 
 async def _exercise_rollback(client):
@@ -198,7 +189,7 @@ async def _server(url):
         try:
             async with asyncio.timeout(120):
                 while not server.started:
-                    _require(not task.done(), "API exited before readiness")
+                    require(not task.done(), "API exited before readiness")
                     await asyncio.sleep(0.1)
             yield f"http://127.0.0.1:{port}"
         finally:
@@ -214,13 +205,11 @@ async def _exercise(stage, url):
         response = await client.get("/health")
         response.raise_for_status()
         health = ApiHealth.model_validate_json(response.content, strict=True)
-        _require(
+        require(
             health.status == "healthy" and health.database == "connected",
             "Oracle readiness check failed",
         )
         if stage == "candidate":
-            from adb_clients import verify
-
             await _exercise_candidate(client)
             await verify(endpoint, _BANK, "worker", _CONTENT["worker"])
         elif stage == "rollback":
@@ -248,7 +237,7 @@ def _run(stage: str, package: Path, payload: StageInput) -> str:
         HINDSIGHT_API_WORKER_POLL_INTERVAL_MS="100",
     )
     before = _check_schema(url, owner, empty=stage == "baseline", drained=stage == "rollback")
-    _require(before == revision, "Unexpected schema revision before startup")
+    require(before == revision, "Unexpected schema revision before startup")
     if stage != "rollback":
         from hindsight_api.migrations import run_migrations
 
@@ -256,12 +245,12 @@ def _run(stage: str, package: Path, payload: StageInput) -> str:
     asyncio.run(_exercise(stage, url))
     after = _check_schema(url, owner)
     if stage == "rollback":
-        _require(after == revision, "Rollback changed the Oracle Alembic revision")
+        require(after == revision, "Rollback changed the Oracle Alembic revision")
     else:
         from alembic.script import ScriptDirectory
 
         head = ScriptDirectory(str(package / "alembic")).get_current_head()
-        _require(after == head, "Oracle did not reach the selected checkout's Alembic head")
+        require(after == head, "Oracle did not reach the selected checkout's Alembic head")
     return after
 
 

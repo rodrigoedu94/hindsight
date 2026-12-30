@@ -35,10 +35,10 @@ class ClientCanaryTests(unittest.IsolatedAsyncioTestCase):
         )
         await adb_clients._check_python_document(client, _BANK, _DOCUMENT, _CONTENT)
         hit.document_id = "different-document"
-        with self.assertRaisesRegex(RuntimeError, "Python SDK recall check failed"):
+        with self.assertRaisesRegex(RuntimeError, "Synthetic item absent from recall"):
             await adb_clients._check_python_document(client, _BANK, _DOCUMENT, _CONTENT)
         row.memory_unit_count = 0
-        with self.assertRaisesRegex(RuntimeError, "Python SDK document check failed"):
+        with self.assertRaisesRegex(RuntimeError, "Document fields differ"):
             await adb_clients._check_python_document(client, _BANK, _DOCUMENT, _CONTENT)
 
     async def test_session_reuses_append_and_checks_counts_and_pagination(self):
@@ -65,7 +65,7 @@ class ClientCanaryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.args[2]["messages"], [{"id": turn.id, "role": turn.role, "content": turn.content}])
 
         page.more = True
-        with self.assertRaisesRegex(RuntimeError, "session replay check failed"):
+        with self.assertRaisesRegex(RuntimeError, "Unexpected turns"):
             await adb_clients._check_python_session(sessions, request_model, _BANK, _CONTENT)
 
     async def test_child_is_reaped_when_the_check_fails(self):
