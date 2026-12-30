@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,6 +103,22 @@ class TestATPReceipt(unittest.TestCase):
         self.build["sha"] = self.run["sha"] = TREE
         with self.assertRaises(ValueError):
             self.verify(self.envelope())
+
+    def test_squash_requires_its_own_signed_pair_even_with_the_same_tree(self) -> None:
+        head_note = self.envelope()
+        squash = "1" * 40
+        for tree in (TREE, "2" * 40):
+            trust = gate.Trust(self.signer, TARGET, squash, tree, digest=IMAGE, vm_sha=self.build["vm_sha"])
+            self.build.update(sha=squash, tree=tree)
+            self.run.update(self.build)
+            exact = self.envelope()
+            with self.subTest(tree=tree):
+                self.assertEqual(gate.verify(exact, trust, CASES), self.run)
+                for invalid in (head_note, self.envelope({**self.run, "sha": SHA})):
+                    with self.assertRaises(ValueError):
+                        gate.verify(invalid, trust, CASES)
+                with self.assertRaises(InvalidSignature):
+                    gate.verify(exact.replace("passed", "skipped"), trust, CASES)
 
     def test_signed_skips_renamed_cases_and_residual_objects_fail(self):
         for status in ("xfail", "skipped", "failed", "pending", "missing", "substitution"):
@@ -239,9 +256,9 @@ class TestATPReceipt(unittest.TestCase):
                 ATP_HEAD_SHA=head, ATP_TRUSTED_KEY=self.signer, ATP_TARGET_FINGERPRINT=TARGET, ATP_SCOPE="release"
             )
 
-            def check():
+            def check(*args: str) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    [sys.executable, "-I", str(script)],
+                    [sys.executable, "-I", str(script), *args],
                     env=env,
                     cwd=verifier,
                     timeout=25,
@@ -250,6 +267,10 @@ class TestATPReceipt(unittest.TestCase):
                 )
 
             self.assertNotEqual(check().returncode, 0)
+            git("notes", "--ref=" + gate.NOTES, "add", "-m", "unrelated", "HEAD^")
+            missing = check()
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn(f"Sem nota ATP para {head}", missing.stderr)
             git("notes", "--ref=" + gate.NOTES, "add", "-F", "-", head, data=self.envelope())
             self.assertNotEqual(check().returncode, 0)
             self.run["suites"]["sessions"] = _ok(extended["sessions"])
@@ -257,8 +278,19 @@ class TestATPReceipt(unittest.TestCase):
             result = check()
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn(head, result.stdout)
+            self.assert_integrated_pins(check, git("notes", "--ref=" + gate.NOTES, "list", head))
             self.assertEqual((verifier / script).read_bytes(), Path(gate.__file__).read_bytes())
             self.assertEqual(git("status", "--porcelain", cwd=verifier), "")
+
+    def assert_integrated_pins(self, check: Callable[..., subprocess.CompletedProcess[str]], note: str) -> None:
+        vm = self.build["vm_sha"]
+        pinned = check("--integrated", vm, IMAGE)
+        self.assertEqual(pinned.returncode, 0, pinned.stderr)
+        for identity in (self.build["tree"], vm, IMAGE, note):
+            self.assertIn(identity, pinned.stdout)
+        for pins in ((vm, OTHER), (SHA, IMAGE), (vm,), ()):
+            with self.subTest(pins=pins):
+                self.assertNotEqual(check("--integrated", *pins).returncode, 0)
 
     def test_missing_remote_note_or_pin_cannot_be_a_pass(self):
         env = dict(ATP_HEAD_SHA=SHA, ATP_TRUSTED_KEY=self.signer, ATP_TARGET_FINGERPRINT=TARGET, ATP_SCOPE="release")
