@@ -4,12 +4,19 @@ name: oracle-adb-free
 # does not replace the signed ATP acceptance (AGENTS.md). LIN-837.
 on:
   workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full commit SHA for isolated manifest suites and rollback. Leave blank for the broad regression run.
+        type: string
+        required: false
+
+run-name: ADB Free ${{ inputs.candidate || github.sha }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: oracle-adb-free-${{ github.ref }}
+  group: oracle-adb-free-${{ inputs.candidate || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -18,6 +25,7 @@ env:
 
 jobs:
   adb-free:
+    if: ${{ !inputs.candidate }}
     name: Autonomous container (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -40,15 +48,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - &setup-uv
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
-      - name: Pull image
+      - &pull-image
+        name: Pull image
         run: |
           (cd hindsight-api-slim && uv venv -q --python 3.12 "$STATE-venv" && uv pip install -q --torch-backend cpu --python "$STATE-venv" -e '.[oracle,local-ml,test]') &
           docker pull -q "$IMAGE"
           wait $!
 
-      - name: Start database
+      - &start-database
+        name: Start database
         run: |
           umask 077; mkdir -p "$STATE"
           for name in ADMIN WALLET OWNER; do
@@ -84,9 +95,93 @@ jobs:
           docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' adb-free
           docker logs --tail 40 adb-free
 
+  manifest:
+    if: inputs.candidate && !github.event.repository.private
+    runs-on: ubuntu-latest
+    outputs:
+      suites: ${{ steps.plan.outputs.suites }}
+    steps:
+      - name: Require an immutable candidate
+        env:
+          SHA: ${{ inputs.candidate }}
+        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          SHA: ${{ inputs.candidate }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$SHA"
+          cd .github/scripts
+          /usr/bin/python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os
+          from atp_receipt import candidate_cases
+          from adb_suite import SUITES
+          groups = [*candidate_cases(os.environ["SHA"]), "canary"]
+          if sorted(groups) != sorted(SUITES):
+              raise SystemExit("Unexpected Oracle groups")
+          print("suites=" + json.dumps(groups))
+          PY
+
+  isolated:
+    name: ADB Free (${{ matrix.suite }})
+    needs: manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.manifest.outputs.suites) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ inputs.candidate }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: harness
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: matrix.suite == 'canary'
+        with:
+          ref: 59d7e3b3b21ceb4ccb9d9ffac99e9597c07c0802
+          path: previous
+          sparse-checkout: hindsight-api-slim
+          persist-credentials: false
+      - *setup-uv
+      - *pull-image
+      - *start-database
+      - name: Wait for the local database
+        working-directory: harness/.github/scripts
+        run: '"$STATE-venv/bin/python" -c "from adb_free_check import report_capacity; report_capacity()" 2>/dev/null'
+      - name: Run isolated group
+        working-directory: hindsight-api-slim
+        env:
+          ADB_SHA: ${{ inputs.candidate }}
+          ADB_FREE_STATE: ${{ env.STATE }}
+          ADB_BASELINE: ${{ github.workspace }}/previous/hindsight-api-slim
+          ADB_RESULT: ${{ runner.temp }}/${{ matrix.suite }}.json
+          SUITE: ${{ matrix.suite }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$ADB_SHA"
+          PYTHONPATH="$PWD" "$STATE-venv/bin/python" ../harness/.github/scripts/adb_suite.py "$SUITE" >/dev/null 2>&1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: adb-free-${{ matrix.suite }}
+          path: ${{ runner.temp }}/${{ matrix.suite }}.json
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove disposable database
+        if: always()
+        run: docker rm -f adb-free
+
   # The same code serves both databases: a test that passes with PostgreSQL on the base
   # branch, or on the official release this fork is built on, has to pass here too.
   postgresql:
+    if: ${{ !inputs.candidate }}
     name: PostgreSQL (${{ matrix.code }}-${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -139,7 +234,7 @@ jobs:
   postgresql-unchanged:
     name: PostgreSQL unchanged
     needs: postgresql
-    if: ${{ !cancelled() }}
+    if: ${{ !inputs.candidate && !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
