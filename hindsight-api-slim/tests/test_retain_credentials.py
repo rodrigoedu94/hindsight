@@ -6,7 +6,7 @@ import pytest
 import pytest_asyncio
 
 from hindsight_api.engine.audit import AuditEntry
-from hindsight_api.engine.sessions.models import SessionMessage, SessionOptions
+from hindsight_api.engine.sessions.models import ContentPart, SessionMessage, SessionOptions
 from hindsight_api.extensions import OperationValidationError, RetainContext
 from tests.session_regression_helpers import complete_stub_retain, set_env, temp_bank, use_queue
 
@@ -94,6 +94,8 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "Tuesday's meeting starts at 09:00.",
         "Password rotation, API keys and tokens are on the agenda.",
         "Definir senha depois da reunião.",
+        json.dumps({"content": "Digite sua senha:", "role": "user"}),
+        json.dumps({"content": "password=", "role": "assistant"}),
         json.dumps({"content": "Anotações\nTrocar a senha amanhã."}),
         '{"session":123}\n' + json.dumps({"content": "abc\nordinary"}, indent=2),
         "notes\n" + json.dumps({"nested": "abc\nordinary"}),
@@ -303,6 +305,9 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
     saved = []
 
     async def submit(bank_id, contents, *, operation_id, **kwargs):
+        ctx = RetainContext(bank_id, contents, request_context)
+        result = await memory._operation_validator.validate_retain(ctx)
+        assert result.allowed
         saved.append(contents[0]["content"])
         return await complete_stub_retain(memory, bank_id, contents, operation_id)
 
@@ -310,11 +315,14 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
     async with temp_bank(memory, request_context) as bank:
         await bank.set_document_text(True)
         options = SessionOptions(document=True, thoughts=False)
-        bad = SessionMessage(id="first", role="user", content=MARKER)
-        with pytest.raises(OperationValidationError) as refused:
-            await bank.append_turn("s1", [bad], options)
-        assert refused.value.status_code == 422
-        assert not saved and await bank.save_plan("s1") is None
-        await bank.append_turn("s1", [bad.model_copy(update={"content": "corrected"})], options)
-        assert len(saved) == 1 and "corrected" in saved[0] and MARKER not in saved[0]
+        blocks = [ContentPart(type="text", text=text) for text in ("password:", "fixture")]
+        for value in (MARKER, blocks):
+            bad = SessionMessage(id="first", role="user", content=value)
+            with pytest.raises(OperationValidationError) as refused:
+                await bank.append_turn("s1", [bad], options)
+            assert refused.value.status_code == 422
+            assert not saved and await bank.save_plan("s1") is None
+        clean = SessionMessage(id="first", role="user", content="Digite sua senha:")
+        await bank.append_turn("s1", [clean], options)
+        assert len(saved) == 1 and "Digite sua senha:" in saved[0] and MARKER not in saved[0]
         assert await bank.save_plan("s1") is None

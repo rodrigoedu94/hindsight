@@ -325,6 +325,7 @@ class SessionService:
             now=_now,
             is_checking=_checking,
             record=record_moments,
+            check_input=validator.check_retain_input if validator is not None else None,
         )
 
         async def _write(conn: Any) -> _Appended:

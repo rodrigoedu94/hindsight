@@ -61,10 +61,12 @@ _LINE_END = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 def _sensitive_json(text: str) -> bool:
     # Decode before looking for the next splitlines() boundary: U+2028 is legal inside a JSON string.
     offset = 0
+    has_plain_text = False
     while start := _RECORD_START.search(text, offset):
         try:
             record, offset = _JSON.raw_decode(text, start.start())
         except json.JSONDecodeError:
+            has_plain_text = True
             offset = start.start()
         else:
             if _sensitive(record):
@@ -74,11 +76,15 @@ def _sensitive_json(text: str) -> bool:
         if boundary is None:
             break
         offset = boundary.end()
-    return False
+    # In a complete JSON stream, punctuation after an empty assignment belongs to
+    # the envelope. The keys and values have already been checked independently.
+    return has_plain_text and _matches(text)
 
 
 def _sensitive_text(text: str) -> bool:
-    return _matches(text) or (any(c in text for c in ("{", "[", "\\")) and _sensitive_json(text))
+    if any(c in text for c in ("{", "[", "\\")):
+        return _sensitive_json(text)
+    return _matches(text)
 
 
 def _sensitive(value: object) -> bool:
