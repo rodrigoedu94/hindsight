@@ -84,7 +84,7 @@ async def _same_hits_without_cartesian(store: OracleKnowledgeStore, bank: str, f
 
     with check_candidate_plans():
         found = await search()
-    with check_candidate_plans(previous=True):
+    with check_candidate_plans("previous"):
         assert await search() == found
     return found.hits
 
@@ -99,3 +99,12 @@ async def test_oracle_search_reads_candidates_by_key_after_empty_table_statistic
         assert len(hits) == len(odd) == 20
         assert all(hit.passage.text.startswith(f"{bank} ") for hit in hits + odd)
         assert all(hit.document.tags == ["odd"] for hit in odd)
+
+
+@pytest.mark.oracle
+@pytest.mark.asyncio
+async def test_oracle_search_candidate_cursors_avoid_cartesian_joins(banks):
+    store, names = banks
+    with check_candidate_plans("cursor"):
+        found = await store.search(names[0], QUERY, top_k=20, filters=SearchFilters(), query_text="red page")
+    assert len(found.hits) == 20

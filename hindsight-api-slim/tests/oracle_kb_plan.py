@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -30,32 +30,43 @@ def _previous_join(query: str) -> str:
     )
 
 
-async def _assert_no_cartesian(conn: OracleConnection, sql: str, *args: Any) -> None:
+async def _estimated_plan(conn: OracleConnection, sql: str, *args: Any) -> list[ResultRow]:
     statement = f"kb_{uuid4().hex[:16]}"
     await conn.execute(f"EXPLAIN PLAN SET STATEMENT_ID = '{statement}' FOR {sql}", *args)
     try:
-        steps = await conn.fetch("SELECT operation, options FROM plan_table WHERE statement_id = $1", statement)
-        assert steps, "Oracle returned no plan for the candidate query"
-        assert not any(step["operation"] == "MERGE JOIN" and step["options"] == "CARTESIAN" for step in steps), (
-            "MERGE JOIN CARTESIAN multiplies the candidate keys by every document in the bank"
-        )
+        return await conn.fetch("SELECT operation, options FROM plan_table WHERE statement_id = $1", statement)
     finally:
         await conn.execute("DELETE FROM plan_table WHERE statement_id = $1", statement)
 
 
+async def _cursor_plan(conn: OracleConnection) -> list[ResultRow]:
+    steps = await conn.fetch(
+        "SELECT p.operation, p.options FROM v$session s JOIN v$sql_plan p "
+        "ON p.sql_id = s.prev_sql_id AND p.child_number = s.prev_child_number "
+        "WHERE s.sid = SYS_CONTEXT('USERENV', 'SID')"
+    )
+    assert any(step["operation"] == "JSONTABLE EVALUATION" for step in steps), "Missing candidate cursor plan"
+    return steps
+
+
 @contextmanager
-def check_candidate_plans(*, previous: bool = False) -> Iterator[None]:
+def check_candidate_plans(mode: Literal["estimate", "cursor", "previous"] = "estimate") -> Iterator[None]:
     original = OracleConnection.fetch
     checked: set[str] = set()
 
     async def fetch(conn: OracleConnection, query: str, *args: Any, timeout: float | None = None) -> list[ResultRow]:
-        if "JSON_TABLE($3" in query and "VECTOR_DISTANCE" in query:
-            if previous:
-                query = _previous_join(query)
-            else:
-                await _assert_no_cartesian(conn, query, *args)
-            checked.add(query)
-        return await original(conn, query, *args, timeout=timeout)
+        if "JSON_TABLE($3" not in query or "VECTOR_DISTANCE" not in query:
+            return await original(conn, query, *args, timeout=timeout)
+        checked.add(query)
+        if mode == "previous":
+            return await original(conn, _previous_join(query), *args, timeout=timeout)
+        rows = await original(conn, query, *args, timeout=timeout)
+        steps = await _cursor_plan(conn) if mode == "cursor" else await _estimated_plan(conn, query, *args)
+        assert steps, "Oracle returned no plan for the candidate query"
+        assert not any(step["operation"] == "MERGE JOIN" and step["options"] == "CARTESIAN" for step in steps), (
+            "MERGE JOIN CARTESIAN multiplies the candidate keys by every document in the bank"
+        )
+        return rows
 
     with patch.object(OracleConnection, "fetch", fetch):
         yield
