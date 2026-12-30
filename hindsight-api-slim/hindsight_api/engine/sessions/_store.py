@@ -9,6 +9,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from ..db.oracle import OracleClobStr
 from ..db_utils import escape_like
 from ..schema import fq_table
 from ._messages import NOTE_SEARCH_RE, VERDICTS
@@ -420,8 +421,16 @@ def _searched_thought_number(q: str, *, oracle: bool) -> int | None:
 
 
 def _append_query_filter(where: str, args: list[Any], q: str, *, oracle: bool) -> str:
-    args.append(f"%{escape_like(q.lower())}%")
-    where += f" AND (LOWER(session_id) LIKE ${len(args)} ESCAPE '!'"
+    pattern = f"%{escape_like(q.lower())}%"
+    size = len(pattern.encode()) if oracle else 0
+    if size > 32_767:
+        # Oracle rejects longer LIKE patterns (ORA-22828). They cannot match a 256-character ID.
+        where += " AND (1 = 0"
+    else:
+        # With a VARCHAR2 left operand Oracle converts a CLOB pattern back to CHAR (ORA-22835).
+        column = "TO_CLOB(LOWER(session_id))" if size > 4_000 else "LOWER(session_id)"
+        args.append(OracleClobStr(pattern) if size > 4_000 else pattern)
+        where += f" AND ({column} LIKE ${len(args)} ESCAPE '!'"
     if (number := _searched_thought_number(q, oracle=oracle)) is not None:
         args.append(number)
         where += (

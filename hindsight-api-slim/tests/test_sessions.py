@@ -383,6 +383,61 @@ async def test_notes_are_numbered_across_the_bank_and_found_by_number(memory, re
     assert (await s.list(bank, q="#999999", request_context=request_context)).items == []
 
 
+async def _assert_session_number_search(memory, bank: str, request_context) -> None:
+    """Exercise the real text and numeric filters with stable ordering in both dialects."""
+    backend = await memory._get_backend()
+    sessions = [
+        ("small-note", 42),
+        ("last-note", 2_147_483_647),
+        ("older-#10000000000", None),
+        ("newer-#10000000000", None),
+        ("unrelated-10000000000", None),
+    ]
+    async with backend.acquire() as conn, conn.transaction():
+        for minute, (sid, number) in enumerate(sessions):
+            await conn.execute(
+                "INSERT INTO sessions (bank_id, session_id, document_id, settings, updated_at, thought_count) "
+                "VALUES ($1, $2, $3, '{}', $4, $5)",
+                bank,
+                sid,
+                f"doc-{sid}",
+                datetime(2026, 1, 1, 12, minute, tzinfo=timezone.utc),
+                int(number is not None),
+            )
+            if number is not None:
+                await conn.execute(
+                    "INSERT INTO session_moments (bank_id, session_id, seq, record, thought_number) "
+                    "VALUES ($1, $2, 1, '{}', $3)",
+                    bank,
+                    sid,
+                    number,
+                )
+
+    async def check_page(query: str, offset: int, expected: list[str], total: int, thoughts: int) -> None:
+        page = await memory.sessions.list(bank, q=query, limit=1, offset=offset, request_context=request_context)
+        assert (page.total, page.totals.thought_count) == (total, thoughts)
+        assert [item.session_id for item in page.items] == expected
+
+    await check_page("#2147483647", 0, ["last-note"], 1, 1)
+    await check_page("#9999999999", 0, [], 0, 0)
+    for query in ("42", "0" * 4301 + "42", "0" * 32_767 + "42"):
+        await check_page(query, 0, ["small-note"], 1, 1)
+    # Both LIKE wildcards count toward Oracle's 4,000-byte bind limit.
+    for suffix in ("", "x"):
+        await check_page("é" * 1_999 + suffix, 0, [], 0, 0)
+    await check_page("x" * 32_768, 0, [], 0, 0)
+    # Above both numeric ranges, the leading # stays part of the text search.
+    await check_page("#10000000000", 0, ["newer-#10000000000"], 2, 0)
+    await check_page("#10000000000", 1, ["older-#10000000000"], 2, 0)
+    await check_page("#10000000000", 2, [], 2, 0)
+
+
+async def test_session_search_number_boundaries(memory, request_context) -> None:
+    bank = _bank()
+    await memory._ensure_bank_exists(bank, request_context)
+    await _assert_session_number_search(memory, bank, request_context)
+
+
 def _page_turn(i: int) -> dict:
     role = "user" if i % 2 else "assistant"
     return {"id": str(i), "role": role, "text": f"line {i}"}
