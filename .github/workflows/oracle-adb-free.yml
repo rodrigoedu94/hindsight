@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: Full commit SHA for isolated manifest suites and rollback. Leave blank for the broad regression run.
+        description: Full SHA for isolated ADB Free suites on a public fork. Leave blank for broad Oracle and PostgreSQL tests.
         type: string
         required: false
 
@@ -152,6 +152,19 @@ jobs:
           persist-credentials: false
       - *setup-uv
       - *pull-image
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: matrix.suite == 'canary'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Build candidate clients and control plane
+        if: matrix.suite == 'canary'
+        env:
+          NEXT_TELEMETRY_DISABLED: '1'
+        run: |
+          uv pip install -q --python "$STATE-venv" -e ./hindsight-clients/python
+          npm ci --ignore-scripts --no-audit --no-fund --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane
+          npm run build --workspace=hindsight-control-plane
       - *start-database
       - name: Wait for the local database
         working-directory: harness/.github/scripts

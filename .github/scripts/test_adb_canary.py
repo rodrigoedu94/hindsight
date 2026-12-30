@@ -1,5 +1,3 @@
-"""Offline checks for the public canary contract and failure handling."""
-
 import json
 import os
 import subprocess
@@ -24,6 +22,7 @@ class CanaryTests(unittest.TestCase):
             (package / "__init__.py").touch()
         self.enterContext(patch.dict(os.environ, {"ADB_BASELINE": str(self.baseline)}))
         self.enterContext(patch.object(Path, "cwd", return_value=self.candidate))
+        self.restore = self.enterContext(patch.object(adb_canary, "restore"))
         self.emitted = []
 
     def test_emits_in_order_and_passes_revision_to_next_checkout(self):
@@ -34,9 +33,9 @@ class CanaryTests(unittest.TestCase):
         self.assertEqual(
             [call.args for call in child.call_args_list],
             [
-                ("baseline", self.baseline, {"url": _URL, "owner": "CANARY", "revision": None}),
-                ("candidate", self.candidate, {"url": _URL, "owner": "CANARY", "revision": "a" * 12}),
-                ("rollback", self.baseline, {"url": _URL, "owner": "CANARY", "revision": "b" * 12}),
+                ("baseline", self.baseline, adb_canary.StageInput(_URL, "CANARY", None)),
+                ("candidate", self.candidate, adb_canary.StageInput(_URL, "CANARY", "a" * 12)),
+                ("rollback", self.baseline, adb_canary.StageInput(_URL, "CANARY", "b" * 12)),
             ],
         )
 
@@ -47,12 +46,21 @@ class CanaryTests(unittest.TestCase):
 
         self.assertEqual(child.call_count, 2)
         self.assertEqual(self.emitted, ["baseline.write_read"])
+        self.restore.assert_not_called()
 
     def test_rollback_revision_drift_blocks_rollback_evidence(self):
         with patch.object(adb_canary, "_run_stage", side_effect=["a" * 12, "b" * 12, "a" * 12]):
             with self.assertRaisesRegex(RuntimeError, "rollback changed"):
                 adb_canary.run(_URL, "CANARY", self.emitted.append)
-        self.assertEqual(tuple(self.emitted), adb_canary.SCENARIOS[:4])
+        self.assertEqual(tuple(self.emitted), adb_canary.SCENARIOS[:-2])
+
+    def test_runtime_failure_blocks_rollback(self):
+        self.restore.side_effect = RuntimeError("runtime failure")
+        with patch.object(adb_canary, "_run_stage", return_value="a" * 12) as child:
+            with self.assertRaisesRegex(RuntimeError, "runtime failure"):
+                adb_canary.run(_URL, "CANARY", self.emitted.append)
+        self.assertEqual(child.call_count, 2)
+        self.assertEqual(self.emitted, ["baseline.write_read"])
 
     def test_rejects_same_checkout(self):
         with patch.dict(os.environ, {"ADB_BASELINE": str(self.candidate)}):
@@ -67,9 +75,7 @@ class CanaryTests(unittest.TestCase):
             patch.object(subprocess, "run", return_value=failure) as launch,
         ):
             with self.assertRaisesRegex(RuntimeError, "^Oracle canary stage candidate failed$"):
-                adb_canary._run_stage(
-                    "candidate", self.candidate, {"url": _URL, "owner": "CANARY", "revision": "a" * 12}
-                )
+                adb_canary._run_stage("candidate", self.candidate, adb_canary.StageInput(_URL, "CANARY", "a" * 12))
 
         args, settings = launch.call_args
         self.assertEqual(args[0][0], sys.executable)
@@ -88,7 +94,7 @@ class CanaryTests(unittest.TestCase):
         (self.candidate / "hindsight_api").symlink_to(foreign_package, target_is_directory=True)
 
         with self.assertRaisesRegex(RuntimeError, "^Oracle canary stage baseline failed$"):
-            adb_canary._run_stage("baseline", self.candidate, {"url": _URL, "owner": "CANARY", "revision": None})
+            adb_canary._run_stage("baseline", self.candidate, adb_canary.StageInput(_URL, "CANARY", None))
 
 
 if __name__ == "__main__":

@@ -4,7 +4,9 @@ import asyncio
 import importlib.util
 import json
 import os
+import socket
 import sys
+from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
@@ -30,7 +32,16 @@ def _package_root():
     return expected.parent
 
 
-def _check_schema(url, owner, *, empty=False):
+def _check_drained(cursor):
+    for sql in (
+        "SELECT COUNT(*) FROM async_operations WHERE status IS NULL OR status != 'completed'",
+        "SELECT COUNT(*) FROM sessions WHERE save_plan IS NOT NULL",
+        "SELECT COUNT(*) FROM documents WHERE original_text IS NULL OR LENGTH(original_text) = 0",
+    ):
+        _require(cursor.execute(sql).fetchone() == (0,), "Unsafe application rollback")
+
+
+def _check_schema(url, owner, *, empty=False, drained=False):
     import oracledb
     from hindsight_api.engine.db.oracle import _oracle_connect_params
 
@@ -39,10 +50,17 @@ def _check_schema(url, owner, *, empty=False):
             "SELECT SYS_CONTEXT('USERENV', 'SESSION_USER'), SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') FROM dual"
         )
         _require(cursor.fetchone() == (owner, owner), "Unexpected Oracle schema owner")
+        cursor.execute(
+            "SELECT JSON_VALUE(cloud_identity, '$.DATABASE_OCID') FROM sys.v_$pdbs "
+            "WHERE con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))"
+        )
+        _require(cursor.fetchall() == [(None,)], "Refusing a database with a cloud identity")
         if empty:
             cursor.execute("SELECT COUNT(*) FROM user_tables")
             _require(cursor.fetchone() == (0,), "Baseline requires an empty Oracle schema")
             return None
+        if drained:
+            _check_drained(cursor)
         cursor.execute("SELECT version_num FROM alembic_version")
         revisions = cursor.fetchall()
         _require(len(revisions) == 1, "Expected one Oracle Alembic revision")
@@ -153,16 +171,32 @@ async def _exercise_rollback(client):
         await _recall(client, document)
 
 
-async def _exercise(stage, url):
+@asynccontextmanager
+async def _server(url):
+    import uvicorn
     from hindsight_api.api.http import create_app
-    from httpx import ASGITransport, AsyncClient
 
-    memory = _memory_engine(url)
-    app = create_app(memory)
-    async with (
-        app.router.lifespan_context(app),
-        AsyncClient(transport=ASGITransport(app=app), base_url="http://canary") as client,
-    ):
+    app = create_app(_memory_engine(url))
+    server = uvicorn.Server(uvicorn.Config(app, log_config=None, access_log=False, lifespan="on"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        task = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            async with asyncio.timeout(120):
+                while not server.started:
+                    _require(not task.done(), "API exited before readiness")
+                    await asyncio.sleep(0.1)
+            yield f"http://127.0.0.1:{port}"
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(task, timeout=90)
+
+
+async def _exercise(stage, url):
+    from httpx import AsyncClient
+
+    async with _server(url) as endpoint, AsyncClient(base_url=endpoint, timeout=120) as client:
         health = await client.get("/health")
         health.raise_for_status()
         _require(
@@ -170,7 +204,10 @@ async def _exercise(stage, url):
             "Oracle readiness check failed",
         )
         if stage == "candidate":
+            from adb_clients import verify
+
             await _exercise_candidate(client)
+            await verify(endpoint, _BANK, "worker", _CONTENT["worker"])
         elif stage == "rollback":
             await _exercise_rollback(client)
         else:
@@ -195,7 +232,7 @@ def _run(stage, url, owner, revision):
         HINDSIGHT_API_WORKER_ENABLED=str(stage == "candidate").lower(),
         HINDSIGHT_API_WORKER_POLL_INTERVAL_MS="100",
     )
-    before = _check_schema(url, owner, empty=stage == "baseline")
+    before = _check_schema(url, owner, empty=stage == "baseline", drained=stage == "rollback")
     _require(before == revision, "Unexpected schema revision before startup")
     if stage != "rollback":
         from hindsight_api.migrations import run_migrations

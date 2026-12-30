@@ -79,7 +79,7 @@ def wait_ready():
             time.sleep(5)
 
 
-def report_capacity():
+def report_capacity() -> None:
     wait_ready()
     with connect("ADMIN", secret("ADMIN")) as conn:
         print("version:", conn.version)

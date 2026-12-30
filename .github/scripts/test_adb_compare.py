@@ -38,6 +38,19 @@ class CompareTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 adb_compare.compare(self.receipt, self.directory)
 
+    def test_session_scenario_needs_both_actual_replays(self):
+        name = "tests/test_oracle_session_replay.py::test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn"
+        cases = {f"{name}[failed]": "passed", f"{name}[cancelled]": "passed"}
+        self.receipt["scenarios"]["session.fail_retry_once"] = "passed"
+        self.receipt["suites"]["sessions"] = cases
+        self.write("sessions", cases)
+        self.assertTrue(adb_compare.compare(self.receipt, self.directory))
+        self.write("sessions", {f"{name}[failed]": "passed"})
+        self.assertFalse(adb_compare.compare(self.receipt, self.directory))
+        del cases[f"{name}[cancelled]"]
+        with self.assertRaises(ValueError):
+            adb_compare.compare(self.receipt, self.directory)
+
     def test_missing_or_duplicate_reports(self):
         path = self.directory / "canary.json"
         path.write_text('{"complete":false,"complete":true}')

@@ -68,6 +68,9 @@ class SuiteTests(unittest.TestCase):
         yield SimpleNamespace(cursor=lambda: SimpleNamespace(execute=self.select_owner))
 
     def select_owner(self, sql, **binds):
+        if sql.startswith("GRANT READ ON SYS.V_$PDBS"):
+            self.assertEqual(sql, f"GRANT READ ON SYS.V_$PDBS TO {OWNER}")
+            return None
         self.admin_calls.append(binds)
         answer = self.leftover if "OR user_id" in sql else (42,)
         return SimpleNamespace(fetchone=lambda: answer)
