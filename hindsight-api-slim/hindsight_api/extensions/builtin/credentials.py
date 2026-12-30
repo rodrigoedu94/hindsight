@@ -7,7 +7,6 @@ from hindsight_api.config import get_config
 from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
 from hindsight_api.engine.memory_engine import _split_contents_into_async_children
 from hindsight_api.engine.retain.orchestrator import join_document_parts
-from hindsight_api.engine.retain.scan import turn_lines
 from hindsight_api.extensions import (
     OperationValidatorExtension,
     RecallContext,
@@ -42,12 +41,39 @@ def _sensitive_field(key: object, value: object) -> bool:
     field = _text(key)
     if _FIELD.search(field) and value not in (None, ""):
         return True
-    return _matches(field) or _sensitive(value)
+    return _sensitive(field) or _sensitive(value)
+
+
+def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
+    # Keep earlier values when a JSON object repeats a key.
+    return [{key: value} for key, value in pairs]
+
+
+def _sensitive_json(text: str) -> bool:
+    if "\\" not in text:
+        return False
+    try:
+        return _sensitive(json.loads(text, object_pairs_hook=_json_fields))
+    except json.JSONDecodeError:
+        pass
+
+    # JSONL records are independent. Unicode line separators can occur inside strings.
+    for line in text.split("\n"):
+        if "\\" not in line:
+            continue
+        try:
+            record = json.loads(line, object_pairs_hook=_json_fields)
+        except json.JSONDecodeError:
+            continue
+        if _sensitive(record):
+            return True
+    return False
 
 
 def _sensitive(value: object) -> bool:
     if isinstance(value, str):
-        return _matches(_text(value))
+        text = _text(value)
+        return _matches(text) or _sensitive_json(text)
     if isinstance(value, dict):
         return any(_sensitive_field(key, item) for key, item in value.items())
     if isinstance(value, (tuple, list)):
@@ -55,16 +81,8 @@ def _sensitive(value: object) -> bool:
     return False
 
 
-def _sensitive_turns(text: str) -> bool:
-    # Session turns escape newlines and quotes, obscuring token boundaries.
-    if "\\" not in text or not text.lstrip().startswith(("{", "[")):
-        return False
-    return any(_sensitive(json.loads(line)) for line in turn_lines(text) or ())
-
-
 def _sensitive_document(parts: list[str]) -> bool:
-    body = join_document_parts(parts)
-    return _sensitive(body) or _sensitive_turns(body)
+    return _sensitive(join_document_parts(parts))
 
 
 def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
@@ -83,8 +101,6 @@ def _sensitive_documents(ctx: RetainContext) -> bool:
     parts: dict[str, list[str]] = {}
     for item in ctx.contents:
         text = _text(item.get("content"))
-        if _sensitive_turns(text):
-            return True
         document = _text(item.get("document_id", ctx.document_id))
         parts.setdefault(document, []).append(text)
     anonymous = parts.pop("", [])

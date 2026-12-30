@@ -16,6 +16,7 @@ def guard():
 
 
 MARKER = "ghp_" + "Z" * 36
+TURN = {"role": "user", "content": "abc\n" + MARKER}
 
 
 @pytest.mark.asyncio
@@ -23,7 +24,13 @@ MARKER = "ghp_" + "Z" * 36
     "item",
     [
         {"content": MARKER},
-        {"content": json.dumps({"role": "user", "content": "abc\n" + MARKER})},
+        {"content": json.dumps(TURN)},
+        {"content": json.dumps(TURN, indent=2)},
+        {"content": '{"session":123}\n' + json.dumps(TURN)},
+        {"content": json.dumps({"content": "one\u2028two"}, ensure_ascii=False) + "\n" + json.dumps(TURN)},
+        {"content": "notes\n" + json.dumps(TURN)},
+        {"content": json.dumps({"nested": json.dumps(TURN)})},
+        {"content": '{"content":' + json.dumps(TURN["content"]) + ',"content":"later"}'},
         {"content": json.dumps([{"content": '{"password": "fixture-value"}'}])},
         {"content": json.dumps({"content": "abc"}) + "\n" + json.dumps({"content": "abc\t" + MARKER})},
         {"content": "sk-ant-" + "X" * 40},
@@ -78,6 +85,9 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "Password rotation, API keys and tokens are on the agenda.",
         "Definir senha depois da reunião.",
         json.dumps({"content": "Anotações\nTrocar a senha amanhã."}),
+        '{"session":123}\n' + json.dumps({"content": "abc\nordinary"}, indent=2),
+        "notes\n" + json.dumps({"nested": "abc\nordinary"}),
+        "path = C:\\temp\\example.txt",
         "password=",
         "Use a password manager.",
         "The basic form names the bearer of a document.",
