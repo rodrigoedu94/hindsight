@@ -18,6 +18,7 @@ from hindsight_api.engine.db.oracle import (
     OracleConnection,
     OracleLiteralStr,
     _convert_arg,
+    _needs_clob_lob,
     _rewrite_pg_to_oracle,
 )
 from hindsight_api.engine.sessions._store import SessionKey, SessionListQuery, fetch_session_list
@@ -410,6 +411,16 @@ async def test_session_search_respects_the_thought_column_range(backend, maximum
             expected += (number,)
         assert totals[2] == expected
         assert page[2] == (*expected, 50, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("suffix", "clob"), [("", False), ("x", True)])
+async def test_session_search_binds_the_escaped_pattern_as_a_lob_past_4000_bytes(suffix: str, clob: bool) -> None:
+    conn = _RecordingConn("oracle")
+    await fetch_session_list(conn, "bank", SessionListQuery(q="é" * 1_999 + suffix))
+    for _, sql, args in conn.calls:
+        assert _needs_clob_lob(_convert_arg(args[1])) is clob
+        assert ("TO_CLOB(LOWER(session_id))" in sql) is clob
 
 
 @pytest.mark.asyncio

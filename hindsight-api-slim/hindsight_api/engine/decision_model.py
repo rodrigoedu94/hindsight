@@ -144,6 +144,13 @@ class DecisionResponse(BaseModel):
     usage: DecisionUsage = Field(default_factory=DecisionUsage)
 
 
+def _retryable_decision_error(exc: BaseException) -> bool:
+    """Do not replay the exact input when the provider limits similar requests."""
+    if isinstance(exc, UpstreamHTTPError) and exc.status_code == 429:
+        return "identical or near-identical request payloads" not in exc.body.lower()
+    return is_transient_remote_error(exc)
+
+
 def overflowed_window(exc: BaseException) -> bool:
     """Whether System One refused a request as longer than its context window.
 
@@ -522,6 +529,7 @@ class DecisionModel:
                 policy=self.retry_policy,
                 budget=self.retry_policy.new_budget(),
                 provider=f"decision_model:{self.provider}",
+                retryable=_retryable_decision_error,
             )
         except _EndpointDown as e:
             raise DecisionModelUnavailableError(str(e)) from None
