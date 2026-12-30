@@ -58,6 +58,7 @@ def _refused_requests(text: str):
         ([{**document, "content": 'export PROMPT="> " PASSWORD=";fixture-password"'}], ["lab"]),
         ([{**document, "content": r'export PS1="\$ " PASSWORD=";fixture-password"'}], ["lab"]),
         ([{**document, "content": 'export GREETING="Hello "$USER PASSWORD=";fixture-password"'}], ["lab"]),
+        ([{**document, "content": 'export GREETING=$USER" " PASSWORD="fixture-password"'}], ["lab"]),
         ([{**document, "content": 'export PASSWORD=""fixture-password'}], ["lab"]),
         ([{**document, "content": "export PASSWORD=''fixture-password"}], ["lab"]),
         ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
