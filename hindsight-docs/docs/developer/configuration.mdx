@@ -1707,7 +1707,9 @@ export HINDSIGHT_API_DECISION_MODEL_API_KEY=your-key
 | `HINDSIGHT_API_DECISION_MODEL_VISION` | Show the decision model pictures. Today that is reflect's knowledge-bank pictures, when it asks whether the evidence already answers the question; without them an answer only a picture holds reads as "not enough" and costs another round. System One providers only (`typesafe`, `hindsight`), on a model that reads images (Jev 1.13+). Only PNG and JPEG pictures 280–1568 px on each side are sent; others stay text. Off by default: images on System One are a preview. Server-level only. | `false` |
 | `HINDSIGHT_API_DECISION_MODEL_TOKENIZER` | The vocabulary the request ceiling, recall's caps (on the query, the shared context and each memory) and reflect's evidence ranking are counted in: the served model's own, since it is the model that refuses a request past its window. `jev` (an estimate of Jev's count), `qwen3.5` and `hs-decide-1-flash` are available besides the `HINDSIGHT_API_TOKENIZER_ENCODING` ones. Set it when the endpoint serves another model than the provider's default. | `jev` for `typesafe`; else `HINDSIGHT_API_TOKENIZER_ENCODING` |
 
-Every request is retried on its own when it is rate-limited (429) or fails transiently.
+A request retries transient failures, including rate limits (429). When a 429 explicitly
+limits identical or near-identical request payloads, the client returns the error to
+the operation immediately. Other decisions can still use the endpoint.
 
 **One operation on a different setup.** `HINDSIGHT_API_{RECALL,REFLECT,CONSOLIDATION}_DECISION_MODEL_{PROVIDER,API_KEY,MODEL,BASE_URL}`
 replace the global value for that operation only. Key, model and URL fall back to the global
