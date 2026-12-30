@@ -43,6 +43,7 @@ def _refused_requests(text: str):
         ([{**document, "content": "page1\f" + MARKER}], ["lab"]),
         ([*empty_id, document, document], ["lab"]),
         ([{**document, "content": json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": json.dumps("abc[123]\n" + MARKER)}], ["lab"]),
         ([{**document, "content": "notes: " + json.dumps(turn)}], ["lab"]),
         ([{**document, "content": 'Monitor 15" notes: ' + json.dumps(turn)}], ["lab"]),
         ([{**document, "content": "postgresql://test:" + "abc[123]xy" + "@db.invalid/test"}], ["lab"]),

@@ -28,8 +28,9 @@ _FIELD = re.compile(rf"{_START}(?:{_FIELD_NAME}|authorization)\s*$", re.IGNORECA
 _SEPARATOR = r"""["']?\s*[:=]\s*"""
 _VALUE = r"""(?:"[^"]|'[^']|[^\s"'])"""
 _ASSIGNMENT = re.compile(rf"{_START}{_FIELD_NAME}{_SEPARATOR}{_VALUE}", re.IGNORECASE)
-_AUTHORIZATION = re.compile(rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+\S""", re.IGNORECASE)
-_PATTERNS = (_AUTHORIZATION, *CREDENTIAL_PATTERNS)
+_AUTHORIZATION = re.compile(
+    rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+["']?[^\s"']""", re.IGNORECASE
+)
 
 
 def _text(value: object) -> str:
@@ -53,23 +54,26 @@ _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
 
 
-def _sensitive_string_literals(text: str) -> bool:
-    # Escaped string literals can themselves encode a JSON document. Only look
-    # for these outside records so an inch mark cannot consume an object's key.
-    offset = 0
-    while (start := text.find('"', offset)) >= 0:
+def _sensitive_string_literals(text: str, offset: int, stop: int) -> bool:
+    # Bound the search for opening quotes, not the decoder. A quoted string
+    # can extend past a bracketed number that also parses as a JSON array.
+    while (start := text.find('"', offset, stop)) >= 0:
         try:
             decoded, offset = _JSON.raw_decode(text, start)
         except json.JSONDecodeError:
             offset = start + 1
             continue
-        if _sensitive(decoded):
+        if "\\" in text[start:offset] and _sensitive(decoded):
             return True
+        # A quote in prose (e.g. inches) can pair with the real opening quote.
+        offset -= 1
     return False
 
 
-def _sensitive_prose(text: str) -> bool:
-    return bool(_ASSIGNMENT.search(text)) or ("\\" in text and _sensitive_string_literals(text))
+def _sensitive_prose(text: str, start: int, stop: int) -> bool:
+    if _ASSIGNMENT.search(text, start, stop) or _AUTHORIZATION.search(text, start, stop):
+        return True
+    return _sensitive_string_literals(text, start, stop)
 
 
 def _sensitive_json(text: str) -> bool:
@@ -85,15 +89,27 @@ def _sensitive_json(text: str) -> bool:
             continue
         if _sensitive(record):
             return True
-        if _sensitive_prose(text[plain_start : start.end()]):
+        if _sensitive_prose(text, plain_start, start.end()):
             return True
         plain_start = offset
-    return _sensitive_prose(text[plain_start:])
+    return _sensitive_prose(text, plain_start, len(text))
+
+
+def _decode_string(text: str) -> str | None:
+    if not text.lstrip().startswith('"'):
+        return None
+    try:
+        return _JSON.decode(text)
+    except json.JSONDecodeError:
+        return None
 
 
 def _sensitive_text(text: str) -> bool:
     # A URI can contain a valid JSON fragment. Match the whole text first.
-    return any(pattern.search(text) for pattern in _PATTERNS) or _sensitive_json(text)
+    if any(pattern.search(text) for pattern in CREDENTIAL_PATTERNS):
+        return True
+    literal = _decode_string(text)
+    return _sensitive(literal) if literal is not None else _sensitive_json(text)
 
 
 def _sensitive(value: object) -> bool:

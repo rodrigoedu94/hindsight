@@ -25,6 +25,19 @@ MARKER = "ghp_" + "Z" * 36
 TURN = {"role": "user", "content": "abc\n" + MARKER}
 
 
+def _encoded_texts(text: str) -> list[str]:
+    row = json.dumps({"content": text, "role": "user"})
+    return [
+        json.dumps(text),
+        row,
+        "notes: " + row,
+        'Monitor 15" notes: ' + row,
+        row + "\n" + row,
+        json.dumps([text]),
+        json.dumps([{"content": text}]),
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "item",
@@ -40,6 +53,7 @@ TURN = {"role": "user", "content": "abc\n" + MARKER}
         {"content": "notes: " + json.dumps(TURN) + " end"},
         {"content": 'Monitor 15" notes: ' + json.dumps(TURN)},
         {"content": json.dumps(json.dumps(TURN))},
+        {"content": json.dumps("abc[123]\n" + MARKER)},
         {"content": "postgresql://test:" + "abc[123]xy" + "@db.invalid/test"},
         {"content": "notes [draft] " + json.dumps(TURN)},
         {"content": "notes {} then " + json.dumps([TURN])},
@@ -94,6 +108,10 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
     assert result.status_code == 422
     assert result.reason == "Credentials are not allowed in retain requests"
     assert result.contents is None
+    if set(item) == {"content"}:
+        for encoded in _encoded_texts(item["content"]):
+            decision = await guard.validate_retain(RetainContext("lab", [{"content": encoded}], request_context))
+            assert not decision.allowed and decision.status_code == 422
 
 
 @pytest.mark.asyncio
@@ -121,6 +139,8 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "GRANT_TYPE=client_credentials",
         "https://example.invalid/find?token_count=12",
         "Authorization to represent a client is pending.",
+        "Authorization: Bearer ",
+        "Authorization: Basic ",
         "password = ''",
         'password = ""',
         "mytoken=counter",
@@ -136,6 +156,9 @@ async def test_guard_leaves_ordinary_text_unchanged(guard, request_context, text
     assert result.allowed
     assert result.contents is None
     assert ctx.contents == [{"content": text}]
+    for encoded in _encoded_texts(text):
+        decision = await guard.validate_retain(RetainContext("lab", [{"content": encoded}], request_context))
+        assert decision.allowed
 
 
 @pytest.fixture
@@ -342,9 +365,14 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
                 await bank.append_turn("s1", [bad], options)
             assert refused.value.status_code == 422
             assert not saved and await bank.save_plan("s1") is None
-        clean = SessionMessage(id="first", role="user", content="Digite sua senha:")
-        await bank.append_turn("s1", [clean], options)
-        assert len(saved) == 1 and "Digite sua senha:" in saved[0] and MARKER not in saved[0]
+        prompts = ["Digite sua senha:", "Authorization: Bearer ", "Authorization: Basic "]
+        clean = [
+            SessionMessage(id=key, role="user", content=value)
+            for key, value in zip(("first", "second", "third"), prompts, strict=True)
+        ]
+        await bank.append_turn("s1", clean, options)
+        assert len(saved) == 1 and MARKER not in saved[0]
+        assert all(prompt in saved[0] for prompt in prompts)
         assert await bank.save_plan("s1") is None
 
 
