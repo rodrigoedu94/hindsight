@@ -108,6 +108,7 @@ from ..extensions.operation_validator import (
     RetainSource,
     TagScopeContext,
     ValidationResult,
+    validator_with_hook,
 )
 from ..extensions.tenant import AuthenticationError, Tenant, TenantExtension
 from ..extensions.validator_instrumentation import instrument_operation_validator
@@ -7804,14 +7805,14 @@ class MemoryEngine(MemoryEngineInterface):
         # SINGLE item, whose slices all replay the same full body). The
         # orchestrator streams a large document chunk-batch by chunk-batch on its
         # own, so a single pass stays memory-bounded.
-        explicit_doc_ids, has_shared_document = document_ids(contents)
+        batch_ids = document_ids(contents)
 
         # Where these documents' attachments are stored, before this retain rewrites
         # them. One the new text drops loses its row on the rewrite, and unless the
         # bytes are reclaimed afterwards they outlive every reference to them.
-        previous_attachments = await self._document_attachment_keys(bank_id, explicit_doc_ids)
+        previous_attachments = await self._document_attachment_keys(bank_id, batch_ids.explicit)
 
-        if not has_shared_document:
+        if not batch_ids.has_shared_document:
             # No document is shared, so distinct-document items may be packed and
             # token-split across sub-batches as before (the orchestrator keeps
             # genuinely distinct per-item document_ids separate within a pass).
@@ -7944,7 +7945,7 @@ class MemoryEngine(MemoryEngineInterface):
 
         if previous_attachments:
             async with (await self._get_backend()).acquire() as conn:
-                await self._sync_store_owned_document_attachments(conn, bank_id, explicit_doc_ids)
+                await self._sync_store_owned_document_attachments(conn, bank_id, batch_ids.explicit)
                 await self._reclaim_orphaned_attachments(conn, bank_id, previous_attachments)
 
         # Call post-operation hook if validator is configured
@@ -8905,13 +8906,7 @@ class MemoryEngine(MemoryEngineInterface):
         Lets a hot path (every retain batch, every consolidation batch) skip building a hook's
         context when the extension left the hook at its no-op default.
         """
-        validator = self._operation_validator
-        # A validator that is not an OperationValidatorExtension subclass (duck-typed) may not
-        # have the hook at all: that reads as "not implemented", like the inherited no-op.
-        implementation = getattr(type(validator), name, None)
-        if implementation is None or implementation is getattr(OperationValidatorExtension, name):
-            return None
-        return validator
+        return validator_with_hook(self._operation_validator, name)
 
     @staticmethod
     def _schedule_post_retain_oracle_stats(pool: Any, result: "RetainBatchResult") -> None:

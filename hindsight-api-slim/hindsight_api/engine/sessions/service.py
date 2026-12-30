@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from ...config import get_config
 from ...extensions import BankReadOperation, BankWriteOperation, SessionSearchResult, SessionTurnsAppended
+from ...extensions.operation_validator import validator_with_hook
 from ...worker.exceptions import DeferOperation
 from ..db_utils import acquire_with_retry
 from ..llm_wrapper import sanitize_value
@@ -314,7 +315,7 @@ class SessionService:
         await self._authorize(bank_id, request_context, write=BankWriteOperation.APPEND_SESSION)
         if is_empty_poll(request):
             return await self._poll(bank_id, session_id, request.acked_thought)
-        validator = self._engine._operation_validator
+        validator = validator_with_hook(self._engine._operation_validator, "check_retain_input")
         if validator is not None:
             validator.check_retain_input((session_id, request.model_dump()))
         defaults = await self._defaults(bank_id, request_context)

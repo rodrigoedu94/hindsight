@@ -24,12 +24,18 @@ class RetainGroup:
     contents: list[RetainContentDict]
 
 
-def document_ids(contents: list[RetainContentDict]) -> tuple[list[str], bool]:
+@dataclass(frozen=True)
+class DocumentIds:
+    explicit: list[str]
+    has_shared_document: bool
+
+
+def document_ids(contents: list[RetainContentDict]) -> DocumentIds:
     # Walrus so the value TESTED is the value kept; reading `document_id` twice left the list
     # typed `list[str | None]` even though the filter had just excluded None.
     explicit_doc_ids = [doc_id for item in contents if (doc_id := item.get("document_id"))]
     has_shared_document = len(explicit_doc_ids) != len(set(explicit_doc_ids))
-    return explicit_doc_ids, has_shared_document
+    return DocumentIds(explicit=explicit_doc_ids, has_shared_document=has_shared_document)
 
 
 def group_by_document(contents: list[RetainContentDict]) -> list[RetainGroup]:

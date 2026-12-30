@@ -13,7 +13,7 @@ from hindsight_api.engine.retain.attachment_content import (
     contains_placeholder_like,
     validate_and_canonicalize_content,
 )
-from hindsight_api.extensions import OperationValidatorExtension
+from hindsight_api.extensions.operation_validator import OperationValidatorExtension, validator_with_hook
 
 if TYPE_CHECKING:
     from hindsight_api.api.http import MemoryItem
@@ -34,6 +34,7 @@ def _original_texts(content: Content) -> list[str]:
 
 
 def validate_original_text(items: list["MemoryItem"], validator: OperationValidatorExtension | None) -> None:
+    validator = validator_with_hook(validator, "check_retain_input")
     if validator is None:
         return
     for item in items:

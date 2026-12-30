@@ -61,24 +61,24 @@ _LINE_END = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 def _sensitive_json(text: str) -> bool:
     # Decode before looking for the next splitlines() boundary: U+2028 is legal inside a JSON string.
     offset = 0
-    has_plain_text = False
+    plain_start = 0
     while start := _RECORD_START.search(text, offset):
         try:
             record, offset = _JSON.raw_decode(text, start.start())
         except json.JSONDecodeError:
-            has_plain_text = True
-            offset = start.start()
-        else:
-            if _sensitive(record):
-                return True
+            boundary = _LINE_END.search(text, start.start())
+            offset = boundary.end() if boundary else len(text)
             continue
-        boundary = _LINE_END.search(text, offset)
-        if boundary is None:
-            break
-        offset = boundary.end()
-    # In a complete JSON stream, punctuation after an empty assignment belongs to
-    # the envelope. The keys and values have already been checked independently.
-    return has_plain_text and _matches(text)
+        if _sensitive(record):
+            return True
+        # Objects (via _json_fields) and arrays have already been checked.
+        # Keep surrounding prose separate from the punctuation of each record.
+        if not isinstance(record, list):
+            continue
+        if _matches(text[plain_start : start.start()]):
+            return True
+        plain_start = offset
+    return _matches(text[plain_start:])
 
 
 def _sensitive_text(text: str) -> bool:
@@ -125,12 +125,12 @@ def _sensitive_documents(ctx: RetainContext) -> bool:
     contents: list[RetainContentDict] = sanitize_value(ctx.contents)
     if ctx.document_id:
         contents = [{"document_id": ctx.document_id, **item} for item in contents]
-    ids, shared = document_ids(contents)
-    if shared:
+    batch_ids = document_ids(contents)
+    if batch_ids.has_shared_document:
         return any(_combined_matches(group.contents) for group in group_by_document(contents))
     if ctx.document_id:
         return _combined_matches(contents)
-    return len(contents) - len(ids) > 1 and _sensitive_anonymous_batch(contents)
+    return len(contents) - len(batch_ids.explicit) > 1 and _sensitive_anonymous_batch(contents)
 
 
 class CredentialGuard(OperationValidatorExtension):

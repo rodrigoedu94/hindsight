@@ -200,13 +200,13 @@ async def _deliver_waiting_thoughts(conn: Any, key: SessionKey, acked: int, at: 
     return out
 
 
-def _check_turns(turns: list[SessionTurn], check: Callable[[object], None] | None, document: bool) -> None:
+def _check_turns(turns: list[SessionTurn], check: Callable[[object], None] | None) -> None:
     if check is None:
         return
     for turn in turns:
         check(turn.content)
-        if document:
-            check([line.content for line in _saved_lines(turn)])
+        # A later append can turn document saving on for earlier turns.
+        check([line.content for line in _saved_lines(turn)])
 
 
 async def execute_append_tx(conn: Any, key: SessionKey, payload: AppendTxInput, hooks: AppendHooks) -> Appended:
@@ -220,7 +220,7 @@ async def execute_append_tx(conn: Any, key: SessionKey, payload: AppendTxInput, 
 
     seen = await hooks.turns.stored_ids(conn, key.bank_id, key.session_id, [m.id for m in request.messages])
     batch = _ingest_messages(_filter_fresh(request.messages, seen), state, settings, (int(row["last_seq"]), at))
-    _check_turns(batch.turns, hooks.check_input, settings.document)
+    _check_turns(batch.turns, hooks.check_input)
     await hooks.turns.append(
         conn, key.bank_id, key.session_id, batch.turns, index_tool_output=settings.index_tool_output
     )

@@ -1749,3 +1749,13 @@ class OperationValidatorExtension(Extension, ABC):
             Subset of tools this user should see.
         """
         return tools
+
+
+def validator_with_hook(validator: OperationValidatorExtension | None, name: str) -> OperationValidatorExtension | None:
+    """Return the validator only if it implements the optional hook."""
+    # A validator that is not an OperationValidatorExtension subclass (duck-typed) may not
+    # have the hook at all: that reads as "not implemented", like the inherited no-op.
+    implementation = getattr(type(validator), name, None)
+    if implementation is None or implementation is getattr(OperationValidatorExtension, name):
+        return None
+    return validator

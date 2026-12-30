@@ -1,10 +1,13 @@
 """Text retain validation with synthetic credentials."""
 
 import json
+from types import SimpleNamespace
 
 import pytest
 import pytest_asyncio
 
+from hindsight_api.api.http import MemoryItem
+from hindsight_api.api.retain_content import validate_original_text
 from hindsight_api.engine.audit import AuditEntry
 from hindsight_api.engine.sessions.models import ContentPart, SessionMessage, SessionOptions
 from hindsight_api.extensions import OperationValidationError, RetainContext
@@ -95,6 +98,7 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "Password rotation, API keys and tokens are on the agenda.",
         "Definir senha depois da reunião.",
         json.dumps({"content": "Digite sua senha:", "role": "user"}),
+        "notes\n" + json.dumps({"content": "Digite sua senha:", "role": "user"}) + "\nnotes",
         json.dumps({"content": "password=", "role": "assistant"}),
         json.dumps({"content": "Anotações\nTrocar a senha amanhã."}),
         '{"session":123}\n' + json.dumps({"content": "abc\nordinary"}, indent=2),
@@ -315,6 +319,13 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
     async with temp_bank(memory, request_context) as bank:
         await bank.set_document_text(True)
         options = SessionOptions(document=True, thoughts=False)
+        deferred = SessionOptions(document=False, thoughts=False)
+        before_save = SessionMessage(
+            id="first", role="assistant", content="password\nHindsight thought #1 — all clear\n=fixture"
+        )
+        with pytest.raises(OperationValidationError) as refused:
+            await bank.append_turn("s1", [before_save], deferred)
+        assert refused.value.status_code == 422
         blocks = [ContentPart(type="text", text=text) for text in ("password:", "fixture")]
         for value in (MARKER, blocks):
             bad = SessionMessage(id="first", role="user", content=value)
@@ -326,3 +337,29 @@ async def test_refused_session_turn_is_correctable_before_save(guarded_api, memo
         await bank.append_turn("s1", [clean], options)
         assert len(saved) == 1 and "Digite sua senha:" in saved[0] and MARKER not in saved[0]
         assert await bank.save_plan("s1") is None
+
+
+@pytest.mark.asyncio
+async def test_validator_without_input_hook_still_accepts_text_and_sessions(
+    memory, request_context, monkeypatch, guard
+):
+    legacy = SimpleNamespace(
+        validate_bank_write=guard.validate_bank_write,
+        validate_bank_read=guard.validate_bank_read,
+        resolve_tag_scope=guard.resolve_tag_scope,
+        resolve_write_tag_scope=guard.resolve_write_tag_scope,
+        on_session_turns_appended=guard.on_session_turns_appended,
+    )
+    items = [
+        MemoryItem(content="page⟦hs-att:000000000000⟧"),
+        MemoryItem.model_validate({"content": [{"type": "text", "text": "ordinary"}]}),
+    ]
+    validate_original_text(items, legacy)
+    async with temp_bank(memory, request_context) as bank:
+        await bank.set_document_text(True)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(memory, "_operation_validator", legacy)
+            message = SessionMessage(id="one", role="user", content="ordinary")
+            await bank.append_turn("s1", [message], SessionOptions(document=False, thoughts=False))
+        turns = await memory.sessions.turns.read(bank.bank_id, "s1", from_seq=1, to_seq=1, limit=1)
+        assert [turn.content for turn in turns] == ["ordinary"]
