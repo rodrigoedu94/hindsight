@@ -215,3 +215,19 @@ async def test_anonymous_items_share_a_document_only_in_an_anonymous_batch(guard
         items.append({"document_id": "other", "content": "unrelated"})
     result = await guard.validate_retain(RetainContext("lab", items, request_context))
     assert result.allowed is mixed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("deferred", [False, True])
+async def test_split_batch_rejects_anonymous_child_before_writes(guarded_api, deferred):
+    path = f"/v1/default/banks/guard-split-{int(deferred)}"
+    assert (await guarded_api.put(path, json={})).status_code == 200
+    items = [
+        {"content": "password:"},
+        {"content": "fixture-value"},
+        {"content": "unrelated " * 12_000, "document_id": "other"},
+    ]
+    response = await guarded_api.post(path + "/memories", json={"items": items, "async": deferred})
+    assert response.status_code == 422
+    assert (await guarded_api.get(path + "/operations")).json()["total"] == 0
+    assert (await guarded_api.get(path + "/documents")).json()["total"] == 0

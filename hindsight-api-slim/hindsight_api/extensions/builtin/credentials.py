@@ -3,7 +3,9 @@
 import json
 import re
 
-from hindsight_api.engine.llm_wrapper import sanitize_text
+from hindsight_api.config import get_config
+from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
+from hindsight_api.engine.memory_engine import _split_contents_into_async_children
 from hindsight_api.engine.retain.orchestrator import join_document_parts
 from hindsight_api.engine.retain.scan import turn_lines
 from hindsight_api.extensions import (
@@ -60,6 +62,18 @@ def _sensitive_turns(text: str) -> bool:
     return any(_sensitive(json.loads(line)) for line in turn_lines(text) or ())
 
 
+def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
+    # The token budget can separate anonymous items from their named neighbours.
+    # In a child with no explicit IDs, those items share one generated document.
+    batches = _split_contents_into_async_children(sanitize_value(ctx.contents), get_config().retain_batch_tokens)
+    for batch in batches:
+        if len(batch) < 2 or any(item.get("document_id") for item in batch):
+            continue
+        if _sensitive(join_document_parts([item["content"] for item in batch])):
+            return True
+    return False
+
+
 def _sensitive_documents(ctx: RetainContext) -> bool:
     parts: dict[str, list[str]] = {}
     for item in ctx.contents:
@@ -68,9 +82,9 @@ def _sensitive_documents(ctx: RetainContext) -> bool:
             return True
         document = _text(item.get("document_id", ctx.document_id))
         parts.setdefault(document, []).append(text)
-    # Anonymous items share a generated document only when the entire batch is anonymous.
-    if len(parts) > 1:
-        parts.pop("", None)
+    anonymous = parts.pop("", [])
+    if len(anonymous) > 1 and _sensitive_anonymous_batch(ctx):
+        return True
     return any(_sensitive(join_document_parts(group)) for group in parts.values() if len(group) > 1)
 
 

@@ -54,6 +54,7 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
         await client.acreate_bank(bank_id=bank)
         await client.banks.update_bank_config(bank, {"updates": {"audit_log_enabled": True}})
         document = {"document_id": "agenda", "content": text}
+        anonymous = [{"content": "password:"}, {"content": ";fixture-password"}]
         refused = [
             ([{**document, "content": MARKER}], ["lab"]),
             ([{**document, "content": json.dumps({"role": "user", "content": "abc\n" + MARKER})}], ["lab"]),
@@ -61,7 +62,8 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
             ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
             ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
             ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
-            ([{"content": "password:"}, {"content": ";fixture-password"}], ["lab"]),
+            (anonymous, ["lab"]),
+            ([*anonymous, {"document_id": "other", "content": "unrelated " * 12_000}], ["lab"]),
         ]
         for items, tags in refused:
             with pytest.raises(ApiException) as error:
