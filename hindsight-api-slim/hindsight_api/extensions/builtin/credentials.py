@@ -29,7 +29,7 @@ _FIELD_NAME = (
 _FIELD = re.compile(rf"{_START}(?:{_FIELD_NAME}|authorization)\s*$", re.IGNORECASE)
 _SEPARATOR = r"""["']?\s*[:=]\s*"""
 # Empty quoted shell segments can prefix a nonempty value in the same word.
-_VALUE = r"""(?:(?:""|'')+(?![;|&()<>]))?(?:"[^"]|'[^']|[^\s"'])"""
+_VALUE = r"""(?:(?:""|'')+(?![;|&()<>]|[.,](?:\s|$)))?(?:"[^"]|'[^']|[^\s"'])"""
 _ASSIGNMENT = re.compile(rf"{_START}{_FIELD_NAME}{_SEPARATOR}{_VALUE}", re.IGNORECASE)
 _AUTHORIZATION = re.compile(
     rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+(?:["'][ \t]*)?[^\s"']""", re.IGNORECASE
@@ -56,7 +56,7 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
 _AFTER_KEY = re.compile(r"\s*[:=]")
-_QUOTED_BODY = re.compile(r'(?:[^"\\]|\\[\s\S])*"')
+_QUOTED_BODY = re.compile(r'(?:[^"\\]|\\[\s\S])*+"')
 
 
 def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, int, str]]:
@@ -81,6 +81,15 @@ def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, i
         offset -= 1
 
 
+def _follows_word_segment(text: str, left: int) -> bool:
+    for i in range(left - 1, -1, -1):
+        if text[i].isspace():
+            return False
+        if text[i] in '="':
+            return True
+    return False
+
+
 def _literal_start(text: str, left: int) -> bool:
     # A suffix can be concatenated to the closing quote. The suffix does
     # not turn that quote into the opening of a new literal.
@@ -102,6 +111,10 @@ def _inspect_literals(text: str, start: int, stop: int, records: list[tuple[int,
             continue
         if _literal_start(text, left):
             records.append((left, right))
+        elif _follows_word_segment(text, left):
+            # A concatenated segment still owns its closing quote, even
+            # when the segment itself must remain visible to the raw scan.
+            records.append((right - 1, right))
     return False
 
 

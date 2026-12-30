@@ -90,6 +90,7 @@ def test_invalid_escape_does_not_hide_the_next_literal(guard, separator):
         {"content": 'export GREETING="Hello "$USER PASSWORD=";fixture-password"'},
         {"content": 'export GREETING=$USER" " PASSWORD="fixture-password"'},
         {"content": 'export GREETING=hi" there "again PASSWORD=",fixture"'},
+        {"content": 'export GREETING=$USER"hi"again"[123] " PASSWORD="fixture-password"'},
         {"content": 'export GREETING="Hello ":text PASSWORD=";fixture-password"'},
         {"content": 'export PASSWORD=""fixture-password'},
         {"content": 'export PASSWORD="".fixture-password'},
