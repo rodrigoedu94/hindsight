@@ -69,6 +69,29 @@ def test_invalid_escape_does_not_hide_the_next_literal(guard, separator):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "text",
+    [
+        'size=15" label=" " PASSWORD="fixture-password"',
+        'export SIZE=15" PROMPT="> " PASSWORD=";fixture-password"',
+        'x = f" "; password = "fixture-password"',
+        'echo $USER" " PASSWORD="fixture-password"',
+        'key:val" " PASSWORD="fixture-password"',
+        'echo $USER2" " Authorization: Bearer "fixture"',
+        'export GREETING=$USER" " PASSWORD="fixture',
+        'export GREETING=hi"v[" PASSWORD=" ]fixture"',
+    ],
+)
+async def test_assignment_after_ambiguous_quotes(guard, request_context, text):
+    for content in [text, *_encoded_texts(text)]:
+        with pytest.raises(OperationValidationError) as refused:
+            guard.check_retain_input(content)
+        assert refused.value.status_code == 422
+        result = await guard.validate_retain(RetainContext("lab", [{"content": content}], request_context))
+        assert not result.allowed and result.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "item",
     [
         {"content": MARKER},
@@ -205,6 +228,10 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         'config(password="", user="demo")',
         "UPDATE users SET password='', active=0",
         'O exemplo é password="".',
+        'Monitor 15" notes: "password=" and "text"',
+        'Monitor 15" then ["password="]',
+        'item="demo" notes: "password=" and "text"',
+        'export GREETING=hi" " notes: "password=" end',
         'export PASSWORD=""; echo next',
         "export PASSWORD='' && echo next",
         """export PASSWORD=""''""",
