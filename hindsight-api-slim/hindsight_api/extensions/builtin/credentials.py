@@ -3,6 +3,7 @@
 import json
 import re
 from bisect import bisect_right
+from collections.abc import Iterator
 
 from hindsight_api.config import get_config
 from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
@@ -55,7 +56,7 @@ _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
 
 
-def _sensitive_string_literals(text: str, offset: int, stop: int) -> bool:
+def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, int, str]]:
     # Bound the search for opening quotes, not the decoder. A quoted string
     # can extend past a bracketed number that also parses as a JSON array.
     while (start := text.find('"', offset, stop)) >= 0:
@@ -65,27 +66,37 @@ def _sensitive_string_literals(text: str, offset: int, stop: int) -> bool:
             # An unterminated string reports its opening quote. All later
             # quotes were escaped. Otherwise resume at the invalid escape.
             if error.pos == start:
-                return False
+                return
             offset = error.pos
             continue
-        if "\\" in text[start:offset] and _sensitive(decoded):
-            return True
+        yield start, offset, decoded
         # A quote in prose (e.g. inches) can pair with the real opening quote.
         offset -= 1
+
+
+def _literal_in_prose(text: str, left: int, right: int) -> bool:
+    # Adjacent quoted values also expose a pair of quotes around the
+    # intervening prose. Do not hide an assignment between those values.
+    before = text[max(0, left - 1) : left]
+    after = text[right : right + 1]
+    return before.strip() in ("", ":", "=", "(", "[", ",") and after.strip() in ("", ".", ",", ";", ")", "]")
+
+
+def _inspect_literals(text: str, start: int, stop: int, records: list[tuple[int, int]]) -> bool:
+    for left, right, value in _string_literals(text, start, stop):
+        if _sensitive(value):
+            return True
+        # A quoted field name can be followed by an assignment in prose.
+        if _literal_in_prose(text, left, right) and not _FIELD.search(value):
+            records.append((left, right))
     return False
-
-
-def _sensitive_prose(text: str, start: int, stop: int) -> bool:
-    if _ASSIGNMENT.search(text, start, stop) or _AUTHORIZATION.search(text, start, stop):
-        return True
-    return _sensitive_string_literals(text, start, stop)
 
 
 def _matches_outside_records(text: str, records: list[tuple[int, int]]) -> bool:
     # A URI can span a bracketed number. Search across records, but inspect
     # matches starting inside one only in its decoded fields, where escapes
     # and adjacent values cannot turn a host and an email into a credential.
-    for pattern in CREDENTIAL_PATTERNS:
+    for pattern in (*CREDENTIAL_PATTERNS, _ASSIGNMENT, _AUTHORIZATION):
         offset = 0
         while match := pattern.search(text, offset):
             index = bisect_right(records, match.start(), key=lambda span: span[0]) - 1
@@ -109,11 +120,12 @@ def _sensitive_json(text: str) -> bool:
             continue
         if _sensitive(record):
             return True
-        if _sensitive_prose(text, plain_start, start.end()):
+        if _inspect_literals(text, plain_start, start.end(), records):
             return True
-        records.append((start.start(), offset))
+        if not records or records[-1][1] < offset:
+            records.append((start.start(), offset))
         plain_start = offset
-    return _sensitive_prose(text, plain_start, len(text)) or _matches_outside_records(text, records)
+    return _inspect_literals(text, plain_start, len(text), records) or _matches_outside_records(text, records)
 
 
 def _decode_string(text: str) -> str | None:

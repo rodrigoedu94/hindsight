@@ -31,6 +31,12 @@ def _encoded_texts(text: str) -> list[str]:
     row = json.dumps({"content": text, "role": "user"})
     return [
         json.dumps(text),
+        "notes: " + json.dumps(text),
+        "notes:" + json.dumps(text) + ".",
+        "log=" + json.dumps(text) + ",",
+        "sample (" + json.dumps(text) + ")",
+        'Monitor 15" notes: ' + json.dumps(text) + " end",
+        json.dumps({"content": "notes: " + json.dumps(text)}),
         row,
         "notes: " + row,
         'Monitor 15" notes: ' + row,
@@ -43,7 +49,7 @@ def _encoded_texts(text: str) -> list[str]:
 def test_unterminated_literal_is_scanned_once(guard):
     from hindsight_api.extensions.builtin.credentials import _JSON
 
-    text = "notes " + r'\"' * 256
+    text = "notes " + r"\"" * 256
     with patch.object(_JSON, "raw_decode", wraps=_JSON.raw_decode) as decode:
         guard.check_retain_input(text)
         assert decode.call_count == 1
@@ -51,7 +57,7 @@ def test_unterminated_literal_is_scanned_once(guard):
 
 @pytest.mark.parametrize("separator", ["\n", r"\q", r"\uZZZZ"])
 def test_invalid_escape_does_not_hide_the_next_literal(guard, separator):
-    text = "notes " + r'\"' * 64 + separator + json.dumps("abc\n" + MARKER)
+    text = "notes " + r"\"" * 64 + separator + json.dumps("abc\n" + MARKER)
     with pytest.raises(OperationValidationError) as refused:
         guard.check_retain_input(text)
     assert refused.value.status_code == 422
@@ -73,6 +79,10 @@ def test_invalid_escape_does_not_hide_the_next_literal(guard, separator):
         {"content": 'Monitor 15" notes: ' + json.dumps(TURN)},
         {"content": json.dumps(json.dumps(TURN))},
         {"content": json.dumps("abc[123]\n" + MARKER)},
+        {"content": 'notes: "password": "fixture"'},
+        {"content": 'other="test" password="fixture"'},
+        {"content": 'call("test", token="fixture")'},
+        {"content": 'other="test" Authorization: Bearer "fixture"'},
         {"content": "postgresql://test:" + "abc[123]xy" + "@db.invalid/test"},
         {"content": json.dumps({"content": LOCAL_CONTACT}) + " mysql://test:" + "abc[123]xy" + "@db.invalid/test"},
         {"content": "notes [draft] " + json.dumps(TURN)},
@@ -159,6 +169,7 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "GRANT_TYPE=client_credentials",
         "https://example.invalid/find?token_count=12",
         LOCAL_CONTACT,
+        "notes: " + json.dumps(LOCAL_CONTACT),
         "mysql://localhost:3306\tsupport@example.invalid",
         "mongodb://localhost:27017\nsupport@example.invalid",
         '{"db":"postgresql://localhost:5432","email":"support@example.invalid"}',
