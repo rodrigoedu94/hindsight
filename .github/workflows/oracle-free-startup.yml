@@ -1,0 +1,41 @@
+name: Oracle Free startup regression
+on:
+  push:
+    branches: [t3/lin-864-hindsight-fechar-as-provas-da]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  startup:
+    if: github.repository == 'rodrigoedu94/hindsight'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: gvenzl/oracle-free@sha256:188ff1612d2abe1f33a8999aa9a5495a372031fc71b68fca8f375315f28e065d
+      PYTHONPATH: hindsight-api-slim
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: false
+      - name: Prepare disposable schemas
+        run: |
+          export ORACLE_PASSWORD READER_PASSWORD
+          ORACLE_PASSWORD="Hs9$(openssl rand -hex 11)"
+          READER_PASSWORD="Hs9$(openssl rand -hex 11)"
+          echo "::add-mask::$ORACLE_PASSWORD"
+          echo "::add-mask::$READER_PASSWORD"
+          echo "READER_PASSWORD=$READER_PASSWORD" >> "$GITHUB_ENV"
+          docker run --name startup-db -d -p 127.0.0.1:1521:1521 -e ORACLE_PASSWORD "$IMAGE"
+          uv sync --frozen --package hindsight-api-slim --extra oracle --extra test
+          timeout 300 bash -c 'until docker exec startup-db healthcheck.sh >/dev/null; do sleep 5; done'
+          .venv/bin/python .github/scripts/test_free_startup.py
+      - name: Check API and worker with READ grants only
+        run: .venv/bin/python -m pytest -v --tb=short --show-capture=no .github/scripts/test_free_startup.py
+      - name: Remove disposable database
+        if: always()
+        run: docker rm -fv startup-db
