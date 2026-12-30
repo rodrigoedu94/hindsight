@@ -62,6 +62,11 @@ def _sensitive_turns(text: str) -> bool:
     return any(_sensitive(json.loads(line)) for line in turn_lines(text) or ())
 
 
+def _sensitive_document(parts: list[str]) -> bool:
+    body = join_document_parts(parts)
+    return _sensitive(body) or _sensitive_turns(body)
+
+
 def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
     # The token budget can separate anonymous items from their named neighbours.
     # In a child with no explicit IDs, those items share one generated document.
@@ -69,7 +74,7 @@ def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
     for batch in batches:
         if len(batch) < 2 or any(item.get("document_id") for item in batch):
             continue
-        if _sensitive(join_document_parts([item["content"] for item in batch])):
+        if _sensitive_document([item["content"] for item in batch]):
             return True
     return False
 
@@ -85,7 +90,7 @@ def _sensitive_documents(ctx: RetainContext) -> bool:
     anonymous = parts.pop("", [])
     if len(anonymous) > 1 and _sensitive_anonymous_batch(ctx):
         return True
-    return any(_sensitive(join_document_parts(group)) for group in parts.values() if len(group) > 1)
+    return any(_sensitive_document(group) for group in parts.values() if len(group) > 1)
 
 
 class CredentialGuard(OperationValidatorExtension):

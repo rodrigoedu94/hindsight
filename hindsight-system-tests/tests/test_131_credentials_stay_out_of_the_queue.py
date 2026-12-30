@@ -19,6 +19,13 @@ MARKER = "ghp_" + "Z" * 36
 REFUSED_VALUES = (MARKER, "A" * 40, ";fixture-password", "fixture-bearer")
 
 
+def _split_conversation(**fields: str) -> list[dict[str, str]]:
+    return [
+        {**fields, "content": "[" + json.dumps({"role": "user", "content": "ordinary"}) + ","},
+        {**fields, "content": json.dumps({"role": "assistant", "content": "abc\n" + MARKER}) + "]"},
+    ]
+
+
 @pytest.fixture(scope="module")
 def guarded_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Iterator[HindsightServer]:
     database = (
@@ -63,6 +70,8 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
             ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
             ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
             (anonymous, ["lab"]),
+            (_split_conversation(), ["lab"]),
+            (_split_conversation(document_id="agenda"), ["lab"]),
             ([*anonymous, {"document_id": "other", "content": "unrelated " * 12_000}], ["lab"]),
         ]
         for items, tags in refused:
