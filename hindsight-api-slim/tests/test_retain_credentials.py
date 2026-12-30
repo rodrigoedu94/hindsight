@@ -41,6 +41,11 @@ TURN = {"role": "user", "content": "abc\n" + MARKER}
         {"content": '{"password": "fixture-value"}'},
         {"content": "API_KEY=fixture-value"},
         {"content": MARKER[:8] + "\x00" + MARKER[8:]},
+        {"content": "page1\f" + MARKER},
+        {"content": "page1\v" + MARKER},
+        {"content": "page1\x1e" + MARKER},
+        {"content": json.dumps({"content": "page1\f" + MARKER})},
+        {"content": "ordinary", "metadata": {"page1\f" + MARKER: "example"}},
         {"content": "ordinary note", "context": MARKER},
         {"content": "ordinary note", "metadata": {"nested": {"password": "fixture-value"}}},
         {"content": "ordinary note", "metadata": {MARKER: "fixture"}},
@@ -227,6 +232,15 @@ async def test_json_records_follow_the_conversation_line_boundaries(guard, reque
         content = first + separator + json.dumps({"content": "abc\n" + text})
         result = await guard.validate_retain(RetainContext("lab", [{"content": content}], request_context))
         assert result.allowed is allowed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("document_id", ["", "\x00", None])
+async def test_empty_document_id_is_distinct_from_missing_in_a_shared_batch(guard, request_context, document_id):
+    items = [{"document_id": document_id, "content": text} for text in ("password:", "fixture-value")]
+    items.extend({"document_id": "other", "content": "ordinary"} for _ in range(2))
+    result = await guard.validate_retain(RetainContext("lab", items, request_context))
+    assert result.allowed is (document_id is None)
 
 
 @pytest.mark.asyncio

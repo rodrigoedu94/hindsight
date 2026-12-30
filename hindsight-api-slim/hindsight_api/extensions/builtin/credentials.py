@@ -7,6 +7,7 @@ from hindsight_api.config import get_config
 from hindsight_api.engine.llm_wrapper import sanitize_text, sanitize_value
 from hindsight_api.engine.memory_engine import _split_contents_into_async_children
 from hindsight_api.engine.retain.orchestrator import join_document_parts
+from hindsight_api.engine.retain.types import RetainContentDict
 from hindsight_api.extensions import (
     OperationValidatorExtension,
     RecallContext,
@@ -38,8 +39,9 @@ def _matches(text: str) -> bool:
 
 
 def _sensitive_field(key: object, value: object) -> bool:
-    field = _text(key)
-    if _FIELD.search(field) and value not in (None, ""):
+    field = key if isinstance(key, str) else ""
+    credential_name = _FIELD.search(field) or _FIELD.search(_text(field))
+    if credential_name and value not in (None, ""):
         return True
     return _sensitive(field) or _sensitive(value)
 
@@ -73,10 +75,14 @@ def _sensitive_json(text: str) -> bool:
     return False
 
 
+def _sensitive_text(text: str) -> bool:
+    return _matches(text) or ("\\" in text and _sensitive_json(text))
+
+
 def _sensitive(value: object) -> bool:
     if isinstance(value, str):
         text = _text(value)
-        return _matches(text) or ("\\" in text and _sensitive_json(text))
+        return _sensitive_text(value) or (text != value and _sensitive_text(text))
     if isinstance(value, dict):
         return any(_sensitive_field(key, item) for key, item in value.items())
     if isinstance(value, (tuple, list)):
@@ -88,10 +94,9 @@ def _sensitive_document(parts: list[str]) -> bool:
     return _sensitive(join_document_parts(parts))
 
 
-def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
+def _sensitive_anonymous_batch(contents: list[RetainContentDict]) -> bool:
     # The token budget can separate anonymous items from their named neighbours.
     # In a child with no explicit IDs, those items share one generated document.
-    contents = sanitize_value(ctx.contents)
     batches = _split_contents_into_async_children(contents, get_config().retain_batch_tokens)
     # Scan and store-owned writes can keep the entire anonymous document together.
     if len(batches) > 1:
@@ -105,13 +110,14 @@ def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
 
 
 def _sensitive_documents(ctx: RetainContext) -> bool:
-    parts: dict[str, list[str]] = {}
-    for item in ctx.contents:
-        text = _text(item.get("content"))
-        document = _text(item.get("document_id", ctx.document_id))
-        parts.setdefault(document, []).append(text)
-    anonymous = parts.pop("", [])
-    if len(anonymous) > 1 and _sensitive_anonymous_batch(ctx):
+    contents = sanitize_value(ctx.contents)
+    parts: dict[str | None, list[str]] = {}
+    for item in contents:
+        document = item.get("document_id", ctx.document_id)
+        parts.setdefault(document, []).append(item.get("content") or "")
+    # Shared-document grouping distinguishes an explicit empty ID from a missing one.
+    missing = parts.pop(None, [])
+    if len(missing) + len(parts.get("", [])) > 1 and _sensitive_anonymous_batch(contents):
         return True
     return any(_sensitive_document(group) for group in parts.values() if len(group) > 1)
 
