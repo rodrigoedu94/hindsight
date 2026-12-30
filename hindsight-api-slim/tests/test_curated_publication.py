@@ -116,7 +116,7 @@ async def test_preview_does_not_request_publication_review(
 
 def _cancel_at_refusal(monkeypatch: pytest.MonkeyPatch, memory: memory_engine.MemoryEngine, rollback: bool) -> None:
     decode = memory._row_to_mental_model
-    pool_type = type(memory._pool)
+    pool_type = type(memory._require_backend().get_pool())
     release = pool_type.release
     refusing = False
 

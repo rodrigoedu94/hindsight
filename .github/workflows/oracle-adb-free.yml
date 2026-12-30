@@ -2,30 +2,29 @@ name: oracle-adb-free
 
 # Pre-test on a disposable Autonomous container. It does not issue a receipt and
 # does not replace the signed ATP acceptance (AGENTS.md). LIN-837.
+# GitHub assigns repository_dispatch to the default branch. Only checkout uses the candidate SHA.
 on:
-  workflow_dispatch:
-    inputs:
-      candidate:
-        description: Full SHA for isolated ADB Free suites on a public fork. Leave blank for broad Oracle and PostgreSQL tests.
-        type: string
-        required: false
+  repository_dispatch:
+    types: [adb-free, adb-free-full]
 
-run-name: ADB Free ${{ inputs.candidate || github.sha }}
+run-name: ADB Free ${{ github.event.client_payload.candidate }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: oracle-adb-free-${{ inputs.candidate || github.ref }}
+  group: ${{ github.event.action }}-${{ github.event.client_payload.candidate }}
   cancel-in-progress: true
 
 env:
   IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
+  ADB_SHA: ${{ github.event.client_payload.candidate }}
   STATE: ${{ github.workspace }}/../adb-free
 
 jobs:
   adb-free:
-    if: ${{ !inputs.candidate }}
+    needs: manifest
+    if: github.event.action == 'adb-free-full'
     name: Autonomous container (${{ matrix.suite }})
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -46,6 +45,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ env.ADB_SHA }}
           persist-credentials: false
 
       - &setup-uv
@@ -93,38 +93,35 @@ jobs:
         run: |
           df -h /; docker stats --no-stream; docker ps -a -s
           docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' adb-free
-          docker logs --tail 40 adb-free
 
   manifest:
-    if: inputs.candidate && !github.event.repository.private
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
     steps:
       - name: Require an immutable candidate
-        env:
-          SHA: ${{ inputs.candidate }}
-        run: '[[ "$SHA" =~ ^[0-9a-f]{40}$ ]]'
+        run: '[[ "$ADB_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - id: plan
-        env:
-          SHA: ${{ inputs.candidate }}
+        if: github.event.action == 'adb-free'
         run: |
-          git fetch --no-tags --depth=1 origin "$SHA"
+          git fetch --no-tags --depth=1 origin "$ADB_SHA"
           cd .github/scripts
           /usr/bin/python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           from atp_receipt import candidate_cases
           from adb_suite import SUITES
-          groups = [*candidate_cases(os.environ["SHA"]), "canary"]
+          groups = [*candidate_cases(os.environ["ADB_SHA"]), "canary"]
           if sorted(groups) != sorted(SUITES):
               raise SystemExit("Unexpected Oracle groups")
           print("suites=" + json.dumps(groups))
           PY
 
   isolated:
+    if: github.event.action == 'adb-free'
     name: ADB Free (${{ matrix.suite }})
     needs: manifest
     runs-on: ubuntu-latest
@@ -136,7 +133,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ inputs.candidate }}
+          ref: ${{ env.ADB_SHA }}
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -172,7 +169,6 @@ jobs:
       - name: Run isolated group
         working-directory: hindsight-api-slim
         env:
-          ADB_SHA: ${{ inputs.candidate }}
           ADB_FREE_STATE: ${{ env.STATE }}
           ADB_BASELINE: ${{ github.workspace }}/previous/hindsight-api-slim
           ADB_RESULT: ${{ runner.temp }}/${{ matrix.suite }}.json
@@ -194,7 +190,8 @@ jobs:
   # The same code serves both databases: a test that passes with PostgreSQL on the base
   # branch, or on the official release this fork is built on, has to pass here too.
   postgresql:
-    if: ${{ !inputs.candidate }}
+    needs: manifest
+    if: github.event.action == 'adb-free-full'
     name: PostgreSQL (${{ matrix.code }}-${{ matrix.part }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -207,7 +204,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          ref: ${{ matrix.code == 'base' && github.event.repository.default_branch || '' }}
+          ref: ${{ matrix.code == 'base' && github.sha || github.event.client_payload.candidate }}
 
       - name: Check out the official release of this version
         if: matrix.code == 'official'
@@ -247,7 +244,7 @@ jobs:
   postgresql-unchanged:
     name: PostgreSQL unchanged
     needs: postgresql
-    if: ${{ !inputs.candidate && !cancelled() }}
+    if: github.event.action == 'adb-free-full' && !cancelled()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
