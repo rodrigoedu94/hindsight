@@ -218,6 +218,26 @@ async def test_retain_refuses_a_password_split_across_document_parts(guarded_api
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "separator", ["\r", "\n", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+)
+async def test_json_records_follow_the_conversation_line_boundaries(guard, request_context, separator):
+    first = json.dumps({"content": "one\u2028two"}, ensure_ascii=False)
+    for text, allowed in [("ordinary", True), (MARKER, False)]:
+        content = first + separator + json.dumps({"content": "abc\n" + text})
+        result = await guard.validate_retain(RetainContext("lab", [{"content": content}], request_context))
+        assert result.allowed is allowed
+
+
+@pytest.mark.asyncio
+async def test_scan_can_keep_an_oversized_anonymous_conversation_together(guard, request_context):
+    parts = [json.dumps({"content": "hello"}), "ordinary " * 10_010 + "password:", "fixture-value"]
+    ctx = RetainContext("lab", [{"content": part} for part in parts], request_context)
+    result = await guard.validate_retain(ctx)
+    assert not result.allowed and result.status_code == 422
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mixed", [False, True])
 async def test_anonymous_items_share_a_document_only_in_an_anonymous_batch(guard, request_context, mixed):
     items = [{"content": "password:"}, {"content": "fixture-value"}]

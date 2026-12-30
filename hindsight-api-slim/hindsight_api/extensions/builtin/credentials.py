@@ -49,31 +49,34 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
     return [{key: value} for key, value in pairs]
 
 
-def _sensitive_json(text: str) -> bool:
-    if "\\" not in text:
-        return False
-    try:
-        return _sensitive(json.loads(text, object_pairs_hook=_json_fields))
-    except json.JSONDecodeError:
-        pass
+_JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
+_RECORD_START = re.compile(r"\S")
+_LINE_END = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
 
-    # JSONL records are independent. Unicode line separators can occur inside strings.
-    for line in text.split("\n"):
-        if "\\" not in line:
-            continue
+
+def _sensitive_json(text: str) -> bool:
+    # Decode before looking for the next splitlines() boundary: U+2028 is legal inside a JSON string.
+    offset = 0
+    while start := _RECORD_START.search(text, offset):
         try:
-            record = json.loads(line, object_pairs_hook=_json_fields)
+            record, offset = _JSON.raw_decode(text, start.start())
         except json.JSONDecodeError:
+            offset = start.start()
+        else:
+            if _sensitive(record):
+                return True
             continue
-        if _sensitive(record):
-            return True
+        boundary = _LINE_END.search(text, offset)
+        if boundary is None:
+            break
+        offset = boundary.end()
     return False
 
 
 def _sensitive(value: object) -> bool:
     if isinstance(value, str):
         text = _text(value)
-        return _matches(text) or _sensitive_json(text)
+        return _matches(text) or ("\\" in text and _sensitive_json(text))
     if isinstance(value, dict):
         return any(_sensitive_field(key, item) for key, item in value.items())
     if isinstance(value, (tuple, list)):
@@ -88,7 +91,11 @@ def _sensitive_document(parts: list[str]) -> bool:
 def _sensitive_anonymous_batch(ctx: RetainContext) -> bool:
     # The token budget can separate anonymous items from their named neighbours.
     # In a child with no explicit IDs, those items share one generated document.
-    batches = _split_contents_into_async_children(sanitize_value(ctx.contents), get_config().retain_batch_tokens)
+    contents = sanitize_value(ctx.contents)
+    batches = _split_contents_into_async_children(contents, get_config().retain_batch_tokens)
+    # Scan and store-owned writes can keep the entire anonymous document together.
+    if len(batches) > 1:
+        batches.append(contents)
     for batch in batches:
         if len(batch) < 2 or any(item.get("document_id") for item in batch):
             continue

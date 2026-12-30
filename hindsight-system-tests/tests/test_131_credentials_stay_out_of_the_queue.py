@@ -64,12 +64,15 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
         anonymous = [{"content": "password:"}, {"content": ";fixture-password"}]
         turn = {"role": "user", "content": "abc\n" + MARKER}
         first = json.dumps({"content": "one\u2028two"}, ensure_ascii=False)
+        scan = [{"content": first}, {"content": "ordinary " * 10_010 + "password:"}, {"content": ";fixture-password"}]
         refused = [
             ([{**document, "content": MARKER}], ["lab"]),
             ([{**document, "content": json.dumps(turn)}], ["lab"]),
             ([{**document, "content": json.dumps(turn, indent=2)}], ["lab"]),
             ([{**document, "content": '{"session":123}\n' + json.dumps(turn)}], ["lab"]),
             ([{**document, "content": first + "\n" + json.dumps(turn)}], ["lab"]),
+            ([{**document, "content": first + "\u2028" + json.dumps(turn)}], ["lab"]),
+            (scan, ["lab"]),
             ([document], [MARKER]),
             ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
             ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
