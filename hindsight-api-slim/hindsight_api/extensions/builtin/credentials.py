@@ -54,20 +54,19 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 
 
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
-_RECORD_START = re.compile(r"\S")
-_LINE_END = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+_RECORD_START = re.compile(r'[{\["]')
 
 
 def _sensitive_json(text: str) -> bool:
-    # Decode before looking for the next splitlines() boundary: U+2028 is legal inside a JSON string.
+    # Records can follow prose or another record on the same line. Let the decoder
+    # find the end, since even a line separator can occur inside a JSON string.
     offset = 0
     plain_start = 0
     while start := _RECORD_START.search(text, offset):
         try:
             record, offset = _JSON.raw_decode(text, start.start())
         except json.JSONDecodeError:
-            boundary = _LINE_END.search(text, start.start())
-            offset = boundary.end() if boundary else len(text)
+            offset = start.end()
             continue
         if _sensitive(record):
             return True
@@ -75,7 +74,7 @@ def _sensitive_json(text: str) -> bool:
         # Keep surrounding prose separate from the punctuation of each record.
         if not isinstance(record, list):
             continue
-        if _matches(text[plain_start : start.start()]):
+        if _matches(text[plain_start : start.end()]):
             return True
         plain_start = offset
     return _matches(text[plain_start:])

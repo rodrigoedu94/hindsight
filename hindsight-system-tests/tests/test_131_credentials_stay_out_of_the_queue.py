@@ -43,6 +43,7 @@ def _refused_requests(text: str):
         ([{**document, "content": "page1\f" + MARKER}], ["lab"]),
         ([*empty_id, document, document], ["lab"]),
         ([{**document, "content": json.dumps(turn)}], ["lab"]),
+        ([{**document, "content": "notes: " + json.dumps(turn)}], ["lab"]),
         ([{**document, "content": json.dumps(turn, indent=2)}], ["lab"]),
         ([{**document, "content": '{"session":123}\n' + json.dumps(turn)}], ["lab"]),
         ([{**document, "content": first + "\n" + json.dumps(turn)}], ["lab"]),
@@ -88,7 +89,7 @@ def guarded_server(stub_server, tmp_path_factory: pytest.TempPathFactory) -> Ite
 async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, deferred):
     client = Hindsight(base_url=guarded_server.url)
     bank = f"guard-{uuid4().hex}"
-    text = "The password policy was discussed in Lisbon."
+    text = "The password policy was discussed in Lisbon. notes: " + json.dumps({"content": "Digite sua senha:"})
     operation_id = str(uuid4()) if deferred else None
     try:
         await client.acreate_bank(bank_id=bank)
