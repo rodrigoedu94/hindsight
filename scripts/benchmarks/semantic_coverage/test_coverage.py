@@ -1,15 +1,37 @@
 import random
 import sqlite3
 import unittest
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from semantic_count import LIMITS, SQL, measure
 
 REFERENCE = Path(__file__).with_name("reference.sql").read_text()
+CUTOFF = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 class CoverageTest(unittest.TestCase):
+    def test_only_old_units_count_but_either_endpoint_can_be_new(self):
+        db = sqlite3.connect(":memory:")
+        self.addCleanup(db.close)
+        db.create_function("TO_TIMESTAMP_TZ", 2, lambda value, fmt: value)
+        db.executescript("""
+            CREATE TABLE memory_units(id PRIMARY KEY, bank_id, fact_type, embedding, created_at);
+            CREATE TABLE memory_links(from_unit_id, to_unit_id, link_type, bank_id);
+            INSERT INTO memory_units VALUES (1,'a','world',1,1), (2,'a','world',1,1),
+                (3,'a','world',1,1), (4,'a','world',1,2), (5,'a','world',1,3), (6,'a','world',1,3);
+            INSERT INTO memory_links VALUES (4,1,'semantic',NULL), (2,5,'semantic','a'), (3,3,'semantic','a');
+        """)
+        rows = db.execute(SQL, {"cutoff": 2}).fetchall()
+        self.assertEqual(rows, [("world", 1, 6, 2, 2, 2, 0, 2, 2, 2, 3, 1)])
+
+    def test_reject_naive_cutoff_before_query(self):
+        conn = MagicMock()
+        with self.assertRaises(ValueError):
+            measure(conn, CUTOFF.replace(tzinfo=None))
+        conn.cursor.assert_not_called()
+
     def test_equivalence(self):
         db = sqlite3.connect(":memory:")
         self.addCleanup(db.close)
