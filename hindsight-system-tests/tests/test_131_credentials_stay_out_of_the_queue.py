@@ -55,6 +55,7 @@ def _refused_requests(text: str):
         ([document], [MARKER]),
         ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
         ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
+        ([{**document, "content": 'export PROMPT="> " PASSWORD=";fixture-password"'}], ["lab"]),
         ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
         (anonymous, ["lab"]),
         (_split_conversation(), ["lab"]),

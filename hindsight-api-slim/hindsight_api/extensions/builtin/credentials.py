@@ -31,7 +31,7 @@ _SEPARATOR = r"""["']?\s*[:=]\s*"""
 _VALUE = r"""(?:"[^"]|'[^']|[^\s"'])"""
 _ASSIGNMENT = re.compile(rf"{_START}{_FIELD_NAME}{_SEPARATOR}{_VALUE}", re.IGNORECASE)
 _AUTHORIZATION = re.compile(
-    rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+["']?[^\s"']""", re.IGNORECASE
+    rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer|Basic)[ \t]+(?:["'][ \t]*)?[^\s"']""", re.IGNORECASE
 )
 
 
@@ -54,6 +54,7 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
+_AFTER_KEY = re.compile(r"\s*[:=]")
 
 
 def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, int, str]]:
@@ -82,12 +83,20 @@ def _literal_in_prose(text: str, left: int, right: int) -> bool:
     return before.strip() in ("", ":", "=", "(", "[", ",") and after.strip() in ("", ".", ",", ";", ")", "]")
 
 
+def _inside_last_record(records: list[tuple[int, int]], start: int) -> bool:
+    return bool(records) and start < records[-1][1]
+
+
 def _inspect_literals(text: str, start: int, stop: int, records: list[tuple[int, int]]) -> bool:
     for left, right, value in _string_literals(text, start, stop):
         if _sensitive(value):
             return True
+        # Inspect ambiguous pairs, but never use a closing quote a second
+        # time to exempt the text between two values from the raw scan.
+        if _inside_last_record(records, left):
+            continue
         # A quoted field name can be followed by an assignment in prose.
-        if _literal_in_prose(text, left, right) and not _FIELD.search(value):
+        if _literal_in_prose(text, left, right) and not _AFTER_KEY.match(text, right):
             records.append((left, right))
     return False
 
@@ -122,7 +131,9 @@ def _sensitive_json(text: str) -> bool:
             return True
         if _inspect_literals(text, plain_start, start.end(), records):
             return True
-        if not records or records[-1][1] < offset:
+        if _inside_last_record(records, start.start()):
+            offset = records[-1][1]
+        else:
             records.append((start.start(), offset))
         plain_start = offset
     return _inspect_literals(text, plain_start, len(text), records) or _matches_outside_records(text, records)
