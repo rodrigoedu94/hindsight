@@ -158,19 +158,20 @@ async def _verify_panel(node, root, base_url):
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), trust_env=False) as http:
             async with asyncio.timeout(_TIMEOUT):
                 health = await _panel_health(http, child, url)
-        _require(health["status"] == "ok" and health["service"] == "hindsight-control-plane", "Panel identity differs")
-        dataplane = health["dataplane"]
-        _require(dataplane["status"] == "connected" and dataplane["url"] == base_url, "Panel dataplane differs")
+        _require(health.status == "ok" and health.service == "hindsight-control-plane", "Panel identity differs")
+        dataplane = health.dataplane
+        _require(dataplane.status == "connected" and dataplane.url == base_url, "Panel dataplane differs")
 
 
 async def _panel_health(http, child, url):
+    from adb_health import PanelHealth
     from aiohttp import ClientConnectorError
 
     while child.returncode is None:
         try:
             async with http.get(url, allow_redirects=False) as response:
                 _require(response.status == 200, "Panel returned an unexpected health status")
-                return await response.json()
+                return PanelHealth.model_validate(await response.json(), strict=True)
         except ClientConnectorError:
             await asyncio.sleep(0.1)
     raise RuntimeError("Panel exited before becoming ready")

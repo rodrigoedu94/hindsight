@@ -2,7 +2,6 @@
 
 import asyncio
 import importlib.util
-import json
 import os
 import socket
 import sys
@@ -68,11 +67,13 @@ def _check_schema(url, owner, *, empty=False, drained=False):
 
 
 async def _retain(client, document, *, queued=False):
-    identity = {"operation_id": str(uuid4())} if queued else {}
+    from hindsight_api.api.http import RetainResponse
+
+    operation_id = str(uuid4()) if queued else None
     response = await client.post(
         f"{_API}/memories",
         json={
-            **identity,
+            **({"operation_id": operation_id} if queued else {}),
             "async": queued,
             "items": [
                 {
@@ -84,47 +85,55 @@ async def _retain(client, document, *, queued=False):
         },
     )
     response.raise_for_status()
-    body = response.json()
+    body = RetainResponse.model_validate_json(response.content, strict=True, by_name=False)
     _require(
-        body["success"] is True and body["async"] is queued and body["items_count"] == 1 and body["bank_id"] == _BANK,
+        body.success is True and body.is_async is queued and body.items_count == 1 and body.bank_id == _BANK,
         "Retain did not acknowledge the synthetic item",
     )
     if queued:
-        _require(body["operation_id"] == identity["operation_id"], "Worker operation identity changed")
-        return body["operation_id"]
+        _require(body.operation_id == operation_id, "Worker operation identity changed")
+        return body.operation_id
     return None
 
 
 async def _recall(client, document):
+    from hindsight_api.api.http import DocumentResponse, RecallResponse
+
     stored = await client.get(f"{_API}/documents/{document}")
     stored.raise_for_status()
     content = _CONTENT[document]
-    row = stored.json()
-    _require((row["bank_id"], row["id"]) == (_BANK, document), "Unexpected document")
-    _require(row["original_text"] == content and row["memory_unit_count"] > 0, "Stored content changed")
+    row = DocumentResponse.model_validate_json(stored.content, strict=True)
+    _require((row.bank_id, row.id) == (_BANK, document), "Unexpected document")
+    _require(row.original_text == content and row.memory_unit_count > 0, "Stored content changed")
 
     recalled = await client.post(f"{_API}/memories/recall", json={"query": content, "types": ["world", "experience"]})
     recalled.raise_for_status()
+    memories = RecallResponse.model_validate_json(recalled.content, strict=True)
     _require(
-        any(result["document_id"] == document and content in result["text"] for result in recalled.json()["results"]),
+        any(result.document_id == document and content in result.text for result in memories.results),
         "Recall did not return the synthetic item",
     )
 
 
 async def _wait_for_worker(client, operation):
+    from hindsight_api.api.http import OperationStatusResponse
+
     async with asyncio.timeout(330):
         while True:
             response = await client.get(f"{_API}/operations/{operation}")
             response.raise_for_status()
-            task = response.json()
-            _require(task["operation_id"] == operation, "Operation acknowledgment did not match")
-            if task["status"] == "completed":
+            task = OperationStatusResponse.model_validate_json(response.content, strict=True)
+            _require(task.operation_id == operation, "Operation acknowledgment did not match")
+            if task.status == "completed":
                 _require(
-                    task["started_at"] and task["completed_at"] and not task["error_message"],
+                    task.started_at
+                    and task.completed_at
+                    and "error_message" in task.model_fields_set
+                    and not task.error_message,
                     "Worker completion evidence is incomplete",
                 )
                 return
-            _require(task["status"] in ("pending", "processing"), "Worker failed to complete the operation")
+            _require(task.status in ("pending", "processing"), "Worker failed to complete the operation")
             await asyncio.sleep(1)
 
 
@@ -150,6 +159,8 @@ def _memory_engine(url):
 
 
 async def _exercise_candidate(client):
+    from hindsight_api.api.http import ReflectResponse
+
     await _recall(client, "baseline")
     await _retain(client, "candidate")
     await _recall(client, "candidate")
@@ -158,8 +169,8 @@ async def _exercise_candidate(client):
     await _recall(client, "worker")
     response = await client.post(f"{_API}/reflect", json={"query": _CONTENT["worker"], "budget": "low"})
     response.raise_for_status()
-    answer = response.json()
-    _require(answer["text"].strip() and not answer.get("abstained"), "Reflect failed")
+    answer = ReflectResponse.model_validate_json(response.content, strict=True)
+    _require(answer.text.strip() and not answer.abstained, "Reflect failed")
 
 
 async def _exercise_rollback(client):
@@ -194,13 +205,15 @@ async def _server(url):
 
 
 async def _exercise(stage, url):
+    from adb_health import ApiHealth
     from httpx import AsyncClient
 
     async with _server(url) as endpoint, AsyncClient(base_url=endpoint, timeout=120) as client:
-        health = await client.get("/health")
-        health.raise_for_status()
+        response = await client.get("/health")
+        response.raise_for_status()
+        health = ApiHealth.model_validate_json(response.content, strict=True)
         _require(
-            health.json()["status"] == "healthy" and health.json()["database"] == "connected",
+            health.status == "healthy" and health.database == "connected",
             "Oracle readiness check failed",
         )
         if stage == "candidate":
@@ -212,7 +225,9 @@ async def _exercise(stage, url):
             await _exercise_rollback(client)
         else:
             await _retain(client, "baseline")
-            await _recall(client, "baseline")
+            from hindsight_api.api.http import ReflectResponse
+
+    await _recall(client, "baseline")
 
 
 def _run(stage, url, owner, revision):
@@ -251,7 +266,11 @@ def _run(stage, url, owner, revision):
 
 
 if __name__ == "__main__":
+    from adb_canary import StageInput
+    from pydantic import TypeAdapter
+
     # Keep app stdout (including native writes) off the revision protocol pipe.
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="ascii") as protocol:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
-        print(_run(sys.argv[1], **json.load(sys.stdin)), file=protocol)
+        payload = TypeAdapter(StageInput).validate_json(sys.stdin.buffer.read(), strict=True)
+        print(_run(sys.argv[1], payload.url, payload.owner, payload.revision), file=protocol)

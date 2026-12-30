@@ -30,6 +30,7 @@ class CanaryTests(unittest.TestCase):
             adb_canary.run(_URL, "canary", self.emitted.append)
 
         self.assertEqual(tuple(self.emitted), adb_canary.SCENARIOS)
+        self.restore.assert_called_once_with(_URL, "CANARY")
         self.assertEqual(
             [call.args for call in child.call_args_list],
             [

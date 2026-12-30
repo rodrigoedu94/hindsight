@@ -86,11 +86,11 @@ class ClientCanaryTests(unittest.IsolatedAsyncioTestCase):
             patch.object(adb_clients, "_node_process", return_value=process) as launch,
             patch.object(adb_clients, "_panel_health") as probe,
         ):
-            probe.return_value = {
-                "status": "ok",
-                "service": "hindsight-control-plane",
-                "dataplane": {"status": "connected", "url": _BASE},
-            }
+            probe.return_value = SimpleNamespace(
+                status="ok",
+                service="hindsight-control-plane",
+                dataplane=SimpleNamespace(status="connected", url=_BASE),
+            )
             await adb_clients._verify_panel("node", Path.cwd(), _BASE)
             env = launch.call_args.kwargs["env"]
             self.assertEqual(
@@ -98,7 +98,7 @@ class ClientCanaryTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(env["HOSTNAME"], "127.0.0.1")
             self.assertEqual(probe.call_args.args[2], f"http://127.0.0.1:{env['PORT']}/api/health")
-            probe.return_value["dataplane"]["url"] = "http://127.0.0.1:9999"
+            probe.return_value.dataplane.url = "http://127.0.0.1:9999"
             with self.assertRaisesRegex(RuntimeError, "Panel dataplane differs"):
                 await adb_clients._verify_panel("node", Path.cwd(), _BASE)
             self.assertEqual(process.__aexit__.await_count, 2)

@@ -100,7 +100,7 @@ def run(url: str, owner: str, emit: Callable[[str], None]) -> None:
         if stage == "rollback" and stage_revision != payload.revision:
             raise RuntimeError("Oracle canary rollback changed the candidate revision")
         if stage == "candidate":
-            restore(url, owner)
+            restore(url, payload.owner)
         payload = replace(payload, revision=stage_revision)
         for scenario in _STAGE_SCENARIOS[stage]:
             emit(scenario)
