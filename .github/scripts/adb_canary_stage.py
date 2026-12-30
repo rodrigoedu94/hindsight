@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from adb_canary import StageInput
+
 _BANK = "adb-canary"
 _API = f"/v1/default/banks/{_BANK}"
 _CONTENT = {
@@ -225,13 +227,11 @@ async def _exercise(stage, url):
             await _exercise_rollback(client)
         else:
             await _retain(client, "baseline")
-            from hindsight_api.api.http import ReflectResponse
-
-    await _recall(client, "baseline")
+            await _recall(client, "baseline")
 
 
-def _run(stage, url, owner, revision):
-    package = _package_root()
+def _run(stage: str, package: Path, payload: StageInput) -> str:
+    url, owner, revision = payload.url, payload.owner, payload.revision
     os.environ.update(
         HINDSIGHT_API_DATABASE_BACKEND="oracle",
         HINDSIGHT_API_DATABASE_SCHEMA=owner,
@@ -266,11 +266,11 @@ def _run(stage, url, owner, revision):
 
 
 if __name__ == "__main__":
-    from adb_canary import StageInput
-    from pydantic import TypeAdapter
-
     # Keep app stdout (including native writes) off the revision protocol pipe.
     with os.fdopen(os.dup(sys.stdout.fileno()), "w", encoding="ascii") as protocol:
         os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
+        package = _package_root()
+        from pydantic import TypeAdapter
+
         payload = TypeAdapter(StageInput).validate_json(sys.stdin.buffer.read(), strict=True)
-        print(_run(sys.argv[1], payload.url, payload.owner, payload.revision), file=protocol)
+        print(_run(sys.argv[1], package, payload), file=protocol)

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import subprocess
@@ -5,9 +6,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import adb_canary
+import adb_canary_stage
 
 _URL = "oracle://CANARY:fake-password@/?dsn=test&wallet_password=fake-wallet"
 
@@ -94,8 +97,47 @@ class CanaryTests(unittest.TestCase):
         (self.candidate / "hindsight_api").rmdir()
         (self.candidate / "hindsight_api").symlink_to(foreign_package, target_is_directory=True)
 
-        with self.assertRaisesRegex(RuntimeError, "^Oracle canary stage baseline failed$"):
-            adb_canary._run_stage("baseline", self.candidate, adb_canary.StageInput(_URL, "CANARY", None))
+        script = Path(adb_canary_stage.__file__).resolve()
+        result = subprocess.run(
+            [sys.executable, "-S", "-P", str(script), "baseline"],
+            cwd=self.candidate,
+            env={"PYTHONPATH": os.pathsep.join(map(str, (self.candidate, script.parent)))},
+            input=json.dumps({"url": _URL, "owner": "CANARY", "revision": None}).encode(),
+            capture_output=True,
+            timeout=10,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"Wrong API origin", result.stderr)
+
+    def test_baseline_recall_runs_before_client_and_server_exit(self):
+        server = MagicMock()
+        session = MagicMock()
+        client = session.__aenter__.return_value
+        client.get = AsyncMock(return_value=MagicMock(content=b"{}"))
+        health = SimpleNamespace(status="healthy", database="connected")
+        modules = {
+            "adb_health": SimpleNamespace(ApiHealth=MagicMock(model_validate_json=MagicMock(return_value=health))),
+            "httpx": SimpleNamespace(AsyncClient=MagicMock(return_value=session)),
+        }
+
+        async def recall(active, document):
+            self.assertIs(active, client)
+            self.assertEqual(document, "baseline")
+            session.__aexit__.assert_not_awaited()
+            server.__aexit__.assert_not_awaited()
+
+        with (
+            patch.dict(sys.modules, modules),
+            patch.object(adb_canary_stage, "_server", return_value=server),
+            patch.object(adb_canary_stage, "_retain") as retain,
+            patch.object(adb_canary_stage, "_recall", side_effect=recall) as read,
+        ):
+            asyncio.run(adb_canary_stage._exercise("baseline", _URL))
+        retain.assert_awaited_once_with(client, "baseline")
+        read.assert_awaited_once_with(client, "baseline")
+        session.__aexit__.assert_awaited_once()
+        server.__aexit__.assert_awaited_once()
 
 
 if __name__ == "__main__":
