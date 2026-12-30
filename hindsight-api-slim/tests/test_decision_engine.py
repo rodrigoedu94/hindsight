@@ -615,6 +615,34 @@ class TestEndpointDown:
             await engine.evidence_is_sufficient("q", "evidence")
         assert await engine.evidence_is_sufficient("q", "evidence") is True
 
+    @pytest.mark.parametrize("provider", ["typesafe", "gemini"])
+    async def test_payload_limit_stops_only_the_refused_decision(self, provider: str):
+        session = _SufficiencySession(2.0, None)
+        engine = _engine(session, provider=provider, retry_policy=_fast_retries())
+        message = "Query-per-second limit for identical or near-identical request payloads exceeded."
+        with patch.object(engine, "_post", side_effect=UpstreamHTTPError(429, message, {}, "")) as post:
+            with pytest.raises(UpstreamHTTPError) as refused:
+                await engine.evidence_is_sufficient("first", "evidence")
+            assert refused.value.status_code == 429
+            post.assert_awaited_once()
+        assert await engine.evidence_is_sufficient("second", "evidence") is True
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            UpstreamHTTPError(429, "Input token limit per minute exceeded", {}, ""),
+            UpstreamHTTPError(503, "identical or near-identical request payloads", {}, ""),
+            TimeoutError(),
+            ConnectionResetError(),
+        ],
+    )
+    async def test_other_transient_decision_failures_still_retry(self, failure: Exception):
+        engine = _engine(None, retry_policy=_fast_retries())
+        reply = {"answers": {"sufficient": {"score": 2.0}}}
+        with patch.object(engine, "_post", side_effect=[failure, reply]) as post:
+            assert await engine.evidence_is_sufficient("q", "evidence") is True
+            assert post.await_count == 2
+
     @pytest.mark.asyncio
     async def test_a_rate_limit_the_retries_ride_out_does_not_mark_it_down(self):
         session = _DownSession(429, fail_first=2)

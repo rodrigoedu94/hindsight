@@ -199,6 +199,7 @@ def _retry_delay_for(
     policy: RetryPolicy,
     budget: RetryBudget,
     provider: str,
+    retryable: Callable[[BaseException], bool] = is_transient_remote_error,
 ) -> float | None:
     """
     Decide whether ``exc`` should be retried and how long to wait first.
@@ -208,7 +209,7 @@ def _retry_delay_for(
     truncated (matching the LLM providers) so a verbose provider payload cannot
     flood the log.
     """
-    if not is_transient_remote_error(exc):
+    if not retryable(exc):
         return None
 
     status = status_code_of(exc)
@@ -266,6 +267,7 @@ async def acall_with_retry(
     policy: RetryPolicy,
     budget: RetryBudget,
     provider: str,
+    retryable: Callable[[BaseException], bool] = is_transient_remote_error,
 ) -> T:
     """Async twin of :func:`call_with_retry`, sharing its policy and classification."""
     attempts = policy.max_retries + 1
@@ -276,7 +278,13 @@ async def acall_with_retry(
         except Exception as exc:
             budget.spend(time.monotonic() - started)
             delay = _retry_delay_for(
-                exc, attempt=attempt, attempts=attempts, policy=policy, budget=budget, provider=provider
+                exc,
+                attempt=attempt,
+                attempts=attempts,
+                policy=policy,
+                budget=budget,
+                provider=provider,
+                retryable=retryable,
             )
             if delay is None:
                 raise
