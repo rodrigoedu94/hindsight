@@ -337,6 +337,24 @@ async def test_the_last_failed_refresh_pauses_only_when_permanent(oracle_bank, m
 
 
 @pytest.mark.asyncio
+async def test_session_search_number_boundaries(oracle_bank, request_context) -> None:
+    engine, backend, bank = oracle_bank
+    await pg._assert_session_number_search(engine, bank, request_context)
+
+    # Only Oracle can store this number. Keep it out of the shared PostgreSQL data.
+    async with backend.acquire() as conn, conn.transaction():
+        await conn.execute(
+            "UPDATE session_moments SET thought_number = $1 WHERE bank_id = $2 AND session_id = $3",
+            9_999_999_999,
+            bank,
+            "last-note",
+        )
+    page = await engine.sessions.list(bank, q="#9999999999", request_context=request_context)
+    assert (page.total, page.totals.thought_count) == (1, 1)
+    assert [item.session_id for item in page.items] == ["last-note"]
+
+
+@pytest.mark.asyncio
 async def test_large_oracle_session_turns_round_trip(oracle_bank):
     from datetime import datetime, timezone
 
