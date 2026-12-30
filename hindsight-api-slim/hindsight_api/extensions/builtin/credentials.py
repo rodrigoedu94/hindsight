@@ -67,8 +67,10 @@ def _sensitive_documents(ctx: RetainContext) -> bool:
         if _sensitive_turns(text):
             return True
         document = _text(item.get("document_id", ctx.document_id))
-        if document:
-            parts.setdefault(document, []).append(text)
+        parts.setdefault(document, []).append(text)
+    # Anonymous items share a generated document only when the entire batch is anonymous.
+    if len(parts) > 1:
+        parts.pop("", None)
     return any(_sensitive(join_document_parts(group)) for group in parts.values() if len(group) > 1)
 
 

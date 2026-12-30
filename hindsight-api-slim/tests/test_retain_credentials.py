@@ -195,11 +195,23 @@ async def test_guard_checks_the_combined_body_only_for_a_shared_document(guard, 
 
 
 @pytest.mark.asyncio
-async def test_direct_retain_refuses_a_password_split_across_document_parts(guarded_api):
-    path = "/v1/default/banks/guard-shared-document"
+@pytest.mark.parametrize("document_id,deferred", [("shared", False), (None, False), (None, True)])
+async def test_retain_refuses_a_password_split_across_document_parts(guarded_api, document_id, deferred):
+    path = f"/v1/default/banks/guard-shared-{document_id}-{int(deferred)}".lower()
     assert (await guarded_api.put(path, json={})).status_code == 200
-    items = [{"document_id": "shared", "content": text} for text in ("password:", "fixture-value")]
-    response = await guarded_api.post(path + "/memories", json={"items": items, "async": False})
+    items = [{"document_id": document_id, "content": text} for text in ("password:", "fixture-value")]
+    response = await guarded_api.post(path + "/memories", json={"items": items, "async": deferred})
     assert response.status_code == 422
     assert "fixture-value" not in response.text
     assert (await guarded_api.get(path + "/documents")).json()["total"] == 0
+    assert (await guarded_api.get(path + "/operations")).json()["total"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_anonymous_items_share_a_document_only_in_an_anonymous_batch(guard, request_context, mixed):
+    items = [{"content": "password:"}, {"content": "fixture-value"}]
+    if mixed:
+        items.append({"document_id": "other", "content": "unrelated"})
+    result = await guard.validate_retain(RetainContext("lab", items, request_context))
+    assert result.allowed is mixed

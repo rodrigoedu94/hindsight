@@ -53,19 +53,21 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
     try:
         await client.acreate_bank(bank_id=bank)
         await client.banks.update_bank_config(bank, {"updates": {"audit_log_enabled": True}})
+        document = {"document_id": "agenda", "content": text}
         refused = [
-            ({"content": MARKER}, ["lab"]),
-            ({"content": json.dumps({"role": "user", "content": "abc\n" + MARKER})}, ["lab"]),
-            ({"content": text}, [MARKER]),
-            ({"content": text, "metadata": {"aws_secret_access_key": "A" * 40}}, ["lab"]),
-            ({"content": 'password=";fixture-password"'}, ["lab"]),
-            ({"content": "凭证为Authorization: Bearer fixture-bearer"}, ["lab"]),
+            ([{**document, "content": MARKER}], ["lab"]),
+            ([{**document, "content": json.dumps({"role": "user", "content": "abc\n" + MARKER})}], ["lab"]),
+            ([document], [MARKER]),
+            ([{**document, "metadata": {"aws_secret_access_key": "A" * 40}}], ["lab"]),
+            ([{**document, "content": 'password=";fixture-password"'}], ["lab"]),
+            ([{**document, "content": "凭证为Authorization: Bearer fixture-bearer"}], ["lab"]),
+            ([{"content": "password:"}, {"content": ";fixture-password"}], ["lab"]),
         ]
-        for item, tags in refused:
+        for items, tags in refused:
             with pytest.raises(ApiException) as error:
                 await client.aretain_batch(
                     bank_id=bank,
-                    items=[{**item, "document_id": "agenda"}],
+                    items=items,
                     document_tags=tags,
                     retain_async=deferred,
                     operation_id=operation_id,
@@ -82,12 +84,13 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
         await wait_until_settled(client, bank)
         assert (await client.documents.get_document(bank, "agenda")).original_text == text
 
+        expected_events = len(refused) + 1
         for _ in range(50):
             events = await client.audit.list_audit_logs(bank, action="retain")
-            if events.total == len(refused) + 1:
+            if events.total == expected_events:
                 break
             await asyncio.sleep(0.1)
-        assert len(events.items) == len(refused) + 1
+        assert len(events.items) == expected_events
         for event in events.items:
             entry = await client.audit.get_audit_log(bank, event.id)
             assert entry.request is None and entry.response is None
