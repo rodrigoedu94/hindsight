@@ -1,5 +1,7 @@
 """Text retain validation with synthetic credentials."""
 
+import json
+
 import pytest
 
 from hindsight_api.engine.audit import AuditEntry
@@ -21,6 +23,9 @@ MARKER = "ghp_" + "Z" * 36
     "item",
     [
         {"content": MARKER},
+        {"content": json.dumps({"role": "user", "content": "abc\n" + MARKER})},
+        {"content": json.dumps([{"content": '{"password": "fixture-value"}'}])},
+        {"content": json.dumps({"content": "abc"}) + "\n" + json.dumps({"content": "abc\t" + MARKER})},
         {"content": "sk-ant-" + "X" * 40},
         {"content": "-----BEGIN " + "PRIVATE KEY-----"},
         {"content": "Authorization: Bearer fixture-value"},
@@ -72,6 +77,7 @@ async def test_guard_refuses_the_whole_group_without_echoing_the_match(guard, re
         "Tuesday's meeting starts at 09:00.",
         "Password rotation, API keys and tokens are on the agenda.",
         "Definir senha depois da reunião.",
+        json.dumps({"content": "Anotações\nTrocar a senha amanhã."}),
         "password=",
         "Use a password manager.",
         "The basic form names the bearer of a document.",
@@ -172,3 +178,28 @@ async def test_guard_only_omits_retain_bodies(guarded_api, memory, transport, ac
     detail = (await guarded_api.get(path + "/audit-logs/" + event["id"])).json()
     assert detail["metadata"] == {"sequence": 1}
     assert detail["request"] == detail["response"] == (payload if action == "recall" else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_document", ["a", "b", None])
+async def test_guard_checks_the_combined_body_only_for_a_shared_document(guard, request_context, second_document):
+    items = [
+        {"document_id": "a", "content": "password:"},
+        {"document_id": second_document, "content": "fixture-value"},
+    ]
+    result = await guard.validate_retain(RetainContext("lab", items, request_context))
+    if second_document == "a":
+        assert not result.allowed and result.status_code == 422
+    else:
+        assert result.allowed
+
+
+@pytest.mark.asyncio
+async def test_direct_retain_refuses_a_password_split_across_document_parts(guarded_api):
+    path = "/v1/default/banks/guard-shared-document"
+    assert (await guarded_api.put(path, json={})).status_code == 200
+    items = [{"document_id": "shared", "content": text} for text in ("password:", "fixture-value")]
+    response = await guarded_api.post(path + "/memories", json={"items": items, "async": False})
+    assert response.status_code == 422
+    assert "fixture-value" not in response.text
+    assert (await guarded_api.get(path + "/documents")).json()["total"] == 0

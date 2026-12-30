@@ -1,8 +1,11 @@
 """Opt-in validator for text retains."""
 
+import json
 import re
 
 from hindsight_api.engine.llm_wrapper import sanitize_text
+from hindsight_api.engine.retain.orchestrator import join_document_parts
+from hindsight_api.engine.retain.scan import turn_lines
 from hindsight_api.extensions import (
     OperationValidatorExtension,
     RecallContext,
@@ -25,22 +28,48 @@ _AUTHORIZATION = re.compile(rf"""{_START}authorization{_SEPARATOR}["']?(?:Bearer
 _PATTERNS = (_ASSIGNMENT, _AUTHORIZATION, *CREDENTIAL_PATTERNS)
 
 
+def _text(value: object) -> str:
+    return (sanitize_text(value) or "") if isinstance(value, str) else ""
+
+
+def _matches(text: str) -> bool:
+    return any(pattern.search(text) for pattern in _PATTERNS)
+
+
 def _sensitive_field(key: object, value: object) -> bool:
-    field = sanitize_text(key) if isinstance(key, str) else None
-    if field and _FIELD.search(field):
-        return value not in (None, "") or _sensitive(key)
-    return _sensitive(key) or _sensitive(value)
+    field = _text(key)
+    if _FIELD.search(field) and value not in (None, ""):
+        return True
+    return _matches(field) or _sensitive(value)
 
 
 def _sensitive(value: object) -> bool:
     if isinstance(value, str):
-        text = sanitize_text(value) or ""
-        return any(pattern.search(text) for pattern in _PATTERNS)
+        return _matches(_text(value))
     if isinstance(value, dict):
         return any(_sensitive_field(key, item) for key, item in value.items())
     if isinstance(value, (tuple, list)):
         return any(map(_sensitive, value))
     return False
+
+
+def _sensitive_turns(text: str) -> bool:
+    # Session turns escape newlines and quotes, obscuring token boundaries.
+    if "\\" not in text or not text.lstrip().startswith(("{", "[")):
+        return False
+    return any(_sensitive(json.loads(line)) for line in turn_lines(text) or ())
+
+
+def _sensitive_documents(ctx: RetainContext) -> bool:
+    parts: dict[str, list[str]] = {}
+    for item in ctx.contents:
+        text = _text(item.get("content"))
+        if _sensitive_turns(text):
+            return True
+        document = _text(item.get("document_id", ctx.document_id))
+        if document:
+            parts.setdefault(document, []).append(text)
+    return any(_sensitive(join_document_parts(group)) for group in parts.values() if len(group) > 1)
 
 
 class CredentialGuard(OperationValidatorExtension):
@@ -55,9 +84,13 @@ class CredentialGuard(OperationValidatorExtension):
     omit_retain_audit_bodies = True
 
     async def validate_retain(self, ctx: RetainContext) -> ValidationResult:
-        if _sensitive((ctx.contents, ctx.document_id, ctx.document_tags, ctx.strategy)):
-            return ValidationResult.reject("Credentials are not allowed in retain requests", status_code=422)
-        return ValidationResult.accept()
+        try:
+            fields = (ctx.contents, ctx.document_id, ctx.document_tags, ctx.strategy)
+            if not _sensitive(fields) and not _sensitive_documents(ctx):
+                return ValidationResult.accept()
+        except (RecursionError, ValueError):
+            return ValidationResult.reject("Cannot inspect retain request", status_code=422)
+        return ValidationResult.reject("Credentials are not allowed in retain requests", status_code=422)
 
     async def validate_recall(self, ctx: RecallContext) -> ValidationResult:
         return ValidationResult.accept()

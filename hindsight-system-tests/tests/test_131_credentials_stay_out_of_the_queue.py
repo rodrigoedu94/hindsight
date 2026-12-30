@@ -1,6 +1,7 @@
 """Credential checks precede queued and direct text retains."""
 
 import asyncio
+import json
 from collections.abc import Iterator
 from uuid import uuid4
 
@@ -54,6 +55,7 @@ async def test_only_the_corrected_request_reaches_the_bank(guarded_server, llm, 
         await client.banks.update_bank_config(bank, {"updates": {"audit_log_enabled": True}})
         refused = [
             ({"content": MARKER}, ["lab"]),
+            ({"content": json.dumps({"role": "user", "content": "abc\n" + MARKER})}, ["lab"]),
             ({"content": text}, [MARKER]),
             ({"content": text, "metadata": {"aws_secret_access_key": "A" * 40}}, ["lab"]),
             ({"content": 'password=";fixture-password"'}, ["lab"]),
