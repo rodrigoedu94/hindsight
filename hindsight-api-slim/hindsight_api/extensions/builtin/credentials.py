@@ -56,6 +56,9 @@ def _json_fields(pairs: list[tuple[str, object]]) -> list[dict[str, object]]:
 _JSON = json.JSONDecoder(object_pairs_hook=_json_fields)
 _RECORD_START = re.compile(r"[{\[]")
 _AFTER_KEY = re.compile(r"\s*[:=]")
+# A quote may follow an identifier, an assignment operator, or another
+# segment of the same word. A standalone number may instead denote inches.
+_WORD_SEGMENT = re.compile(r'(?:[^\W\d]\d*|[:=]\s*|[="][^=\s"]*)\Z')
 _QUOTED_BODY = re.compile(r'(?:[^"\\]|\\[\s\S])*+"')
 
 
@@ -81,15 +84,6 @@ def _string_literals(text: str, offset: int, stop: int) -> Iterator[tuple[int, i
         offset -= 1
 
 
-def _follows_word_segment(text: str, left: int) -> bool:
-    for i in range(left - 1, -1, -1):
-        if text[i].isspace():
-            return False
-        if text[i] in '="':
-            return True
-    return False
-
-
 def _literal_start(text: str, left: int) -> bool:
     # A suffix can be concatenated to the closing quote. The suffix does
     # not turn that quote into the opening of a new literal.
@@ -102,19 +96,20 @@ def _inside_last_record(records: list[tuple[int, int]], start: int) -> bool:
 
 
 def _inspect_literals(text: str, start: int, stop: int, records: list[tuple[int, int]]) -> bool:
+    closing = -1
     for left, right, value in _string_literals(text, start, stop):
         if _sensitive(value):
             return True
-        # Inspect ambiguous pairs, but never use a closing quote a second
-        # time to exempt the text between two values from the raw scan.
         if _inside_last_record(records, left):
             continue
-        if _literal_start(text, left):
+        if left != closing and _literal_start(text, left):
             records.append((left, right))
-        elif _follows_word_segment(text, left):
-            # A concatenated segment still owns its closing quote, even
-            # when the segment itself must remain visible to the raw scan.
-            records.append((right - 1, right))
+        elif _WORD_SEGMENT.search(text, start, left):
+            closing = right - 1
+        start = left
+    # Only a pair straddling the JSON boundary needs to survive this scan.
+    if closing >= stop:
+        records.append((closing, closing + 1))
     return False
 
 
