@@ -126,8 +126,8 @@ def _check_publisher(job):
 
 
 CONFIRM_TARGET = """const run = context.payload.workflow_run
-const pulls = await github.paginate(github.rest.repos.listPullRequestsAssociatedWithCommit, {
-  ...context.repo, commit_sha: run.head_sha, per_page: 100,
+const pulls = await github.paginate(github.rest.pulls.list, {
+  ...context.repo, state: "open", per_page: 100,
 })
 const targets = new Set(pulls.filter(pr =>
   pr.state === "open" && pr.head.sha === run.head_sha &&
