@@ -6,7 +6,7 @@ from pathlib import Path
 from time import perf_counter
 
 import oracledb
-from semantic_count import measure
+from semantic_count import SQL, measure
 
 REFERENCE = Path(__file__).with_name("reference.sql").read_text()
 DDL = (
@@ -58,10 +58,11 @@ def reference(conn):
         return cur.fetchall()
 
 
-def show_plan(conn, query):
+def show_plan(conn, sql):
     with conn.cursor() as cur:
-        cur.execute("ALTER SESSION SET statistics_level = ALL")
-        query(conn)
+        cur.execute("SET TRANSACTION READ ONLY")
+        cur.execute(sql.replace("/*+ NO_PARALLEL */", "/*+ GATHER_PLAN_STATISTICS NO_PARALLEL */"))
+        verify_fixture(cur.fetchall())
         cur.execute("""SELECT plan_table_output FROM TABLE(
             dbms_xplan.display_cursor(NULL,NULL,'ALLSTATS LAST -PREDICATE -PROJECTION'))""")
         plan = "\n".join(line or "" for (line,) in cur)
@@ -97,7 +98,8 @@ def compare(conn):
     print("totals", rows)
     for query, values in times.items():
         print(query.__name__, "ms", values, "median", statistics.median(values))
-        show_plan(conn, query)
+    show_plan(conn, SQL)
+    show_plan(conn, REFERENCE)
 
 
 if __name__ == "__main__":
