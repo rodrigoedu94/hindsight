@@ -240,6 +240,10 @@ class OracleLiteralStr(str):
     """String value bound as VARCHAR2/CLOB without UUID-to-RAW(16) conversion."""
 
 
+class OracleClobStr(str):
+    """Require a temporary CLOB even when the thin driver would send VARCHAR2."""
+
+
 def _convert_arg(value: Any) -> Any:
     """Convert a single Python value to an Oracle-compatible bind value.
 
@@ -303,12 +307,9 @@ def _needs_clob_bind(val: Any) -> bool:
 
 
 def _needs_clob_lob(val: Any) -> bool:
-    """Text past 32 767 bytes: bind as a real CLOB.
-
-    A CLOB input size covers 4 000-32 767 bytes, but past that the thin driver still
-    sends the string as LONG and ``MERGE ... USING (SELECT :N AS col FROM DUAL)``
-    fails with ORA-01461 (a long ``documents.original_text``).
-    """
+    """Use a real CLOB when requested or when the driver would send LONG."""
+    if isinstance(val, OracleClobStr):
+        return True
     if isinstance(val, OracleScalarVarchar):
         return False
     return isinstance(val, str) and len(val) > 8191 and len(val.encode()) > 32767
