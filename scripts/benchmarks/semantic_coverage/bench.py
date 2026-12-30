@@ -12,10 +12,10 @@ REFERENCE = Path(__file__).with_name("reference.sql").read_text()
 DDL = (
     """CREATE TABLE memory_units (
         id RAW(16) PRIMARY KEY, bank_id VARCHAR2(256) NOT NULL,
-        fact_type VARCHAR2(64) NOT NULL, embedding VECTOR(384, FLOAT32))""",
+        fact_type VARCHAR2(64) NOT NULL, embedding VECTOR(384, FLOAT32)) TABLESPACE users""",
     """CREATE TABLE memory_links (
         from_unit_id RAW(16) NOT NULL, to_unit_id RAW(16) NOT NULL,
-        link_type VARCHAR2(64) NOT NULL, bank_id VARCHAR2(256), weight BINARY_DOUBLE DEFAULT 1)""",
+        link_type VARCHAR2(64) NOT NULL, bank_id VARCHAR2(256), weight BINARY_DOUBLE DEFAULT 1) TABLESPACE users""",
     "CREATE INDEX idx_ml_link_type ON memory_links(link_type)",
     "CREATE INDEX idx_ml_bank_id ON memory_links(bank_id)",
     "CREATE INDEX idx_ml_from_type_weight ON memory_links(from_unit_id, link_type, weight DESC, to_unit_id)",
