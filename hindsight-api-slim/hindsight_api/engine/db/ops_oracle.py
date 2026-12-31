@@ -1725,7 +1725,10 @@ class OracleOps(DataAccessOps):
         )
 
     async def _claim_shared_tasks(self, conn, table, claimed_ids, limit) -> list:
-        """Claim the shared pool oldest-first.
+        """Order deferred session syncs by their wake time.
+
+        A sync may be waiting for a younger retain in the same pool. Reusing
+        its creation time on every wake can keep that retain out of the limit.
 
         No bank rotation, unlike PostgreSQL (#3861). Before RU 23.26.4,
         ``db/oracle.py`` must use ROWNUM before ORDER BY, so a rotation ordered
@@ -1735,6 +1738,10 @@ class OracleOps(DataAccessOps):
         RU 23.26.4+ uses native FETCH FIRST with FOR UPDATE for this simple
         claim. Keep rotation disabled until it has a separately validated query
         that also works on older servers.
+        """
+        queue_order = """
+            CASE WHEN o.operation_type = 'session_sync' AND o.next_retry_at IS NOT NULL
+                 THEN o.next_retry_at ELSE o.created_at END, o.created_at, o.operation_id
         """
         if claimed_ids:
             return await conn.fetch(
@@ -1748,7 +1755,7 @@ class OracleOps(DataAccessOps):
                   AND o.operation_id != ALL($1::uuid[])
                   AND {bank_serialization_sql(table, "o")}
                   AND {key_serialization_sql(table, "o")}
-                ORDER BY o.created_at
+                ORDER BY {queue_order}
                 LIMIT $2
                 FOR UPDATE SKIP LOCKED
                 """,
@@ -1765,7 +1772,7 @@ class OracleOps(DataAccessOps):
               AND (o.next_retry_at IS NULL OR o.next_retry_at <= NOW())
               AND {bank_serialization_sql(table, "o")}
               AND {key_serialization_sql(table, "o")}
-            ORDER BY o.created_at
+            ORDER BY {queue_order}
             LIMIT $1
             FOR UPDATE SKIP LOCKED
             """,
