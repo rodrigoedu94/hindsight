@@ -3,6 +3,7 @@
 import ast
 import copy
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -18,14 +19,17 @@ PR_RUN = (
     "github.event.workflow_run.path == '.github/workflows/pr-gate.yml' }}"
 )
 PUBLISH_IF = "${{ always() && needs.candidate.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}"
-COMMAND = (
-    'git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"\n'
-    "if [[ ! -f .github/scripts/adb_verdict.py ]]; then\n"
-    "  /usr/bin/python3 -I .github/scripts/atp_receipt.py\n"
-    'elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then\n'
+FETCH = 'git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"\n'
+CONTAINER = (
+    'if [[ "$GITHUB_EVENT_NAME" == pull_request && -f .github/scripts/adb_verdict.py ]]; then\n'
     "  /usr/bin/python3 -I .github/scripts/adb_verdict.py\n"
-    "fi\n"
 )
+POST_MERGE = (
+    'elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$ADB_BRANCH" ]]; then\n'
+    '  test "$(git rev-parse HEAD)" = "$ATP_HEAD_SHA"\n'
+    '  echo "Post-merge checks on the default branch, no PR verdict"\n'
+)
+RECEIPT = "else\n  /usr/bin/python3 -I .github/scripts/atp_receipt.py\nfi\n"
 TEST_COMMAND = "/usr/bin/python3 -I -m unittest discover -s .github/scripts -p 'test_atp_*.py'"
 FORK = "oracle-integration-fork"
 ORACLE = "oracle-integration"
@@ -56,18 +60,18 @@ def _workflow(name):
     return yaml.load(path.read_text(), Loader=WorkflowLoader)
 
 
-def _check_evidence(job, scope, ref=TRUSTED_REF, sha=SHA_EXPR):
+def _check_evidence(job, scope, *, post_merge=False):
     _require(set(job) - {"name"} == {"runs-on", "timeout-minutes", "permissions", "steps"})
     _require(job["runs-on"] == "ubuntu-latest")
     _require(job["permissions"] == {"contents": "read", "actions": "read"})
-    _require(job["timeout-minutes"] == "25")
+    _require(job["timeout-minutes"] == "95")
     checkout, verify = job["steps"]
     _require(
         checkout
         == {
             "name": "Checkout for evidence verification",
             "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
-            "with": {"ref": ref, "persist-credentials": "false"},
+            "with": {"ref": TRUSTED_REF, "persist-credentials": "false"},
         }
     )
     _require(
@@ -77,12 +81,12 @@ def _check_evidence(job, scope, ref=TRUSTED_REF, sha=SHA_EXPR):
             "env": {
                 "GH_TOKEN": "${{ github.token }}",
                 "ADB_BRANCH": "${{ github.event.repository.default_branch }}",
-                "ATP_HEAD_SHA": sha,
+                "ATP_HEAD_SHA": SHA_EXPR,
                 "ATP_TRUSTED_KEY": "${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}",
                 "ATP_TARGET_FINGERPRINT": "${{ vars.HINDSIGHT_ATP_TARGET }}",
                 "ATP_SCOPE": scope,
             },
-            "run": COMMAND,
+            "run": FETCH + CONTAINER + (POST_MERGE if post_merge else "") + RECEIPT,
         }
     )
 
@@ -190,7 +194,7 @@ def check_workflows(workflows):
         trigger = workflow["on"]
         _require("workflow_dispatch" in trigger)
         for key, scope in scopes.items():
-            _check_evidence(workflow["jobs"][key], scope)
+            _check_evidence(workflow["jobs"][key], scope, post_merge=name == PR)
     _require(workflows[FORK]["jobs"][ORACLE]["name"] == "Oracle Integration (Deterministic Fork)")
     _check_required(workflows[PR]["jobs"][PR])
     for name in (FORK, PR):
@@ -257,11 +261,39 @@ class TestATPContract(unittest.TestCase):
                 job = copy.deepcopy(self.workflows[workflow]["jobs"][key])
                 job["steps"][0]["with"]["ref"] = SHA_EXPR
                 with self.subTest(job=key), self.assertRaises(ValueError):
-                    _check_evidence(job, scope)
+                    _check_evidence(job, scope, post_merge=workflow == PR)
         job = _workflow("trusted-atp")["jobs"]["candidate"]
         job["steps"].append({"run": "echo unexpected"})
         with self.assertRaises(ValueError):
             _check_trusted_verifier(job)
+
+    def test_only_default_branch_push_can_omit_oracle_evidence(self):
+        branch = "deploy/v1.3.2-26ai"
+        command = self.workflows[PR]["jobs"]["atp-evidence"]["steps"][1]["run"]
+        command = command.removeprefix(FETCH).replace("$(git rev-parse HEAD)", "current")
+        command = command.replace("/usr/bin/python3 -I .github/scripts/", "echo ")
+        for event, ref, head, expected in (
+            ("pull_request", "refs/pull/140/merge", "candidate", "adb_verdict.py"),
+            ("workflow_dispatch", "refs/heads/feature", "candidate", "atp_receipt.py"),
+            ("workflow_dispatch", f"refs/heads/{branch}", "current", "atp_receipt.py"),
+            ("push", "refs/heads/deploy/other", "candidate", "atp_receipt.py"),
+            ("push", f"refs/heads/{branch}", "current", "Post-merge checks"),
+            ("push", f"refs/heads/{branch}", "stale", None),
+        ):
+            env = {"GITHUB_EVENT_NAME": event, "GITHUB_REF": ref, "ADB_BRANCH": branch, "ATP_HEAD_SHA": head}
+            with self.subTest(event=event, ref=ref, head=head):
+                result = subprocess.run(["bash", "-ec", command], cwd=ROOT, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, int(expected is None))
+                self.assertTrue(result.stdout.startswith(expected) if expected else not result.stdout)
+
+    def test_rejects_removing_the_receipt_fallback(self):
+        for name, scopes in RELEASE_JOBS.items():
+            for key, scope in scopes.items():
+                job = copy.deepcopy(self.workflows[name]["jobs"][key])
+                step = job["steps"][1]
+                step["run"] = step["run"].replace(RECEIPT, "fi\n")
+                with self.subTest(job=key), self.assertRaises(ValueError):
+                    _check_evidence(job, scope, post_merge=name == PR)
 
     def test_publisher_requires_opt_in_and_reports_failed_verifications(self):
         job = _workflow("trusted-atp")["jobs"]["publish"]

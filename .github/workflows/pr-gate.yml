@@ -20,7 +20,7 @@ jobs:
   atp-evidence:
     name: Verify Oracle merge evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 95
     permissions:
       contents: read
       actions: read
@@ -40,10 +40,13 @@ jobs:
           ATP_SCOPE: release
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          if [[ ! -f .github/scripts/adb_verdict.py ]]; then
-            /usr/bin/python3 -I .github/scripts/atp_receipt.py
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f .github/scripts/adb_verdict.py ]]; then
             /usr/bin/python3 -I .github/scripts/adb_verdict.py
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == "refs/heads/$ADB_BRANCH" ]]; then
+            test "$(git rev-parse HEAD)" = "$ATP_HEAD_SHA"
+            echo "Post-merge checks on the default branch, no PR verdict"
+          else
+            /usr/bin/python3 -I .github/scripts/atp_receipt.py
           fi
 
   pr-gate:

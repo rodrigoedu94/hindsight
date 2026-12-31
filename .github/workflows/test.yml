@@ -2240,7 +2240,7 @@ jobs:
 
   test-api-oracle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 95
     permissions:
       contents: read
       actions: read
@@ -2260,10 +2260,10 @@ jobs:
           ATP_SCOPE: test-api-oracle
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          if [[ ! -f .github/scripts/adb_verdict.py ]]; then
-            /usr/bin/python3 -I .github/scripts/atp_receipt.py
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f .github/scripts/adb_verdict.py ]]; then
             /usr/bin/python3 -I .github/scripts/adb_verdict.py
+          else
+            /usr/bin/python3 -I .github/scripts/atp_receipt.py
           fi
 
   test-python-client:
@@ -2532,7 +2532,7 @@ jobs:
   # Keep existing job names during the transition to the trusted container verdict.
   test-python-client-oracle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 95
     permissions:
       contents: read
       actions: read
@@ -2552,15 +2552,15 @@ jobs:
           ATP_SCOPE: test-python-client-oracle
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          if [[ ! -f .github/scripts/adb_verdict.py ]]; then
-            /usr/bin/python3 -I .github/scripts/atp_receipt.py
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f .github/scripts/adb_verdict.py ]]; then
             /usr/bin/python3 -I .github/scripts/adb_verdict.py
+          else
+            /usr/bin/python3 -I .github/scripts/atp_receipt.py
           fi
 
   test-typescript-client-oracle:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 95
     permissions:
       contents: read
       actions: read
@@ -2580,10 +2580,10 @@ jobs:
           ATP_SCOPE: test-typescript-client-oracle
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          if [[ ! -f .github/scripts/adb_verdict.py ]]; then
-            /usr/bin/python3 -I .github/scripts/atp_receipt.py
-          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && -f .github/scripts/adb_verdict.py ]]; then
             /usr/bin/python3 -I .github/scripts/adb_verdict.py
+          else
+            /usr/bin/python3 -I .github/scripts/atp_receipt.py
           fi
 
   test-typescript-client-deno:
