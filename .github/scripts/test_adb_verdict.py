@@ -9,7 +9,7 @@ from adb_verdict import WorkflowRun, parse_runs, verdict
 
 SHA = "f" * 40
 BASE = "a" * 40
-BRANCH = "deploy/v1.3.2-26ai"
+BRANCH = "oracle-26ai"
 RUN = WorkflowRun(
     event="workflow_run",
     path=".github/workflows/trusted-atp.yml",

@@ -1,10 +1,8 @@
 # Parecer Oracle para merge e aceite da imagem
 
-Atualizado em 31/12/2026 por Codex (HIND-3).
+Atualizado em 31/12/2026 19:56 UTC por Claude Opus 5.6 (HIND-11).
 
-No #140, a branch padrão ainda exige ATP. A [exceção do dono](https://linear.app/multi-agent-student/issue/HIND-3#comment-e3626d47-031b-45e6-8d78-a66585351814) permite o merge commit com `--admin` somente pela ausência desse recibo. Confira a base com o #139, os 78 casos e o canário no ADB Free, o MERGE-OK independente no mesmo SHA, os logs dos gates e a ausência de discussões abertas. A exceção expira no merge do #140.
-
-Após a integração, todo PR exige o contêiner. A imagem integrada passa pelo ATP uma vez antes do deploy. Não há equivalência entre o relatório do contêiner e o recibo assinado.
+Todo PR para `oracle-26ai` exige o contêiner. A imagem integrada passa pelo ATP uma vez antes do deploy. Não há equivalência entre o relatório do contêiner e o recibo assinado.
 
 ## Conferir o merge
 
@@ -17,14 +15,14 @@ Os jobs do PR consultam a execução pelo workflow, evento, revisão da branch p
 ## Configurar com autorização do dono
 
 - Criar um GitHub App exclusivo, sem webhook, instalado apenas neste repositório. Conceder apenas escrita de commit statuses além da leitura obrigatória de metadados. Registrar o App ID numérico para vincular a origem. O Client ID identifica o aplicativo ao emitir o token.
-- Criar o ambiente `hindsight-atp-status` com regra de **branch** selecionada apenas para `deploy/v1.3.2-26ai`, sem tags, curingas, refs de PR ou outras branches. Conferir que nenhum outro job solicita esse ambiente. As [regras do ambiente](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) são aplicadas à referência da execução.
+- Criar o ambiente `hindsight-atp-status` com regra de **branch** selecionada apenas para `oracle-26ai`, sem tags, curingas, refs de PR ou outras branches. Conferir que nenhum outro job solicita esse ambiente. As [regras do ambiente](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) são aplicadas à referência da execução.
 - Somente após verificar essa restrição, cadastrar no ambiente a variável `HINDSIGHT_ATP_STATUS_CLIENT_ID` e o segredo `HINDSIGHT_ATP_STATUS_PRIVATE_KEY` pelo canal seguro. Nunca expor a chave em variáveis, arquivos versionados, logs ou segredos gerais do repositório. A chave do executor ATP continua separada.
 - Somente na janela da HIND-11, depois de conferir o aplicativo e o ambiente, definir a [variável do repositório](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#vars-context) `HINDSIGHT_ATP_STATUS_ENABLED` como `true`. A condição do job é avaliada antes de o ambiente ficar disponível. Sem a ativação, a conferência bloqueia o merge e o publicador não solicita o ambiente nem o token. O diagnóstico manual continua disponível. Após a ativação, o publicador também comunica falhas da verificação.
 - O job de conferência exige os casos mínimos e os adicionais do manifesto candidato. O job de publicação não recebe checkout, caches nem artefatos. Só o resultado literal `success` gera aprovação. Sem publicação válida, manter o merge bloqueado.
 
 ## Exigir a origem
 
-Preserve o `Deterministic Quality Gate` e todas as proteções vigentes. Exija adicionalmente `Hindsight ADB / release` para `deploy/v1.3.2-26ai` e `Hindsight ADB / full` para `main`, cada um com a [origem restrita ao App](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches). Sem essa vinculação, um workflow do PR pode imitar o nome do check. Bloqueie a integração até confirmar o emissor, o SHA e o link da execução. Não aceite o emissor genérico do Actions. Confira a proteção após publicar o primeiro status e rejeite uma cópia de outro emissor.
+Preserve o `Deterministic Quality Gate` e todas as proteções vigentes. Exija adicionalmente `Hindsight ADB / release` para `oracle-26ai` e `Hindsight ADB / full` para `main`, cada um com a [origem restrita ao App](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches). Sem essa vinculação, um workflow do PR pode imitar o nome do check. Bloqueie a integração até confirmar o emissor, o SHA e o link da execução. Não aceite o emissor genérico do Actions. Confira a proteção após publicar o primeiro status e rejeite uma cópia de outro emissor.
 
 ## Verificar a imagem antes do deploy
 
