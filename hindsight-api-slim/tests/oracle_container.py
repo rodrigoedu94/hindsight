@@ -102,7 +102,7 @@ class Container:
 
 
 @contextmanager
-def disposable_owner(container):
+def disposable_owner(container, *, candidate_plans: bool = False):
     """Each test file gets its own schema: their tables clash, and every bank reserves
     partitions of 8 MB per segment, which fills the 20 GB the image allows."""
     import oracledb
@@ -119,6 +119,9 @@ def disposable_owner(container):
             cursor.execute(f"ALTER USER {owner} QUOTA UNLIMITED ON DATA")
             cursor.execute(f"GRANT {OWNER_PRIVILEGES} TO {owner}")
             cursor.execute(f"GRANT SELECT ON SYS.V_$VECTOR_INDEX TO {owner}")
+            if candidate_plans:
+                cursor.execute(f"GRANT READ ON SYS.V_$SESSION TO {owner}")
+                cursor.execute(f"GRANT READ ON SYS.V_$SQL_PLAN TO {owner}")
         yield container.url(owner, password)
     finally:
         with container.connect("ADMIN", container.secret("ADMIN")) as admin:
@@ -135,7 +138,9 @@ def oracle_db_url(request):
     from hindsight_api.migrations import run_migrations
 
     oracledb.defaults.fetch_lobs = False
-    with disposable_owner(Container.from_env()) as url:
+    with disposable_owner(
+        Container.from_env(), candidate_plans=request.path.name == "test_oracle_kb_candidate_plans.py"
+    ) as url:
         if request.path.name not in UNMIGRATED:
             run_migrations(url)
         yield url

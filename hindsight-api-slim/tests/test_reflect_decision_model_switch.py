@@ -173,7 +173,7 @@ def test_a_provider_reflect_cannot_speak_leaves_agent_turns(engine, monkeypatch,
     assert engine._reflect_decision_model() is None
 
 
-@pytest.mark.parametrize("provider", ["typesafe", "hindsight", "cloudflare", "gemini", "openai"])
+@pytest.mark.parametrize("provider", ["typesafe", "hindsight", "cloudflare", "gemini", "openai", "systemone"])
 def test_a_system_one_provider_drives_reflect(engine, monkeypatch, provider):
     """Hindsight Inference serves System One too, so reflect and pages run on it; so do Cloudflare's Clef,
     Gemini (#7396) and OpenAI's Decisions API, each checked live on every reflect and page question."""

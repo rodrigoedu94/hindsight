@@ -11,9 +11,13 @@ from atp_receipt import CASES, ROOT, parse
 
 SHA_EXPR = "${{ github.event.pull_request.head.sha || github.sha }}"
 TRUSTED_REF = "refs/heads/${{ github.event.repository.default_branch }}"
-VERIFY_SHA = "${{ github.event.pull_request.head.sha }}"
-VERIFY_SCOPE = "${{ env.ATP_REQUIRED_SCOPE }}"
-FULL_SCOPE = "${{ github.base_ref == 'main' && 'all' || 'release' }}"
+VERIFY_SHA = "${{ github.event.workflow_run.head_sha }}"
+VERIFY_SCOPE = "${{ steps.candidate.outputs.scope }}"
+PR_RUN = (
+    "${{ github.event.workflow_run.event == 'pull_request' && "
+    "github.event.workflow_run.path == '.github/workflows/pr-gate.yml' }}"
+)
+PUBLISH_IF = "${{ always() && needs.verify.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}"
 COMMAND = (
     'git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"\n'
     "/usr/bin/python3 -I .github/scripts/atp_receipt.py\n"
@@ -76,10 +80,27 @@ def _check_evidence(job, scope, ref=TRUSTED_REF, sha=SHA_EXPR):
     )
 
 
+def _check_trusted_verifier(job: dict) -> None:
+    job = copy.deepcopy(job)
+    _require(job.pop("if", None) == PR_RUN)
+    _require(job.pop("outputs", None) == {"scope": VERIFY_SCOPE})
+    _require(job["permissions"].pop("pull-requests", None) == "read")
+    _require(
+        job["steps"].pop(0)
+        == {
+            "name": "Confirm the open pull request and its target",
+            "id": "candidate",
+            "uses": "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3",
+            "with": {"script": CONFIRM_TARGET},
+        }
+    )
+    _check_evidence(job, VERIFY_SCOPE, "${{ github.workflow_sha }}", VERIFY_SHA)
+
+
 def _check_publisher(job):
     _require(set(job) == {"name", "needs", "if", "runs-on", "timeout-minutes", "environment", "steps"})
     _require(job["needs"] == "verify")
-    _require(job["if"] == "${{ always() && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}")
+    _require(job["if"] == PUBLISH_IF)
     _require(job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == "5")
     _require(job["environment"] == {"name": "hindsight-atp-status", "deployment": "false"})
     token, report = job["steps"]
@@ -95,17 +116,33 @@ def _check_publisher(job):
     )
     _require(set(report) == {"name", "uses", "env", "with"})
     _require(report["uses"] == "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
-    _require(report["env"] == {"VERDICT": "${{ needs.verify.result }}"})
+    _require(
+        report["env"]
+        == {"VERDICT": "${{ needs.verify.result }}", "ATP_REQUIRED_SCOPE": "${{ needs.verify.outputs.scope }}"}
+    )
     _require(set(report["with"]) == {"github-token", "script"})
     _require(report["with"]["github-token"] == "${{ steps.app.outputs.token }}")
     _require(report["with"]["script"] == PUBLISH_STATUS)
 
 
-PUBLISH_STATUS = """const pr = context.payload.pull_request
+CONFIRM_TARGET = """const run = context.payload.workflow_run
+const pulls = await github.paginate(github.rest.pulls.list, {
+  ...context.repo, state: "open", per_page: 100,
+})
+const targets = new Set(pulls.filter(pr =>
+  pr.state === "open" && pr.head.sha === run.head_sha &&
+  pr.head.repo?.id === run.head_repository.id && pr.base.repo.id === context.payload.repository.id &&
+  ["deploy/v1.3.2-26ai", "main"].includes(pr.base.ref)
+).map(pr => pr.base.ref))
+if (targets.size !== 1) throw new Error("O SHA precisa de um único destino de PR confirmado")
+core.setOutput("scope", targets.has("main") ? "all" : "release")
+"""
+
+PUBLISH_STATUS = """const run = context.payload.workflow_run
 const scope = process.env.ATP_REQUIRED_SCOPE === "all" ? "full" : "release"
 await github.rest.repos.createCommitStatus({
   ...context.repo,
-  sha: pr.head.sha,
+  sha: run.head_sha,
   state: process.env.VERDICT === "success" ? "success" : "failure",
   context: "Hindsight ATP / " + scope,
   target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
@@ -170,17 +207,13 @@ class TestATPContract(unittest.TestCase):
 
     def test_privileged_workflow_runs_only_the_default_branch_verifier(self):
         trusted = _workflow("trusted-atp")
-        _require(set(trusted) == {"name", "on", "permissions", "jobs", "concurrency", "env"})
-        _require(set(trusted["on"]) == {"pull_request_target"})
-        events = trusted["on"]["pull_request_target"]
-        _require(set(events) == {"types", "branches"})
-        self.assertEqual(events["branches"], ["deploy/v1.3.2-26ai", "main"])
-        self.assertEqual(trusted["env"], {"ATP_REQUIRED_SCOPE": FULL_SCOPE})
-        _require({"opened", "synchronize", "labeled", "reopened", "ready_for_review", "edited"} <= set(events["types"]))
+        _require(set(trusted) == {"name", "on", "permissions", "jobs", "concurrency"})
+        self.assertEqual(trusted["on"], {"workflow_run": {"workflows": ["pr-gate"], "types": ["completed"]}})
+        self.assertEqual(trusted["concurrency"], {"group": "trusted-atp-" + VERIFY_SHA, "cancel-in-progress": "false"})
         _require(trusted["permissions"] == {})
         jobs = trusted["jobs"]
         _require(set(jobs) == {"verify", "publish"})
-        _check_evidence(jobs["verify"], VERIFY_SCOPE, "${{ github.workflow_sha }}", VERIFY_SHA)
+        _check_trusted_verifier(jobs["verify"])
         _check_publisher(jobs["publish"])
 
     def test_rejects_candidate_checkout_or_any_extra_verification_step(self):
@@ -193,7 +226,7 @@ class TestATPContract(unittest.TestCase):
         job = _workflow("trusted-atp")["jobs"]["verify"]
         job["steps"].append({"run": "echo unexpected"})
         with self.assertRaises(ValueError):
-            _check_evidence(job, VERIFY_SCOPE, "${{ github.workflow_sha }}", VERIFY_SHA)
+            _check_trusted_verifier(job)
 
     def test_publisher_requires_opt_in_and_reports_failed_verifications(self):
         job = _workflow("trusted-atp")["jobs"]["publish"]
@@ -207,7 +240,7 @@ class TestATPContract(unittest.TestCase):
         modified["steps"].insert(0, {"uses": "actions/checkout@v4"})
         with self.assertRaises(ValueError):
             _check_publisher(modified)
-        for field, replacement in (("pr.head.sha", "context.sha"), ('"failure"', '"success"')):
+        for field, replacement in (("run.head_sha", "context.sha"), ('"failure"', '"success"')):
             mutated = copy.deepcopy(job)
             mutated["steps"][1]["with"]["script"] = PUBLISH_STATUS.replace(field, replacement)
             with self.subTest(field=field), self.assertRaises(ValueError):
@@ -215,7 +248,7 @@ class TestATPContract(unittest.TestCase):
 
     def test_live_acceptance_has_the_required_behavior(self):
         manifest = parse(CASES.read_bytes())
-        self.assertGreaterEqual(len(set().union(*manifest.values())), 77)
+        self.assertGreaterEqual(len(set().union(*manifest.values())), 78)
         critical = {
             "backend": {"test_for_update_skip_locked", "test_concurrent_reads"},
             "indexes": {"test_approx_mode_reads_the_vector_index"},
@@ -224,6 +257,7 @@ class TestATPContract(unittest.TestCase):
                 "test_terminal_plan_requires_explicit_retry_and_preserves_the_next_turn[cancelled]",
                 "test_concurrent_syncs_after_lost_reply_share_one_committed_batch",
                 "test_defer_matches_each_processing_claim",
+                "test_session_search_number_boundaries",
                 "test_partial_defer_replay_preserves_reclaimed_primary",
                 "test_stale_worker_retry_cannot_reopen_finished_or_reclaimed_work",
             },

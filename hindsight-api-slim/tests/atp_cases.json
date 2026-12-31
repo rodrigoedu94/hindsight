@@ -78,6 +78,7 @@
     "tests/test_oracle_sessions.py::test_each_bank_keeps_its_sessions_for_its_own_retention",
     "tests/test_oracle_sessions.py::test_statistics_are_left_to_the_database_when_the_user_is_not_the_owner",
     "tests/test_oracle_sessions.py::test_large_oracle_session_turns_round_trip",
+    "tests/test_oracle_sessions.py::test_session_search_number_boundaries",
     "tests/test_sessions_metering_and_activity.py::test_activity_times_the_prompts_and_thoughts_of_the_bank_or_one_session",
     "tests/test_sessions_metering_and_activity.py::test_a_new_session_with_the_same_request_still_hears_what_an_earlier_one_set_aside",
     "tests/test_sessions_metering_and_activity.py::test_a_check_the_validator_refuses_is_skipped_not_failed",

@@ -1891,7 +1891,7 @@ DECISION_MODEL_OPERATIONS: tuple[DecisionModelOperation, ...] = ("recall", "refl
 
 @dataclass(frozen=True)
 class _DecisionProviderDefaults:
-    model: str
+    model: str | None
     #: None when the URL is per account and must be configured (Cloudflare).
     base_url: str | None
     #: The vocabulary the model counts its window in; None when unknown, which counts
@@ -1917,6 +1917,7 @@ class _DecisionProviderDefaults:
 # where nothing fits the request: sized for hs-decide-1-flash's 64k window (release 1103; 1127 serves
 # 131k), with a margin for counting it with o200k_base, not its own vocabulary.
 DECISION_MODEL_PROVIDER_DEFAULTS = {
+    "systemone": _DecisionProviderDefaults(model=None, base_url=None),
     "hindsight": _DecisionProviderDefaults(
         model="hs-decide-1-flash",
         base_url=HINDSIGHT_INFERENCE_URL,
@@ -1935,11 +1936,19 @@ DECISION_MODEL_PROVIDER_DEFAULTS = {
         max_request_tokens=220_000,
     ),
 }
+# A System One endpoint may serve several models. Only borrow their sizing defaults,
+# never a service URL, credentials or the endpoint's request-fitting behavior.
+_SYSTEM_ONE_MODELS = {
+    "gemini-decision-1": DECISION_MODEL_PROVIDER_DEFAULTS["gemini"],
+    "gemini-decision-2": DECISION_MODEL_PROVIDER_DEFAULTS["gemini"],
+    "jev-latest": DECISION_MODEL_PROVIDER_DEFAULTS["typesafe"],
+    "clef": DECISION_MODEL_PROVIDER_DEFAULTS["cloudflare"],
+}
 DECISION_MODEL_PROVIDERS = ("none", *DECISION_MODEL_PROVIDER_DEFAULTS)
 # The providers reflect's decision-orchestrated mode and the delta page gate run on
 # (MemoryEngine._reflect_decision_model): the ones measured there. Every provider speaks the same
 # questions through DecisionModel, so this is a list of what was checked, not of what can work.
-REFLECT_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe", "cloudflare", "gemini", "openai"})
+REFLECT_DECISION_MODEL_PROVIDERS = frozenset({"hindsight", "typesafe", "cloudflare", "gemini", "openai", "systemone"})
 DEFAULT_DECISION_MODEL_PROVIDER = "none"
 DEFAULT_DECISION_MODEL_TIMEOUT = 60.0
 DEFAULT_DECISION_MODEL_MAX_CONCURRENT = 24
@@ -7060,12 +7069,16 @@ class HindsightConfig:
             return getattr(self, f"decision_model_{name}")
 
         base_url = setting("base_url") or defaults.base_url
+        model = setting("model") or defaults.model
+        sizing = defaults
+        if provider == "systemone" and model:
+            sizing = _SYSTEM_ONE_MODELS.get(model.rsplit("/", 1)[-1], defaults)
         if self.decision_model_max_request_tokens:
             max_request_tokens: int | None = self.decision_model_max_request_tokens
         elif defaults.default_url_fits_requests and (base_url or "").rstrip("/") == defaults.base_url:
             max_request_tokens = None
         else:
-            max_request_tokens = defaults.max_request_tokens or DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS
+            max_request_tokens = sizing.max_request_tokens or DEFAULT_DECISION_MODEL_MAX_REQUEST_TOKENS
         # Checked here, not on the first request: a ceiling no request fits, or a cap no
         # request gets through, would otherwise surface as every decision failing.
         if self.decision_model_timeout <= 0:
@@ -7081,9 +7094,7 @@ class HindsightConfig:
             )
 
         max_questions = (
-            self.decision_model_max_questions
-            if self.decision_model_max_questions is not None
-            else defaults.max_questions
+            self.decision_model_max_questions if self.decision_model_max_questions is not None else sizing.max_questions
         )
         if max_questions is not None and max_questions < 1:
             raise ValueError(f"{ENV_DECISION_MODEL_MAX_QUESTIONS} must be at least 1, not {max_questions}")
@@ -7098,7 +7109,7 @@ class HindsightConfig:
 
         # The endpoint's model, not the provider, decides the vocabulary: a System One
         # endpoint serving another model than Jev sets it.
-        tokenizer = self.decision_model_tokenizer or defaults.tokenizer
+        tokenizer = self.decision_model_tokenizer or sizing.tokenizer
         if tokenizer is not None:
             from .engine.token_encoding import check_encoding
 
@@ -7120,7 +7131,7 @@ class HindsightConfig:
         return DecisionModelConfig(
             provider=provider,
             api_key=required(api_key, "API_KEY"),
-            model=setting("model") or defaults.model,
+            model=required(model, "MODEL"),
             base_url=required(base_url, "BASE_URL"),
             timeout=self.decision_model_timeout,
             max_concurrent=self.decision_model_max_concurrent,

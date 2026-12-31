@@ -1,29 +1,44 @@
-# Updated 2026-12-28 06:41 UTC by Codex Astra (LIN-784).
-# Only the default branch runs here. The candidate commit is never checked out.
 name: Trusted ATP verdict
 
 on:
-  pull_request_target:
-    branches: [deploy/v1.3.2-26ai, main]
-    types: [opened, synchronize, reopened, ready_for_review, labeled, edited]
+  workflow_run:
+    workflows: [pr-gate]
+    types: [completed]
 
 permissions: {}
 
-env:
-  ATP_REQUIRED_SCOPE: ${{ github.base_ref == 'main' && 'all' || 'release' }}
-
 concurrency:
-  group: trusted-atp-${{ github.event.pull_request.number }}
+  group: trusted-atp-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
   verify:
     name: Verify candidate from trusted code
+    if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/pr-gate.yml' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      pull-requests: read
+    outputs:
+      scope: ${{ steps.candidate.outputs.scope }}
     steps:
+      - name: Confirm the open pull request and its target
+        id: candidate
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3
+        with:
+          script: |
+            const run = context.payload.workflow_run
+            const pulls = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: "open", per_page: 100,
+            })
+            const targets = new Set(pulls.filter(pr =>
+              pr.state === "open" && pr.head.sha === run.head_sha &&
+              pr.head.repo?.id === run.head_repository.id && pr.base.repo.id === context.payload.repository.id &&
+              ["deploy/v1.3.2-26ai", "main"].includes(pr.base.ref)
+            ).map(pr => pr.base.ref))
+            if (targets.size !== 1) throw new Error("O SHA precisa de um único destino de PR confirmado")
+            core.setOutput("scope", targets.has("main") ? "all" : "release")
       - name: Checkout for evidence verification
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -31,10 +46,10 @@ jobs:
           persist-credentials: false
       - name: Verify signed Autonomous ATP build and acceptance
         env:
-          ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          ATP_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
           ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
-          ATP_SCOPE: ${{ env.ATP_REQUIRED_SCOPE }}
+          ATP_SCOPE: ${{ steps.candidate.outputs.scope }}
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
           /usr/bin/python3 -I .github/scripts/atp_receipt.py
@@ -42,7 +57,7 @@ jobs:
   publish:
     name: Publish the verdict on the exact candidate
     needs: verify
-    if: ${{ always() && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
+    if: ${{ always() && needs.verify.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -60,14 +75,15 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERDICT: ${{ needs.verify.result }}
+          ATP_REQUIRED_SCOPE: ${{ needs.verify.outputs.scope }}
         with:
           github-token: ${{ steps.app.outputs.token }}
           script: |
-            const pr = context.payload.pull_request
+            const run = context.payload.workflow_run
             const scope = process.env.ATP_REQUIRED_SCOPE === "all" ? "full" : "release"
             await github.rest.repos.createCommitStatus({
               ...context.repo,
-              sha: pr.head.sha,
+              sha: run.head_sha,
               state: process.env.VERDICT === "success" ? "success" : "failure",
               context: "Hindsight ATP / " + scope,
               target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
