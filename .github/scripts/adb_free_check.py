@@ -79,6 +79,17 @@ def wait_ready():
             time.sleep(5)
 
 
+def report_capacity() -> None:
+    wait_ready()
+    with connect("ADMIN", secret("ADMIN")) as conn:
+        print("version:", conn.version)
+        rows = conn.cursor().execute(
+            "SELECT name, value FROM v$parameter WHERE name IN ('sessions', 'cpu_count', 'vector_memory_size')"
+        )
+        for name, value in rows:
+            print(name, int(value))
+
+
 def check_features(cur):
     # The database's own background tasks can hold a table for a moment (ORA-00054).
     cur.execute("ALTER SESSION SET DDL_LOCK_TIMEOUT = 30")
