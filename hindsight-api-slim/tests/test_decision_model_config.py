@@ -11,7 +11,6 @@ from aiohttp import web
 from PIL import Image
 
 from hindsight_api.config import DecisionModelConfig, HindsightConfig
-from hindsight_api.engine.aiohttp_session import UpstreamHTTPError
 from hindsight_api.engine.decision_model import (
     MAX_REQUEST_BYTES,
     PLUGIN_IDENTITY_HEADER,
@@ -273,7 +272,7 @@ def test_no_picture_is_shown_without_vision_or_to_a_model_that_takes_none():
 
 
 @pytest.mark.parametrize("flag", ["HINDSIGHT_API_LLM_SEND_BANK_AS_USER", "HINDSIGHT_API_RERANKER_SEND_BANK_AS_HEADER"])
-@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini"])
+@pytest.mark.parametrize("provider", ["typesafe", "cloudflare", "openai", "gemini", "systemone"])
 async def test_every_decision_request_names_its_bank_when_attribution_is_on(monkeypatch, provider, flag):
     """A gateway books decision-model spend per bank like the LLM's and the reranker's (#6554):
     any request (here a plain ask, as triage and the page gate send) carries the bank header
@@ -388,6 +387,33 @@ async def test_openai_and_gemini_take_no_images(provider):
             scope="decision_test",
             assets={"img-0": DecisionAsset(format="jpg", data_base64="aGk=")},
         )
+
+
+@pytest.mark.parametrize("model", ["gemini-decision-2", "gateway/team/gemini-decision-2"])
+async def test_system_one_uses_the_served_models_limits_at_either_endpoint(monkeypatch, model: str):
+    first = _Upstream(reply=_SYSTEM_ONE_ANSWERS)
+    second = _Upstream(reply=_SYSTEM_ONE_ANSWERS)
+    async with stub_server(first.handle) as url, stub_server(second.handle) as other:
+        env = {
+            "HINDSIGHT_API_DECISION_MODEL_PROVIDER": "systemone",
+            "HINDSIGHT_API_DECISION_MODEL_API_KEY": "gateway-key",
+            "HINDSIGHT_API_DECISION_MODEL_BASE_URL": url,
+            "HINDSIGHT_API_DECISION_MODEL_MODEL": model,
+            "HINDSIGHT_API_CONSOLIDATION_DECISION_MODEL_BASE_URL": other,
+            "HINDSIGHT_API_RECALL_DECISION_MODEL_PROVIDER": "none",
+        }
+        config = _config(monkeypatch, env)
+        assert config.decision_model_config("recall") is None
+        for operation, server in (("reflect", first), ("consolidation", second)):
+            setup = config.decision_model_config(operation)
+            assert setup is not None
+            assert (setup.tokenizer, setup.max_request_tokens) == (None, 220_000)
+            client = DecisionModel.from_config(setup)
+            assert await client.ask("q", _QUESTIONS, scope="decision_test") == _EXPECTED
+            assert server.paths == ["/v1/systemone"]
+            assert server.auth == ["Bearer gateway-key"]
+            assert "x-goog-api-key" not in server.headers[0]
+            assert server.bodies == [{"model": model, "state": "q", "questions": _SYSTEM_ONE_QUESTIONS}]
 
 
 async def test_gemini_posts_system_one_questions_to_the_decisions_api_and_reads_its_answers():
