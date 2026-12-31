@@ -730,6 +730,50 @@ class TestOracleRetainSql:
             await _safe_cleanup(oracle_memory, bank_id, request_context)
 
     @pytest.mark.asyncio
+    async def test_deferred_session_yields_to_its_retain(
+        self, oracle_memory: MemoryEngine, request_context: RequestContext
+    ):
+        from hindsight_api.engine.db.ops_oracle import OracleOps
+
+        bank_id = _bank_id("syncqueue")
+        sync, child, graph, refresh, later, consolidation = (uuid.uuid4() for _ in range(6))
+        queue = (
+            (sync, "session_sync", 1),
+            (child, "retain", 2),
+            (graph, "graph_maintenance", 3),
+            (refresh, "refresh_mental_model", 4),
+            (later, "retain", 6),
+            (consolidation, "consolidation", 7),
+        )
+        try:
+            await oracle_memory.ensure_bank_profile(bank_id=bank_id, request_context=request_context)
+            backend = await oracle_memory._get_backend()
+            async with backend.transaction() as conn:
+                for op_id, kind, day in queue:
+                    await conn.execute(
+                        "INSERT INTO async_operations (operation_id, bank_id, operation_type, status, "
+                        "task_payload, created_at) VALUES ($1, $2, $3, 'pending', $4, $5)",
+                        op_id,
+                        bank_id,
+                        kind,
+                        json.dumps({"type": kind}),
+                        datetime(2000, 1, day, tzinfo=timezone.utc),
+                    )
+                await conn.execute(
+                    "UPDATE async_operations SET next_retry_at = $1 WHERE operation_id = $2",
+                    datetime(2000, 1, 5, tzinfo=timezone.utc),
+                    sync,
+                )
+                ops = OracleOps()
+                first = await ops.claim_tasks(conn, "async_operations", "test", {"consolidation": 1}, 1)
+                assert [row["operation_id"] for row in first.rows] == [consolidation, child]
+                for expected in (graph, refresh, sync, later):
+                    batch = await ops.claim_tasks(conn, "async_operations", "test", {}, 1)
+                    assert [row["operation_id"] for row in batch.rows] == [expected]
+        finally:
+            await _safe_cleanup(oracle_memory, bank_id, request_context)
+
+    @pytest.mark.asyncio
     async def test_batch_parent_siblings_lookup_and_rollup(
         self, oracle_memory: MemoryEngine, request_context: RequestContext
     ):
