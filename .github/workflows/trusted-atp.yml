@@ -1,9 +1,10 @@
-name: Trusted ATP verdict
+name: Trusted Oracle verdict
+run-name: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/pr-gate.yml' && format('ADB merge {0}', github.event.workflow_run.head_sha) || 'No PR candidate' }}
 
 on:
   workflow_run:
     workflows: [pr-gate]
-    types: [completed]
+    types: [in_progress]
 
 permissions: {}
 
@@ -12,8 +13,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  verify:
-    name: Verify candidate from trusted code
+  candidate:
+    name: Confirm candidate
     if: ${{ github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.path == '.github/workflows/pr-gate.yml' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -39,25 +40,18 @@ jobs:
             ).map(pr => pr.base.ref))
             if (targets.size !== 1) throw new Error("O SHA precisa de um único destino de PR confirmado")
             core.setOutput("scope", targets.has("main") ? "all" : "release")
-      - name: Checkout for evidence verification
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ${{ github.workflow_sha }}
-          persist-credentials: false
-      - name: Verify signed Autonomous ATP build and acceptance
-        env:
-          ATP_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
-          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
-          ATP_SCOPE: ${{ steps.candidate.outputs.scope }}
-        run: |
-          git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          /usr/bin/python3 -I .github/scripts/atp_receipt.py
+  verify:
+    needs: candidate
+    permissions:
+      contents: read
+    uses: ./.github/workflows/oracle-adb-free.yml
+    with:
+      candidate: ${{ github.event.workflow_run.head_sha }}
 
   publish:
     name: Publish the verdict on the exact candidate
-    needs: verify
-    if: ${{ always() && needs.verify.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
+    needs: [candidate, verify]
+    if: ${{ always() && needs.candidate.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment:
@@ -75,7 +69,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           VERDICT: ${{ needs.verify.result }}
-          ATP_REQUIRED_SCOPE: ${{ needs.verify.outputs.scope }}
+          ATP_REQUIRED_SCOPE: ${{ needs.candidate.outputs.scope }}
         with:
           github-token: ${{ steps.app.outputs.token }}
           script: |
@@ -85,6 +79,6 @@ jobs:
               ...context.repo,
               sha: run.head_sha,
               state: process.env.VERDICT === "success" ? "success" : "failure",
-              context: "Hindsight ATP / " + scope,
+              context: "Hindsight ADB / " + scope,
               target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
             })

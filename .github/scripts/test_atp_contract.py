@@ -17,10 +17,14 @@ PR_RUN = (
     "${{ github.event.workflow_run.event == 'pull_request' && "
     "github.event.workflow_run.path == '.github/workflows/pr-gate.yml' }}"
 )
-PUBLISH_IF = "${{ always() && needs.verify.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}"
+PUBLISH_IF = "${{ always() && needs.candidate.outputs.scope && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}"
 COMMAND = (
     'git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"\n'
-    "/usr/bin/python3 -I .github/scripts/atp_receipt.py\n"
+    "if [[ ! -f .github/scripts/adb_verdict.py ]]; then\n"
+    "  /usr/bin/python3 -I .github/scripts/atp_receipt.py\n"
+    'elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then\n'
+    "  /usr/bin/python3 -I .github/scripts/adb_verdict.py\n"
+    "fi\n"
 )
 TEST_COMMAND = "/usr/bin/python3 -I -m unittest discover -s .github/scripts -p 'test_atp_*.py'"
 FORK = "oracle-integration-fork"
@@ -55,7 +59,8 @@ def _workflow(name):
 def _check_evidence(job, scope, ref=TRUSTED_REF, sha=SHA_EXPR):
     _require(set(job) - {"name"} == {"runs-on", "timeout-minutes", "permissions", "steps"})
     _require(job["runs-on"] == "ubuntu-latest")
-    _require(job["permissions"] == {"contents": "read"})
+    _require(job["permissions"] == {"contents": "read", "actions": "read"})
+    _require(job["timeout-minutes"] == "25")
     checkout, verify = job["steps"]
     _require(
         checkout
@@ -68,8 +73,10 @@ def _check_evidence(job, scope, ref=TRUSTED_REF, sha=SHA_EXPR):
     _require(
         verify
         == {
-            "name": "Verify signed Autonomous ATP build and acceptance",
+            "name": "Verify Oracle evidence for this revision",
             "env": {
+                "GH_TOKEN": "${{ github.token }}",
+                "ADB_BRANCH": "${{ github.event.repository.default_branch }}",
                 "ATP_HEAD_SHA": sha,
                 "ATP_TRUSTED_KEY": "${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}",
                 "ATP_TARGET_FINGERPRINT": "${{ vars.HINDSIGHT_ATP_TARGET }}",
@@ -94,12 +101,21 @@ def _check_trusted_verifier(job: dict) -> None:
             "with": {"script": CONFIRM_TARGET},
         }
     )
-    _check_evidence(job, VERIFY_SCOPE, "${{ github.workflow_sha }}", VERIFY_SHA)
+    _require(
+        job
+        == {
+            "steps": [],
+            "name": "Confirm candidate",
+            "runs-on": "ubuntu-latest",
+            "timeout-minutes": "5",
+            "permissions": {"contents": "read"},
+        }
+    )
 
 
 def _check_publisher(job):
     _require(set(job) == {"name", "needs", "if", "runs-on", "timeout-minutes", "environment", "steps"})
-    _require(job["needs"] == "verify")
+    _require(job["needs"] == ["candidate", "verify"])
     _require(job["if"] == PUBLISH_IF)
     _require(job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == "5")
     _require(job["environment"] == {"name": "hindsight-atp-status", "deployment": "false"})
@@ -118,7 +134,7 @@ def _check_publisher(job):
     _require(report["uses"] == "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
     _require(
         report["env"]
-        == {"VERDICT": "${{ needs.verify.result }}", "ATP_REQUIRED_SCOPE": "${{ needs.verify.outputs.scope }}"}
+        == {"VERDICT": "${{ needs.verify.result }}", "ATP_REQUIRED_SCOPE": "${{ needs.candidate.outputs.scope }}"}
     )
     _require(set(report["with"]) == {"github-token", "script"})
     _require(report["with"]["github-token"] == "${{ steps.app.outputs.token }}")
@@ -144,7 +160,7 @@ await github.rest.repos.createCommitStatus({
   ...context.repo,
   sha: run.head_sha,
   state: process.env.VERDICT === "success" ? "success" : "failure",
-  context: "Hindsight ATP / " + scope,
+  context: "Hindsight ADB / " + scope,
   target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
 })
 """
@@ -160,9 +176,9 @@ def _check_required(job):
     _require(
         job["steps"][-1]
         == {
-            "name": "Require the ATP verdict",
-            "env": {"ATP_VERDICT": "${{ needs.atp-evidence.result }}"},
-            "run": 'test "$ATP_VERDICT" = success',
+            "name": "Require the Oracle verdict",
+            "env": {"ORACLE_VERDICT": "${{ needs.atp-evidence.result }}"},
+            "run": 'test "$ORACLE_VERDICT" = success',
         }
     )
 
@@ -207,13 +223,32 @@ class TestATPContract(unittest.TestCase):
 
     def test_privileged_workflow_runs_only_the_default_branch_verifier(self):
         trusted = _workflow("trusted-atp")
-        _require(set(trusted) == {"name", "on", "permissions", "jobs", "concurrency"})
-        self.assertEqual(trusted["on"], {"workflow_run": {"workflows": ["pr-gate"], "types": ["completed"]}})
+        _require(set(trusted) == {"name", "run-name", "on", "permissions", "jobs", "concurrency"})
+        self.assertEqual(trusted["on"], {"workflow_run": {"workflows": ["pr-gate"], "types": ["in_progress"]}})
         self.assertEqual(trusted["concurrency"], {"group": "trusted-atp-" + VERIFY_SHA, "cancel-in-progress": "false"})
         _require(trusted["permissions"] == {})
         jobs = trusted["jobs"]
-        _require(set(jobs) == {"verify", "publish"})
-        _check_trusted_verifier(jobs["verify"])
+        _require(set(jobs) == {"candidate", "verify", "publish"})
+        _check_trusted_verifier(jobs["candidate"])
+        self.assertEqual(
+            jobs["verify"],
+            {
+                "needs": "candidate",
+                "permissions": {"contents": "read"},
+                "uses": "./.github/workflows/oracle-adb-free.yml",
+                "with": {"candidate": VERIFY_SHA},
+            },
+        )
+        adb = _workflow("oracle-adb-free")["jobs"]
+        self.assertEqual(adb["isolated"]["strategy"]["fail-fast"], "false")
+        self.assertEqual(adb["compare"]["needs"], ["manifest", "isolated"])
+        self.assertIn('test "${{ needs.isolated.result }}" = success', adb["compare"]["steps"][0]["run"])
+        self.assertIn('adb_compare.py --merge "$ADB_SHA" reports', adb["compare"]["steps"][-1]["run"])
+        require_app = adb["compare"]["steps"][-2]
+        self.assertEqual(
+            require_app["if"], "github.event_name == 'workflow_run' && vars.HINDSIGHT_ATP_STATUS_ENABLED != 'true'"
+        )
+        self.assertTrue(require_app["run"].endswith("exit 1\n"))
         _check_publisher(jobs["publish"])
 
     def test_rejects_candidate_checkout_or_any_extra_verification_step(self):
@@ -223,7 +258,7 @@ class TestATPContract(unittest.TestCase):
                 job["steps"][0]["with"]["ref"] = SHA_EXPR
                 with self.subTest(job=key), self.assertRaises(ValueError):
                     _check_evidence(job, scope)
-        job = _workflow("trusted-atp")["jobs"]["verify"]
+        job = _workflow("trusted-atp")["jobs"]["candidate"]
         job["steps"].append({"run": "echo unexpected"})
         with self.assertRaises(ValueError):
             _check_trusted_verifier(job)

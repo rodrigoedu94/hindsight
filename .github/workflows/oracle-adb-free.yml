@@ -1,24 +1,28 @@
 name: oracle-adb-free
 
-# Pre-test on a disposable Autonomous container. It does not issue a receipt and
-# does not replace the signed ATP acceptance (AGENTS.md). LIN-837.
+# The trusted caller gates merges. A repository dispatch is diagnostic only.
 # GitHub assigns repository_dispatch to the default branch. Only checkout uses the candidate SHA.
 on:
+  workflow_call:
+    inputs:
+      candidate:
+        required: true
+        type: string
   repository_dispatch:
     types: [adb-free, adb-free-full]
 
-run-name: ADB Free ${{ github.event.client_payload.candidate }}
+run-name: ADB Free ${{ inputs.candidate || github.event.client_payload.candidate }}
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.event.action }}-${{ github.event.client_payload.candidate }}
+  group: ${{ github.event.action }}-${{ inputs.candidate || github.event.client_payload.candidate }}
   cancel-in-progress: true
 
 env:
   IMAGE: ghcr.io/oracle/adb-free@sha256:334947ee95fcb9571951b9335bc2d85642795bf84b84b510456bb156f99adb66
-  ADB_SHA: ${{ github.event.client_payload.candidate }}
+  ADB_SHA: ${{ inputs.candidate || github.event.client_payload.candidate }}
   STATE: ${{ github.workspace }}/../adb-free
 
 jobs:
@@ -48,8 +52,7 @@ jobs:
           ref: ${{ env.ADB_SHA }}
           persist-credentials: false
 
-      - &setup-uv
-        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
       - &pull-image
         name: Pull image
@@ -95,18 +98,17 @@ jobs:
           docker inspect -f '{{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' adb-free
 
   manifest:
-    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     outputs:
       suites: ${{ steps.plan.outputs.suites }}
     steps:
       - name: Require an immutable candidate
-        run: '[[ "$ADB_SHA" =~ ^[0-9a-f]{40}$ ]]'
+        run: '[[ "${{ github.event.repository.private }}" == false && "$ADB_SHA" =~ ^[0-9a-f]{40}$ ]]'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
       - id: plan
-        if: github.event.action == 'adb-free'
+        if: inputs.candidate != '' || github.event.action == 'adb-free'
         run: |
           git fetch --no-tags --depth=1 origin "$ADB_SHA"
           cd .github/scripts
@@ -121,7 +123,7 @@ jobs:
           PY
 
   isolated:
-    if: github.event.action == 'adb-free'
+    if: inputs.candidate != '' || github.event.action == 'adb-free'
     name: ADB Free (${{ matrix.suite }})
     needs: manifest
     runs-on: ubuntu-latest
@@ -133,13 +135,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ env.ADB_SHA }}
+          ref: ${{ github.workflow_sha }}
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          path: harness
-          sparse-checkout: .github/scripts
+          path: candidate
+          ref: ${{ env.ADB_SHA }}
           persist-credentials: false
+      - name: Prepare isolation
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = "$ADB_SHA"
+          git fetch --no-tags --depth=1 origin "$ADB_SHA"
+          command -v bwrap || sudo apt-get install -y bubblewrap
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         if: matrix.suite == 'canary'
         with:
@@ -147,7 +154,9 @@ jobs:
           path: previous
           sparse-checkout: hindsight-api-slim
           persist-credentials: false
-      - *setup-uv
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
+        with:
+          enable-cache: false
       - *pull-image
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         if: matrix.suite == 'canary'
@@ -156,26 +165,27 @@ jobs:
           package-manager-cache: false
       - name: Build candidate clients and control plane
         if: matrix.suite == 'canary'
-        env:
-          NEXT_TELEMETRY_DISABLED: '1'
         run: |
           uv pip install -q --python "$STATE-venv" -e ./hindsight-clients/python
-          npm ci --ignore-scripts --no-audit --no-fund --workspace=hindsight-clients/typescript --workspace=hindsight-control-plane
-          npm run build --workspace=hindsight-control-plane
+          bash .github/scripts/adb_isolate.sh build >/dev/null 2>&1
       - *start-database
       - name: Wait for the local database
-        working-directory: harness/.github/scripts
+        working-directory: .github/scripts
         run: '"$STATE-venv/bin/python" -c "from adb_free_check import report_capacity; report_capacity()" 2>/dev/null'
       - name: Run isolated group
-        working-directory: hindsight-api-slim
         env:
-          ADB_FREE_STATE: ${{ env.STATE }}
-          ADB_BASELINE: ${{ github.workspace }}/previous/hindsight-api-slim
-          ADB_RESULT: ${{ runner.temp }}/${{ matrix.suite }}.json
           SUITE: ${{ matrix.suite }}
         run: |
-          test "$(git rev-parse HEAD)" = "$ADB_SHA"
-          PYTHONPATH="$PWD" "$STATE-venv/bin/python" ../harness/.github/scripts/adb_suite.py "$SUITE" >/dev/null 2>&1
+          status=0
+          bash .github/scripts/adb_isolate.sh run >"$RUNNER_TEMP/result" 2>/dev/null || status=$?
+          cd .github/scripts
+          /usr/bin/python3 - <<'PY'
+          import os
+          from pathlib import Path
+          from adb_compare import checked_report
+          checked_report(Path(os.environ["RUNNER_TEMP"]), os.environ["ADB_SHA"], os.environ["SUITE"])
+          PY
+          exit "$status"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -186,6 +196,33 @@ jobs:
       - name: Remove disposable database
         if: always()
         run: docker rm -f adb-free
+
+  compare:
+    name: Verify complete Oracle results
+    if: always() && (inputs.candidate != '' || github.event.action == 'adb-free')
+    needs: [manifest, isolated]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every matrix job and cleanup
+        run: test "${{ needs.manifest.result }}" = success && test "${{ needs.isolated.result }}" = success
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: adb-free-*
+          path: reports
+          merge-multiple: true
+      - name: Require the independent status publisher for merges
+        if: github.event_name == 'workflow_run' && vars.HINDSIGHT_ATP_STATUS_ENABLED != 'true'
+        run: |
+          echo "::error::The restricted Oracle status publisher is disabled"
+          exit 1
+      - name: Compare against the trusted manifest and scenarios
+        run: |
+          git fetch --no-tags --depth=1 origin "$ADB_SHA"
+          /usr/bin/python3 -I .github/scripts/adb_compare.py --merge "$ADB_SHA" reports
 
   # The same code serves both databases: a test that passes with PostgreSQL on the base
   # branch, or on the official release this fork is built on, has to pass here too.
@@ -204,7 +241,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          ref: ${{ matrix.code == 'base' && github.sha || github.event.client_payload.candidate }}
+          ref: ${{ matrix.code == 'base' && github.sha || inputs.candidate || github.event.client_payload.candidate }}
 
       - name: Check out the official release of this version
         if: matrix.code == 'official'

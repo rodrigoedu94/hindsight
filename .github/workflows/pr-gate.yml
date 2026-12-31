@@ -18,26 +18,33 @@ permissions:
 
 jobs:
   atp-evidence:
-    name: Verify ATP release receipt
+    name: Verify Oracle merge evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout for evidence verification
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: refs/heads/${{ github.event.repository.default_branch }}
           persist-credentials: false
-      - name: Verify signed Autonomous ATP build and acceptance
+      - name: Verify Oracle evidence for this revision
         env:
+          GH_TOKEN: ${{ github.token }}
+          ADB_BRANCH: ${{ github.event.repository.default_branch }}
           ATP_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
           ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
           ATP_SCOPE: release
         run: |
           git fetch --no-tags --no-recurse-submodules --depth=1 origin "$ATP_HEAD_SHA"
-          /usr/bin/python3 -I .github/scripts/atp_receipt.py
+          if [[ ! -f .github/scripts/adb_verdict.py ]]; then
+            /usr/bin/python3 -I .github/scripts/atp_receipt.py
+          elif [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            /usr/bin/python3 -I .github/scripts/adb_verdict.py
+          fi
 
   pr-gate:
     name: Deterministic Quality Gate
@@ -103,6 +110,9 @@ jobs:
 
       - name: Test ATP acceptance contract
         run: /usr/bin/python3 -I -m unittest discover -s .github/scripts -p 'test_atp_*.py'
+
+      - name: Test the container gate and canary offline
+        run: /usr/bin/python3 -I -m unittest discover -s .github/scripts -p 'test_adb_*.py'
 
       - name: Detect fork-scoped changes
         id: changes
@@ -229,7 +239,7 @@ jobs:
         run: |
           uv run --extra oracle pytest tests/test_db_abstraction.py tests/test_oracle_*.py tests/test_stored_embedding_vector.py -m "not oracle" -q
 
-      - name: Require the ATP verdict
+      - name: Require the Oracle verdict
         env:
-          ATP_VERDICT: ${{ needs.atp-evidence.result }}
-        run: test "$ATP_VERDICT" = success
+          ORACLE_VERDICT: ${{ needs.atp-evidence.result }}
+        run: test "$ORACLE_VERDICT" = success
