@@ -36,7 +36,7 @@ jobs:
             const targets = new Set(pulls.filter(pr =>
               pr.state === "open" && pr.head.sha === run.head_sha &&
               pr.head.repo?.id === run.head_repository.id && pr.base.repo.id === context.payload.repository.id &&
-              ["deploy/v1.3.2-26ai", "main"].includes(pr.base.ref)
+              ["oracle-26ai", "main"].includes(pr.base.ref)
             ).map(pr => pr.base.ref))
             if (targets.size !== 1) throw new Error("O SHA precisa de um único destino de PR confirmado")
             core.setOutput("scope", targets.has("main") ? "all" : "release")

@@ -152,7 +152,7 @@ const pulls = await github.paginate(github.rest.pulls.list, {
 const targets = new Set(pulls.filter(pr =>
   pr.state === "open" && pr.head.sha === run.head_sha &&
   pr.head.repo?.id === run.head_repository.id && pr.base.repo.id === context.payload.repository.id &&
-  ["deploy/v1.3.2-26ai", "main"].includes(pr.base.ref)
+  ["oracle-26ai", "main"].includes(pr.base.ref)
 ).map(pr => pr.base.ref))
 if (targets.size !== 1) throw new Error("O SHA precisa de um único destino de PR confirmado")
 core.setOutput("scope", targets.has("main") ? "all" : "release")
@@ -267,8 +267,11 @@ class TestATPContract(unittest.TestCase):
         with self.assertRaises(ValueError):
             _check_trusted_verifier(job)
 
+    def test_push_checks_cover_only_the_permanent_branches(self):
+        self.assertEqual(self.workflows[PR]["on"]["push"], {"branches": ["main", "oracle-26ai", "deploy/**"]})
+
     def test_only_default_branch_push_can_omit_oracle_evidence(self):
-        branch = "deploy/v1.3.2-26ai"
+        branch = "oracle-26ai"
         command = self.workflows[PR]["jobs"]["atp-evidence"]["steps"][1]["run"]
         command = command.removeprefix(FETCH).replace("$(git rev-parse HEAD)", "current")
         command = command.replace("/usr/bin/python3 -I .github/scripts/", "echo ")
