@@ -2,8 +2,10 @@
 
 import ast
 import copy
+import os
 import re
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -117,10 +119,8 @@ def _check_trusted_verifier(job: dict) -> None:
     )
 
 
-def _check_publisher(job):
+def _check_app_token(job):
     _require(set(job) == {"name", "needs", "if", "runs-on", "timeout-minutes", "environment", "steps"})
-    _require(job["needs"] == ["candidate", "verify"])
-    _require(job["if"] == PUBLISH_IF)
     _require(job["runs-on"] == "ubuntu-latest" and job["timeout-minutes"] == "5")
     _require(job["environment"] == {"name": "hindsight-atp-status", "deployment": "false"})
     token, report = job["steps"]
@@ -136,12 +136,19 @@ def _check_publisher(job):
     )
     _require(set(report) == {"name", "uses", "env", "with"})
     _require(report["uses"] == "actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3")
+    _require(set(report["with"]) == {"github-token", "script"})
+    _require(report["with"]["github-token"] == "${{ steps.app.outputs.token }}")
+    return report
+
+
+def _check_publisher(job):
+    report = _check_app_token(job)
+    _require(job["needs"] == ["candidate", "verify"])
+    _require(job["if"] == PUBLISH_IF)
     _require(
         report["env"]
         == {"VERDICT": "${{ needs.verify.result }}", "ATP_REQUIRED_SCOPE": "${{ needs.candidate.outputs.scope }}"}
     )
-    _require(set(report["with"]) == {"github-token", "script"})
-    _require(report["with"]["github-token"] == "${{ steps.app.outputs.token }}")
     _require(report["with"]["script"] == PUBLISH_STATUS)
 
 
@@ -165,6 +172,16 @@ await github.rest.repos.createCommitStatus({
   sha: run.head_sha,
   state: process.env.VERDICT === "success" ? "success" : "failure",
   context: "Hindsight ADB / " + scope,
+  target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
+})
+"""
+
+PUBLISH_DEPLOY = """await github.rest.repos.createCommitStatus({
+  ...context.repo,
+  sha: process.env.ATP_HEAD_SHA,
+  state: "success",
+  context: "Hindsight ATP / release",
+  description: "ai-vm " + process.env.VM_SHA.slice(0, 12) + " | " + process.env.IMAGE_DIGEST,
   target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
 })
 """
@@ -315,6 +332,69 @@ class TestATPContract(unittest.TestCase):
             mutated["steps"][1]["with"]["script"] = PUBLISH_STATUS.replace(field, replacement)
             with self.subTest(field=field), self.assertRaises(ValueError):
                 _check_publisher(mutated)
+
+    def test_deploy_status_needs_a_verified_receipt_from_the_default_branch(self):
+        deploy = _workflow("deploy-atp")
+        self.assertEqual(set(deploy["on"]), {"workflow_dispatch"})
+        self.assertEqual(deploy["permissions"], {})
+        self.assertEqual(set(deploy["jobs"]), {"verify", "publish"})
+        verify, publish = deploy["jobs"]["verify"], deploy["jobs"]["publish"]
+        default_branch = "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}"
+        self.assertEqual(verify["if"], default_branch)
+        self.assertEqual(verify["permissions"], {"contents": "read"})
+        self.assertNotIn("environment", verify)
+        checkout, check = verify["steps"]
+        self.assertEqual(
+            checkout["with"], {"ref": "${{ github.sha }}", "fetch-depth": "0", "persist-credentials": "false"}
+        )
+        self.assertNotIn("continue-on-error", check)
+        report = _check_app_token(publish)
+        self.assertEqual(publish["needs"], "verify")
+        self.assertEqual(
+            publish["if"],
+            "${{ needs.verify.result == 'success' && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}",
+        )
+        self.assertEqual(
+            report["env"],
+            {
+                "ATP_HEAD_SHA": "${{ inputs.candidate }}",
+                "VM_SHA": "${{ inputs.vm_sha }}",
+                "IMAGE_DIGEST": "${{ inputs.image_digest }}",
+            },
+        )
+        self.assertEqual(report["with"]["script"], PUBLISH_DEPLOY)
+
+    def test_deploy_check_refuses_commits_outside_the_default_branch(self):
+        command = _workflow("deploy-atp")["jobs"]["verify"]["steps"][1]["run"]
+        command = command.replace("/usr/bin/python3 -I .github/scripts/", "echo ")
+        identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+        with tempfile.TemporaryDirectory() as repo:
+
+            def git(*args):
+                return subprocess.check_output(["git", *identity, *args], cwd=repo, text=True).strip()
+
+            git("init", "-q", "-b", "main")
+            git("commit", "-q", "--allow-empty", "-m", "integrated")
+            integrated = git("rev-parse", "HEAD")
+            stray = git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "stray")
+            git("commit", "-q", "--allow-empty", "-m", "tip")
+            vm, digest = "b" * 40, "sha256:" + "c" * 64
+            for sha, vm_sha, image, accepted in (
+                (integrated, vm, digest, True),
+                (git("rev-parse", "HEAD"), vm, digest, True),
+                (stray, vm, digest, False),
+                ("d" * 40, vm, digest, False),
+                (integrated[:12], vm, digest, False),
+                ("HEAD", vm, digest, False),
+                (integrated, "--help", digest, False),
+                (integrated, vm, "latest", False),
+            ):
+                env = {"PATH": os.environ["PATH"], "ATP_HEAD_SHA": sha, "VM_SHA": vm_sha, "IMAGE_DIGEST": image}
+                with self.subTest(sha=sha, vm_sha=vm_sha, image=image):
+                    result = subprocess.run(["bash", "-ec", command], cwd=repo, env=env, capture_output=True, text=True)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
+                    expected = f"atp_receipt.py --integrated {vm_sha} {image}\n" if accepted else ""
+                    self.assertEqual(result.stdout, expected)
 
     def test_live_acceptance_has_the_required_behavior(self):
         manifest = parse(CASES.read_bytes())
