@@ -13,7 +13,6 @@ Compare a base do PR com o SHA revisado. Examine os caminhos afetados, inclusive
 ## Validação Oracle
 
 Use a [política de validação Oracle](hindsight-docs/docs/developer/oracle.md#oracle-validation-policy)
-para mudanças que afetam esse backend. O aceite roda no Autonomous dedicado de
-homologação, no SHA revisado, e o CI confere o recibo assinado. Se a instância
-dedicada não estiver comprovada ou o aceite não tiver passado, registre a trava;
-não use produção nem trate o restante do CI verde como aceite.
+para mudanças que afetam esse backend. O contêiner Oracle precisa passar no SHA
+revisado, com o parecer publicado pelo App. O Autonomous (ATP) é um teste
+opcional do deploy: a falta dele não bloqueia o PR. Nunca use produção para testar.

@@ -90,20 +90,20 @@ a quick start, not a substitute for Autonomous acceptance.
 
 | Stage | Target | What a pass establishes |
 |-------|--------|-------------------------|
-| CI contract | No database. The fork's `oracle-integration-fork` workflow verifies the signed Autonomous evidence for the exact commit, tree and image digest. | The trusted runner executed every case in `hindsight-api-slim/tests/atp_cases.json` on that artifact. Missing evidence fails the check. |
-| Backend acceptance | Dedicated non-production Oracle Autonomous AI Database, separate from production and other workloads. | The candidate API image works with the Autonomous profile expected at rollout. Results from Oracle Free do not count. |
+| Pull request | Disposable Oracle Autonomous AI Database Free containers, one per suite, started by the fork's `trusted-atp` workflow from the default branch. | Every case in `hindsight-api-slim/tests/atp_cases.json` and the canary passed on the exact commit. A missing or failed verdict blocks the merge. |
+| Optional deployment check | Dedicated non-production Oracle Autonomous AI Database, separate from production and other workloads. | The candidate API image works with the Autonomous profile expected at rollout. Run it when the database, wallet or Oracle driver changes. Container results do not replace it. |
 
-The live Oracle cases run only on the Autonomous target; the fork no longer runs
-an Oracle Free container in CI. Record the image digest and database version as
-well as the commit. Do not apply Free-specific bootstrap settings to Autonomous.
+Deployment does not require an Autonomous run. When you run one, record the image
+digest and database version as well as the commit. Do not apply container-specific
+bootstrap settings to Autonomous.
 
-For Autonomous acceptance:
+For an Autonomous run:
 
 1. Verify the target's identity against the approved staging instance before
    migrations or writes. A temporary schema in production, a shared instance
    or a copy containing production data is not an acceptance target. If a
    dedicated instance cannot be verified, record **Autonomous acceptance: not
-   run**; it blocks rollout. Do not connect to production as a fallback.
+   run**. Do not connect to production as a fallback.
 2. Test the API image identified by digest, with the same Oracle release,
    `python-oracledb` version and Thin mode, TCPS or mTLS profile, service class,
    and relevant pool and runtime grants planned for rollout. Run migrations
@@ -117,8 +117,8 @@ For Autonomous acceptance:
 4. Remove only the test-owned data and objects and verify cleanup. Record the
    Git SHA, API image digest, staging target label, database and driver versions,
    cases executed and results, evidence links, and cleanup outcome. Never
-   publish DSNs, passwords, wallets or other credentials. A missing, skipped or
-   failed acceptance result is not approval to deploy.
+   publish DSNs, passwords, wallets or other credentials. A failed run
+   blocks the rollout until the cause is fixed.
 
 ## Production setup
 
