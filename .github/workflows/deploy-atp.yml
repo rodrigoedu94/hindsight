@@ -1,0 +1,90 @@
+name: deploy-atp
+run-name: ATP deploy ${{ inputs.candidate }}
+
+# Publishes the status that deploy/oracle-26ai requires, for an integrated commit that has no PR.
+on:
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full SHA already merged into the default branch
+        required: true
+        type: string
+      vm_sha:
+        description: Full ai-vm SHA that built the image
+        required: true
+        type: string
+      image_digest:
+        description: OCI digest of the accepted image (sha256:...)
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: deploy-atp-${{ inputs.candidate }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify the signed ATP receipt
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout the trusted verifier with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the receipt of the integrated commit
+        env:
+          ATP_HEAD_SHA: ${{ inputs.candidate }}
+          VM_SHA: ${{ inputs.vm_sha }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+          ATP_TRUSTED_KEY: ${{ vars.HINDSIGHT_ATP_PUBLIC_KEY }}
+          ATP_TARGET_FINGERPRINT: ${{ vars.HINDSIGHT_ATP_TARGET }}
+          ATP_SCOPE: release
+        run: |
+          [[ "$ATP_HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$VM_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          git merge-base --is-ancestor "$ATP_HEAD_SHA" HEAD
+          /usr/bin/python3 -I .github/scripts/atp_receipt.py --integrated "$VM_SHA" "$IMAGE_DIGEST"
+
+  publish:
+    name: Publish the ATP status on the integrated commit
+    needs: verify
+    if: ${{ needs.verify.result == 'success' && vars.HINDSIGHT_ATP_STATUS_ENABLED == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment:
+      name: hindsight-atp-status
+      deployment: false
+    steps:
+      - name: Mint a status-only token for this repository
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.HINDSIGHT_ATP_STATUS_CLIENT_ID }}
+          private-key: ${{ secrets.HINDSIGHT_ATP_STATUS_PRIVATE_KEY }}
+          permission-statuses: write
+      - name: Report the verified receipt
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ATP_HEAD_SHA: ${{ inputs.candidate }}
+          VM_SHA: ${{ inputs.vm_sha }}
+          IMAGE_DIGEST: ${{ inputs.image_digest }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          script: |
+            await github.rest.repos.createCommitStatus({
+              ...context.repo,
+              sha: process.env.ATP_HEAD_SHA,
+              state: "success",
+              context: "Hindsight ATP / release",
+              description: "ai-vm " + process.env.VM_SHA.slice(0, 12) + " | " + process.env.IMAGE_DIGEST,
+              target_url: process.env.GITHUB_SERVER_URL + "/" + process.env.GITHUB_REPOSITORY + "/actions/runs/" + context.runId,
+            })
