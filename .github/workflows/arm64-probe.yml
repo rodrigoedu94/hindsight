@@ -1,0 +1,26 @@
+name: ARM64 capacity check
+on:
+  push:
+    branches: [chore/HIND-19-arm64-probe]
+    paths: [.github/workflows/arm64-probe.yml]
+
+permissions: {}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - name: Check native Docker storage
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          docker buildx version
+          docker info --format '{{.OSType}}/{{.Architecture}}'
+          root=$(docker info --format '{{.DockerRootDir}}')
+          for path in "$root" /var/lib/containerd; do
+            sudo df -h "$path"
+            free=$(sudo df -B1 --output=avail "$path" | tail -1)
+            (( free >= 25 * 1024 ** 3 )) || exit 1
+          done
